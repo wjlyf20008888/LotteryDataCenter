@@ -1,15 +1,16 @@
 # Production collector workflow design
 
-This document describes the future production workflow. It is deliberately
-not an enabled GitHub Actions workflow; the repository currently contains only
-the manual test workflow in `.github/workflows/collector-test.yml`.
+This document describes the prepared production workflow in
+`.github/workflows/collector-production.yml`. It remains manual-only and
+secret-gated: no schedule or push trigger is configured, and no production
+secret is stored in this repository.
 
 ## Trigger and lifecycle
 
 1. Cloudflare creates durable dynamic tasks in D1.
 2. Cloudflare records an idempotent `dispatchKey` and calls GitHub's
    `workflow_dispatch` endpoint with `dispatchKey` and `maxTasks`.
-3. The runner checks out this repository, installs Node.js 20 dependencies with
+3. The runner checks out this repository, installs Node.js 22 dependencies with
    `npm ci`, and claims at most eight tasks using the independent collector
    bearer token.
 4. The existing `CloudflareCollectorClient` executes the claimed tasks, sends
@@ -37,6 +38,9 @@ duplicate trigger waits or exits rather than cancelling the owner of a lease.
   short-lived Cloudflare grant and stable SHA-256 object key.
 - The workflow job should have only `contents: read` permissions and a fixed
   `timeout-minutes` value.
+- The repository workflow requires `COLLECTOR_API_BASE_URL`,
+  `COLLECTOR_INGEST_TOKEN`, and the explicit non-secret guard
+  `COLLECTOR_PRODUCTION_ENABLED=true` in the selected GitHub environment.
 
 ## Capacity and failure behavior
 
@@ -57,4 +61,4 @@ available.
 Before enabling this design, separately approve the production D1 migration,
 Cloudflare `GITHUB_APP_TOKEN`, the collector token, repository environment
 protection, and a low-volume canary. The current repository has none of these
-production secrets and does not call the production API.
+production secrets and does not call the production API by default.

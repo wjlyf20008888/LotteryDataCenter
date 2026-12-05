@@ -7,8 +7,9 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/collector/src/cli.js",
+    "collector:run": "node dist/collector/src/actions-runner.js",
     "typecheck": "tsc --noEmit",
-    "test": "npm run build && node --test dist/collector/tests/collector.test.js"
+    "test": "npm run build && node --test dist/collector/tests/*.test.js"
   },
   "engines": {
     "node": ">=20"

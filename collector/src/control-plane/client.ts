@@ -16,6 +16,8 @@ export interface ControlPlaneClientOptions {
   baseUrl: string;
   token: string;
   workerId?: string;
+  dispatchKey?: string;
+  runId?: string;
   fetchImpl?: typeof fetch;
   collectorOptions?: Omit<CollectorOptions, 'onImage' | 'store'>;
   maxRequestRetries?: number;
@@ -41,6 +43,25 @@ export class ControlPlaneError extends Error {
   }
 }
 
+/**
+ * Resolve only control-plane URLs. Upload grants are returned by Cloudflare,
+ * but they must never be allowed to redirect the collector Bearer token to a
+ * different origin.
+ */
+export function resolveControlPlaneUrl(baseUrl: URL, path: string): string {
+  let resolved: URL;
+  try {
+    resolved = new URL(path, baseUrl);
+  } catch {
+    throw new ControlPlaneError(502, 'Cloudflare returned an invalid control-plane URL');
+  }
+  if (resolved.origin !== baseUrl.origin || (resolved.protocol !== 'https:' && resolved.protocol !== 'http:')
+    || resolved.username || resolved.password) {
+    throw new ControlPlaneError(502, 'Cloudflare returned an unsafe control-plane URL');
+  }
+  return resolved.toString();
+}
+
 function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
@@ -63,14 +84,21 @@ export class CloudflareCollectorClient {
   private readonly baseUrl: URL;
   private readonly token: string;
   private readonly workerId: string;
+  private readonly dispatchKey?: string;
+  private readonly runId: string;
   private readonly fetchImpl: typeof fetch;
   private readonly collectorOptions: Omit<CollectorOptions, 'onImage' | 'store'>;
   private readonly maxRequestRetries: number;
 
   constructor(options: ControlPlaneClientOptions) {
     this.baseUrl = new URL(options.baseUrl.endsWith('/') ? options.baseUrl : `${options.baseUrl}/`);
+    if ((this.baseUrl.protocol !== 'https:' && this.baseUrl.protocol !== 'http:') || this.baseUrl.username || this.baseUrl.password) {
+      throw new Error('Cloudflare control-plane URL must be HTTP(S) without embedded credentials');
+    }
     this.token = options.token;
     this.workerId = options.workerId ?? `github-runner-${process.pid}-${randomUUID()}`;
+    this.dispatchKey = options.dispatchKey;
+    this.runId = options.runId ?? this.workerId;
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.collectorOptions = options.collectorOptions ?? {};
     this.maxRequestRetries = Math.max(0, Math.min(3, Math.floor(options.maxRequestRetries ?? 2)));
@@ -89,15 +117,40 @@ export class CloudflareCollectorClient {
   }
 
   async runBatch(maxTasks = 4): Promise<BatchExecutionResult> {
-    const tasks = await this.claimTasks(maxTasks);
-    const settled = await Promise.all(tasks.map(async (task): Promise<TaskExecutionResult> => {
-      try {
-        return await this.runTask(task);
-      } catch (error) {
-        return { taskId: task.taskId, status: 'rejected', error: error instanceof Error ? error.message : String(error) };
+    let started = false;
+    try {
+      if (this.dispatchKey) {
+        await this.request('/api/collector/runs/start', {
+          method: 'POST',
+          body: JSON.stringify({ dispatchKey: this.dispatchKey, runId: this.runId, runnerId: this.workerId }),
+        });
+        started = true;
       }
-    }));
-    return { tasks, results: settled };
+      const tasks = await this.claimTasks(maxTasks);
+      const settled = await Promise.all(tasks.map(async (task): Promise<TaskExecutionResult> => {
+        try {
+          return await this.runTask(task);
+        } catch (error) {
+          return { taskId: task.taskId, status: 'rejected', error: error instanceof Error ? error.message : String(error) };
+        }
+      }));
+      if (started) {
+        const status = settled.some((result) => result.status === 'failed' || result.status === 'rejected')
+          ? 'failed' : settled.some((result) => result.status === 'partial') ? 'partial' : 'completed';
+        await this.reportRunStatus(status);
+      }
+      return { tasks, results: settled };
+    } catch (error) {
+      if (started) await this.reportRunStatus('failed').catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private async reportRunStatus(status: 'partial' | 'completed' | 'failed'): Promise<void> {
+    await this.request('/api/collector/runs/status', {
+      method: 'POST',
+      body: JSON.stringify({ dispatchKey: this.dispatchKey, runId: this.runId, status }),
+    });
   }
 
   private async runTask(task: LeasedCollectorTask): Promise<TaskExecutionResult> {
@@ -146,7 +199,8 @@ export class CloudflareCollectorClient {
   private async progress(task: LeasedCollectorTask, runId: string, progress: string, resumeState?: ResumeState, statistics?: unknown): Promise<void> {
     await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/progress`, {
       method: 'POST',
-      body: JSON.stringify({ leaseToken: task.leaseToken, runId, progress: progress.slice(0, 200), resumeState, statistics }),
+      body: JSON.stringify({ leaseToken: task.leaseToken, runId, dispatchRunId: this.dispatchKey ? this.runId : undefined,
+        progress: progress.slice(0, 200), resumeState, statistics }),
     });
   }
 
@@ -173,7 +227,7 @@ export class CloudflareCollectorClient {
   }
 
   private resolve(path: string): string {
-    return new URL(path, this.baseUrl).toString();
+    return resolveControlPlaneUrl(this.baseUrl, path);
   }
 
   private async request(path: string, init: RequestInit): Promise<unknown> {

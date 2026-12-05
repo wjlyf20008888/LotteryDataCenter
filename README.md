@@ -54,5 +54,9 @@ Example task shape:
 }
 ```
 
-This repository still contains no GitHub Actions workflow, GitHub Secret,
-Cloudflare deployment, or production credential.
+The repository contains a manual test workflow and a separate secret-gated
+production workflow. The production workflow is `workflow_dispatch` only; it
+has no schedule or push trigger and refuses to contact Cloudflare unless the
+explicit production enable flag and both collector secrets are configured.
+This repository still contains no GitHub Secret, Cloudflare deployment, or
+production credential.

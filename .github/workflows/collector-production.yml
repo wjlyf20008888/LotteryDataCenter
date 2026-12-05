@@ -1,0 +1,92 @@
+name: Collector production (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      dispatchKey:
+        description: Cloudflare dispatch key for this batch
+        required: true
+        type: string
+      maxTasks:
+        description: Maximum number of authorized tasks to claim
+        required: false
+        default: '8'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+          - '4'
+          - '5'
+          - '6'
+          - '7'
+          - '8'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collector-production-${{ inputs.dispatchKey || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    name: Claim and collect up to eight tasks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: collector-production
+    env:
+      COLLECTOR_MAX_TASKS: ${{ inputs.maxTasks || '8' }}
+      COLLECTOR_DISPATCH_KEY: ${{ inputs.dispatchKey }}
+
+    steps:
+      - name: Check out collector
+        uses: actions/checkout@v4
+
+      - name: Validate production configuration
+        shell: bash
+        env:
+          CONFIGURED_API_URL: ${{ secrets.COLLECTOR_API_BASE_URL }}
+          CONFIGURED_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+          CONFIGURED_ENABLE_FLAG: ${{ secrets.COLLECTOR_PRODUCTION_ENABLED }}
+          CONFIGURED_MAX_TASKS: ${{ inputs.maxTasks || '8' }}
+          CONFIGURED_DISPATCH_KEY: ${{ inputs.dispatchKey }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CONFIGURED_API_URL:-}" || -z "${CONFIGURED_INGEST_TOKEN:-}" ]]; then
+            echo "Required collector secrets are not configured; refusing to contact Cloudflare." >&2
+            exit 1
+          fi
+          if [[ "${CONFIGURED_ENABLE_FLAG:-}" != "true" ]]; then
+            echo "COLLECTOR_PRODUCTION_ENABLED is not exactly true; refusing to contact Cloudflare." >&2
+            exit 1
+          fi
+          if [[ -z "${CONFIGURED_DISPATCH_KEY:-}" ]]; then
+            echo "dispatchKey is required." >&2
+            exit 1
+          fi
+          if ! [[ "${CONFIGURED_MAX_TASKS:-}" =~ ^[1-8]$ ]]; then
+            echo "maxTasks must be an integer from 1 to 8." >&2
+            exit 1
+          fi
+          API_URL="$CONFIGURED_API_URL" node --input-type=module -e 'const value = new URL(process.env.API_URL); if (value.protocol !== "https:" || value.username || value.password || value.hash) { throw new Error("COLLECTOR_API_BASE_URL must be HTTPS without embedded credentials or fragments"); }'
+          echo "Production configuration is present; batch limit is ${CONFIGURED_MAX_TASKS}."
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build collector
+        run: npm run build
+
+      - name: Claim and run authorized batch
+        env:
+          COLLECTOR_API_BASE_URL: ${{ secrets.COLLECTOR_API_BASE_URL }}
+          COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+          COLLECTOR_PRODUCTION_ENABLED: ${{ secrets.COLLECTOR_PRODUCTION_ENABLED }}
+        run: npm run collector:run
