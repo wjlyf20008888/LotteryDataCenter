@@ -1,0 +1,85 @@
+import { load, type CheerioAPI } from 'cheerio';
+import type { ListPage, ParsedArticle, ParsingRules } from '../types.js';
+
+function normalizeText(value: string): string {
+  return value
+    .replace(/\u00a0/g, ' ')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*\n\s*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {
+  const value = attribute ? $(element as never).attr(attribute) : $(element as never).attr('href');
+  return value?.trim() || undefined;
+}
+
+function resolveUrl(raw: string, baseUrl: string): string {
+  try {
+    const url = new URL(raw, baseUrl);
+    url.hash = '';
+    return url.href;
+  } catch {
+    return '';
+  }
+}
+
+export function parseListPage(html: string, baseUrl: string, rules: ParsingRules): ListPage {
+  const $ = load(html);
+  const articleUrls: string[] = [];
+  const seen = new Set<string>();
+  $(rules.articleLinkSelector).each((_, element) => {
+    const raw = readAttribute($, element, rules.articleLinkSelector, rules.articleLinkAttribute);
+    if (!raw) {
+      return;
+    }
+    const url = resolveUrl(raw, baseUrl);
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      articleUrls.push(url);
+    }
+  });
+
+  let nextPageUrl: string | undefined;
+  if (rules.nextPageSelector) {
+    const nextElement = $(rules.nextPageSelector).first();
+    const raw = rules.nextPageAttribute
+      ? nextElement.attr(rules.nextPageAttribute)
+      : nextElement.attr('href');
+    if (raw) {
+      nextPageUrl = resolveUrl(raw, baseUrl) || undefined;
+    }
+  }
+  return { articleUrls, nextPageUrl };
+}
+
+export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
+  const $ = load(html);
+  const title = normalizeText($(rules.titleSelector).first().text());
+  const body = normalizeText($(rules.bodySelector).first().text());
+  if (!title) {
+    throw new Error(`Article title not found with selector: ${rules.titleSelector}`);
+  }
+  if (!body) {
+    throw new Error(`Article body not found with selector: ${rules.bodySelector}`);
+  }
+
+  const publishedAt = rules.dateSelector ? normalizeText($(rules.dateSelector).first().text()) || undefined : undefined;
+  const imageUrls: string[] = [];
+  const seen = new Set<string>();
+  if (rules.imageSelector) {
+    $(rules.imageSelector).each((_, element) => {
+      const raw = $(element).attr(rules.imageAttribute ?? 'src')?.trim();
+      if (!raw) {
+        return;
+      }
+      const url = resolveUrl(raw, baseUrl);
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        imageUrls.push(url);
+      }
+    });
+  }
+  return { title, body, publishedAt, imageUrls };
+}

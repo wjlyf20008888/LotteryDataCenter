@@ -188,3 +188,4 @@ vite.config.ts.timestamp-*
 *.swo
 tmp/
 temp/
+*.collector-state.json

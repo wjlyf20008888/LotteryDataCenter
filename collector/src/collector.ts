@@ -1,0 +1,524 @@
+import { createHash } from 'node:crypto';
+import { readResponseText, HttpClient, HttpStatusError, TimeBudgetExceededError, type RequestEvent } from './http/client.js';
+import { ImageDownloader, ImageDownloadError, type DownloadedImage } from './images/image-downloader.js';
+import { parseArticlePage, parseListPage } from './parsing/html-parser.js';
+import { UrlPolicy } from './security/url-policy.js';
+import { parseIncrementalCursor, serializeIncrementalCursor } from './task.js';
+import { InMemoryCollectorStore, type CollectorStore } from './storage/memory-store.js';
+import type {
+  ArticleRecord,
+  CollectionRunResult,
+  CollectorJob,
+  CollectorTask,
+  ImageMetadata,
+  IncrementalCursor,
+  RunFailure,
+  ResumeReason,
+  RunStatistics,
+  TaskRunResult,
+} from './types.js';
+
+export interface ImageStorageResult {
+  storageStatus: ImageMetadata['storageStatus'];
+  r2ObjectKey?: string;
+}
+
+export interface CollectorOptions {
+  urlPolicy?: UrlPolicy;
+  store?: CollectorStore;
+  fetchImpl?: typeof fetch;
+  maxImageBytes?: number;
+  maxHtmlBytes?: number;
+  defaultRequestTimeoutMs?: number;
+  defaultMaxRetries?: number;
+  defaultRetryBaseDelayMs?: number;
+  defaultTaskConcurrency?: number;
+  onImage?: (image: DownloadedImage, task: CollectorTask) => Promise<ImageStorageResult | undefined>;
+}
+
+interface TaskLocalStatistics {
+  requestCount: number;
+  requestWallMs: number;
+  articleCount: number;
+  skippedArticleCount: number;
+  imageCount: number;
+  reusedImageCount: number;
+  skippedImageCount: number;
+  downloadBytes: number;
+  failedCount: number;
+  retryCount: number;
+  wallTimeMs: number;
+}
+
+type PageItemResult = { kind: 'success' | 'skipped' | 'failed' | 'pending'; index: number };
+
+class StageError extends Error {
+  constructor(readonly stage: RunFailure['stage'], readonly targetUrl: string | undefined, message: string, readonly retryable: boolean) {
+    super(message);
+    this.name = 'StageError';
+  }
+}
+
+class TaskContext {
+  private readonly deadline: number;
+  private readonly controller = new AbortController();
+  private readonly timer: ReturnType<typeof setTimeout>;
+
+  constructor(timeBudgetSeconds: number) {
+    const durationMs = Math.max(1, timeBudgetSeconds * 1000);
+    this.deadline = Date.now() + durationMs;
+    this.timer = setTimeout(() => this.controller.abort(new TimeBudgetExceededError()), durationMs);
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  isAvailable(): boolean {
+    return Date.now() < this.deadline;
+  }
+
+  ensureAvailable(): void {
+    if (!this.isAvailable()) {
+      throw new TimeBudgetExceededError();
+    }
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+  }
+}
+
+function clampInteger(value: number | undefined, fallback: number, max: number): number {
+  return Math.max(1, Math.min(max, Math.floor(value ?? fallback)));
+}
+
+function clampNonNegativeInteger(value: number | undefined, fallback: number, max: number): number {
+  return Math.max(0, Math.min(max, Math.floor(value ?? fallback)));
+}
+
+function emptyTaskStats(): TaskLocalStatistics {
+  return {
+    requestCount: 0,
+    requestWallMs: 0,
+    articleCount: 0,
+    skippedArticleCount: 0,
+    imageCount: 0,
+    reusedImageCount: 0,
+    skippedImageCount: 0,
+    downloadBytes: 0,
+    failedCount: 0,
+    retryCount: 0,
+    wallTimeMs: 0,
+  };
+}
+
+function summarizeError(error: unknown): { message: string; retryable: boolean } {
+  if (error instanceof ImageDownloadError) {
+    return { message: error.message, retryable: error.retryable };
+  }
+  if (error instanceof HttpStatusError) {
+    return { message: error.message, retryable: error.status >= 500 || error.status === 429 || error.status === 408 };
+  }
+  return { message: error instanceof Error ? error.message : String(error), retryable: true };
+}
+
+async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (item: T, index: number) => Promise<void>): Promise<void> {
+  let nextIndex = 0;
+  const runWorker = async (): Promise<void> => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= items.length) {
+        return;
+      }
+      await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => runWorker()));
+}
+
+export class Collector {
+  private readonly urlPolicy: UrlPolicy;
+  private readonly store: CollectorStore;
+  private readonly fetchImpl?: typeof fetch;
+  private readonly maxImageBytes: number;
+  private readonly maxHtmlBytes: number;
+  private readonly defaultRequestTimeoutMs: number;
+  private readonly defaultMaxRetries: number;
+  private readonly defaultRetryBaseDelayMs: number;
+  private readonly defaultTaskConcurrency: number;
+  private readonly onImage?: CollectorOptions['onImage'];
+  private readonly inFlightImages = new Map<string, Promise<ImageMetadata>>();
+
+  constructor(options: CollectorOptions = {}) {
+    this.urlPolicy = options.urlPolicy ?? new UrlPolicy();
+    this.store = options.store ?? new InMemoryCollectorStore();
+    this.fetchImpl = options.fetchImpl;
+    this.maxImageBytes = Math.max(1, Math.min(10 * 1024 * 1024, Math.floor(options.maxImageBytes ?? 10 * 1024 * 1024)));
+    this.maxHtmlBytes = Math.max(1024, Math.min(8 * 1024 * 1024, Math.floor(options.maxHtmlBytes ?? 4 * 1024 * 1024)));
+    this.defaultRequestTimeoutMs = Math.max(100, options.defaultRequestTimeoutMs ?? 15_000);
+    this.defaultMaxRetries = clampNonNegativeInteger(options.defaultMaxRetries, 2, 5);
+    this.defaultRetryBaseDelayMs = Math.max(10, options.defaultRetryBaseDelayMs ?? 250);
+    this.defaultTaskConcurrency = clampInteger(options.defaultTaskConcurrency, 2, 4);
+    this.onImage = options.onImage;
+  }
+
+  async run(job: CollectorJob): Promise<CollectionRunResult> {
+    const started = performance.now();
+    const cpuStarted = process.cpuUsage();
+    const results: TaskRunResult[] = [];
+    await runWithConcurrency(job.tasks, clampInteger(job.taskConcurrencyLimit, this.defaultTaskConcurrency, 4), async (task) => {
+      const result = await this.runTask(task);
+      results.push(result);
+    });
+
+    const failures = results.flatMap((result) => result.failures);
+    const statistics: RunStatistics = {
+      requestCount: results.reduce((sum, result) => sum + result.statistics.requestCount, 0),
+      requestWallMs: results.reduce((sum, result) => sum + result.statistics.requestWallMs, 0),
+      articleCount: results.reduce((sum, result) => sum + result.statistics.articleCount, 0),
+      skippedArticleCount: results.reduce((sum, result) => sum + result.statistics.skippedArticleCount, 0),
+      imageCount: results.reduce((sum, result) => sum + result.statistics.imageCount, 0),
+      reusedImageCount: results.reduce((sum, result) => sum + result.statistics.reusedImageCount, 0),
+      skippedImageCount: results.reduce((sum, result) => sum + result.statistics.skippedImageCount, 0),
+      downloadBytes: results.reduce((sum, result) => sum + result.statistics.downloadBytes, 0),
+      failedCount: results.reduce((sum, result) => sum + result.statistics.failedCount, 0),
+      retryCount: results.reduce((sum, result) => sum + result.statistics.retryCount, 0),
+      taskCount: results.length,
+      completedTaskCount: results.filter((result) => result.status === 'completed').length,
+      partialTaskCount: results.filter((result) => result.status === 'partial').length,
+      failedTaskCount: results.filter((result) => result.status === 'failed').length,
+      wallTimeMs: performance.now() - started,
+      cpuTimeMs: (() => {
+        const cpu = process.cpuUsage(cpuStarted);
+        return (cpu.user + cpu.system) / 1000;
+      })(),
+    };
+    const status = statistics.failedTaskCount > 0
+      ? (statistics.completedTaskCount > 0 || statistics.partialTaskCount > 0 ? 'partial' : 'failed')
+      : statistics.partialTaskCount > 0 ? 'partial' : 'completed';
+    return { status, results, failures, statistics };
+  }
+
+  private async runTask(task: CollectorTask): Promise<TaskRunResult> {
+    const started = performance.now();
+    const local = emptyTaskStats();
+    const failures: RunFailure[] = [];
+    const articles: ArticleRecord[] = [];
+    const context = new TaskContext(task.timeBudgetSeconds ?? 90);
+    const client = new HttpClient({
+      urlPolicy: this.urlPolicy,
+      fetchImpl: this.fetchImpl,
+      defaultTimeoutMs: task.requestTimeoutMs ?? this.defaultRequestTimeoutMs,
+      onRequest: (event: RequestEvent) => {
+        local.requestCount += 1;
+        local.requestWallMs += event.durationMs;
+      },
+    });
+    const imageDownloader = new ImageDownloader(client, { maxBytes: this.maxImageBytes });
+    const maxRetries = clampNonNegativeInteger(task.maxRetries, this.defaultMaxRetries, 5);
+    const retryBaseDelayMs = task.retryBaseDelayMs ?? this.defaultRetryBaseDelayMs;
+    const articleConcurrency = clampInteger(task.concurrencyLimit, 2, 4);
+    let cursor = parseIncrementalCursor(task.incrementalCursor, task.listUrl);
+    let firstFailureCursor: IncrementalCursor | undefined;
+    let resumeReason: ResumeReason | undefined;
+    let status: TaskRunResult['status'] = 'completed';
+    let pageCount = 0;
+    const visitedPages = new Set<string>();
+
+    const addFailure = (stage: RunFailure['stage'], targetUrl: string | undefined, error: unknown, retryableOverride?: boolean): void => {
+      const summary = summarizeError(error);
+      local.failedCount += 1;
+      failures.push({
+        taskId: task.taskId,
+        sourceId: task.sourceId,
+        columnId: task.columnId,
+        stage,
+        url: targetUrl,
+        message: summary.message,
+        retryable: retryableOverride ?? summary.retryable,
+      });
+    };
+
+    const rememberResume = (candidate: IncrementalCursor, reason: ResumeReason): void => {
+      if (!firstFailureCursor || (firstFailureCursor.pageUrl === candidate.pageUrl && candidate.articleIndex < firstFailureCursor.articleIndex)) {
+        firstFailureCursor = candidate;
+        resumeReason = reason;
+      }
+    };
+
+    try {
+      while (context.isAvailable() && pageCount < (task.parsingRules.maxPages ?? 20)) {
+        const pageUrl = (await this.urlPolicy.validate(cursor.pageUrl)).href;
+        if (visitedPages.has(pageUrl)) {
+          addFailure('list', pageUrl, new Error('Pagination loop detected'), false);
+          status = 'partial';
+          rememberResume(cursor, 'list-failure');
+          break;
+        }
+        visitedPages.add(pageUrl);
+        context.ensureAvailable();
+        let listHtml: string;
+        try {
+          listHtml = await this.fetchText(client, pageUrl, task, context, local, maxRetries, retryBaseDelayMs);
+        } catch (error) {
+          if (error instanceof TimeBudgetExceededError) {
+            status = 'partial';
+            rememberResume(cursor, 'time-budget');
+            break;
+          }
+          addFailure('list', pageUrl, error);
+          status = 'failed';
+          rememberResume(cursor, 'list-failure');
+          break;
+        }
+
+        const page = parseListPage(listHtml, pageUrl, task.parsingRules);
+        const pageResults: Array<PageItemResult | undefined> = new Array(page.articleUrls.length);
+        let nextIndex = cursor.articleIndex;
+        let stopScheduling = false;
+        const runArticle = async (articleUrl: string, index: number): Promise<void> => {
+          if (stopScheduling || !context.isAvailable()) {
+            return;
+          }
+          try {
+            const canonicalUrl = (await this.urlPolicy.validate(articleUrl, pageUrl)).href;
+            if (await this.store.hasArticle(canonicalUrl)) {
+              local.skippedArticleCount += 1;
+              pageResults[index] = { kind: 'skipped', index };
+              return;
+            }
+            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs);
+            articles.push(article);
+            local.articleCount += 1;
+            pageResults[index] = { kind: 'success', index };
+          } catch (error) {
+            if (error instanceof TimeBudgetExceededError) {
+              stopScheduling = true;
+              pageResults[index] = { kind: 'pending', index };
+              return;
+            }
+            const stageError = error instanceof StageError ? error : new StageError('article', articleUrl, error instanceof Error ? error.message : String(error), true);
+            addFailure(stageError.stage, stageError.targetUrl, stageError, stageError.retryable);
+            pageResults[index] = { kind: 'failed', index };
+          }
+        };
+
+        const remaining = page.articleUrls.slice(cursor.articleIndex);
+        await runWithConcurrency(remaining, articleConcurrency, async (articleUrl, remainingIndex) => {
+          const index = cursor.articleIndex + remainingIndex;
+          if (stopScheduling || !context.isAvailable()) {
+            return;
+          }
+          nextIndex = Math.max(nextIndex, index + 1);
+          await runArticle(articleUrl, index);
+        });
+
+        const pendingIndex = pageResults.findIndex((result, index) => index >= cursor.articleIndex && (!result || result.kind === 'pending'));
+        const failedIndex = pageResults.findIndex((result, index) => index >= cursor.articleIndex && result?.kind === 'failed');
+        if (failedIndex >= 0) {
+          const candidate = { pageUrl, articleIndex: failedIndex };
+          rememberResume(candidate, 'article-failure');
+        }
+        if (pendingIndex >= 0 || !context.isAvailable()) {
+          status = 'partial';
+          rememberResume({ pageUrl, articleIndex: pendingIndex >= 0 ? pendingIndex : Math.max(cursor.articleIndex, nextIndex) }, 'time-budget');
+          break;
+        }
+
+        pageCount += 1;
+        if (!page.nextPageUrl) {
+          break;
+        }
+        if (pageCount >= (task.parsingRules.maxPages ?? 20)) {
+          status = 'partial';
+          rememberResume({ pageUrl: page.nextPageUrl, articleIndex: 0 }, 'page-limit');
+          break;
+        }
+        cursor = { pageUrl: page.nextPageUrl, articleIndex: 0 };
+      }
+      if (!context.isAvailable() && status === 'completed') {
+        status = 'partial';
+        rememberResume(cursor, 'time-budget');
+      }
+    } catch (error) {
+      if (error instanceof TimeBudgetExceededError) {
+        status = 'partial';
+        rememberResume(cursor, 'time-budget');
+      } else {
+        addFailure('task', cursor.pageUrl, error);
+        status = 'failed';
+        rememberResume(cursor, 'task-failure');
+      }
+    }
+
+    if (status === 'completed' && firstFailureCursor) {
+      status = 'partial';
+    }
+    try {
+      await client.close();
+    } catch (error) {
+      addFailure('task', cursor.pageUrl, error, true);
+      status = status === 'completed' ? 'failed' : 'partial';
+      rememberResume(cursor, 'task-failure');
+    }
+    context.dispose();
+    local.wallTimeMs = performance.now() - started;
+    const result: TaskRunResult = {
+      taskId: task.taskId,
+      sourceId: task.sourceId,
+      columnId: task.columnId,
+      status,
+      articles,
+      incrementalCursor: status === 'completed' ? undefined : firstFailureCursor ? serializeIncrementalCursor(firstFailureCursor.pageUrl, firstFailureCursor.articleIndex) : cursor.pageUrl,
+      resumeState: firstFailureCursor ? {
+        schemaVersion: 1,
+        taskId: task.taskId,
+        sourceId: task.sourceId,
+        columnId: task.columnId,
+        pageUrl: firstFailureCursor.pageUrl,
+        articleIndex: firstFailureCursor.articleIndex,
+        attempt: 0,
+        reason: resumeReason ?? 'task-failure',
+        updatedAt: new Date().toISOString(),
+      } : undefined,
+      failures,
+      statistics: local,
+    };
+    return result;
+  }
+
+  private async fetchText(client: HttpClient, url: string, task: CollectorTask, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<string> {
+    context.ensureAvailable();
+    try {
+      const managed = await client.requestWithRetry(url, {
+        timeoutMs: task.requestTimeoutMs ?? this.defaultRequestTimeoutMs,
+        signal: context.signal,
+        maxRetries,
+        retryBaseDelayMs,
+        shouldContinue: () => context.isAvailable(),
+        onRetry: () => { local.retryCount += 1; },
+      });
+      try {
+        if (!managed.response.ok) {
+          await managed.response.body?.cancel().catch(() => undefined);
+          throw new HttpStatusError(managed.response.status, managed.finalUrl);
+        }
+        return await readResponseText(managed.response, this.maxHtmlBytes, managed.finalUrl);
+      } finally {
+        managed.release();
+      }
+    } catch (error) {
+      if (!context.isAvailable() || context.signal.aborted) {
+        throw new TimeBudgetExceededError();
+      }
+      throw error;
+    }
+  }
+
+  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<ArticleRecord> {
+    let html: string;
+    try {
+      html = await this.fetchText(client, articleUrl, task, context, local, maxRetries, retryBaseDelayMs);
+    } catch (error) {
+      if (error instanceof TimeBudgetExceededError) {
+        throw error;
+      }
+      const summary = summarizeError(error);
+      throw new StageError('article', articleUrl, summary.message, summary.retryable);
+    }
+
+    let parsed;
+    try {
+      parsed = parseArticlePage(html, articleUrl, task.parsingRules);
+    } catch (error) {
+      throw new StageError('article', articleUrl, error instanceof Error ? error.message : String(error), false);
+    }
+
+    const images: ImageMetadata[] = [];
+    for (const rawImageUrl of parsed.imageUrls) {
+      context.ensureAvailable();
+      const imageUrl = (await this.urlPolicy.validate(rawImageUrl, articleUrl)).href;
+      const cached = await this.store.getImageBySourceUrl(imageUrl);
+      if (cached) {
+        local.skippedImageCount += 1;
+        local.reusedImageCount += 1;
+        images.push({ ...cached, sourceUrl: imageUrl, reused: true });
+        continue;
+      }
+      try {
+        const outcome = await this.downloadAndPersistImage(task, imageUrl, imageDownloader, context, local, maxRetries, retryBaseDelayMs);
+        if (!outcome.downloaded) {
+          local.skippedImageCount += 1;
+          local.reusedImageCount += 1;
+        } else if (outcome.image.reused) {
+          local.reusedImageCount += 1;
+        }
+        images.push({ ...outcome.image, sourceUrl: imageUrl });
+      } catch (error) {
+        if (error instanceof TimeBudgetExceededError) {
+          throw error;
+        }
+        const summary = summarizeError(error);
+        throw new StageError('image', imageUrl, summary.message, summary.retryable);
+      }
+    }
+
+    const article: ArticleRecord = {
+      articleKey: articleUrl,
+      sourceId: task.sourceId,
+      columnId: task.columnId,
+      title: parsed.title,
+      body: parsed.body,
+      publishedAt: parsed.publishedAt,
+      sourceUrl: articleUrl,
+      images,
+      contentHash: createHash('sha256').update(JSON.stringify({
+        title: parsed.title,
+        body: parsed.body,
+        publishedAt: parsed.publishedAt ?? null,
+        imageHashes: images.map((image) => image.sha256),
+      })).digest('hex'),
+      ingestIdempotencyKey: '',
+    };
+    article.ingestIdempotencyKey = createHash('sha256')
+      .update(`article-v1\0${task.sourceId}\0${task.columnId}\0${article.sourceUrl}\0${article.contentHash}`)
+      .digest('hex');
+    await this.store.saveArticle(article);
+    return article;
+  }
+
+  private async downloadAndPersistImage(task: CollectorTask, imageUrl: string, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<{ image: ImageMetadata; downloaded: boolean }> {
+    const existingFlight = this.inFlightImages.get(imageUrl);
+    if (existingFlight) {
+      return { image: await existingFlight, downloaded: false };
+    }
+
+    const flight = (async (): Promise<ImageMetadata> => {
+      const downloaded = await imageDownloader.download(imageUrl, {
+        signal: context.signal,
+        maxRetries,
+        retryBaseDelayMs,
+        shouldContinue: () => context.isAvailable(),
+        onRetry: () => { local.retryCount += 1; },
+      });
+      local.imageCount += 1;
+      local.downloadBytes += downloaded.byteLength;
+      const existing = await this.store.getImageByHash(downloaded.sha256);
+      if (existing) {
+        return { ...existing, sourceUrl: imageUrl, finalUrl: downloaded.finalUrl, reused: true };
+      }
+      const stored = await this.onImage?.(downloaded, task);
+      const { bytes: _bytes, ...metadata } = downloaded;
+      return this.store.saveImage({ ...metadata, storageStatus: stored?.storageStatus ?? 'local-only', r2ObjectKey: stored?.r2ObjectKey, reused: false });
+    })();
+    this.inFlightImages.set(imageUrl, flight);
+    try {
+      return { image: await flight, downloaded: true };
+    } finally {
+      if (this.inFlightImages.get(imageUrl) === flight) {
+        this.inFlightImages.delete(imageUrl);
+      }
+    }
+  }
+}
