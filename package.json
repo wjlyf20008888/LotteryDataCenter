@@ -1,0 +1,14 @@
+{
+  "name": "lottery-data-center-collector",
+  "private": true,
+  "version": "0.1.0",
+  "description": "GitHub Actions collector executor for LotteryDataCenter",
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
