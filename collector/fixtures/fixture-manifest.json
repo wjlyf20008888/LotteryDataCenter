@@ -1,0 +1,20 @@
+{
+  "version": 1,
+  "fixtures": {
+    "sample-page-v1": {
+      "marker": "LOTTERY_DATA_CENTER_FIXTURE_SAMPLE_V1",
+      "htmlFile": "sample-page.html",
+      "imageFile": "sample-image.png.b64",
+      "imagePath": "assets/sample-image.png",
+      "rules": {
+        "articleLinkSelector": "a.article",
+        "titleSelector": "h1",
+        "bodySelector": ".body",
+        "dateSelector": ".date",
+        "imageSelector": ".article-image",
+        "imageAttribute": "src",
+        "maxPages": 1
+      }
+    }
+  }
+}
