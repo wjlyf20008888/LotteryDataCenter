@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseMaxTasks, readActionsRunnerConfig } from '../src/actions-runner.js';
+import { parseMaxTasks, PREVIEW_CONTROL_PLANE_ORIGIN, readActionsRunnerConfig } from '../src/actions-runner.js';
 import { ControlPlaneError, resolveControlPlaneUrl } from '../src/control-plane/client.js';
 
 const baseEnv = {
@@ -16,7 +16,7 @@ const baseEnv = {
 test('production runner requires explicit HTTPS configuration and never falls back to defaults', () => {
   assert.throws(() => readActionsRunnerConfig({ ...baseEnv, COLLECTOR_API_BASE_URL: '' }), /COLLECTOR_API_BASE_URL is required/);
   assert.throws(() => readActionsRunnerConfig({ ...baseEnv, COLLECTOR_API_BASE_URL: 'http://localhost:8787' }), /HTTPS/);
-  assert.throws(() => readActionsRunnerConfig({ ...baseEnv, COLLECTOR_PRODUCTION_ENABLED: 'false' }), /exactly true/);
+  assert.throws(() => readActionsRunnerConfig({ ...baseEnv, COLLECTOR_PRODUCTION_ENABLED: 'false' }), /Exactly one/);
   assert.throws(() => readActionsRunnerConfig({ ...baseEnv, COLLECTOR_INGEST_TOKEN: '' }), /COLLECTOR_INGEST_TOKEN is required/);
 });
 
@@ -32,6 +32,21 @@ test('production runner limits one batch to at most eight tasks', () => {
   assert.equal(config.workerId, 'github-actions-123-1');
   assert.equal(config.dispatchKey, 'collector:1-2');
   assert.equal(config.runId, '123-1');
+  assert.equal(config.mode, 'production');
+});
+
+test('preview runner requires the dedicated preview origin and explicit preview enablement', () => {
+  const previewEnv = {
+    ...baseEnv,
+    COLLECTOR_API_BASE_URL: PREVIEW_CONTROL_PLANE_ORIGIN,
+    COLLECTOR_PRODUCTION_ENABLED: 'false',
+    COLLECTOR_PREVIEW_ENABLED: 'true',
+  };
+  const config = readActionsRunnerConfig(previewEnv);
+  assert.equal(config.mode, 'preview');
+  assert.throws(() => readActionsRunnerConfig({ ...previewEnv, COLLECTOR_API_BASE_URL: 'https://lottery-data-center.liming12345688.workers.dev' }), /approved Cloudflare preview origin/);
+  assert.throws(() => readActionsRunnerConfig({ ...previewEnv, COLLECTOR_PREVIEW_ENABLED: 'false' }), /Exactly one/);
+  assert.throws(() => readActionsRunnerConfig({ ...previewEnv, COLLECTOR_PRODUCTION_ENABLED: 'true' }), /Exactly one/);
 });
 
 test('control-plane grants cannot redirect the collector token to another origin', () => {

@@ -7,7 +7,10 @@ export interface ActionsRunnerConfig {
   workerId: string;
   dispatchKey: string;
   runId: string;
+  mode: 'production' | 'preview';
 }
+
+export const PREVIEW_CONTROL_PLANE_ORIGIN = 'https://lottery-data-center-preview.liming12345688.workers.dev';
 
 function required(env: NodeJS.ProcessEnv, name: string): string {
   const value = env[name]?.trim();
@@ -34,8 +37,14 @@ export function readActionsRunnerConfig(env: NodeJS.ProcessEnv = process.env): A
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password || parsed.hash) {
     throw new Error('COLLECTOR_API_BASE_URL must use HTTPS without embedded credentials or fragments');
   }
-  if (required(env, 'COLLECTOR_PRODUCTION_ENABLED') !== 'true') {
-    throw new Error('COLLECTOR_PRODUCTION_ENABLED must be exactly true');
+  const productionEnabled = env.COLLECTOR_PRODUCTION_ENABLED === 'true';
+  const previewEnabled = env.COLLECTOR_PREVIEW_ENABLED === 'true';
+  if (productionEnabled === previewEnabled) {
+    throw new Error('Exactly one of COLLECTOR_PRODUCTION_ENABLED or COLLECTOR_PREVIEW_ENABLED must be exactly true');
+  }
+  const mode = previewEnabled ? 'preview' : 'production';
+  if (mode === 'preview' && parsed.origin !== PREVIEW_CONTROL_PLANE_ORIGIN) {
+    throw new Error('Preview collector must use the approved Cloudflare preview origin');
   }
   const token = required(env, 'COLLECTOR_INGEST_TOKEN');
   const dispatchKey = required(env, 'COLLECTOR_DISPATCH_KEY');
@@ -48,6 +57,7 @@ export function readActionsRunnerConfig(env: NodeJS.ProcessEnv = process.env): A
     workerId: `github-actions-${runId}-${attempt}`.slice(0, 100),
     dispatchKey,
     runId: `${runId}-${attempt}`,
+    mode,
   };
 }
 
