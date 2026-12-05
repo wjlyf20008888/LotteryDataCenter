@@ -1,0 +1,85 @@
+name: Collector preview fixture token auth probe
+
+"on":
+  workflow_dispatch: {}
+
+permissions: {}
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: collector-preview
+    env:
+      COLLECTOR_FIXTURE_TOKEN: ${{ secrets.COLLECTOR_FIXTURE_TOKEN }}
+    steps:
+      - name: Run one preview token challenge
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import { createHmac } from 'node:crypto';
+
+          const origin = 'https://lottery-data-center-preview.liming12345688.workers.dev';
+          const token = process.env.COLLECTOR_FIXTURE_TOKEN;
+          if (!token) {
+            throw new Error('COLLECTOR_FIXTURE_TOKEN is missing');
+          }
+
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 10000);
+          try {
+            const challengeResponse = await fetch(
+              `${origin}/api/collector/fixture/auth/challenge`,
+              {
+                headers: { accept: 'application/json' },
+                redirect: 'error',
+                signal: controller.signal,
+              },
+            );
+            if (!challengeResponse.ok) {
+              throw new Error(`challenge HTTP ${challengeResponse.status}`);
+            }
+
+            const challenge = await challengeResponse.json();
+            if (typeof challenge.nonce !== 'string' || typeof challenge.expiresAt !== 'number') {
+              throw new Error('invalid challenge response');
+            }
+
+            const timestamp = Date.now();
+            const signature = createHmac('sha256', token)
+              .update(`ldc-fixture-auth-v1\n${challenge.nonce}\n${timestamp}`, 'utf8')
+              .digest('base64url');
+            const verifyResponse = await fetch(
+              `${origin}/api/collector/fixture/auth/verify`,
+              {
+                body: JSON.stringify({ nonce: challenge.nonce, timestamp, signature }),
+                headers: {
+                  accept: 'application/json',
+                  'content-type': 'application/json',
+                },
+                method: 'POST',
+                redirect: 'error',
+                signal: controller.signal,
+              },
+            );
+            if (!verifyResponse.ok) {
+              throw new Error(`verify HTTP ${verifyResponse.status}`);
+            }
+
+            const result = await verifyResponse.json();
+            if (result.authenticated !== true) {
+              throw new Error('authentication not confirmed');
+            }
+
+            console.log('FIXTURE_TOKEN_PROBE=OK');
+          } catch (error) {
+            if (error?.name === 'AbortError') {
+              throw new Error('fixture token probe timed out');
+            }
+            throw error;
+          } finally {
+            clearTimeout(timer);
+          }
+          NODE
