@@ -46,9 +46,9 @@ jobs:
       - name: Validate preview configuration
         shell: bash
         env:
-          CONFIGURED_API_URL: ${{ secrets.COLLECTOR_API_BASE_URL }}
+          CONFIGURED_API_URL: ${{ vars.COLLECTOR_API_BASE_URL }}
           CONFIGURED_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
-          CONFIGURED_ENABLE_FLAG: ${{ secrets.COLLECTOR_PREVIEW_ENABLED }}
+          CONFIGURED_ENABLE_FLAG: ${{ vars.COLLECTOR_PREVIEW_ENABLED }}
           CONFIGURED_MAX_TASKS: ${{ inputs.maxTasks || '8' }}
           CONFIGURED_DISPATCH_KEY: ${{ inputs.dispatchKey }}
         run: |
@@ -92,7 +92,7 @@ jobs:
 
       - name: Claim and run authorized preview batch
         env:
-          COLLECTOR_API_BASE_URL: ${{ secrets.COLLECTOR_API_BASE_URL }}
+          COLLECTOR_API_BASE_URL: ${{ vars.COLLECTOR_API_BASE_URL }}
           COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
-          COLLECTOR_PREVIEW_ENABLED: ${{ secrets.COLLECTOR_PREVIEW_ENABLED }}
+          COLLECTOR_PREVIEW_ENABLED: ${{ vars.COLLECTOR_PREVIEW_ENABLED }}
         run: npm run collector:run
