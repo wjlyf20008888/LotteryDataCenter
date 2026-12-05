@@ -1,0 +1,57 @@
+name: Collector preview fixture (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      maxTasks:
+        description: Maximum number of fixed fixture tasks
+        required: false
+        default: '8'
+        type: choice
+        options: ['1', '2', '3', '4', '5', '6', '7', '8']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: collector-preview-fixture
+  cancel-in-progress: false
+
+jobs:
+  fixture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: collector-preview
+    env:
+      COLLECTOR_MAX_TASKS: ${{ inputs.maxTasks || '8' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate fixture-only configuration
+        shell: bash
+        env:
+          CONFIGURED_API_URL: ${{ vars.COLLECTOR_API_BASE_URL }}
+          CONFIGURED_FIXTURE_TOKEN: ${{ secrets.COLLECTOR_FIXTURE_TOKEN }}
+          CONFIGURED_FIXTURE_ENABLED: ${{ vars.COLLECTOR_FIXTURE_ENABLED }}
+          CONFIGURED_MAX_TASKS: ${{ inputs.maxTasks || '8' }}
+        run: |
+          set -euo pipefail
+          if [[ "${CONFIGURED_FIXTURE_ENABLED:-}" != "true" ]]; then echo "COLLECTOR_FIXTURE_ENABLED is not exactly true; refusing to contact Cloudflare." >&2; exit 1; fi
+          if [[ -z "${CONFIGURED_API_URL:-}" || -z "${CONFIGURED_FIXTURE_TOKEN:-}" ]]; then echo "Fixture configuration is incomplete; refusing to contact Cloudflare." >&2; exit 1; fi
+          if ! [[ "${CONFIGURED_MAX_TASKS:-}" =~ ^[1-8]$ ]]; then echo "maxTasks must be an integer from 1 to 8." >&2; exit 1; fi
+          API_URL="$CONFIGURED_API_URL" node --input-type=module <<'NODE'
+          const expected = "https://lottery-data-center-preview.liming12345688.workers.dev";
+          const value = new URL(process.env.API_URL);
+          if (value.protocol !== "https:" || value.origin !== expected || value.username || value.password || value.hash) throw new Error("COLLECTOR_API_BASE_URL must be the approved preview origin");
+          NODE
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - name: Run fixed fixture collector
+        env:
+          COLLECTOR_API_BASE_URL: ${{ vars.COLLECTOR_API_BASE_URL }}
+          COLLECTOR_FIXTURE_TOKEN: ${{ secrets.COLLECTOR_FIXTURE_TOKEN }}
+          COLLECTOR_FIXTURE_ENABLED: ${{ vars.COLLECTOR_FIXTURE_ENABLED }}
+        run: npm run collector:fixture
