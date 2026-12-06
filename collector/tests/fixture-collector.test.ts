@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
 import test from 'node:test';
 import { createFixtureFetch, loadFixture } from '../src/fixture-catalog.js';
 import { FixtureCollectorClient } from '../src/fixture-client.js';
 import { fixtureRunExitCode } from '../src/fixture-runner.js';
+
+const previewOrigin = 'https://lottery-data-center-preview.liming12345688.workers.dev';
 
 test('fixture catalog only serves the allowlisted local fixture and never external URLs', async () => {
   const fixture = await loadFixture('sample-page-v1');
@@ -58,6 +62,97 @@ test('fixture client uses only fixture control-plane routes and local fixture by
   assert.match(JSON.stringify(submitted), /LOTTERY_DATA_CENTER_FIXTURE_SAMPLE_V1|Fixture/);
   assert.ok(calls.every((call) => call.includes('/api/collector/fixture/')));
   assert.ok(!calls.some((call) => call.includes('/api/collector/tasks/claim')));
+});
+
+test('fixture image PUT uses native Fetch content length with a real local HTTP server', async () => {
+  const fixture = await loadFixture('sample-page-v1');
+  const fixtureFetch = createFixtureFetch(fixture, []);
+  const task = {
+    taskId: 'fixture-task-real-http', executionMode: 'fixture' as const, fixtureId: 'sample-page-v1', leaseToken: 'lease-real-http',
+    leaseExpiresAt: '2099-01-01T00:00:00.000Z', leaseGeneration: 1, sourceId: 'fixture-source', columnId: 'fixture-column', rulesVersion: 1,
+  };
+  const expectedHash = createHash('sha256').update(fixture.imageBytes).digest('hex');
+  let serverFailure: Error | undefined;
+  let putSeen = false;
+  let confirmSeen = false;
+  const server = createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on('data', (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    request.on('end', () => {
+      try {
+        const body = Buffer.concat(chunks);
+        if (request.method === 'PUT' && request.url === '/upload') {
+          putSeen = true;
+          const contentLength = request.headers['content-length'];
+          assert.match(contentLength ?? '', /^\d+$/);
+          assert.equal(Number(contentLength), body.byteLength);
+          assert.equal(body.byteLength, fixture.imageBytes.byteLength);
+          assert.equal(createHash('sha256').update(body).digest('hex'), expectedHash);
+          assert.equal(request.headers['content-type'], 'image/png');
+          assert.equal(request.headers['x-image-grant'], 'upload-real-http');
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end('{}');
+          return;
+        }
+        if (request.method === 'POST' && request.url === '/complete') {
+          confirmSeen = true;
+          assert.equal(request.headers['x-image-grant'], 'upload-real-http');
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(JSON.stringify({ storageStatus: 'uploaded', objectKey: 'images/real-http' }));
+          return;
+        }
+        response.writeHead(404);
+        response.end('{}');
+      } catch (error) {
+        serverFailure = error instanceof Error ? error : new Error(String(error));
+        response.writeHead(500);
+        response.end('{}');
+      }
+    });
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const localBase = `http://127.0.0.1:${address.port}`;
+    let submittedStatus: unknown;
+    const controlFetch: typeof fetch = async (input, init) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.origin === 'https://fixture.invalid') return fixtureFetch(url, init);
+      if (url.pathname.endsWith('/fixture/tasks/claim')) return new Response(JSON.stringify({ tasks: [task] }), { status: 200 });
+      if (url.pathname.endsWith('/image-grants')) {
+        return new Response(JSON.stringify({ grants: [{
+          uploadToken: 'upload-real-http',
+          uploadUrl: `${previewOrigin}/api/collector/fixture/images/grant-real-http`,
+          completeUrl: `${previewOrigin}/api/collector/fixture/images/grant-real-http/complete`,
+          objectKey: 'images/real-http',
+        }] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      }
+      if (url.pathname.includes('/fixture/images/') && init?.method === 'PUT') return fetch(`${localBase}/upload`, { ...init, headers: init?.headers });
+      if (url.pathname.endsWith('/complete')) return fetch(`${localBase}/complete`, { ...init, headers: init?.headers });
+      if (url.pathname.endsWith('/progress')) return new Response('{}', { status: 200 });
+      if (url.pathname.endsWith('/result')) {
+        submittedStatus = (JSON.parse(String(init?.body)) as Record<string, unknown>).status;
+        return new Response('{}', { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: 'unexpected route' }), { status: 500 });
+    };
+    const client = new FixtureCollectorClient({ baseUrl: previewOrigin, token: 'fixture-token', fetchImpl: controlFetch, maxRequestRetries: 0 });
+    const batch = await client.runBatch(1);
+    assert.equal(batch.status, 'completed');
+    assert.equal(batch.results[0].status, 'completed');
+    assert.equal(batch.externalRequestCount, 0);
+    assert.equal(submittedStatus, 'completed');
+    assert.equal(putSeen, true);
+    assert.equal(confirmSeen, true);
+    assert.equal(serverFailure, undefined);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
 });
 
 test('fixture image failure produces partial business status and a non-zero runner result', async () => {

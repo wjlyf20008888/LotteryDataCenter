@@ -249,7 +249,10 @@ export class FixtureCollectorClient {
     const grant = await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/image-grants`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, images: [{ sha256: image.sha256, contentType: image.contentType, byteSize: image.byteLength }] }) }) as { grants?: Array<{ uploadToken: string; uploadUrl: string; completeUrl: string; objectKey: string }> };
     const item = grant.grants?.[0];
     if (!item) throw new Error('Cloudflare returned no fixture image grant');
-    await this.request(item.uploadUrl, { method: 'PUT', body: image.bytes as unknown as BodyInit, headers: { 'content-type': image.contentType, 'content-length': String(image.byteLength), 'x-image-grant': item.uploadToken } }, { stage: 'image-put', timeoutMs: this.imageTransferTimeoutMs, maxRetries: 0 });
+    if (!Number.isSafeInteger(image.byteLength) || image.byteLength < 1 || image.byteLength !== image.bytes.byteLength) {
+      throw new Error(formatDiagnostic({ stage: 'image-put', name: 'BodyLengthMismatch', code: 'INVALID_BODY_LENGTH', message: 'fixture image payload length does not match its metadata' }));
+    }
+    await this.request(item.uploadUrl, { method: 'PUT', body: image.bytes as unknown as BodyInit, headers: { 'content-type': image.contentType, 'x-image-grant': item.uploadToken } }, { stage: 'image-put', timeoutMs: this.imageTransferTimeoutMs, maxRetries: 0 });
     const completed = await this.request(item.completeUrl, { method: 'POST', headers: { 'x-image-grant': item.uploadToken } }, { stage: 'image-confirm', timeoutMs: this.imageTransferTimeoutMs, maxRetries: 0 }) as { storageStatus?: string; objectKey?: string };
     if (completed.storageStatus !== 'uploaded' || typeof completed.objectKey !== 'string') {
       throw new Error(formatDiagnostic({ stage: 'image-confirm', name: 'FixtureResponseError', code: 'INVALID_RESPONSE', message: 'Cloudflare did not confirm the fixture image upload' }));
