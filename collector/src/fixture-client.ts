@@ -25,6 +25,17 @@ export interface FixtureClientOptions {
   maxRequestRetries?: number;
   fetchImpl?: typeof fetch;
   fixtureRoot?: string;
+  imageTransferTimeoutMs?: number;
+}
+
+export type FixtureFailureStage = 'control-plane' | 'image-put' | 'image-confirm';
+
+export interface FixtureDiagnostic {
+  stage: FixtureFailureStage;
+  name: string;
+  code: string;
+  httpStatus?: number;
+  message?: string;
 }
 
 export interface FixtureTaskResult {
@@ -33,6 +44,7 @@ export interface FixtureTaskResult {
   status: TaskRunResult['status'] | 'rejected';
   result?: TaskRunResult;
   error?: string;
+  diagnostic?: FixtureDiagnostic;
 }
 
 export type FixtureRunStatus = 'running' | 'completed' | 'partial' | 'failed';
@@ -45,13 +57,88 @@ export interface FixtureBatchResult {
 }
 
 export class FixtureControlPlaneError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
+  readonly diagnostic: FixtureDiagnostic;
+
+  constructor(readonly status: number, message: string, stage: FixtureFailureStage = 'control-plane') {
+    const diagnostic: FixtureDiagnostic = {
+      stage,
+      name: 'FixtureControlPlaneError',
+      code: `HTTP_${status}`,
+      httpStatus: status,
+      message: safeDiagnosticMessage(message),
+    };
+    super(formatDiagnostic(diagnostic));
     this.name = 'FixtureControlPlaneError';
+    this.diagnostic = diagnostic;
   }
 }
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+const diagnosticPrefix = 'FIXTURE_DIAGNOSTIC:';
+const defaultImageTransferTimeoutMs = 15_000;
+
+function safeDiagnosticMessage(value: string): string {
+  return value
+    .replace(/Bearer\s+[^\s]+/gi, 'Bearer [REDACTED]')
+    .replace(/(?:authorization|x-image-grant|token|secret|password)[=:][^\s&]+/gi, '$1=[REDACTED]')
+    .replace(/https?:\/\/[^\s]+/gi, '[URL]')
+    .replace(/\s+/g, ' ')
+    .slice(0, 240);
+}
+
+function formatDiagnostic(diagnostic: FixtureDiagnostic): string {
+  return `${diagnosticPrefix}${JSON.stringify(diagnostic)}`;
+}
+
+function parseDiagnostic(value: string | undefined): FixtureDiagnostic | undefined {
+  if (!value?.startsWith(diagnosticPrefix)) return undefined;
+  try {
+    const parsed = JSON.parse(value.slice(diagnosticPrefix.length)) as FixtureDiagnostic;
+    if (!['control-plane', 'image-put', 'image-confirm'].includes(parsed.stage)
+      || typeof parsed.name !== 'string' || typeof parsed.code !== 'string') return undefined;
+    return parsed;
+  } catch {
+    return undefined;
+  }
+}
+
+function errorString(value: unknown): string {
+  return value instanceof Error ? value.message : String(value);
+}
+
+function errorCause(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const cause = (value as { cause?: unknown }).cause;
+  return cause && typeof cause === 'object' ? cause as Record<string, unknown> : undefined;
+}
+
+function diagnosticFromError(value: unknown, stage: FixtureFailureStage, timedOut = false): FixtureDiagnostic {
+  const error = value && typeof value === 'object' ? value as Record<string, unknown> : undefined;
+  const cause = errorCause(value);
+  const name = typeof error?.name === 'string' && error.name ? error.name : 'Error';
+  const causeCode = typeof cause?.code === 'string' ? cause.code : undefined;
+  const errorCode = typeof error?.code === 'string' ? error.code : undefined;
+  const code = timedOut ? 'TIMEOUT' : (causeCode ?? errorCode ?? (name === 'AbortError' ? 'ABORT_ERR' : 'UNKNOWN'));
+  const causeMessage = typeof cause?.message === 'string' ? cause.message : errorString(value);
+  return { stage, name, code, message: safeDiagnosticMessage(causeMessage) };
+}
+
+function emitDiagnostic(diagnostic: FixtureDiagnostic): void {
+  const safe = { stage: diagnostic.stage, name: diagnostic.name, code: diagnostic.code, ...(diagnostic.httpStatus ? { httpStatus: diagnostic.httpStatus } : {}) };
+  console.error(JSON.stringify({ fixtureDiagnostic: safe }));
+}
+
+function retryableError(value: unknown): boolean {
+  if (value instanceof FixtureControlPlaneError) return value.status >= 500 || value.status === 408 || value.status === 429;
+  return value instanceof Error;
+}
+
+interface RequestOptions {
+  stage?: FixtureFailureStage;
+  timeoutMs?: number;
+  maxRetries?: number;
+}
 
 export class FixtureCollectorClient {
   private readonly baseUrl: URL;
@@ -60,6 +147,7 @@ export class FixtureCollectorClient {
   private readonly fetchImpl: typeof fetch;
   private readonly maxRequestRetries: number;
   private readonly fixtureRoot?: string;
+  private readonly imageTransferTimeoutMs: number;
 
   constructor(options: FixtureClientOptions) {
     this.baseUrl = new URL(options.baseUrl.endsWith('/') ? options.baseUrl : `${options.baseUrl}/`);
@@ -70,6 +158,7 @@ export class FixtureCollectorClient {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.maxRequestRetries = Math.max(0, Math.min(3, Math.floor(options.maxRequestRetries ?? 2)));
     this.fixtureRoot = options.fixtureRoot;
+    this.imageTransferTimeoutMs = Math.max(100, Math.min(120_000, Math.floor(options.imageTransferTimeoutMs ?? defaultImageTransferTimeoutMs)));
   }
 
   async claimTasks(maxTasks = 8): Promise<FixtureTask[]> {
@@ -113,16 +202,24 @@ export class FixtureCollectorClient {
         if (!taskResult) throw new Error('Fixture collector returned no task result');
         await this.progress(task, runId, taskResult.status, taskResult.resumeState, result.statistics);
         await this.submitResult(task, runId, taskResult, result);
-        results.push({ taskId: task.taskId, runId, status: taskResult.status, result: taskResult });
+        const diagnostic = taskResult.failures.map((failure) => parseDiagnostic(failure.message)).find((item): item is FixtureDiagnostic => Boolean(item));
+        if (diagnostic) emitDiagnostic(diagnostic);
+        results.push({ taskId: task.taskId, runId, status: taskResult.status, result: taskResult, ...(diagnostic ? { diagnostic } : {}) });
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
+        const diagnostic = error instanceof FixtureControlPlaneError
+          ? error.diagnostic
+          : diagnosticFromError(error, 'control-plane');
+        emitDiagnostic(diagnostic);
+        const message = formatDiagnostic(diagnostic);
         let finalMessage = message;
         try {
           await this.submitFailure(task, runId, message);
         } catch (submitError) {
-          finalMessage = `${message}; failed to record failure: ${submitError instanceof Error ? submitError.message : String(submitError)}`;
+          const submitDiagnostic = diagnosticFromError(submitError, 'control-plane');
+          emitDiagnostic(submitDiagnostic);
+          finalMessage = `${message}; ${formatDiagnostic(submitDiagnostic)}`;
         }
-        results.push({ taskId: task.taskId, runId, status: 'failed', error: finalMessage });
+        results.push({ taskId: task.taskId, runId, status: 'failed', error: finalMessage, diagnostic });
       }
       externalRequestCount += requestLog.filter((url) => !url.startsWith('https://fixture.invalid/')).length;
     }
@@ -152,9 +249,11 @@ export class FixtureCollectorClient {
     const grant = await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/image-grants`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, images: [{ sha256: image.sha256, contentType: image.contentType, byteSize: image.byteLength }] }) }) as { grants?: Array<{ uploadToken: string; uploadUrl: string; completeUrl: string; objectKey: string }> };
     const item = grant.grants?.[0];
     if (!item) throw new Error('Cloudflare returned no fixture image grant');
-    await this.request(item.uploadUrl, { method: 'PUT', body: image.bytes as unknown as BodyInit, headers: { 'content-type': image.contentType, 'content-length': String(image.byteLength), 'x-image-grant': item.uploadToken } });
-    const completed = await this.request(item.completeUrl, { method: 'POST', headers: { 'x-image-grant': item.uploadToken } }) as { storageStatus?: string; objectKey?: string };
-    if (completed.storageStatus !== 'uploaded' || typeof completed.objectKey !== 'string') throw new Error('Cloudflare did not confirm the fixture image upload');
+    await this.request(item.uploadUrl, { method: 'PUT', body: image.bytes as unknown as BodyInit, headers: { 'content-type': image.contentType, 'content-length': String(image.byteLength), 'x-image-grant': item.uploadToken } }, { stage: 'image-put', timeoutMs: this.imageTransferTimeoutMs, maxRetries: 0 });
+    const completed = await this.request(item.completeUrl, { method: 'POST', headers: { 'x-image-grant': item.uploadToken } }, { stage: 'image-confirm', timeoutMs: this.imageTransferTimeoutMs, maxRetries: 0 }) as { storageStatus?: string; objectKey?: string };
+    if (completed.storageStatus !== 'uploaded' || typeof completed.objectKey !== 'string') {
+      throw new Error(formatDiagnostic({ stage: 'image-confirm', name: 'FixtureResponseError', code: 'INVALID_RESPONSE', message: 'Cloudflare did not confirm the fixture image upload' }));
+    }
     return { storageStatus: 'uploaded', r2ObjectKey: completed.objectKey };
   }
 
@@ -166,27 +265,46 @@ export class FixtureCollectorClient {
     await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, runId, status: 'failed', articles: [], error: message }) });
   }
 
-  private async request(path: string, init: RequestInit): Promise<unknown> {
+  private async request(path: string, init: RequestInit, options: RequestOptions = {}): Promise<unknown> {
     const url = new URL(path, this.baseUrl);
     if (url.origin !== this.baseUrl.origin) throw new Error('Fixture control-plane URL escaped preview origin');
     const headers = new Headers(init.headers); headers.set('authorization', `Bearer ${this.token}`); headers.set('accept', 'application/json');
     if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+    const stage = options.stage ?? 'control-plane';
+    const maxRetries = options.maxRetries ?? this.maxRequestRetries;
     let lastError: unknown;
-    for (let attempt = 0; attempt <= this.maxRequestRetries; attempt += 1) {
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let timedOut = false;
       try {
-        const response = await this.fetchImpl(url, { ...init, headers });
+        const controller = options.timeoutMs === undefined ? undefined : new AbortController();
+        if (controller) timer = setTimeout(() => { timedOut = true; controller.abort(); }, options.timeoutMs);
+        const response = await this.fetchImpl(url, { ...init, headers, ...(controller ? { signal: controller.signal } : {}) });
         const text = await response.text();
         let payload: unknown = null; try { payload = text ? JSON.parse(text) : null; } catch { /* handled below */ }
         if (response.ok) return payload;
         const message = payload && typeof payload === 'object' && typeof (payload as { error?: unknown }).error === 'string' ? String((payload as { error: string }).error) : `Fixture control-plane HTTP ${response.status}`;
-        if (response.status < 500 && response.status !== 408 && response.status !== 429) throw new FixtureControlPlaneError(response.status, message);
-        lastError = new FixtureControlPlaneError(response.status, message);
+        const failure = new FixtureControlPlaneError(response.status, message, stage);
+        if (response.status < 500 && response.status !== 408 && response.status !== 429) throw failure;
+        lastError = failure;
       } catch (error) {
-        if (error instanceof FixtureControlPlaneError && error.status < 500 && error.status !== 408 && error.status !== 429) throw error;
-        lastError = error;
+        const failure = error instanceof FixtureControlPlaneError
+          ? error
+          : new FixtureDiagnosticError(diagnosticFromError(error, stage, timedOut));
+        if (failure instanceof FixtureControlPlaneError && failure.status < 500 && failure.status !== 408 && failure.status !== 429) throw failure;
+        lastError = failure;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      if (attempt < this.maxRequestRetries) await sleep(25 * 2 ** attempt);
+      if (attempt < maxRetries && retryableError(lastError)) await sleep(25 * 2 ** attempt);
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
+  }
+}
+
+export class FixtureDiagnosticError extends Error {
+  constructor(readonly diagnostic: FixtureDiagnostic) {
+    super(formatDiagnostic(diagnostic));
+    this.name = diagnostic.name;
   }
 }

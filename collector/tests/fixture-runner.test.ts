@@ -12,4 +12,5 @@ test('fixture runner exits zero only when every task completes', () => {
   assert.equal(fixtureRunExitCode({ status: 'failed', tasks: [task], results: [result('rejected')] }), 1);
   assert.equal(fixtureRunExitCode({ status: 'running', tasks: [task], results: [] }), 1);
   assert.equal(fixtureRunExitCode({ status: 'partial', tasks: [task, { ...task, taskId: '2' }], results: [result('completed')] }), 1);
+  assert.equal(fixtureRunExitCode({ status: 'partial', tasks: [task], results: [{ ...result('partial'), diagnostic: { stage: 'image-put', name: 'TypeError', code: 'ECONNRESET' } }] }), 1);
 });

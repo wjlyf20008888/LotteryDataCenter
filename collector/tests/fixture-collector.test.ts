@@ -85,3 +85,95 @@ test('fixture image failure produces partial business status and a non-zero runn
   assert.equal(submittedStatus, 'partial');
   assert.equal(fixtureRunExitCode(batch), 1);
 });
+
+test('fixture image PUT preserves a safe stage and network cause code without credentials', async () => {
+  const fixture = await loadFixture('sample-page-v1');
+  const fixtureFetch = createFixtureFetch(fixture, []);
+  const task = {
+    taskId: 'fixture-task-diagnostic', executionMode: 'fixture', fixtureId: 'sample-page-v1', leaseToken: 'lease-diagnostic',
+    leaseExpiresAt: '2099-01-01T00:00:00.000Z', leaseGeneration: 1, sourceId: 'fixture-source', columnId: 'fixture-column', rulesVersion: 1,
+  };
+  let submittedStatus: unknown;
+  let putCalls = 0;
+  const controlFetch: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.origin === 'https://fixture.invalid') return fixtureFetch(url, init);
+    if (url.pathname.endsWith('/fixture/tasks/claim')) return new Response(JSON.stringify({ tasks: [task] }), { status: 200 });
+    if (url.pathname.endsWith('/image-grants')) return new Response(JSON.stringify({ grants: [{ uploadToken: 'upload-diagnostic', uploadUrl: '/api/collector/fixture/images/grant-diagnostic', completeUrl: '/api/collector/fixture/images/grant-diagnostic/complete', objectKey: 'images/diagnostic' }] }), { status: 200 });
+    if (url.pathname.includes('/fixture/images/') && init?.method === 'PUT') {
+      putCalls += 1;
+      throw Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNRESET', message: 'socket hang up Bearer fixture-token' } });
+    }
+    if (url.pathname.endsWith('/progress')) return new Response('{}', { status: 200 });
+    if (url.pathname.endsWith('/result')) { submittedStatus = (JSON.parse(String(init?.body)) as Record<string, unknown>).status; return new Response('{}', { status: 200 }); }
+    return new Response(JSON.stringify({ error: 'unexpected route' }), { status: 500 });
+  };
+  const client = new FixtureCollectorClient({ baseUrl: 'https://lottery-data-center-preview.liming12345688.workers.dev', token: 'fixture-token', fetchImpl: controlFetch, maxRequestRetries: 3, imageTransferTimeoutMs: 100 });
+  const batch = await client.runBatch(1);
+  assert.equal(batch.status, 'partial');
+  assert.equal(batch.results[0].status, 'partial');
+  assert.equal(batch.results[0].diagnostic?.stage, 'image-put');
+  assert.equal(batch.results[0].diagnostic?.code, 'ECONNRESET');
+  assert.equal(putCalls, 1);
+  assert.equal(submittedStatus, 'partial');
+  assert.equal(fixtureRunExitCode(batch), 1);
+  const serialized = JSON.stringify(batch);
+  assert.doesNotMatch(serialized, /fixture-token|upload-diagnostic/);
+  assert.match(serialized, /ECONNRESET/);
+  assert.match(serialized, /REDACTED/);
+});
+
+test('fixture image PUT timeout is classified and is not retried', async () => {
+  const fixture = await loadFixture('sample-page-v1');
+  const fixtureFetch = createFixtureFetch(fixture, []);
+  const task = {
+    taskId: 'fixture-task-timeout', executionMode: 'fixture', fixtureId: 'sample-page-v1', leaseToken: 'lease-timeout',
+    leaseExpiresAt: '2099-01-01T00:00:00.000Z', leaseGeneration: 1, sourceId: 'fixture-source', columnId: 'fixture-column', rulesVersion: 1,
+  };
+  let putCalls = 0;
+  const controlFetch: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.origin === 'https://fixture.invalid') return fixtureFetch(url, init);
+    if (url.pathname.endsWith('/fixture/tasks/claim')) return new Response(JSON.stringify({ tasks: [task] }), { status: 200 });
+    if (url.pathname.endsWith('/image-grants')) return new Response(JSON.stringify({ grants: [{ uploadToken: 'upload-timeout', uploadUrl: '/api/collector/fixture/images/grant-timeout', completeUrl: '/api/collector/fixture/images/grant-timeout/complete', objectKey: 'images/timeout' }] }), { status: 200 });
+    if (url.pathname.includes('/fixture/images/') && init?.method === 'PUT') {
+      putCalls += 1;
+      return await new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true }));
+    }
+    if (url.pathname.endsWith('/progress')) return new Response('{}', { status: 200 });
+    if (url.pathname.endsWith('/result')) return new Response('{}', { status: 200 });
+    return new Response(JSON.stringify({ error: 'unexpected route' }), { status: 500 });
+  };
+  const client = new FixtureCollectorClient({ baseUrl: 'https://lottery-data-center-preview.liming12345688.workers.dev', token: 'fixture-token', fetchImpl: controlFetch, maxRequestRetries: 3, imageTransferTimeoutMs: 100 });
+  const batch = await client.runBatch(1);
+  assert.equal(batch.results[0].diagnostic?.stage, 'image-put');
+  assert.equal(batch.results[0].diagnostic?.code, 'TIMEOUT');
+  assert.equal(putCalls, 1);
+  assert.equal(fixtureRunExitCode(batch), 1);
+});
+
+test('fixture image confirmation keeps HTTP status and stage on failure', async () => {
+  const fixture = await loadFixture('sample-page-v1');
+  const fixtureFetch = createFixtureFetch(fixture, []);
+  const task = {
+    taskId: 'fixture-task-confirm', executionMode: 'fixture', fixtureId: 'sample-page-v1', leaseToken: 'lease-confirm',
+    leaseExpiresAt: '2099-01-01T00:00:00.000Z', leaseGeneration: 1, sourceId: 'fixture-source', columnId: 'fixture-column', rulesVersion: 1,
+  };
+  const controlFetch: typeof fetch = async (input, init) => {
+    const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+    if (url.origin === 'https://fixture.invalid') return fixtureFetch(url, init);
+    if (url.pathname.endsWith('/fixture/tasks/claim')) return new Response(JSON.stringify({ tasks: [task] }), { status: 200 });
+    if (url.pathname.endsWith('/image-grants')) return new Response(JSON.stringify({ grants: [{ uploadToken: 'upload-confirm', uploadUrl: '/api/collector/fixture/images/grant-confirm', completeUrl: '/api/collector/fixture/images/grant-confirm/complete', objectKey: 'images/confirm' }] }), { status: 200 });
+    if (url.pathname.includes('/fixture/images/') && init?.method === 'PUT') return new Response('{}', { status: 200 });
+    if (url.pathname.endsWith('/complete')) return new Response(JSON.stringify({ error: 'R2 confirmation failed' }), { status: 502 });
+    if (url.pathname.endsWith('/progress')) return new Response('{}', { status: 200 });
+    if (url.pathname.endsWith('/result')) return new Response('{}', { status: 200 });
+    return new Response(JSON.stringify({ error: 'unexpected route' }), { status: 500 });
+  };
+  const client = new FixtureCollectorClient({ baseUrl: 'https://lottery-data-center-preview.liming12345688.workers.dev', token: 'fixture-token', fetchImpl: controlFetch, maxRequestRetries: 0, imageTransferTimeoutMs: 100 });
+  const batch = await client.runBatch(1);
+  assert.equal(batch.results[0].diagnostic?.stage, 'image-confirm');
+  assert.equal(batch.results[0].diagnostic?.code, 'HTTP_502');
+  assert.equal(batch.results[0].diagnostic?.httpStatus, 502);
+  assert.equal(fixtureRunExitCode(batch), 1);
+});
