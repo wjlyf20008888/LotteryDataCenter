@@ -29,15 +29,26 @@ export interface FixtureClientOptions {
 
 export interface FixtureTaskResult {
   taskId: string;
+  runId: string;
   status: TaskRunResult['status'] | 'rejected';
   result?: TaskRunResult;
   error?: string;
 }
 
+export type FixtureRunStatus = 'running' | 'completed' | 'partial' | 'failed';
+
 export interface FixtureBatchResult {
+  status: FixtureRunStatus;
   tasks: FixtureTask[];
   results: FixtureTaskResult[];
   externalRequestCount: number;
+}
+
+export class FixtureControlPlaneError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+    this.name = 'FixtureControlPlaneError';
+  }
 }
 
 function sleep(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -74,6 +85,7 @@ export class FixtureCollectorClient {
     let externalRequestCount = 0;
     for (const task of tasks) {
       const requestLog: string[] = [];
+      const runId = randomUUID();
       try {
         const fixture = await loadFixture(task.fixtureId, this.fixtureRoot);
         const localFetch = createFixtureFetch(fixture, requestLog);
@@ -85,7 +97,7 @@ export class FixtureCollectorClient {
           defaultTaskConcurrency: 1,
           onImage: (image) => this.uploadImage(task, image),
         });
-        await this.progress(task, 'fixture_running');
+        await this.progress(task, runId, 'fixture_running');
         const result = await collector.run({ tasks: [{
           taskId: task.taskId,
           sourceId: task.sourceId,
@@ -99,17 +111,29 @@ export class FixtureCollectorClient {
         }] });
         const taskResult = result.results[0];
         if (!taskResult) throw new Error('Fixture collector returned no task result');
-        await this.progress(task, taskResult.status, taskResult.resumeState, result.statistics);
-        await this.submitResult(task, taskResult, result);
-        results.push({ taskId: task.taskId, status: taskResult.status, result: taskResult });
+        await this.progress(task, runId, taskResult.status, taskResult.resumeState, result.statistics);
+        await this.submitResult(task, runId, taskResult, result);
+        results.push({ taskId: task.taskId, runId, status: taskResult.status, result: taskResult });
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        await this.submitFailure(task, message).catch(() => undefined);
-        results.push({ taskId: task.taskId, status: 'failed', error: message });
+        let finalMessage = message;
+        try {
+          await this.submitFailure(task, runId, message);
+        } catch (submitError) {
+          finalMessage = `${message}; failed to record failure: ${submitError instanceof Error ? submitError.message : String(submitError)}`;
+        }
+        results.push({ taskId: task.taskId, runId, status: 'failed', error: finalMessage });
       }
       externalRequestCount += requestLog.filter((url) => !url.startsWith('https://fixture.invalid/')).length;
     }
-    return { tasks, results, externalRequestCount };
+    const status: FixtureRunStatus = results.some((item) => item.status === 'failed' || item.status === 'rejected')
+      ? 'failed'
+      : results.some((item) => item.status === 'partial')
+        ? 'partial'
+        : results.length === tasks.length && results.every((item) => item.status === 'completed')
+          ? 'completed'
+          : 'running';
+    return { status, tasks, results, externalRequestCount };
   }
 
   private parseTask(value: unknown): FixtureTask {
@@ -120,8 +144,8 @@ export class FixtureCollectorClient {
     return raw as unknown as FixtureTask;
   }
 
-  private async progress(task: FixtureTask, progress: string, resumeState?: unknown, statistics?: unknown): Promise<void> {
-    await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/progress`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, progress, resumeState, statistics }) });
+  private async progress(task: FixtureTask, runId: string, progress: string, resumeState?: unknown, statistics?: unknown): Promise<void> {
+    await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/progress`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, runId, progress, resumeState, statistics }) });
   }
 
   private async uploadImage(task: FixtureTask, image: { sha256: string; contentType: string; byteLength: number; bytes: Buffer }): Promise<ImageStorageResult> {
@@ -134,12 +158,12 @@ export class FixtureCollectorClient {
     return { storageStatus: 'uploaded', r2ObjectKey: completed.objectKey };
   }
 
-  private async submitResult(task: FixtureTask, taskResult: TaskRunResult, result: CollectionRunResult): Promise<void> {
-    await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: taskResult.status, articles: taskResult.articles, resumeState: taskResult.resumeState, statistics: result.statistics, error: taskResult.failures[0]?.message }) });
+  private async submitResult(task: FixtureTask, runId: string, taskResult: TaskRunResult, result: CollectionRunResult): Promise<void> {
+    await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, runId, status: taskResult.status, articles: taskResult.articles, resumeState: taskResult.resumeState, statistics: result.statistics, error: taskResult.failures[0]?.message }) });
   }
 
-  private async submitFailure(task: FixtureTask, message: string): Promise<void> {
-    await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'failed', articles: [], error: message }) });
+  private async submitFailure(task: FixtureTask, runId: string, message: string): Promise<void> {
+    await this.request(`/api/collector/fixture/tasks/${encodeURIComponent(task.taskId)}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, runId, status: 'failed', articles: [], error: message }) });
   }
 
   private async request(path: string, init: RequestInit): Promise<unknown> {
@@ -155,9 +179,12 @@ export class FixtureCollectorClient {
         let payload: unknown = null; try { payload = text ? JSON.parse(text) : null; } catch { /* handled below */ }
         if (response.ok) return payload;
         const message = payload && typeof payload === 'object' && typeof (payload as { error?: unknown }).error === 'string' ? String((payload as { error: string }).error) : `Fixture control-plane HTTP ${response.status}`;
-        if (response.status < 500 && response.status !== 408 && response.status !== 429) throw new Error(message);
-        lastError = new Error(message);
-      } catch (error) { lastError = error; }
+        if (response.status < 500 && response.status !== 408 && response.status !== 429) throw new FixtureControlPlaneError(response.status, message);
+        lastError = new FixtureControlPlaneError(response.status, message);
+      } catch (error) {
+        if (error instanceof FixtureControlPlaneError && error.status < 500 && error.status !== 408 && error.status !== 429) throw error;
+        lastError = error;
+      }
       if (attempt < this.maxRequestRetries) await sleep(25 * 2 ** attempt);
     }
     throw lastError instanceof Error ? lastError : new Error(String(lastError));
