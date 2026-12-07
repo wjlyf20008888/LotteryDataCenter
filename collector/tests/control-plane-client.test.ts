@@ -29,3 +29,28 @@ test('final submission guard rejects a result that exceeds articleLimit', () => 
   assert.throws(() => assertArticleLimit('6', 1, new Array(10).fill({})), /ARTICLE_LIMIT_EXCEEDED/);
   assert.throws(() => assertArticleLimit('6', 0, []), /INVALID_ARTICLE_LIMIT/);
 });
+
+test('dispatch runner records queued before starting and carries dispatchKey into claim', async () => {
+  const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const client = new CloudflareCollectorClient({
+    baseUrl: 'https://preview.example.invalid',
+    token: 'local-test-token',
+    workerId: 'runner-1',
+    runId: 'github-run-1',
+    dispatchKey: 'collector:9',
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input));
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      calls.push({ path: url.pathname, body });
+      if (url.pathname.endsWith('/tasks/claim')) return new Response(JSON.stringify({ tasks: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'content-type': 'application/json' } });
+    },
+  });
+  const result = await client.runBatch(1);
+  assert.equal(result.tasks.length, 0);
+  assert.deepEqual(calls.map((call) => call.path), [
+    '/api/collector/runs/queued', '/api/collector/runs/start', '/api/collector/tasks/claim', '/api/collector/runs/status',
+  ]);
+  assert.equal(calls[2].body.dispatchKey, 'collector:9');
+  assert.equal(calls[2].body.maxTasks, 1);
+});

@@ -3,6 +3,7 @@ import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, 
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
+import type { CollectionControlSetting } from './collection-control';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
@@ -10,6 +11,7 @@ export const adminModules = [
   { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及七个采集分栏目。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
+  { path: '/admin/schedule', title: '采集调度', group: '采集管理', description: '统一控制自动调度、GitHub 分发和 Preview Collector 执行授权。' },
   { path: '/admin/collection', title: '采集任务', group: '采集管理', description: '任务队列、调度记录和失败重试入口。' },
   { path: '/admin/lifecycle', title: '资料清理', group: '系统管理', description: '检查超过 14 天的云端归档并执行自然到期清理。' },
   { path: '/admin/sync', title: '同步与用量', group: '系统管理', description: '增量同步、存储用量和监控入口。' },
@@ -40,7 +42,7 @@ function documentHtml(title: string, body: string): string {
 
 const securityHeaders = {
   'cache-control': 'private, no-store',
-  'content-security-policy': "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   'referrer-policy': 'same-origin',
   'x-content-type-options': 'nosniff',
 };
@@ -380,12 +382,86 @@ export function sourcesContent(sources: SourceOverview[], csrf: string): string 
 export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string): string {
   if (!rows.length) return '<section class="panel"><p>暂无采集任务。</p></section>';
   const label: Record<string, string> = { queued: '排队中', running: '执行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', partial: '部分完成' };
-  return `<section class="panel table-wrap"><table><thead><tr><th>ID</th><th>来源/栏目</th><th>类型</th><th>状态</th><th>进度</th><th>重试</th><th>错误</th><th>操作</th></tr></thead><tbody>${rows.map((row) => {
+  const body = rows.map((row) => {
     const status = String(row.status ?? '');
     const resume = row.resumeState ? `续采：${escapeHtml(String(row.resumeState).slice(0, 160))}` : '';
-    const dispatch = status === 'queued' && row.columnKey ? `<form action="/admin/tasks/${escapeHtml(row.id)}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
-    return `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td>${escapeHtml(row.retryCount ?? 0)}</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${escapeHtml(row.id)}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${escapeHtml(row.id)}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}</td></tr>`;
-  }).join('')}</tbody></table></section>`;
+    const id = escapeHtml(row.id);
+    const dispatch = status === 'queued' && row.columnKey ? `<form class="dispatch-form" action="/admin/tasks/${id}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
+    return `<tr data-task-id="${id}"><td>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}</td></tr>`;
+  }).join('');
+  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p></section>
+  <section class="panel table-wrap"><table><thead><tr><th>ID</th><th>来源/栏目</th><th>类型</th><th>Task 状态</th><th>Collector 状态</th><th>Dispatch 状态</th><th>GitHub Run</th><th>错误</th><th>操作</th></tr></thead><tbody>${body}</tbody></table></section>
+  <script src="/admin/app.js" defer></script>`;
+}
+
+export function collectionControlContent(settings: CollectionControlSetting[], csrf: string): string {
+  const names: Record<string, string> = {
+    auto_scheduler: '自动调度', github_dispatch: 'GitHub 自动分发',
+    preview_collector: 'Preview Collector 执行授权', auto_retry: '自动失败重试', fixture: 'Fixture 测试',
+  };
+  const rows = settings.map((setting) => `<tr>
+    <td>${escapeHtml(names[setting.key] ?? setting.key)}</td>
+    <td><span class="dispatch-badge dispatch-${setting.effective ? 'succeeded' : 'disabled'}">${setting.effective ? '已生效' : setting.enabled ? '受环境门禁阻断' : '已关闭'}</span></td>
+    <td>${setting.enabled ? '开启意图' : '关闭意图'}</td><td>${adminDate(setting.updatedAt)} · ${escapeHtml(setting.updatedBy)}</td>
+    <td>${escapeHtml(setting.lastResult)}${setting.lastError ? `<br><small>${escapeHtml(setting.lastError)}</small>` : ''}</td>
+    <td><form class="inline-form" action="/admin/schedule/control" method="post">${csrfField(csrf)}<input type="hidden" name="key" value="${escapeHtml(setting.key)}"><input type="hidden" name="enabled" value="${setting.enabled ? '0' : '1'}"><button type="submit">${setting.enabled ? '关闭' : '开启'}</button></form></td>
+  </tr>`).join('');
+  return `<section class="panel"><h2>全局运行控制</h2>
+    <p class="muted">设置持久化到 Preview D1。部署环境变量是安全上限；若环境门禁为 false，开启意图会记录为受阻，不会伪造已生效。</p>
+    <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></section>
+    <section class="panel"><h2>启动顺序</h2><ol><li>自动调度</li><li>GitHub 自动分发</li><li>Preview Collector 执行授权</li></ol><p class="muted">暂停自动调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
+}
+
+export function dispatchDetailContent(detail: Record<string, unknown>): string {
+  const task = (detail.task ?? {}) as Record<string, unknown>;
+  const dispatch = (detail.dispatch ?? null) as Record<string, unknown> | null;
+  const waiting = (value: unknown): string => value ? adminDate(String(value)) : '等待中';
+  if (!dispatch) return `<section class="panel"><p>Task ${escapeHtml(task.id)} 当前尚未创建有效分发记录。</p><a class="secondary button-link" href="/admin/collection">返回采集任务</a></section>`;
+  const times: Array<[string, unknown]> = [
+    ['分发请求时间', dispatch.dispatchRequestedAt], ['GitHub 接收时间', dispatch.githubAcceptedAt],
+    ['Actions 排队时间', dispatch.actionsQueuedAt], ['Runner 启动时间', dispatch.runnerStartedAt],
+    ['Collector Claim 时间', dispatch.collectorClaimedAt], ['Collector 完成时间', dispatch.collectorCompletedAt],
+  ];
+  const durations = (dispatch.durations ?? {}) as Record<string, unknown>;
+  const duration = (value: unknown): string => Number.isFinite(Number(value)) ? `${Math.round(Number(value) / 1000)} 秒` : '等待中';
+  return `<section class="panel dispatch-detail"><h2>分发详情</h2><dl>
+    <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(task.status)}</dd>
+    <dt>来源/栏目</dt><dd>${escapeHtml(task.sourceKey)} / ${escapeHtml(task.columnKey)}</dd>
+    <dt>Dispatch Key</dt><dd><code>${escapeHtml(dispatch.dispatchKey)}</code></dd>
+    <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
+    <dt>GitHub Run</dt><dd>${dispatch.githubRunUrl ? `<a href="${escapeHtml(dispatch.githubRunUrl)}" target="_blank" rel="noreferrer">${escapeHtml(dispatch.actionsRunId ?? '等待中')}</a>` : escapeHtml(dispatch.actionsRunId ?? '等待中')}</dd>
+    ${times.map(([name, value]) => `<dt>${name}</dt><dd>${waiting(value)} <small>北京时间</small></dd>`).join('')}
+    <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
+    <dt>分发耗时</dt><dd>${duration(durations.dispatchMs)}</dd><dt>排队耗时</dt><dd>${duration(durations.queueMs)}</dd><dt>采集耗时</dt><dd>${duration(durations.collectionMs)}</dd><dt>总耗时</dt><dd>${duration(durations.totalMs)}</dd>
+  </dl><a class="secondary button-link" href="/admin/collection">返回采集任务</a></section>`;
+}
+
+export function adminScript(): Response {
+  const script = `(() => {
+  const labels = { pending: '等待分发', dispatching: '正在分发', accepted: 'GitHub 已接收', queued: 'GitHub 排队中', starting: '正在启动', running: '正在采集', succeeded: '分发及采集成功', partial: '部分完成', failed: '分发失败', timeout: '分发超时', disabled: '分发未启用', cancelled: '已取消' };
+  const escape = (value) => String(value ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
+  const rows = [...document.querySelectorAll('[data-task-id]')];
+  const started = Date.now();
+  const update = (row, data) => {
+    const cell = row.querySelector('.dispatch-cell');
+    const runCell = row.querySelector('.github-run-cell');
+    const d = data && data.dispatch;
+    if (!cell || !runCell) return;
+    if (!d) { cell.innerHTML = '<span class="dispatch-badge dispatch-pending">等待分发</span><br><small>—</small>'; runCell.textContent = '等待中'; return; }
+    const state = labels[d.dispatchState] ? d.dispatchState : 'pending';
+    cell.innerHTML = '<span class="dispatch-badge dispatch-' + escape(state) + '">' + escape(labels[state]) + '</span><br><small>' + escape(d.dispatchKey) + '</small>';
+    runCell.innerHTML = d.actionsRunId ? (d.githubRunUrl ? '<a href="' + escape(d.githubRunUrl) + '" target="_blank" rel="noreferrer">' + escape(d.actionsRunId) + '</a>' : escape(d.actionsRunId)) : '等待中';
+    const error = row.children[7];
+    if (error) error.textContent = d.lastError || '—';
+  };
+  const refresh = async () => {
+    await Promise.all(rows.map(async (row) => { const id = row.getAttribute('data-task-id'); if (!id) return; try { const response = await fetch('/api/admin/tasks/' + encodeURIComponent(id) + '/dispatch', { credentials: 'same-origin', cache: 'no-store' }); if (response.ok) update(row, await response.json()); } catch (_) {} }));
+    if (Date.now() - started < 600000) window.setTimeout(refresh, Date.now() - started < 120000 ? 3000 : 10000);
+  };
+  document.querySelectorAll('.dispatch-form').forEach((form) => form.addEventListener('submit', () => { const button = form.querySelector('button'); if (button) { button.disabled = true; button.textContent = '正在分发'; } }));
+  refresh();
+})();`;
+  return new Response(script, { headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'private, no-store' } });
 }
 
 export function calendarContent(rows: CalendarRow[]): string {
@@ -497,6 +573,17 @@ export function adminStylesheet(): Response {
     .source-meta { margin-top: .7rem; font-size: .88rem; }
     .compact { border-top: 1px solid var(--line); padding-top: .8rem; }
     .table-wrap td form { display: inline-block; margin: 0 .25rem .25rem 0; }
+    .dispatch-badge { display: inline-block; border-radius: 999px; padding: .12rem .55rem; font-size: .82rem; font-weight: 650; border: 1px solid transparent; }
+    .dispatch-pending { color: #536578; background: #eef1f4; border-color: #d5dde5; }
+    .dispatch-dispatching, .dispatch-starting { color: #185b9b; background: #e7f1ff; border-color: #b8d4f4; }
+    .dispatch-accepted { color: #126d7b; background: #e1f6f7; border-color: #a8dcdf; }
+    .dispatch-queued { color: #725516; background: #fff6cf; border-color: #ead98e; }
+    .dispatch-running { color: #1c6c46; background: #e4f7eb; border-color: #b9e2c7; }
+    .dispatch-succeeded { color: #17643b; background: #dff4e5; border-color: #a7d7b5; }
+    .dispatch-partial, .dispatch-timeout { color: #8b5712; background: #fff0d8; border-color: #edc887; }
+    .dispatch-failed, .dispatch-cancelled, .dispatch-disabled { color: #8b2c24; background: #fff0ee; border-color: #edc5bc; }
+    .dispatch-detail dl { display: grid; grid-template-columns: minmax(10rem, 16rem) minmax(0, 1fr); gap: .5rem 1rem; }
+    .dispatch-detail dd { overflow-wrap: anywhere; }
     small { color: var(--muted); white-space: normal; }
     .table-wrap { overflow-x: auto; }
     table { border-collapse: collapse; width: 100%; white-space: nowrap; }

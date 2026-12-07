@@ -280,6 +280,7 @@ async function claimTasks(request: Request, env: Env, executionMode: ExecutionMo
   const body = await jsonBody(request);
   if (!body) return error('请求 JSON 无效。');
   const workerId = typeof body.workerId === 'string' && body.workerId.trim().length <= 100 ? body.workerId.trim() : '';
+  const dispatchKey = boundedString(body.dispatchKey, 200);
   if (!workerId) return error('workerId 无效。');
   const limit = int(body.maxTasks, 1, 8);
   const now = nowIso();
@@ -295,6 +296,12 @@ async function claimTasks(request: Request, env: Env, executionMode: ExecutionMo
     if (claimed.length >= limit) break;
     const result = await claimableTask(env, candidate.id, new Date(now), executionMode);
     if (result) claimed.push(executionMode === 'fixture' ? fixtureTaskJson(result.task, result.row) : taskJson(result.task, result.row));
+  }
+  if (dispatchKey && claimed.length > 0) {
+    await env.DB.prepare(`UPDATE collector_dispatches SET dispatch_state='running',collector_claimed_at=COALESCE(collector_claimed_at,?),
+        github_status='in_progress',last_heartbeat_at=?,next_attempt_at=?,updated_at=?
+      WHERE dispatch_key=? AND execution_mode=? AND status='accepted' AND runner_status='started'`)
+      .bind(now, now, new Date(Date.now() + dispatchStaleSeconds(env) * 1000).toISOString(), now, dispatchKey, executionMode).run();
   }
   return ok({ workerId, leaseSeconds: leaseSeconds(env), tasks: claimed });
 }
@@ -342,9 +349,38 @@ async function saveProgress(request: Request, env: Env, taskId: number, executio
   ]);
   if (result[1].meta.changes !== 1) return error('任务租约已失效、已有其他运行中的 Run 或模式不匹配。', 409);
   const dispatchRunId = boundedString(body.dispatchRunId, 120) || runId;
-  await env.DB.prepare(`UPDATE collector_dispatches SET last_heartbeat_at=?,next_attempt_at=?,updated_at=?
-    WHERE external_run_id=? AND runner_status='started'`).bind(now, new Date(Date.now() + dispatchStaleSeconds(env) * 1000).toISOString(), now, dispatchRunId).run();
+  await env.DB.prepare(`UPDATE collector_dispatches SET dispatch_state='running',collector_claimed_at=COALESCE(collector_claimed_at,?),last_heartbeat_at=?,next_attempt_at=?,updated_at=?
+    WHERE external_run_id=? AND runner_status='started'`).bind(now, now, new Date(Date.now() + dispatchStaleSeconds(env) * 1000).toISOString(), now, dispatchRunId).run();
   return ok({ ok: true, taskId, progress, runId, resumeState: body.resumeState ?? null });
+}
+
+function githubRunUrl(env: Env, runId: string): string | null {
+  const owner = boundedString(env.GITHUB_OWNER, 100);
+  const repo = boundedString(env.GITHUB_REPO, 100);
+  return owner && repo ? `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}` : null;
+}
+
+async function queueCollectorRun(request: Request, env: Env, executionMode: ExecutionMode = 'normal'): Promise<Response> {
+  const body = await jsonBody(request);
+  const dispatchKey = boundedString(body?.dispatchKey, 200);
+  const runId = boundedString(body?.runId, 120);
+  const runnerId = boundedString(body?.runnerId, 100);
+  if (!body || !dispatchKey || !runId || !runnerId) return error('dispatchKey、runId 和 runnerId 均不能为空。');
+  const now = nowIso();
+  const heartbeatDeadline = new Date(Date.now() + dispatchStaleSeconds(env) * 1000).toISOString();
+  const updated = await env.DB.prepare(`UPDATE collector_dispatches SET external_run_id=?,runner_id=?,dispatch_state='queued',
+      actions_queued_at=COALESCE(actions_queued_at,?),github_run_url=COALESCE(github_run_url,?),github_status='queued',
+      last_heartbeat_at=?,next_attempt_at=?,updated_at=?
+    WHERE dispatch_key=? AND execution_mode=? AND status='accepted' AND runner_status='not_started'
+      AND (external_run_id IS NULL OR external_run_id=?)`)
+    .bind(runId, runnerId, now, githubRunUrl(env, runId), now, heartbeatDeadline, now, dispatchKey, executionMode, runId).run();
+  if (updated.meta.changes === 1) return ok({ ok: true, dispatchKey, runId, status: 'queued', githubRunUrl: githubRunUrl(env, runId) });
+  const existing = await env.DB.prepare(`SELECT dispatch_state AS dispatchState,external_run_id AS externalRunId,runner_id AS runnerId
+    FROM collector_dispatches WHERE dispatch_key=? AND execution_mode=?`).bind(dispatchKey, executionMode).first<{ dispatchState: string; externalRunId: string | null; runnerId: string | null }>();
+  if (existing?.externalRunId === runId && ['queued', 'starting', 'running'].includes(existing.dispatchState)) {
+    return ok({ ok: true, dispatchKey, runId, status: existing.dispatchState, replayed: true });
+  }
+  return error('分发记录不存在、未被 GitHub 接收或已被其他 Runner 接管。', 409);
 }
 
 async function startCollectorRun(request: Request, env: Env, executionMode: ExecutionMode = 'normal'): Promise<Response> {
@@ -356,13 +392,15 @@ async function startCollectorRun(request: Request, env: Env, executionMode: Exec
   const now = nowIso();
   const heartbeatDeadline = new Date(Date.now() + dispatchStaleSeconds(env) * 1000).toISOString();
   const updated = await env.DB.prepare(`UPDATE collector_dispatches SET runner_status='started',external_run_id=?,runner_id=?,
-      runner_started_at=COALESCE(runner_started_at,?),last_heartbeat_at=?,next_attempt_at=?,updated_at=?
-    WHERE dispatch_key=? AND execution_mode=? AND status IN ('requested','accepted') AND runner_status='not_started'`)
-    .bind(runId, runnerId, now, now, heartbeatDeadline, now, dispatchKey, executionMode).run();
-  if (updated.meta.changes === 1) return ok({ ok: true, dispatchKey, runId, status: 'started' });
-  const existing = await env.DB.prepare(`SELECT runner_status AS runnerStatus,external_run_id AS externalRunId
-    FROM collector_dispatches WHERE dispatch_key=? AND execution_mode=?`).bind(dispatchKey, executionMode).first<{ runnerStatus: string; externalRunId: string | null }>();
-  if (existing?.runnerStatus === 'started' && existing.externalRunId === runId) return ok({ ok: true, dispatchKey, runId, status: 'started', replayed: true });
+      dispatch_state='starting',github_status='in_progress',github_run_url=COALESCE(github_run_url,?),
+      actions_queued_at=COALESCE(actions_queued_at,?),runner_started_at=COALESCE(runner_started_at,?),last_heartbeat_at=?,next_attempt_at=?,updated_at=?
+    WHERE dispatch_key=? AND execution_mode=? AND status IN ('requested','accepted') AND runner_status='not_started'
+      AND (external_run_id IS NULL OR external_run_id=?)`)
+    .bind(runId, runnerId, githubRunUrl(env, runId), now, now, now, heartbeatDeadline, now, dispatchKey, executionMode, runId).run();
+  if (updated.meta.changes === 1) return ok({ ok: true, dispatchKey, runId, status: 'starting' });
+  const existing = await env.DB.prepare(`SELECT dispatch_state AS dispatchState,runner_status AS runnerStatus,external_run_id AS externalRunId
+    FROM collector_dispatches WHERE dispatch_key=? AND execution_mode=?`).bind(dispatchKey, executionMode).first<{ dispatchState: string; runnerStatus: string; externalRunId: string | null }>();
+  if (existing?.runnerStatus === 'started' && existing.externalRunId === runId) return ok({ ok: true, dispatchKey, runId, status: existing.dispatchState === 'running' ? 'running' : 'starting', replayed: true });
   return error('分发记录不存在、已过期或已被其他 Runner 接管。', 409);
 }
 
@@ -378,12 +416,14 @@ async function finishCollectorRun(request: Request, env: Env, executionMode: Exe
   const now = nowIso();
   const retryAt = status === 'completed' ? null : new Date(Date.now() + 60_000).toISOString();
   const dispatchStatus = status === 'completed' ? 'accepted' : 'failed';
+  const dispatchState = status === 'completed' ? 'succeeded' : status === 'partial' ? 'partial' : status === 'cancelled' ? 'cancelled' : status === 'timed_out' ? 'timeout' : 'failed';
   const lastError = status === 'completed' ? null : `Runner reported ${status}`;
-  const updated = await env.DB.prepare(`UPDATE collector_dispatches SET status=?,runner_status=?,last_heartbeat_at=?,next_attempt_at=?,last_error=?,updated_at=?
+  const updated = await env.DB.prepare(`UPDATE collector_dispatches SET status=?,runner_status=?,dispatch_state=?,github_status='completed',github_conclusion=?,
+    collector_completed_at=?,last_heartbeat_at=?,next_attempt_at=?,last_error=?,last_error_code=?,updated_at=?
     WHERE dispatch_key=? AND execution_mode=? AND external_run_id=? AND runner_status IN ('started','partial')`)
-    .bind(dispatchStatus, status, now, retryAt, lastError, now, dispatchKey, executionMode, runId).run();
+    .bind(dispatchStatus, status, dispatchState, status, now, now, retryAt, lastError, status === 'completed' ? null : `collector_${status}`, now, dispatchKey, executionMode, runId).run();
   if (updated.meta.changes !== 1) return error('分发运行租约已失效或已完成。', 409);
-  return ok({ ok: true, dispatchKey, runId, status });
+  return ok({ ok: true, dispatchKey, runId, status, dispatchState });
 }
 
 function validateSha(value: unknown): string {
@@ -663,6 +703,7 @@ export async function handleCollectorApi(request: Request, env: Env, url: URL): 
   if (url.pathname.startsWith('/api/collector/fixture/')) return handleFixtureCollectorApi(request, env, url);
   if (!(env.COLLECTOR_API_TOKEN ?? env.COLLECTOR_INGEST_TOKEN)) return error('采集器接口尚未配置。', 503);
   if (!collectorAuthorized(request, env)) return error('collector authorization required', 401);
+  if (url.pathname === '/api/collector/runs/queued' && request.method === 'POST') return queueCollectorRun(request, env);
   if (url.pathname === '/api/collector/runs/start' && request.method === 'POST') return startCollectorRun(request, env);
   if (url.pathname === '/api/collector/runs/status' && request.method === 'POST') return finishCollectorRun(request, env);
   if (url.pathname === '/api/collector/tasks/claim' && request.method === 'POST') return claimTasks(request, env);

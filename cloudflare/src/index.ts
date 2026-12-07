@@ -4,6 +4,7 @@ import { handleAdminApi, handleAdminPage } from './admin';
 import { runScheduled } from './scheduler';
 import { runCollectionQueue } from './collector';
 import { handleCollectorApi } from './collector-api';
+import { isControlEffective } from './collection-control';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -122,12 +123,12 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    if (env.SCHEDULED_JOBS_ENABLED !== 'true') return;
+    if (env.SCHEDULED_JOBS_ENABLED !== 'true' || !(await isControlEffective(env, 'auto_scheduler'))) return;
     await runScheduled(env, new Date(controller.scheduledTime));
   },
 
   async queue(batch: MessageBatch<{ taskId: number }>, env: Env): Promise<void> {
-    if (env.SCHEDULED_JOBS_ENABLED !== 'true') {
+    if (!(await isControlEffective(env, 'auto_scheduler'))) {
       batch.ackAll();
       return;
     }

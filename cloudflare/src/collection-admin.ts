@@ -1,7 +1,9 @@
 import { beijingDate, jsonResponse, nowIso, type Env } from './domain';
 import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { enqueueTask } from './collection-tasks';
-import { dispatchCollectorTask, dispatchDueCollectorBatch, prepareCollectorTaskDispatch } from './github-dispatch';
+import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
+import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
+import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
@@ -52,6 +54,89 @@ function optionalInteger(body: Record<string, unknown> | null, key: string, min:
   return value;
 }
 
+function parseTaskIds(raw: string): number[] {
+  try {
+    const value = JSON.parse(raw) as unknown;
+    return Array.isArray(value) ? value.filter((item): item is number => Number.isSafeInteger(item)) : [];
+  } catch {
+    return [];
+  }
+}
+
+type DispatchDetailRow = {
+  dispatchKey: string;
+  status: string;
+  dispatchState: string;
+  runnerStatus: string;
+  taskIdsJson: string;
+  attemptCount: number;
+  nextAttemptAt: string | null;
+  externalRunId: string | null;
+  runnerId: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+  dispatchRequestedAt: string | null;
+  dispatchingAt: string | null;
+  githubAcceptedAt: string | null;
+  actionsQueuedAt: string | null;
+  runnerStartedAt: string | null;
+  collectorClaimedAt: string | null;
+  collectorCompletedAt: string | null;
+  githubRunUrl: string | null;
+  githubStatus: string | null;
+  githubConclusion: string | null;
+  lastHttpStatus: number | null;
+  lastErrorCode: string | null;
+};
+
+function asDispatchState(value: string | null | undefined): DispatchState {
+  return value && value in dispatchStateLabels ? value as DispatchState : 'pending';
+}
+
+async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, unknown> | null> {
+  const task = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.status,t.progress,t.last_error AS lastError,
+      t.created_at AS createdAt,t.updated_at AS updatedAt,s.source_key AS sourceKey,c.column_key AS columnKey
+    FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
+    WHERE t.id=?`).bind(taskId).first<Record<string, unknown>>();
+  if (!task) return null;
+  const rows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,dispatch_state AS dispatchState,
+      runner_status AS runnerStatus,task_ids_json AS taskIdsJson,attempt_count AS attemptCount,
+      next_attempt_at AS nextAttemptAt,external_run_id AS externalRunId,runner_id AS runnerId,last_error AS lastError,
+      created_at AS createdAt,updated_at AS updatedAt,dispatch_requested_at AS dispatchRequestedAt,
+      dispatching_at AS dispatchingAt,github_accepted_at AS githubAcceptedAt,actions_queued_at AS actionsQueuedAt,
+      runner_started_at AS runnerStartedAt,collector_claimed_at AS collectorClaimedAt,
+      collector_completed_at AS collectorCompletedAt,github_run_url AS githubRunUrl,github_status AS githubStatus,
+      github_conclusion AS githubConclusion,last_http_status AS lastHttpStatus,last_error_code AS lastErrorCode
+    FROM collector_dispatches ORDER BY created_at DESC LIMIT 100`).all<DispatchDetailRow>();
+  const row = (rows.results ?? []).find((candidate) => parseTaskIds(candidate.taskIdsJson).includes(taskId));
+  if (!row) return { task, dispatch: null };
+  const state = asDispatchState(row.dispatchState);
+  const dispatch = {
+    ...row,
+    taskIds: parseTaskIds(row.taskIdsJson),
+    dispatchState: state,
+    dispatchLabel: dispatchStateLabels[state],
+    actionsRunId: row.externalRunId,
+    durations: {
+      dispatchMs: durationMs(row.dispatchRequestedAt ?? row.createdAt, row.githubAcceptedAt ?? undefined),
+      queueMs: durationMs(row.actionsQueuedAt ?? row.githubAcceptedAt ?? undefined, row.runnerStartedAt ?? undefined),
+      collectionMs: durationMs(row.collectorClaimedAt ?? row.runnerStartedAt ?? undefined, row.collectorCompletedAt ?? undefined),
+      totalMs: durationMs(row.dispatchRequestedAt ?? row.createdAt, row.collectorCompletedAt ?? undefined),
+    },
+  };
+  return { task, dispatch };
+}
+
+export async function getDispatchDetailData(env: Env, taskId: number): Promise<Record<string, unknown> | null> {
+  return dispatchDetail(env, taskId);
+}
+
+export async function getDispatchDetail(env: Env, taskId: number): Promise<Response> {
+  const detail = await dispatchDetail(env, taskId);
+  return detail ? response(detail) : bad('任务不存在。', 404);
+}
+
 async function manualRun(env: Env, columnId: number, request: Request): Promise<Response> {
   const body = await jsonBody(request);
   const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
@@ -83,7 +168,7 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   if (!task) return bad('任务创建失败。', 500);
   // Dynamic tasks are owned by the GitHub collector. They must stay out of the
   // legacy Cloudflare Queue consumer; the collector claims durable queued work.
-  const dispatch = env.GITHUB_ACTIONS_DISPATCH_ENABLED === 'true'
+  const dispatch = await isControlEffective(env, 'github_dispatch')
     ? await dispatchDueCollectorBatch(env, new Date())
     : null;
   return response({
@@ -99,6 +184,14 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
 
 export async function handleCollectionAdminApi(request: Request, env: Env, path: string): Promise<Response | undefined> {
   try {
+    if (path === '/api/admin/collection-controls') {
+      if (request.method === 'GET') return response({ items: await getCollectionControls(env) });
+      if (request.method !== 'PATCH' && request.method !== 'POST') return methodNotAllowed('GET, PATCH, POST');
+      const body = await jsonBody(request);
+      if (typeof body?.key !== 'string' || typeof body?.enabled !== 'boolean') return bad('key 和 enabled 参数无效。');
+      const setting = await setCollectionControl(env, body.key, body.enabled, typeof body.updatedBy === 'string' ? body.updatedBy : 'admin-api');
+      return response({ ok: true, setting });
+    }
     if (path === '/api/admin/sources') {
       if (request.method === 'GET') return response({ items: await listSourceOverviews(env) });
       if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'GET, POST' } });
@@ -169,18 +262,17 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     }
     if (path === '/api/admin/tasks') return methodNotAllowed('GET');
     const taskId = idFrom(path, '/api/admin/tasks');
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch` && request.method === 'GET') {
+      return getDispatchDetail(env, taskId);
+    }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch`) {
-      if (request.method !== 'POST') return methodNotAllowed('POST');
+      if (request.method !== 'POST') return methodNotAllowed('GET, POST');
       const result = await dispatchCollectorTask(env, taskId);
       if (result.status === 'accepted') return response({ ok: true, taskId, ...result }, 202);
-      if (result.status === 'disabled') {
-        const prepared = await prepareCollectorTaskDispatch(env, taskId);
-        if (prepared.status === 'accepted') return response({ ok: true, taskId, ...prepared, manualWorkflow: true }, 202);
-        if (prepared.status === 'duplicate') return bad('任务已有进行中的分发记录。', 409);
-        return bad('任务不存在、未到期或不满足手动分发条件。', 409);
-      }
-      if (result.status === 'duplicate') return bad('任务已有进行中的分发记录。', 409);
-      if (result.status === 'failed') return bad('GitHub Actions 分发失败。', 502);
+      if (result.status === 'disabled') return response({ ok: false, taskId, dispatchKey: result.dispatchKey, taskIds: result.taskIds, dispatchState: 'disabled', dispatchLabel: dispatchStateLabels.disabled,
+        error: '分发未启用，请先开启 Preview GitHub 分发配置。', code: result.error }, 503);
+      if (result.status === 'duplicate') return response({ ok: false, taskId, ...result, error: '任务已有进行中的分发记录。' }, 409);
+      if (result.status === 'failed') return response({ ok: false, taskId, ...result, error: 'GitHub Actions 分发失败。' }, 502);
       return bad('任务不存在、未到期或不满足分发条件。', 409);
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method !== 'POST') return methodNotAllowed('POST');

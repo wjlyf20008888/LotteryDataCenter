@@ -6,12 +6,13 @@ import { listCalendar } from './db';
 import { clearAdminCookie, getAdminSession, revokeAdminSession, signInAdmin } from './admin-auth';
 import { hasTrustedRequestSource, issueLoginCsrf, sessionCsrfToken, trustedAdminOrigin, verifyLoginCsrf, verifySessionCsrf } from './admin-csrf';
 import { isAdminPepper, normalizeAdminUsername } from './admin-password';
-import { handleCollectionAdminApi } from './collection-admin';
+import { getDispatchDetailData, handleCollectionAdminApi } from './collection-admin';
 import { createColumn, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
 import { listAdminImages, parseImageListQuery } from './image-admin';
+import { getCollectionControls, setCollectionControl } from './collection-control';
 import {
-  adminModules, adminPage, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, dashboardContent, imageGalleryContent,
+  adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
   lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
 } from './admin-view';
 
@@ -145,12 +146,18 @@ function columnInputFromForm(form: URLSearchParams): ColumnInput {
 
 async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
   if (request.method !== 'POST' || !session) return null;
-  const isCollectionAction = path === '/admin/sources/create' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete)$/.test(path);
+  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete)$/.test(path);
   if (!isCollectionAction) return null;
   if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
   const form = await pageForm(request);
   if (!form || !await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
   try {
+    if (path === '/admin/schedule/control') {
+      const key = form.get('key') ?? '';
+      const enabled = form.get('enabled') === '1';
+      await setCollectionControl(env, key, enabled, session.username);
+      return redirect('/admin/schedule');
+    }
     if (path === '/admin/sources/create') {
       await createSource(env, sourceInputFromForm(form));
       return redirect('/admin/sources');
@@ -199,6 +206,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
   if (path === '/admin/style.css') return request.method === 'GET' ? adminStylesheet() : methodNotAllowed('GET');
+  if (path === '/admin/app.js') return request.method === 'GET' ? adminScript() : methodNotAllowed('GET');
   if (path === '/admin/login') return handleLogin(request, env, origin);
   const session = await getAdminSession(request, env);
   if (path === '/admin/logout') {
@@ -230,7 +238,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   }
   if (request.method !== 'GET') return methodNotAllowed('GET');
   const articleDetail = path.match(/^\/admin\/articles\/(\d+)$/);
-  const page = adminModules.find((entry) => entry.path === (articleDetail ? '/admin/articles' : path));
+  const dispatchDetail = path.match(/^\/admin\/tasks\/(\d+)\/dispatch$/);
+  const page = adminModules.find((entry) => entry.path === (articleDetail ? '/admin/articles' : dispatchDetail ? '/admin/collection' : path));
   if (!page) return errorResponse('后台页面不存在。', 404);
   const csrf = await sessionCsrfToken(env, origin, session.tokenHash);
   if (!csrf) return errorResponse('登录服务尚未配置。', 503);
@@ -240,6 +249,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (!article) return errorResponse('文章不存在。', 404);
     const page = adminModules.find((entry) => entry.path === '/admin/articles')!;
     return adminPage(page, session, env.SCHEDULED_JOBS_ENABLED === 'true', beijingDate(), articleDetailContent(article), csrf);
+  }
+  if (dispatchDetail) {
+    const detail = await getDispatchDetailData(env, Number(dispatchDetail[1]));
+    if (!detail) return errorResponse('任务不存在。', 404);
+    const collectionPage = adminModules.find((entry) => entry.path === '/admin/collection')!;
+    return adminPage(collectionPage, session, env.SCHEDULED_JOBS_ENABLED === 'true', beijingDate(), dispatchDetailContent(detail), csrf);
   }
 
   const date = beijingDate();
@@ -253,6 +268,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     }
     case '/admin/lifecycle': content = lifecycleContent(url.searchParams.get('done') === '1', csrf); break;
     case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf); break;
+    case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), csrf); break;
     case '/admin/collection': {
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
         t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,

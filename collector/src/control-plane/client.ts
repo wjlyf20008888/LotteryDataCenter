@@ -267,7 +267,8 @@ export class CloudflareCollectorClient {
   async claimTasks(maxTasks = 4): Promise<LeasedCollectorTask[]> {
     const payload = await this.request('/api/collector/tasks/claim', {
       method: 'POST',
-      body: JSON.stringify({ workerId: this.workerId, maxTasks: Math.max(1, Math.min(8, Math.floor(maxTasks))) }),
+      body: JSON.stringify({ workerId: this.workerId, maxTasks: Math.max(1, Math.min(8, Math.floor(maxTasks))),
+        ...(this.dispatchKey ? { dispatchKey: this.dispatchKey } : {}) }),
     });
     if (!payload || typeof payload !== 'object' || !Array.isArray((payload as { tasks?: unknown }).tasks)) {
       throw new ControlPlaneError(502, 'Cloudflare returned an invalid task list');
@@ -279,6 +280,10 @@ export class CloudflareCollectorClient {
     let started = false;
     try {
       if (this.dispatchKey) {
+        await this.request('/api/collector/runs/queued', {
+          method: 'POST',
+          body: JSON.stringify({ dispatchKey: this.dispatchKey, runId: this.runId, runnerId: this.workerId }),
+        });
         await this.request('/api/collector/runs/start', {
           method: 'POST',
           body: JSON.stringify({ dispatchKey: this.dispatchKey, runId: this.runId, runnerId: this.workerId }),

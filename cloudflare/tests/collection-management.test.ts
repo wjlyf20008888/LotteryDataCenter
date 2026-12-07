@@ -65,8 +65,9 @@ describe('dynamic collection management and collector contract', () => {
     const manualBody = await manual?.json() as { taskId: number };
     expect(manualBody).toHaveProperty('taskId');
     const disabledDispatch = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/tasks/${manualBody.taskId}/dispatch`, { method: 'POST' }), env, `/api/admin/tasks/${manualBody.taskId}/dispatch`);
-    expect(disabledDispatch?.status).toBe(202);
-    expect(await disabledDispatch?.json()).toMatchObject({ manualWorkflow: true, dispatchKey: `collector:${manualBody.taskId}` });
+    expect(disabledDispatch?.status).toBe(503);
+    expect(await disabledDispatch?.json()).toMatchObject({ dispatchState: 'disabled', error: '分发未启用，请先开启 Preview GitHub 分发配置。' });
+    expect(await env.DB.prepare('SELECT dispatch_state AS state,status,last_error_code AS errorCode FROM collector_dispatches WHERE task_ids_json=?').bind(JSON.stringify([manualBody.taskId])).first()).toMatchObject({ state: 'disabled', status: 'failed', errorCode: 'github_actions_dispatch_disabled' });
     expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(1);
     await setSourceEnabled(env, sourceId, false);
     expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(0);
@@ -350,6 +351,33 @@ describe('dynamic collection management and collector contract', () => {
       expect((await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey, runId, status: runnerStatus }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
       expect(await env.DB.prepare('SELECT status,runner_status AS runnerStatus FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first()).toMatchObject({ status: 'failed', runnerStatus });
     }
+  });
+
+  it('persists queued, starting, running and succeeded dispatch states', async () => {
+    await enqueueTask(env, {
+      key: 'dispatch-state-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list.aspx?id=1`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const task = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind('dispatch-state-task').first<{ id: number }>();
+    const dispatchKey = 'collector:dispatch-state-task';
+    const now = new Date('2026-12-05T00:00:00.000Z').toISOString();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+      VALUES(?,'accepted',?,1,?,?,?)`).bind(dispatchKey, JSON.stringify([task!.id]), now, now, now).run();
+    const queued = await request('/api/collector/runs/queued', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-dispatch-state', runnerId: 'runner-state' }), headers: { 'content-type': 'application/json' } });
+    expect(queued.status).toBe(200);
+    expect(await env.DB.prepare('SELECT dispatch_state AS state FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first<string>('state')).toBe('queued');
+    const started = await request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-dispatch-state', runnerId: 'runner-state' }), headers: { 'content-type': 'application/json' } });
+    expect(started.status).toBe(200);
+    expect(await env.DB.prepare('SELECT dispatch_state AS state FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first<string>('state')).toBe('starting');
+    const claimed = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'runner-state', maxTasks: 1, dispatchKey }), headers: { 'content-type': 'application/json' } });
+    expect(claimed.status).toBe(200);
+    expect(await env.DB.prepare('SELECT dispatch_state AS state,collector_claimed_at AS claimedAt FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first()).toMatchObject({ state: 'running' });
+    const finished = await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-dispatch-state', status: 'completed' }), headers: { 'content-type': 'application/json' } });
+    expect(finished.status).toBe(200);
+    expect(await env.DB.prepare('SELECT dispatch_state AS state,collector_completed_at AS completedAt FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first()).toMatchObject({ state: 'succeeded' });
+    const detailResponse = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/tasks/${task!.id}/dispatch`, { method: 'GET' }), env, `/api/admin/tasks/${task!.id}/dispatch`);
+    expect(detailResponse?.status).toBe(200);
+    expect(await detailResponse?.json()).toMatchObject({ dispatch: { dispatchState: 'succeeded', dispatchLabel: '分发及采集成功', actionsRunId: 'github-dispatch-state' } });
   });
 
   it('requires independent collector authentication and rejects an obsolete lease', async () => {

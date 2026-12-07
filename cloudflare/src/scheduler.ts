@@ -3,6 +3,7 @@ import { dispatchDueTasks, enqueueTask, type TaskSeed } from './collection-tasks
 import { enqueueDueDynamicColumns } from './collection-schedule';
 import { dispatchDueCollectorBatch } from './github-dispatch';
 import { beijingDate, beijingHourMinute, type Env } from './domain';
+import { isControlEffective, isExplicitControlDisabled } from './collection-control';
 
 const categories = [
   { categoryId: 1, slug: '挂牌图文' },
@@ -13,6 +14,7 @@ const categories = [
 ];
 
 export async function runScheduled(env: Env, scheduledAt = new Date(), clock = new Date()): Promise<void> {
+  if (await isExplicitControlDisabled(env, 'auto_scheduler')) return;
   await withCollectionBudget(env, 'cron', async (counted) => {
     const date = beijingDate(scheduledAt);
     const time = beijingHourMinute(scheduledAt);
@@ -44,7 +46,7 @@ export async function runScheduled(env: Env, scheduledAt = new Date(), clock = n
       // GitHub dispatch is a separate, explicit rollout flag. When enabled,
       // only the durable dynamic-task batch is sent; legacy Queue dispatch
       // below remains restricted to column_id IS NULL tasks.
-      if (env.GITHUB_ACTIONS_DISPATCH_ENABLED === 'true') {
+      if (await isControlEffective(env, 'github_dispatch')) {
         await dispatchDueCollectorBatch(counted, clock);
       }
     }

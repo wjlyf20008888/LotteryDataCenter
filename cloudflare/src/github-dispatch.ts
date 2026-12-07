@@ -1,4 +1,5 @@
 import type { Env } from './domain';
+import { isControlEffective } from './collection-control';
 import {
   GitHubApiError,
   getGitHubAppConfig,
@@ -13,6 +14,7 @@ interface DispatchRow {
   dispatchKey: string;
   status: string;
   runnerStatus: string;
+  dispatchState: string;
   nextAttemptAt: string | null;
   acceptedAt: string | null;
   runnerStartedAt: string | null;
@@ -20,7 +22,6 @@ interface DispatchRow {
   taskIdsJson: string;
   createdAt: string;
 }
-
 export interface CollectorDispatchResult {
   status: 'disabled' | 'no_tasks' | 'accepted' | 'duplicate' | 'failed';
   dispatchKey?: string;
@@ -62,6 +63,10 @@ function safeFailureMessage(error: unknown): string {
   return `GitHub API ${errorCategory(error)}`;
 }
 
+function errorHttpStatus(error: unknown): number | null {
+  return error instanceof GitHubApiError && error.status !== undefined ? error.status : null;
+}
+
 async function callWorkflowDispatch(config: GitHubAppConfig, token: string, taskIds: number[], fetchImpl: typeof fetch): Promise<Response> {
   const endpoint = `${config.apiUrl}/repos/${config.owner}/${config.repo}/actions/workflows/${encodeURIComponent(config.workflow)}/dispatches`;
   try {
@@ -98,7 +103,7 @@ function parseTaskIds(raw: string): number[] {
 }
 
 async function markDispatchTimedOut(env: Env, row: DispatchRow, now: string, reason: string): Promise<void> {
-  await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='timed_out',next_attempt_at=?,last_error=?,updated_at=?
+  await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='timed_out',dispatch_state='timeout',next_attempt_at=?,last_error=?,last_error_code='dispatch_timeout',updated_at=?
     WHERE dispatch_key=? AND status IN ('requested','accepted') AND runner_status=?`).bind(now, reason, now, row.dispatchKey, row.runnerStatus).run();
 }
 
@@ -111,7 +116,7 @@ export async function recoverCollectorDispatches(env: Env, clock = new Date()): 
   const now = clock.toISOString();
   const startupCutoff = new Date(clock.getTime() - dispatchStartupSeconds(env) * 1000).toISOString();
   const staleCutoff = new Date(clock.getTime() - dispatchStaleSeconds(env) * 1000).toISOString();
-  const rows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,
+  const rows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,dispatch_state AS dispatchState,
       next_attempt_at AS nextAttemptAt,accepted_at AS acceptedAt,runner_started_at AS runnerStartedAt,
       last_heartbeat_at AS lastHeartbeatAt,task_ids_json AS taskIdsJson,created_at AS createdAt
     FROM collector_dispatches WHERE status IN ('requested','accepted')`).all<DispatchRow>();
@@ -125,7 +130,7 @@ export async function recoverCollectorDispatches(env: Env, clock = new Date()): 
         const active = await env.DB.prepare(`SELECT COUNT(*) AS count FROM collection_tasks
           WHERE id IN (${taskIds.map(() => '?').join(',')}) AND status='running' AND lease_expires_at>?`).bind(...taskIds, now).first<number>('count');
         if (Number(active ?? 0) > 0) {
-          await env.DB.prepare(`UPDATE collector_dispatches SET next_attempt_at=?,last_error=?,updated_at=?
+          await env.DB.prepare(`UPDATE collector_dispatches SET next_attempt_at=?,last_error=?,last_error_code='runner_heartbeat_late',updated_at=?
             WHERE dispatch_key=? AND status IN ('requested','accepted') AND runner_status='started'`)
             .bind(new Date(clock.getTime() + dispatchStaleSeconds(env) * 1000).toISOString(), 'Runner heartbeat late; active task lease observed', now, row.dispatchKey).run();
           continue;
@@ -144,6 +149,7 @@ export async function recoverCollectorDispatches(env: Env, clock = new Date()): 
 }
 
 export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fetchImpl: typeof fetch = fetch, onlyTaskId?: number): Promise<CollectorDispatchResult> {
+  if (!(await isControlEffective(env, 'github_dispatch'))) return { status: 'disabled', error: 'github_actions_dispatch_disabled' };
   const config = dispatchConfig(env);
   if (!config) return { status: 'disabled' };
   await recoverCollectorDispatches(env, clock);
@@ -157,7 +163,7 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
   const taskIds = (rows.results ?? []).map((row) => row.id);
   if (!taskIds.length) return { status: 'no_tasks' };
   const dispatchKey = `collector:${taskIds.join('-')}`;
-  const existing = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,
+  const existing = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,dispatch_state AS dispatchState,
       next_attempt_at AS nextAttemptAt,accepted_at AS acceptedAt,runner_started_at AS runnerStartedAt,
       last_heartbeat_at AS lastHeartbeatAt,task_ids_json AS taskIdsJson,created_at AS createdAt
     FROM collector_dispatches WHERE dispatch_key=?`).bind(dispatchKey).first<DispatchRow>();
@@ -177,13 +183,14 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
   }
 
   const requestLeaseUntil = new Date(clock.getTime() + dispatchStartupSeconds(env) * 1000).toISOString();
-  const created = await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
-    VALUES(?,'requested',?,0,?,?,?) ON CONFLICT(dispatch_key) DO NOTHING`).bind(dispatchKey, JSON.stringify(taskIds), requestLeaseUntil, now, now).run();
+  const created = await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at,dispatch_state,dispatch_requested_at,dispatching_at)
+    VALUES(?,'requested',?,0,?,?,?,'dispatching',?,?) ON CONFLICT(dispatch_key) DO NOTHING`).bind(dispatchKey, JSON.stringify(taskIds), requestLeaseUntil, now, now, now, now).run();
   if (!created.meta.changes) {
     const takeover = await env.DB.prepare(`UPDATE collector_dispatches SET status='requested',runner_status='not_started',runner_id=NULL,external_run_id=NULL,
-        runner_started_at=NULL,last_heartbeat_at=NULL,accepted_at=NULL,next_attempt_at=?,attempt_count=attempt_count+1,last_error=NULL,updated_at=?
+        runner_started_at=NULL,last_heartbeat_at=NULL,accepted_at=NULL,next_attempt_at=?,attempt_count=attempt_count+1,last_error=NULL,last_error_code=NULL,
+        dispatch_state='dispatching',dispatch_requested_at=?,dispatching_at=?,github_accepted_at=NULL,actions_queued_at=NULL,collector_claimed_at=NULL,collector_completed_at=NULL,github_run_url=NULL,github_status=NULL,github_conclusion=NULL,last_http_status=NULL,updated_at=?
       WHERE dispatch_key=? AND status IN ('requested','failed') AND (next_attempt_at IS NULL OR next_attempt_at<=?)`)
-      .bind(requestLeaseUntil, now, dispatchKey, now).run();
+      .bind(requestLeaseUntil, now, now, now, dispatchKey, now).run();
     if (!takeover.meta.changes) {
       const raced = await env.DB.prepare('SELECT status,next_attempt_at AS nextAttemptAt FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first<{ status: string; nextAttemptAt: string | null }>();
       return { status: raced?.status === 'failed' ? 'failed' : 'duplicate', dispatchKey, taskIds, error: raced?.status === 'failed' ? 'retry_backoff' : 'dispatch_in_flight' };
@@ -195,8 +202,8 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
     token = await getGitHubInstallationToken(env, fetchImpl, clock.getTime());
   } catch (error) {
     const retryAt = new Date(clock.getTime() + retryDelaySeconds(error, env) * 1000).toISOString();
-    await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='not_started',next_attempt_at=?,last_error=?,updated_at=? WHERE dispatch_key=? AND status='requested'`)
-      .bind(retryAt, safeFailureMessage(error), now, dispatchKey).run();
+    await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='not_started',dispatch_state='failed',next_attempt_at=?,last_error=?,last_error_code=?,last_http_status=?,updated_at=? WHERE dispatch_key=? AND status='requested'`)
+      .bind(retryAt, safeFailureMessage(error), errorCategory(error), errorHttpStatus(error), now, dispatchKey).run();
     return { status: 'failed', dispatchKey, taskIds, error: `github_${errorCategory(error)}` };
   }
 
@@ -222,20 +229,20 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
     const error = workflowError;
     if (errorCategory(error) === 'network') {
       const retryAt = new Date(clock.getTime() + dispatchStartupSeconds(env) * 1000).toISOString();
-      await env.DB.prepare(`UPDATE collector_dispatches SET status='requested',runner_status='not_started',next_attempt_at=?,last_error=?,updated_at=? WHERE dispatch_key=? AND status='requested'`)
+      await env.DB.prepare(`UPDATE collector_dispatches SET status='requested',runner_status='not_started',dispatch_state='dispatching',next_attempt_at=?,last_error=?,last_error_code='github_network_outcome_unknown',last_http_status=NULL,updated_at=? WHERE dispatch_key=? AND status='requested'`)
         .bind(retryAt, 'GitHub API network outcome unknown', now, dispatchKey).run();
       return { status: 'failed', dispatchKey, taskIds, error: 'github_network_outcome_unknown' };
     }
     const retryAt = new Date(clock.getTime() + retryDelaySeconds(error, env) * 1000).toISOString();
-    await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='not_started',attempt_count=attempt_count+1,next_attempt_at=?,last_error=?,updated_at=? WHERE dispatch_key=?`)
-      .bind(retryAt, safeFailureMessage(error), now, dispatchKey).run();
+    await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='not_started',dispatch_state='failed',attempt_count=attempt_count+1,next_attempt_at=?,last_error=?,last_error_code=?,last_http_status=?,updated_at=? WHERE dispatch_key=?`)
+      .bind(retryAt, safeFailureMessage(error), errorCategory(error), errorHttpStatus(error), now, dispatchKey).run();
     return { status: 'failed', dispatchKey, taskIds, error: `github_${errorCategory(error)}` };
   }
 
   const startupDeadline = new Date(clock.getTime() + dispatchStartupSeconds(env) * 1000).toISOString();
   await env.DB.batch([
-    env.DB.prepare(`UPDATE collector_dispatches SET status='accepted',runner_status='not_started',attempt_count=attempt_count+1,
-      accepted_at=?,next_attempt_at=?,last_error=NULL,updated_at=? WHERE dispatch_key=?`).bind(now, startupDeadline, now, dispatchKey),
+    env.DB.prepare(`UPDATE collector_dispatches SET status='accepted',runner_status='not_started',dispatch_state='accepted',attempt_count=attempt_count+1,
+      accepted_at=?,github_accepted_at=?,next_attempt_at=?,last_error=NULL,last_error_code=NULL,last_http_status=204,updated_at=? WHERE dispatch_key=?`).bind(now, now, startupDeadline, now, dispatchKey),
     env.DB.prepare(`UPDATE collection_tasks SET dispatch_after=?,updated_at=? WHERE id IN (${taskIds.map(() => '?').join(',')}) AND status='queued'`)
       .bind(new Date(clock.getTime() + 120_000).toISOString(), now, ...taskIds),
   ]);
@@ -244,11 +251,11 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
 
 export async function dispatchCollectorTask(env: Env, taskId: number, clock = new Date(), fetchImpl: typeof fetch = fetch): Promise<CollectorDispatchResult> {
   if (!Number.isSafeInteger(taskId) || taskId < 1) return { status: 'no_tasks' };
+  if (!dispatchConfig(env)) return recordDisabledCollectorTaskDispatch(env, taskId, clock);
   return dispatchDueCollectorBatch(env, clock, fetchImpl, taskId);
 }
 
-export async function prepareCollectorTaskDispatch(env: Env, taskId: number, clock = new Date()): Promise<CollectorDispatchResult> {
-  if (!Number.isSafeInteger(taskId) || taskId < 1) return { status: 'no_tasks' };
+async function recordDisabledCollectorTaskDispatch(env: Env, taskId: number, clock: Date): Promise<CollectorDispatchResult> {
   const now = clock.toISOString();
   const task = await env.DB.prepare(`SELECT t.id FROM collection_tasks t
     JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
@@ -257,24 +264,17 @@ export async function prepareCollectorTaskDispatch(env: Env, taskId: number, clo
       AND (t.next_run_at IS NULL OR t.next_run_at<=?)`).bind(taskId, now).first<DispatchTaskRow>();
   if (!task) return { status: 'no_tasks' };
   const dispatchKey = `collector:${taskId}`;
-  const existing = await env.DB.prepare(`SELECT status,runner_status AS runnerStatus,external_run_id AS externalRunId,
-      next_attempt_at AS nextAttemptAt FROM collector_dispatches WHERE dispatch_key=?`).bind(dispatchKey).first<{
-        status: string; runnerStatus: string; externalRunId: string | null; nextAttemptAt: string | null;
-      }>();
-  if (existing && ['requested', 'accepted'].includes(existing.status)) return { status: 'duplicate', dispatchKey, taskIds: [taskId] };
-  if (existing?.runnerStatus === 'started' || existing?.externalRunId) return { status: 'duplicate', dispatchKey, taskIds: [taskId] };
-  const nextAttemptAt = new Date(clock.getTime() + dispatchStartupSeconds(env) * 1000).toISOString();
-  if (existing) {
-    await env.DB.prepare(`UPDATE collector_dispatches SET status='accepted',runner_status='not_started',runner_id=NULL,
-      external_run_id=NULL,runner_started_at=NULL,last_heartbeat_at=NULL,accepted_at=?,next_attempt_at=?,last_error=NULL,updated_at=?
-      WHERE dispatch_key=? AND status='failed' AND runner_status='not_started' AND external_run_id IS NULL`)
-      .bind(now, nextAttemptAt, now, dispatchKey).run();
-  } else {
-    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,accepted_at,created_at,updated_at)
-      VALUES(?,'accepted',?,0,?,?,?,?)`).bind(dispatchKey, JSON.stringify([taskId]), nextAttemptAt, now, now, now).run();
-  }
-  const prepared = await env.DB.prepare(`SELECT status,runner_status AS runnerStatus FROM collector_dispatches WHERE dispatch_key=?`).bind(dispatchKey).first<{ status: string; runnerStatus: string }>();
-  if (prepared?.status !== 'accepted' || prepared.runnerStatus !== 'not_started') return { status: 'failed', dispatchKey, taskIds: [taskId], error: 'prepare_failed' };
-  await env.DB.prepare('UPDATE collection_tasks SET dispatch_after=NULL,updated_at=? WHERE id=? AND status=\'queued\'').bind(now, taskId).run();
-  return { status: 'accepted', dispatchKey, taskIds: [taskId] };
+  const existing = await env.DB.prepare(`SELECT status,runner_status AS runnerStatus,dispatch_state AS dispatchState
+    FROM collector_dispatches WHERE dispatch_key=?`).bind(dispatchKey).first<{ status: string; runnerStatus: string; dispatchState: string }>();
+  if (existing && ['requested', 'accepted'].includes(existing.status)) return { status: 'duplicate', dispatchKey, taskIds: [taskId], error: 'dispatch_in_flight' };
+  if (existing?.dispatchState === 'succeeded') return { status: 'duplicate', dispatchKey, taskIds: [taskId], error: 'dispatch_completed' };
+  await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at,
+      dispatch_state,dispatch_requested_at,last_error,last_error_code)
+    VALUES(?,'failed',?,0,?,?,?,'disabled',?,'GitHub Actions dispatch gate disabled','github_actions_dispatch_disabled')
+    ON CONFLICT(dispatch_key) DO UPDATE SET status='failed',runner_status='not_started',runner_id=NULL,external_run_id=NULL,
+      dispatch_state='disabled',dispatch_requested_at=?,next_attempt_at=?,last_error='GitHub Actions dispatch gate disabled',
+      last_error_code='github_actions_dispatch_disabled',last_http_status=NULL,updated_at=?
+      WHERE collector_dispatches.status='failed'`)
+    .bind(dispatchKey, JSON.stringify([taskId]), now, now, now, now, now, now, now).run();
+  return { status: 'disabled', dispatchKey, taskIds: [taskId], error: 'github_actions_dispatch_disabled' };
 }
