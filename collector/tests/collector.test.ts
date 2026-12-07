@@ -335,6 +335,23 @@ test('collects multiple sites and columns with independent selectors, relative U
   }
 });
 
+test('honors a task articleLimit without scheduling the remaining listing links', async () => {
+  const mock = await startMockServer();
+  try {
+    const collector = new Collector({ urlPolicy: testPolicy(), store: new InMemoryCollectorStore() });
+    const limitedTask = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, { articleLimit: 1 })] }).tasks[0];
+    const result = await collector.run({ tasks: [limitedTask] });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.statistics.articleCount, 1);
+    assert.equal(result.results[0].articles.length, 1);
+    assert.equal(result.statistics.skippedArticleCount, 0);
+    assert.equal(mock.requests.get('/site-a/a1') ?? 0, 1);
+    assert.equal(mock.requests.get('/site-a/a2') ?? 0, 0);
+  } finally {
+    await mock.close();
+  }
+});
+
 test('incremental rerun skips processed articles and does not redownload images', async () => {
   const mock = await startMockServer();
   try {

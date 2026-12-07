@@ -1,0 +1,482 @@
+import type { AdminSession } from './admin-auth';
+import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery } from './article-admin';
+import type { SourceOverview } from './collection-config';
+import type { CalendarRow } from './domain';
+
+export const adminModules = [
+  { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
+  { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
+  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '图文资料检索和内容审核入口。' },
+  { path: '/admin/images', title: '图片资源', group: '资料管理', description: '图片索引、引用与存储管理入口。' },
+  { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
+  { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
+  { path: '/admin/collection', title: '采集任务', group: '采集管理', description: '任务队列、调度记录和失败重试入口。' },
+  { path: '/admin/lifecycle', title: '资料清理', group: '系统管理', description: '检查超过 14 天的云端归档并执行自然到期清理。' },
+  { path: '/admin/sync', title: '同步与用量', group: '系统管理', description: '增量同步、存储用量和监控入口。' },
+  { path: '/admin/settings', title: '系统设置', group: '系统管理', description: '查看登录账号和会话状态。' },
+] as const;
+
+type AdminModule = typeof adminModules[number];
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '').replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[character] ?? character);
+}
+
+function documentHtml(title: string, body: string): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>${escapeHtml(title)} · LotteryDataCenter</title>
+  <link rel="stylesheet" href="/admin/style.css">
+</head>
+<body>${body}</body>
+</html>`;
+}
+
+const securityHeaders = {
+  'cache-control': 'private, no-store',
+  'content-security-policy': "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'referrer-policy': 'same-origin',
+  'x-content-type-options': 'nosniff',
+};
+
+function htmlPage(title: string, body: string, status = 200, headers?: HeadersInit): Response {
+  return new Response(documentHtml(title, body), {
+    status,
+    headers: { ...securityHeaders, 'content-type': 'text/html; charset=utf-8', ...headers },
+  });
+}
+
+function csrfField(token: string): string {
+  return `<input type="hidden" name="csrf" value="${escapeHtml(token)}">`;
+}
+
+export function loginPage(csrf: string | null, message = '', status = 200, headers?: HeadersInit): Response {
+  const alert = message ? `<p class="notice" role="alert">${escapeHtml(message)}</p>` : '';
+  const form = csrf ? `
+    <form action="/admin/login" method="post" class="login-form">
+      ${csrfField(csrf)}
+      <label for="username">管理员账号</label>
+      <input id="username" name="username" autocomplete="username" required maxlength="64">
+      <label for="password">密码</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+      <button type="submit">登录后台</button>
+    </form>` : '<a href="/admin/login">重新打开登录页</a>';
+  return htmlPage('管理员登录', `
+    <main class="login">
+      <div class="login-card">
+        <p class="brand">LotteryDataCenter</p>
+        <h1>管理员登录</h1>
+        <p class="muted">新澳门六合彩图文资料中心</p>
+        ${alert}
+        ${form}
+      </div>
+    </main>`, status, headers);
+}
+
+function sidebar(activePath: string): string {
+  return ['总览', '资料管理', '采集管理', '系统管理'].map((group) => `
+    <div class="nav-group">
+      <span>${group}</span>
+      ${adminModules.filter((entry) => entry.group === group).map((entry) =>
+        `<a href="${entry.path}"${entry.path === activePath ? ' aria-current="page"' : ''}>${entry.title}</a>`).join('')}
+    </div>`).join('');
+}
+
+export function adminPage(page: AdminModule, session: AdminSession, scheduled: boolean, date: string, content: string, csrf: string): Response {
+  return htmlPage(page.title, `
+    <div class="shell">
+      <aside class="side">
+        <a class="brand" href="/admin">LotteryDataCenter</a>
+        <p class="side-subtitle">中文管理后台</p>
+        <nav aria-label="后台导航">${sidebar(page.path)}</nav>
+      </aside>
+      <div class="workspace">
+        <header class="top">
+          <div class="status"><span class="dot" data-enabled="${scheduled}"></span>
+            ${scheduled ? '调度已开启' : '调度已暂停'} <time datetime="${escapeHtml(date)}">${escapeHtml(date)} · 北京时间</time>
+          </div>
+          <div class="account"><span>${escapeHtml(session.username)}</span>
+            <form action="/admin/logout" method="post">${csrfField(csrf)}<button class="secondary" type="submit">退出登录</button></form>
+          </div>
+        </header>
+        <main class="content">
+          <h1>${page.title}</h1>
+          <p class="muted intro">${page.description}</p>
+          ${content}
+        </main>
+      </div>
+    </div>`);
+}
+
+export function dashboardContent(metrics: { archives: number; articles: number; images: number; failed: number }): string {
+  const empty = Object.values(metrics).every((count) => count === 0)
+    ? '<p class="muted dashboard-empty">暂无归档、已发布资料或失败任务。</p>'
+    : '';
+  return `<div class="metrics">${[
+    ['归档日期', metrics.archives, '/admin/calendar'],
+    ['已发布图文', metrics.articles, '/admin/articles'],
+    ['已发布图片', metrics.images, '/admin/images'],
+    ['失败任务', metrics.failed, '/admin/collection'],
+  ].map(([title, count, path]) =>
+    `<a class="panel metric" href="${path}"><span>${title}</span><strong>${escapeHtml(count)}</strong></a>`).join('')}</div>
+  ${empty}
+  <section class="panel quick"><h2>管理入口</h2><div class="actions">
+    <a href="/admin/calendar">查看归档日历</a><a href="/admin/lifecycle">检查云端过期归档</a>
+  </div></section>`;
+}
+
+export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): string {
+  const message = hasRecords ? '已有相关记录。此入口的详情与业务操作将在后续阶段提供。' : emptyMessage;
+  return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;
+}
+
+function adminDate(value: string | null | undefined): string {
+  return value ? value.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC') : '—';
+}
+
+function safeExternalHref(value: string): string {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.toString() : '#';
+  } catch {
+    return '#';
+  }
+}
+
+function htmlToText(value: string): string {
+  return value
+    .replace(/<\s*br\s*\/?>/gi, '\n')
+    .replace(/<\s*\/p\s*>/gi, '\n')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_match, code: string) => String.fromCodePoint(Number(code)))
+    .replace(/&#x([\da-f]+);/gi, (_match, code: string) => String.fromCodePoint(Number.parseInt(code, 16)));
+}
+
+function articleQueryString(query: Partial<ArticleListQuery>, offset: number): string {
+  const params = new URLSearchParams();
+  if (query.q) params.set('q', query.q);
+  if (query.sourceId !== undefined) params.set('sourceId', String(query.sourceId));
+  if (query.columnId !== undefined) params.set('columnId', String(query.columnId));
+  if (query.collectedFrom) params.set('collectedFrom', query.collectedFrom);
+  if (query.collectedTo) params.set('collectedTo', query.collectedTo);
+  params.set('offset', String(offset));
+  params.set('limit', String(query.limit ?? 20));
+  return `/admin/articles?${params.toString()}`;
+}
+
+const articleStatusLabels: Record<string, string> = {
+  approved: '已通过', pending_review: '待审核', rejected: '已拒绝',
+};
+
+export function articleListContent(result: AdminArticleListResult, query: ArticleListQuery, options: ArticleFilterOptions): string {
+  const pages = Math.max(1, Math.ceil(result.total / result.limit));
+  const currentPage = Math.floor(result.offset / result.limit) + 1;
+  const previous = result.offset > 0 ? `<a class="secondary button-link" href="${articleQueryString(query, Math.max(0, result.offset - result.limit))}">上一页</a>` : '';
+  const next = result.offset + result.items.length < result.total
+    ? `<a class="secondary button-link" href="${articleQueryString(query, result.offset + result.limit)}">下一页</a>` : '';
+  const sourceOptions = [`<option value="">全部来源</option>`, ...options.sources.map((source) =>
+    `<option value="${source.id}"${query.sourceId === source.id ? ' selected' : ''}>${escapeHtml(source.name)}（${escapeHtml(source.sourceKey)}）</option>`)].join('');
+  const columnOptions = [`<option value="">全部栏目</option>`, ...options.columns.map((column) =>
+    `<option value="${column.id}"${query.columnId === column.id ? ' selected' : ''}>${escapeHtml(column.name)}</option>`)].join('');
+  const rows = result.items.length ? result.items.map((article) => `<tr>
+      <td>${article.id}</td>
+      <td><a href="/admin/articles/${article.id}">${escapeHtml(article.title)}</a></td>
+      <td>${escapeHtml(article.sourceName)}<br><small>${escapeHtml(article.sourceKey)}</small></td>
+      <td>${escapeHtml(article.columnName ?? '未关联栏目')}</td>
+      <td>${escapeHtml(adminDate(article.publishedAt))}</td>
+      <td>${escapeHtml(adminDate(article.collectedAt))}</td>
+      <td>${escapeHtml(articleStatusLabels[article.reviewStatus] ?? article.reviewStatus)}</td>
+      <td>${article.hasImages ? `有（${article.imageCount}）` : '无'}</td>
+      <td><a href="/admin/articles/${article.id}">查看详情</a></td>
+    </tr>`).join('') : '<tr><td colspan="9">没有符合条件的文章。</td></tr>';
+  return `<section class="panel">
+    <form class="config-form article-filters" method="get" action="/admin/articles">
+      <div class="form-grid">
+        <label>标题、正文或 URL<input name="q" value="${escapeHtml(query.q)}" maxlength="120" placeholder="搜索文章"></label>
+        <label>来源<select name="sourceId">${sourceOptions}</select></label>
+        <label>栏目<select name="columnId">${columnOptions}</select></label>
+        <label>采集起始日期<input type="date" name="collectedFrom" value="${escapeHtml(query.collectedFrom ?? '')}"></label>
+        <label>采集结束日期<input type="date" name="collectedTo" value="${escapeHtml(query.collectedTo ?? '')}"></label>
+      </div>
+      <div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/articles">清除筛选</a></div>
+    </form>
+  </section>
+  <section class="panel table-wrap">
+    <div class="list-summary">共 ${result.total} 篇，第 ${currentPage}/${pages} 页</div>
+    <table><thead><tr><th>ID</th><th>标题</th><th>来源</th><th>栏目</th><th>发布时间</th><th>采集时间</th><th>状态</th><th>图片</th><th>操作</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    <div class="actions pagination">${previous}${next}</div>
+  </section>`;
+}
+
+export function articleDetailContent(article: AdminArticleDetail): string {
+  const bodyText = article.bodyText || htmlToText(article.bodyHtml);
+  const body = bodyText.split(/\r?\n/).map((line) => escapeHtml(line)).join('<br>') || '<span class="muted">暂无正文</span>';
+  const images = article.images.length ? `<div class="article-images">${article.images.map((image) =>
+    `<figure><a href="${escapeHtml(image.url)}"><img src="${escapeHtml(image.url)}" alt="文章图片 ${image.sortOrder + 1}" loading="lazy"></a><figcaption>${escapeHtml(image.contentType)} · ${image.byteSize} bytes · SHA-256 ${escapeHtml(image.sha256)}</figcaption></figure>`).join('')}</div>` : '<p class="muted">本文没有图片。</p>';
+  const sourceUrl = safeExternalHref(article.sourceUrl);
+  return `<section class="panel article-detail">
+    <dl class="article-meta">
+      <dt>文章 ID</dt><dd>${article.id}</dd>
+      <dt>来源</dt><dd>${escapeHtml(article.sourceName)}（${escapeHtml(article.sourceKey)}）</dd>
+      <dt>栏目</dt><dd>${escapeHtml(article.columnName ?? article.categoryName ?? '未关联栏目')}</dd>
+      <dt>发布时间</dt><dd>${escapeHtml(adminDate(article.publishedAt))}</dd>
+      <dt>采集时间</dt><dd>${escapeHtml(adminDate(article.collectedAt))}</dd>
+      <dt>审核状态</dt><dd>${escapeHtml(articleStatusLabels[article.reviewStatus] ?? article.reviewStatus)}</dd>
+      <dt>原始文章</dt><dd><a href="${escapeHtml(sourceUrl)}" rel="noreferrer noopener">${escapeHtml(article.sourceUrl)}</a></dd>
+    </dl>
+    <h2>${escapeHtml(article.title)}</h2>
+    <div class="article-body">${body}</div>
+  </section>
+  <section class="panel"><h2>图片资源</h2>${images}</section>
+  <p class="actions"><a class="secondary button-link" href="/admin/articles">返回文章列表</a></p>`;
+}
+
+function checked(value: boolean): string { return value ? ' checked' : ''; }
+
+function selected(value: string, expected: string): string { return value === expected ? ' selected' : ''; }
+
+function licenseOptions(value: string): string {
+  return ['approved', 'pending_review', 'rejected', 'suspended', 'expired']
+    .map((status) => `<option value="${status}"${selected(value, status)}>${status}</option>`).join('');
+}
+
+function sourceEditForm(source: SourceOverview, csrf: string): string {
+  return `<details class="config-card"><summary>${escapeHtml(source.name)}（${escapeHtml(source.sourceKey)}）</summary>
+    <form class="config-form" action="/admin/sources/${source.id}/edit" method="post">
+      ${csrfField(csrf)}
+      <div class="form-grid">
+        <label>标识<input name="sourceKey" value="${escapeHtml(source.sourceKey)}" required maxlength="80"></label>
+        <label>名称<input name="name" value="${escapeHtml(source.name)}" required maxlength="120"></label>
+        <label>基础地址<input name="baseUrl" type="url" value="${escapeHtml(source.baseUrl)}" required></label>
+        <label>主页地址<input name="homepageUrl" type="url" value="${escapeHtml(source.homepageUrl)}" required></label>
+        <label>彩种标识<input name="lotteryId" value="${escapeHtml(source.lotteryId ?? '')}" maxlength="100"></label>
+        <label>许可状态<select name="licenseStatus">${licenseOptions(source.licenseStatus)}</select></label>
+        <label>访问状态<input name="accessStatus" value="${escapeHtml(source.accessStatus)}" maxlength="40"></label>
+        <label>请求超时（毫秒）<input name="requestTimeoutMs" type="number" min="1000" max="120000" value="${source.requestTimeoutMs}" required></label>
+        <label>并发数<input name="concurrencyLimit" type="number" min="1" max="8" value="${source.concurrencyLimit}" required></label>
+        <label>重试次数<input name="retryLimit" type="number" min="1" max="5" value="${source.retryLimit}" required></label>
+      </div>
+      <label><input type="checkbox" name="isEnabled" value="1"${checked(source.isEnabled === 1)}> 启用来源</label>
+      <div class="actions"><button type="submit">保存来源</button>
+        <button formaction="/admin/sources/${source.id}/delete" type="submit" class="secondary">删除来源</button></div>
+    </form>
+    <div class="source-meta muted">许可：${escapeHtml(source.licenseStatus)} · 访问：${escapeHtml(source.accessStatus)} · 规则版本：${source.rulesVersion}</div>
+    <div class="column-list">${source.columns.length ? source.columns.map((column) => columnEditForm(column, csrf)).join('') : '<p class="muted">暂无栏目。</p>'}</div>
+    <form class="config-form compact" action="/admin/sources/${source.id}/columns/create" method="post">
+      ${csrfField(csrf)}<h3>新增栏目</h3>
+      <div class="form-grid">
+        <label>栏目标识<input name="columnKey" required maxlength="80"></label>
+        <label>栏目名称<input name="columnName" required maxlength="120"></label>
+        <label>列表地址<input name="listUrl" type="url" required></label>
+        <label>间隔（分钟）<input name="intervalMinutes" type="number" min="1" max="1440" value="30" required></label>
+        <label>开始时间<input name="startTime" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" value="08:00" required></label>
+        <label>结束时间<input name="endTime" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" value="20:30" required></label>
+        <label>文章链接选择器<input name="articleLinkSelector" required></label>
+        <label>标题选择器<input name="titleSelector" required></label>
+        <label>正文选择器<input name="bodySelector" required></label>
+      </div>
+      <button type="submit">新增栏目</button>
+    </form>
+  </details>`;
+}
+
+function columnEditForm(column: SourceOverview['columns'][number], csrf: string): string {
+  const schedule = column.schedule;
+  return `<details class="column-card"><summary>${escapeHtml(column.name)}（${escapeHtml(column.columnKey)}） · ${column.isEnabled === 1 ? '启用' : '停用'}</summary>
+    <form class="config-form compact" action="/admin/columns/${column.id}/edit" method="post">
+      ${csrfField(csrf)}
+      <div class="form-grid">
+        <label>栏目标识<input name="columnKey" value="${escapeHtml(column.columnKey)}" required maxlength="80"></label>
+        <label>栏目名称<input name="columnName" value="${escapeHtml(column.name)}" required maxlength="120"></label>
+        <label>列表地址<input name="listUrl" type="url" value="${escapeHtml(column.listUrl)}" required></label>
+        <label>间隔（分钟）<input name="intervalMinutes" type="number" min="1" max="1440" value="${escapeHtml(schedule.intervalMinutes ?? 30)}" required></label>
+        <label>开始时间<input name="startTime" value="${escapeHtml(schedule.startTime ?? '08:00')}" required></label>
+        <label>结束时间<input name="endTime" value="${escapeHtml(schedule.endTime ?? '20:30')}" required></label>
+        <label>文章链接选择器<input name="articleLinkSelector" value="${escapeHtml(column.rules.articleLinkSelector)}" required></label>
+        <label>标题选择器<input name="titleSelector" value="${escapeHtml(column.rules.titleSelector)}" required></label>
+        <label>正文选择器<input name="bodySelector" value="${escapeHtml(column.rules.bodySelector)}" required></label>
+      </div>
+      <label><input type="checkbox" name="isEnabled" value="1"${checked(column.isEnabled === 1)}> 启用栏目</label>
+      <div class="actions"><button type="submit">保存栏目</button>
+        <button formaction="/admin/columns/${column.id}/delete" type="submit" class="secondary">删除栏目</button>
+        <button formaction="/admin/columns/${column.id}/run" type="submit">立即采集</button></div>
+    </form>
+  </details>`;
+}
+
+export function sourcesContent(sources: SourceOverview[], csrf: string): string {
+  return `<section class="panel">
+    <h2>动态来源与栏目</h2>
+    <p class="muted">配置保存到 D1；调度器只登记任务，网页采集由授权的 GitHub 执行器完成。</p>
+    <form class="config-form" action="/admin/sources/create" method="post">
+      ${csrfField(csrf)}<h3>新增来源</h3>
+      <div class="form-grid">
+        <label>来源标识<input name="sourceKey" required maxlength="80" placeholder="example-site"></label>
+        <label>来源名称<input name="name" required maxlength="120"></label>
+        <label>基础地址<input name="baseUrl" type="url" required placeholder="https://example.com/"></label>
+        <label>主页地址<input name="homepageUrl" type="url" required placeholder="https://example.com/"></label>
+        <label>彩种标识<input name="lotteryId" maxlength="100"></label>
+      </div>
+      <button type="submit">登记来源</button>
+    </form>
+  </section>
+  <section class="source-stack">${sources.length ? sources.map((source) => sourceEditForm(source, csrf)).join('') : '<section class="panel"><p>暂无已登记来源。</p></section>'}</section>`;
+}
+
+export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string): string {
+  if (!rows.length) return '<section class="panel"><p>暂无采集任务。</p></section>';
+  const label: Record<string, string> = { queued: '排队中', running: '执行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', partial: '部分完成' };
+  return `<section class="panel table-wrap"><table><thead><tr><th>ID</th><th>来源/栏目</th><th>类型</th><th>状态</th><th>进度</th><th>重试</th><th>错误</th><th>操作</th></tr></thead><tbody>${rows.map((row) => {
+    const status = String(row.status ?? '');
+    const resume = row.resumeState ? `续采：${escapeHtml(String(row.resumeState).slice(0, 160))}` : '';
+    const dispatch = status === 'queued' && row.columnKey ? `<form action="/admin/tasks/${escapeHtml(row.id)}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
+    return `<tr><td>${escapeHtml(row.id)}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td>${escapeHtml(row.retryCount ?? 0)}</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${escapeHtml(row.id)}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${escapeHtml(row.id)}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}</td></tr>`;
+  }).join('')}</tbody></table></section>`;
+}
+
+export function calendarContent(rows: CalendarRow[]): string {
+  if (!rows.length) return '<section class="panel"><p>最近 14 天暂无归档资料。</p></section>';
+  const statuses: Record<string, string> = {
+    complete: '已完成', partial: '部分缺失', collecting: '采集中', not_collected: '尚未采集',
+    pending_review: '待审核', expired: '已过期', withdrawn: '已撤回',
+  };
+  return `<section class="panel table-wrap"><table>
+    <thead><tr><th>日期</th><th>云端状态</th><th>文章</th><th>图片</th><th>失败任务</th><th>待审核</th><th>版本</th></tr></thead>
+    <tbody>${rows.map((row) => `<tr>${[row.archiveDate, statuses[row.cloudStatus] ?? row.cloudStatus,
+      row.articleCount, row.imageCount, row.failedTaskCount, row.pendingReviewCount, row.version]
+      .map((value) => `<td>${escapeHtml(value)}</td>`).join('')}</tr>`).join('')}</tbody>
+  </table></section>`;
+}
+
+export function lifecycleContent(done: boolean, csrf: string): string {
+  return `<section class="panel">
+    ${done ? '<p class="notice success" role="status">云端到期清理已执行。</p>' : ''}
+    <h2>自然到期清理</h2>
+    <p>此操作清理云端过期归档。客户端已经保存的资料仍然保留。</p>
+    <form class="actions" action="/admin/lifecycle/cleanup" method="post">
+      ${csrfField(csrf)}
+      <label><input type="checkbox" name="confirmed" value="yes" required> 我确认执行</label>
+      <button type="submit">执行过期清理</button>
+    </form>
+  </section>`;
+}
+
+export function settingsContent(session: AdminSession): string {
+  const expiry = new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
+  }).format(new Date(session.expiresAt * 1_000));
+  return `<section class="panel"><dl><dt>当前管理员</dt><dd>${escapeHtml(session.username)}</dd>
+    <dt>会话到期（北京时间）</dt><dd>${escapeHtml(expiry)}</dd></dl></section>`;
+}
+
+export function adminStylesheet(): Response {
+  const css = `
+    :root {
+      font: 15px/1.6 system-ui, "Microsoft YaHei", sans-serif;
+      color: #162433;
+      background: #f3f6fa;
+      --line: #dce5ed;
+      --muted: #536578;
+      --primary: #135950;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    body, h1, h2, p, form, dl, dd { margin: 0; }
+    h1 { font-size: clamp(1.65rem, 3vw, 2.25rem); line-height: 1.25; letter-spacing: -.035em; }
+    h2 { font-size: 1.15rem; margin-bottom: .55rem; }
+    a { color: var(--primary); }
+    button, input { font: inherit; }
+    button { cursor: pointer; color: #fff; background: var(--primary); border: 1px solid var(--primary);
+      padding: .55rem .9rem; border-radius: .45rem; font-weight: 650; }
+    :focus-visible { outline: 3px solid #349780; outline-offset: 2px; }
+    .muted { color: var(--muted); }
+    .brand { font-weight: 750; letter-spacing: -.025em; }
+    .login { min-height: 100vh; display: grid; place-items: center; padding: 1.25rem;
+      background: radial-gradient(ellipse at 85% 0%, #d6ede5, transparent 55%), #f3f6fa; }
+    .login-card { width: min(100%, 430px); background: #fff; border: 1px solid var(--line);
+      border-radius: 1rem; padding: clamp(1.4rem, 5vw, 2.4rem); box-shadow: 0 20px 70px #17355712; }
+    .login-card .brand { color: var(--primary); margin-bottom: 1.15rem; }
+    .login-card .muted { margin-top: .45rem; }
+    .login-form { margin-top: 1.2rem; display: grid; gap: .5rem; }
+    .login-form input { width: 100%; border: 1px solid #a8bac9; border-radius: .4rem; padding: .6rem .75rem;
+      margin-bottom: .3rem; background: #fff; color: inherit; }
+    .login-form button { margin-top: .5rem; }
+    .notice { border: 1px solid #edc5bc; background: #fff3f0; color: #832c21; border-radius: .4rem;
+      padding: .55rem .7rem; margin-block: .9rem; }
+    .success { background: #eaf7ed; color: #255d39; border-color: #c4e0cc; }
+    .shell { display: grid; grid-template-columns: 228px minmax(0, 1fr); min-height: 100vh; }
+    .side { background: #152d38; padding: 1.35rem 1rem; }
+    .side .brand { display: block; color: white; font-size: 1.1rem; text-decoration: none; }
+    .side-subtitle, .nav-group span { color: #b3c8ce; font-size: .84rem; }
+    .nav-group { display: grid; gap: .12rem; margin-top: 1.15rem; }
+    .nav-group span { padding: 0 .6rem; }
+    .nav-group a { color: #eef6f7; padding: .36rem .6rem; text-decoration: none; border-radius: .38rem; }
+    .nav-group a:hover, .nav-group a[aria-current="page"] { background: #286359; }
+    .top, .account, .status, .actions { display: flex; gap: .75rem; align-items: center; flex-wrap: wrap; }
+    .top { justify-content: space-between; border-bottom: 1px solid var(--line); background: #fff;
+      min-height: 64px; padding: .6rem clamp(1rem, 3vw, 2.2rem); }
+    .status time { font-size: .88rem; color: var(--muted); }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #ad6c19; }
+    .dot[data-enabled="true"] { background: #218455; }
+    .secondary { background: #fff; color: var(--primary); }
+    .content { max-width: 1230px; padding: clamp(1rem, 3vw, 2.2rem); }
+    .intro { margin: .45rem 0 1.35rem; }
+    .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .9rem; margin-bottom: 1rem; }
+    .dashboard-empty { margin: 0 0 1rem; }
+    .panel { background: white; border: 1px solid var(--line); border-radius: .65rem; padding: 1.1rem; }
+    .metric { display: grid; gap: .35rem; color: inherit; text-decoration: none; }
+    .metric strong { font-size: 1.85rem; color: var(--primary); }
+    .metric:hover { border-color: #62a69a; }
+    .quick .actions, .panel form { margin-top: .75rem; }
+    .source-stack { display: grid; gap: .9rem; margin-top: .9rem; }
+    .config-card, .column-card { border: 1px solid var(--line); border-radius: .55rem; padding: .8rem; background: #fff; }
+    .config-card summary, .column-card summary { cursor: pointer; font-weight: 650; color: var(--primary); }
+    .config-form { display: grid; gap: .75rem; margin-top: .8rem; }
+    .config-form h3 { margin: 0; font-size: 1rem; }
+    .config-form label { display: grid; gap: .2rem; font-weight: 600; }
+    .config-form input { width: 100%; border: 1px solid #a8bac9; border-radius: .35rem; padding: .45rem .55rem; background: #fff; color: inherit; }
+    .form-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .65rem; }
+    .column-list { display: grid; gap: .55rem; margin-top: .8rem; }
+    .source-meta { margin-top: .7rem; font-size: .88rem; }
+    .compact { border-top: 1px solid var(--line); padding-top: .8rem; }
+    .table-wrap td form { display: inline-block; margin: 0 .25rem .25rem 0; }
+    small { color: var(--muted); white-space: normal; }
+    .table-wrap { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; white-space: nowrap; }
+    th, td { border-bottom: 1px solid var(--line); text-align: left; padding: .55rem .7rem; }
+    .button-link { display: inline-block; border: 1px solid var(--primary); border-radius: .45rem; padding: .45rem .75rem; text-decoration: none; }
+    .list-summary { margin-bottom: .65rem; color: var(--muted); }
+    .pagination { margin-top: .85rem; }
+    .article-meta { display: grid; grid-template-columns: minmax(7rem, 10rem) minmax(0, 1fr); gap: .45rem 1rem; margin-bottom: 1.1rem; }
+    .article-meta dt { color: var(--muted); }
+    .article-meta dd { overflow-wrap: anywhere; }
+    .article-body { background: #fbfcfd; border: 1px solid var(--line); border-radius: .45rem; padding: 1rem; line-height: 1.85; overflow-wrap: anywhere; }
+    .article-images { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 1rem; }
+    .article-images figure { margin: 0; }
+    .article-images img { display: block; width: 100%; max-height: 260px; object-fit: contain; background: #f3f6fa; border: 1px solid var(--line); border-radius: .35rem; }
+    .article-images figcaption { margin-top: .35rem; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+    dt { font-weight: 650; }
+    dd + dt { margin-top: .65rem; }
+    @media (max-width: 820px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 820px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 620px) {
+      .shell { grid-template-columns: 1fr; }
+      .side nav { display: flex; gap: 1rem; flex-wrap: wrap; }
+      .nav-group { margin-top: .6rem; }
+      .form-grid { grid-template-columns: 1fr; }
+    }`;
+  return new Response(css, { headers: { ...securityHeaders, 'content-type': 'text/css; charset=utf-8' } });
+}

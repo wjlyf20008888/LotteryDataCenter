@@ -25,6 +25,8 @@ export interface CollectorTask {
   requestTimeoutMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
+  /** Maximum number of article pages to commit for this task. */
+  articleLimit?: number;
 }
 
 export interface CollectorJob {

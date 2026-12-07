@@ -1,0 +1,343 @@
+import { readFile, readdir } from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
+import worker from '../src/index';
+import { runCollectionQueue } from '../src/collector';
+import { createColumn, createSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, validateColumnInput, validateSourceInput } from '../src/collection-config';
+import { enqueueDueDynamicColumns } from '../src/collection-schedule';
+import { runScheduled } from '../src/scheduler';
+import { handleCollectionAdminApi } from '../src/collection-admin';
+import { collectionContent, sourcesContent } from '../src/admin-view';
+import { claimTask, enqueueTask } from '../src/collection-tasks';
+import { sha256Hex, type Env } from '../src/domain';
+
+const origin = 'https://collector.example.test';
+const token = 'local-collector-test-token';
+const png = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jBFsAAAAASUVORK5CYII=', 'base64'));
+
+describe('dynamic collection management and collector contract', () => {
+  let local: PlatformProxy<Env>;
+  let env: Env;
+  let sourceId: number;
+  let columnId: number;
+
+  beforeEach(async () => {
+    local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false });
+    const migrationDir = new URL('../migrations/', import.meta.url);
+    for (const file of (await readdir(migrationDir)).filter((name) => name.endsWith('.sql')).sort()) {
+      const sql = await readFile(new URL(file, migrationDir), 'utf8');
+      await local.env.DB.batch(unstable_splitSqlQuery(sql).map((statement) => local.env.DB.prepare(statement)));
+    }
+    env = {
+      ...local.env,
+      COLLECTOR_API_TOKEN: token,
+      DYNAMIC_SCHEDULER_ENABLED: 'true',
+      COLLECTION_QUEUE: { sendBatch: async () => undefined } as unknown as Queue<{ taskId: number }>,
+    };
+    sourceId = await createSource(env, {
+      sourceKey: 'example', name: '本地测试来源', baseUrl: origin, homepageUrl: origin,
+      lotteryId: 'new_macau_mark_six', requestTimeoutMs: 5000, concurrencyLimit: 1, retryLimit: 2,
+    });
+    columnId = await createColumn(env, sourceId, {
+      columnKey: 'news', name: '测试栏目', listUrl: `${origin}/list.aspx?id=1`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+      schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai' },
+    });
+  }, 30_000);
+
+  afterEach(async () => { await local?.dispose(); });
+
+  async function request(path: string, init: RequestInit = {}): Promise<Response> {
+    const headers = new Headers(init.headers);
+    headers.set('authorization', `Bearer ${token}`);
+    return worker.fetch(new Request(`https://worker.example.test${path}`, { ...init, headers }), env);
+  }
+
+  it('uses strict enabled booleans, stable conflict/not-found statuses, and honors disabled sources', async () => {
+    const invalidEnabled = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/sources/1/enabled', { method: 'POST', body: JSON.stringify({ enabled: 'false' }) }), env, '/api/admin/sources/1/enabled');
+    expect(invalidEnabled?.status).toBe(400);
+    const missing = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/sources/999/enabled', { method: 'POST', body: JSON.stringify({ enabled: false }) }), env, '/api/admin/sources/999/enabled');
+    expect(missing?.status).toBe(404);
+    const duplicate = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/sources', { method: 'POST', body: JSON.stringify({ sourceKey: 'example', name: '重复', baseUrl: origin, homepageUrl: origin }) }), env, '/api/admin/sources');
+    expect(duplicate?.status).toBe(409);
+    const manual = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', { method: 'POST' }), env, '/api/admin/columns/1/run');
+    expect(manual?.status).toBe(201);
+    const manualBody = await manual?.json() as { taskId: number };
+    expect(manualBody).toHaveProperty('taskId');
+    const disabledDispatch = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/tasks/${manualBody.taskId}/dispatch`, { method: 'POST' }), env, `/api/admin/tasks/${manualBody.taskId}/dispatch`);
+    expect(disabledDispatch?.status).toBe(202);
+    expect(await disabledDispatch?.json()).toMatchObject({ manualWorkflow: true, dispatchKey: `collector:${manualBody.taskId}` });
+    expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(1);
+    await setSourceEnabled(env, sourceId, false);
+    expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(0);
+    const claimedAfterDisable = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'disabled-source-worker' }), headers: { 'content-type': 'application/json' } });
+    expect((await claimedAfterDisable.json() as { tasks: unknown[] }).tasks).toHaveLength(0);
+  });
+
+  it('propagates the manual one-article limit to the collector task contract', async () => {
+    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', { method: 'POST' }), env, '/api/admin/columns/1/run');
+    expect(response?.status).toBe(201);
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'article-limit-worker', maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
+    expect(claim.status).toBe(200);
+    const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    expect(task).toMatchObject({ articleLimit: 1, executionMode: 'normal' });
+  });
+
+  it('rejects unsafe source and column URLs at registration while preserving direct admin creation', () => {
+    for (const baseUrl of [
+      'http://public.example.test',
+      'https://localhost',
+      'https://127.0.0.1',
+      'https://169.254.169.254/latest',
+      'https://[::1]/',
+      'https://metadata.google.internal/',
+      'https://public.example.test:8443/',
+    ]) {
+      expect(() => validateSourceInput({ sourceKey: 'unsafe', name: 'Unsafe', baseUrl })).toThrow();
+    }
+    expect(() => validateColumnInput({
+      columnKey: 'unsafe', name: 'Unsafe', listUrl: 'https://127.0.0.1/news',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+    })).toThrow();
+    expect(validateSourceInput({ sourceKey: 'unicode', name: 'Unicode', baseUrl: 'https://例子.测试' }).baseUrl).toMatch(/^https:\/\//);
+  });
+
+  it('renders administrator controls for status management and dependency-safe deletion', () => {
+    const html = sourcesContent([{
+      id: 1, sourceKey: 'managed', name: '管理员来源', baseUrl: origin, homepageUrl: origin, lotteryId: null,
+      licenseStatus: 'approved', accessStatus: 'unknown', isEnabled: 1, requestTimeoutMs: 15000,
+      concurrencyLimit: 1, retryLimit: 1, rulesVersion: 1, createdAt: '', updatedAt: '', columns: [],
+    }], 'csrf-token');
+    expect(html).toContain('name="licenseStatus"');
+    expect(html).toContain('name="accessStatus"');
+    expect(html).toContain('/admin/sources/1/delete');
+    expect(collectionContent([{ id: 2, sourceKey: 'managed', columnKey: 'news', taskType: 'listing', status: 'queued', progress: 'queued', retryCount: 0 }], 'csrf-token')).toContain('/admin/tasks/2/dispatch');
+  });
+
+  it('creates admin-owned sources as approved and enabled with safe defaults', async () => {
+    const source = await env.DB.prepare('SELECT license_status AS licenseStatus,access_status AS accessStatus,is_enabled AS isEnabled FROM sources WHERE id=?').bind(sourceId).first();
+    expect(source).toMatchObject({ licenseStatus: 'approved', accessStatus: 'unknown', isEnabled: 1 });
+    const column = await env.DB.prepare('SELECT is_enabled AS isEnabled,rules_version AS rulesVersion FROM source_columns WHERE id=?').bind(columnId).first();
+    expect(column).toMatchObject({ isEnabled: 1, rulesVersion: 1 });
+
+    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/sources', {
+      method: 'POST', body: JSON.stringify({ sourceKey: 'managed', name: '管理员来源', baseUrl: 'https://managed.example.test' }),
+    }), env, '/api/admin/sources');
+    expect(response?.status).toBe(201);
+    const managedId = Number((await response?.json() as { id: number }).id);
+    expect(await env.DB.prepare('SELECT license_status AS licenseStatus,access_status AS accessStatus,is_enabled AS isEnabled,request_timeout_ms AS requestTimeoutMs,concurrency_limit AS concurrencyLimit,retry_limit AS retryLimit,rules_version AS rulesVersion FROM sources WHERE id=?').bind(managedId).first()).toMatchObject({ licenseStatus: 'approved', accessStatus: 'unknown', isEnabled: 1, requestTimeoutMs: 15000, concurrencyLimit: 1, retryLimit: 1, rulesVersion: 1 });
+
+    const managedColumn = await createColumn(env, managedId, {
+      columnKey: 'managed-news', name: '管理员栏目', listUrl: 'https://managed.example.test/news',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    expect(await env.DB.prepare('SELECT is_enabled AS isEnabled,rules_version AS rulesVersion FROM source_columns WHERE id=?').bind(managedColumn).first()).toMatchObject({ isEnabled: 1, rulesVersion: 1 });
+
+    await setSourceEnabled(env, managedId, false);
+    await setSourceEnabled(env, managedId, true);
+    await setColumnEnabled(env, managedColumn, false);
+    await setColumnEnabled(env, managedColumn, true);
+    expect(await env.DB.prepare('SELECT is_enabled AS isEnabled FROM sources WHERE id=?').bind(managedId).first()).toMatchObject({ isEnabled: 1 });
+    expect(await env.DB.prepare('SELECT is_enabled AS isEnabled FROM source_columns WHERE id=?').bind(managedColumn).first()).toMatchObject({ isEnabled: 1 });
+
+    const deleteColumnResponse = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/columns/${managedColumn}`, { method: 'DELETE' }), env, `/api/admin/columns/${managedColumn}`);
+    expect(deleteColumnResponse?.status).toBe(200);
+    const deleteSourceResponse = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/sources/${managedId}`, { method: 'DELETE' }), env, `/api/admin/sources/${managedId}`);
+    expect(deleteSourceResponse?.status).toBe(200);
+  });
+
+  it('blocks every non-approved source at schedule, claim, and manual-run gates', async () => {
+    const statuses = ['pending_review', 'rejected', 'suspended', 'expired'] as const;
+    for (const status of statuses) {
+      const blockedSource = await createSource(env, { sourceKey: `blocked-${status}`, name: `Blocked ${status}`, baseUrl: `https://blocked-${status}.example.test`, licenseStatus: status });
+      const blockedColumn = await createColumn(env, blockedSource, {
+        columnKey: 'news', name: 'Blocked', listUrl: `https://blocked-${status}.example.test/news`,
+        parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+      });
+      await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+      expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE source_id=?').bind(blockedSource).first<number>('count')).toBe(0);
+      const taskKey = `blocked-${status}-task`;
+      await enqueueTask(env, {
+        key: taskKey, type: 'listing', date: '2026-12-05', sourceId: blockedSource, columnId: blockedColumn, category: 'news', rulesVersion: 1,
+        payload: { listUrl: `https://blocked-${status}.example.test/news` },
+      }, '2026-12-05T00:00:00.000Z').run();
+      const blockedTask = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind(taskKey).first<{ id: number }>();
+      expect(blockedTask).toBeTruthy();
+      const manual = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/columns/${blockedColumn}/run`, { method: 'POST' }), env, `/api/admin/columns/${blockedColumn}/run`);
+      expect(manual?.status).toBe(404);
+      expect(await claimTask(env, blockedTask!.id, new Date('2026-12-05T00:00:00.000Z'), { allowDynamic: true, executionMode: 'normal' })).toBeNull();
+    }
+  });
+
+  it('allows approved enabled sources and columns to schedule and claim', async () => {
+    const approvedSourceId = await createSource(env, { sourceKey: 'approved-gated', name: 'Approved', baseUrl: 'https://approved-gated.example.test', licenseStatus: 'approved' });
+    await createColumn(env, approvedSourceId, {
+      columnKey: 'news', name: 'Approved', listUrl: 'https://approved-gated.example.test/news',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(2);
+  });
+
+  it('persists multiple source and column configurations with independent rules and enablement', async () => {
+    const secondSource = await createSource(env, { sourceKey: 'second', name: '第二测试来源', baseUrl: 'https://second.example.test', homepageUrl: 'https://second.example.test' });
+    const secondColumn = await createColumn(env, secondSource, {
+      columnKey: 'draws', name: '开奖栏目', listUrl: 'https://second.example.test/draws',
+      parsingRules: { articleLinkSelector: '.entry a', titleSelector: '.heading', bodySelector: '.content' },
+      schedule: { times: ['21:36'], timezone: 'Asia/Shanghai' },
+    });
+    await updateSource(env, secondSource, { sourceKey: 'second', name: '第二测试来源（已更新）', baseUrl: 'https://second.example.test', homepageUrl: 'https://second.example.test', concurrencyLimit: 3 });
+    await updateColumn(env, secondColumn, {
+      columnKey: 'draws', name: '开奖栏目（已更新）', listUrl: 'https://second.example.test/draws',
+      parsingRules: { articleLinkSelector: '.entry a', titleSelector: '.heading', bodySelector: '.content', dateSelector: 'time' },
+      schedule: { times: ['21:36'], timezone: 'Asia/Shanghai' },
+    });
+    await setColumnEnabled(env, secondColumn, false);
+    const sources = await listSourceOverviews(env);
+    expect(sources).toHaveLength(2);
+    expect(sources.find((item) => item.sourceKey === 'second')).toMatchObject({ name: '第二测试来源（已更新）', concurrencyLimit: 3, columns: [expect.objectContaining({ name: '开奖栏目（已更新）', isEnabled: 0 })] });
+  });
+
+  it('creates a due dynamic task and exposes a single leased task to an authorized collector', async () => {
+    expect((await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'before-schedule', maxTasks: 1 }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    const created = await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+    expect(created).toBe(1);
+
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-a', maxTasks: 2 }), headers: { 'content-type': 'application/json' } });
+    expect(claim.status).toBe(200);
+    const payload = await claim.json() as { tasks: Array<Record<string, unknown>> };
+    expect(payload.tasks).toHaveLength(1);
+    const task = payload.tasks[0];
+    expect(task).toMatchObject({ sourceId: 'example', columnId: 'news', listUrl: `${origin}/list.aspx?id=1`, concurrencyLimit: 1, leaseGeneration: 1, rulesVersion: 1 });
+
+    const duplicateClaim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-b', maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
+    expect((await duplicateClaim.json() as { tasks: unknown[] }).tasks).toHaveLength(0);
+    const progress = await request(`/api/collector/tasks/${task.taskId}/progress`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, runId: 'run-1', progress: 'article:0', resumeState: { schemaVersion: 1, pageUrl: `${origin}/list`, articleIndex: 0 }, statistics: { requestCount: 1 } }),
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(progress.status).toBe(200);
+    const progressRow = await env.DB.prepare('SELECT progress,resume_state_json FROM collection_tasks WHERE id=?').bind(Number(task.taskId)).first<{ progress: string; resume_state_json: string }>();
+    expect(progressRow?.progress).toBe('article:0');
+  });
+
+  it('keeps dynamic tasks out of the legacy Cloudflare Queue dispatch path', async () => {
+    const sent: number[] = [];
+    env.COLLECTION_QUEUE = { sendBatch: async (messages: Array<{ body: { taskId: number } }>) => sent.push(...messages.map((message) => message.body.taskId)) } as unknown as Queue<{ taskId: number }>;
+    const scheduledAt = new Date('2026-12-05T00:00:00.000Z');
+    await runScheduled(env, scheduledAt, scheduledAt);
+    const dynamic = await env.DB.prepare('SELECT id FROM collection_tasks WHERE column_id=?').bind(columnId).first<{ id: number }>();
+    expect(dynamic).toBeTruthy();
+    expect(sent).toHaveLength(5);
+    expect(sent).not.toContain(dynamic!.id);
+    let acked = false;
+    await runCollectionQueue({ messages: [{ body: { taskId: dynamic!.id }, ack: () => { acked = true; }, retry: () => undefined }] } as unknown as MessageBatch<{ taskId: number }>, env, () => scheduledAt);
+    expect(acked).toBe(true);
+    expect(await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(dynamic!.id).first<string>('status')).toBe('queued');
+  });
+
+  it('runs dynamic scheduling without a legacy Queue binding', async () => {
+    const withoutQueue = { ...env, COLLECTION_QUEUE: undefined, LEGACY_SCHEDULER_ENABLED: 'false' } as Env;
+    await expect(runScheduled(withoutQueue, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).resolves.toBeUndefined();
+    const dynamic = await withoutQueue.DB.prepare('SELECT id FROM collection_tasks WHERE column_id=?').bind(columnId).first<{ id: number }>();
+    expect(dynamic).toBeTruthy();
+  });
+
+  it('records runner startup, prevents concurrent takeover, and handles terminal runner states', async () => {
+    const now = new Date('2026-12-05T00:00:00.000Z').toISOString();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+      VALUES('dispatch-runner','accepted','[]',1,?,?,?)`).bind(now, now, now).run();
+    const startBody = JSON.stringify({ dispatchKey: 'dispatch-runner', runId: 'github-run-1', runnerId: 'runner-a' });
+    const starts = await Promise.all([
+      request('/api/collector/runs/start', { method: 'POST', body: startBody, headers: { 'content-type': 'application/json' } }),
+      request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey: 'dispatch-runner', runId: 'github-run-2', runnerId: 'runner-b' }), headers: { 'content-type': 'application/json' } }),
+    ]);
+    expect(starts.map((response) => response.status).sort()).toEqual([200, 409]);
+    const completed = await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey: 'dispatch-runner', runId: 'github-run-1', status: 'completed' }), headers: { 'content-type': 'application/json' } });
+    expect(completed.status).toBe(200);
+    expect(await env.DB.prepare('SELECT status,runner_status AS runnerStatus,external_run_id AS externalRunId FROM collector_dispatches WHERE dispatch_key=?').bind('dispatch-runner').first()).toMatchObject({ status: 'accepted', runnerStatus: 'completed', externalRunId: 'github-run-1' });
+
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+      VALUES('dispatch-failed','accepted','[]',1,?,?,?)`).bind(now, now, now).run();
+    expect((await request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey: 'dispatch-failed', runId: 'github-run-3', runnerId: 'runner-c' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect((await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey: 'dispatch-failed', runId: 'github-run-3', status: 'timed_out' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect(await env.DB.prepare('SELECT status,runner_status AS runnerStatus,next_attempt_at AS nextAttemptAt FROM collector_dispatches WHERE dispatch_key=?').bind('dispatch-failed').first()).toMatchObject({ status: 'failed', runnerStatus: 'timed_out' });
+
+    for (const [dispatchKey, runId, runnerStatus] of [['dispatch-run-failed', 'github-run-4', 'failed'], ['dispatch-run-cancelled', 'github-run-5', 'cancelled']] as const) {
+      await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+        VALUES(?,'accepted','[]',1,?,?,?)`).bind(dispatchKey, now, now, now).run();
+      expect((await request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey, runId, runnerId: 'runner-terminal' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+      expect((await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey, runId, status: runnerStatus }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+      expect(await env.DB.prepare('SELECT status,runner_status AS runnerStatus FROM collector_dispatches WHERE dispatch_key=?').bind(dispatchKey).first()).toMatchObject({ status: 'failed', runnerStatus });
+    }
+  });
+
+  it('requires independent collector authentication and rejects an obsolete lease', async () => {
+    const denied = await worker.fetch(new Request('https://worker.example.test/api/collector/tasks/claim', { method: 'POST', body: '{}' }), env);
+    expect(denied.status).toBe(401);
+    await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-a' }), headers: { 'content-type': 'application/json' } });
+    const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    const progress = await request(`/api/collector/tasks/${task.taskId}/progress`, { method: 'POST', body: JSON.stringify({ leaseToken: 'wrong-token', progress: 'bad' }), headers: { 'content-type': 'application/json' } });
+    expect(progress.status).toBe(409);
+  });
+
+  it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {
+    await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-a' }), headers: { 'content-type': 'application/json' } });
+    const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    const failed = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'failed', error: 'temporary source failure' }), headers: { 'content-type': 'application/json' } });
+    expect(failed.status).toBe(200);
+    const row = await env.DB.prepare('SELECT status,retry_count AS retryCount,progress,retry_after AS retryAfter FROM collection_tasks WHERE id=?').bind(Number(task.taskId)).first<{ status: string; retryCount: number; progress: string; retryAfter: string }>();
+    expect(row).toMatchObject({ status: 'queued', retryCount: 1, progress: 'retry_wait' });
+    expect(row?.retryAfter).toBeTruthy();
+  });
+
+  it('recovers an expired dynamic lease without handing it to the legacy queue', async () => {
+    await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-a' }), headers: { 'content-type': 'application/json' } });
+    const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    await env.DB.prepare("UPDATE collection_tasks SET lease_expires_at='2000-01-01T00:00:00.000Z',next_run_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(Number(task.taskId)).run();
+    const nextClaim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-b' }), headers: { 'content-type': 'application/json' } });
+    expect((await nextClaim.json() as { tasks: unknown[] }).tasks).toHaveLength(0);
+    const recovered = await env.DB.prepare('SELECT status,retry_count AS retryCount,progress FROM collection_tasks WHERE id=?').bind(Number(task.taskId)).first<{ status: string; retryCount: number; progress: string }>();
+    expect(recovered).toMatchObject({ status: 'queued', retryCount: 1, progress: 'lease_expired_retry' });
+  });
+
+  it('requires R2 confirmation before article commit and then deduplicates the same ingest key', async () => {
+    await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-a' }), headers: { 'content-type': 'application/json' } });
+    const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    const sha = await sha256Hex(png.buffer as ArrayBuffer);
+    const grantResponse = await request(`/api/collector/tasks/${task.taskId}/image-grants`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, images: [{ sha256: sha, contentType: 'image/png', byteSize: png.byteLength }] }), headers: { 'content-type': 'application/json' },
+    });
+    expect(grantResponse.status).toBe(200);
+    const grant = (await grantResponse.json() as { grants: Array<Record<string, string>> }).grants[0];
+    const premature = await request(`/api/collector/tasks/${task.taskId}/result`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', articles: [{ articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '<p>正文</p>', contentHash: 'a'.repeat(64), ingestIdempotencyKey: 'b'.repeat(64), images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'upload-pending' }] }] }), headers: { 'content-type': 'application/json' },
+    });
+    expect(premature.status).toBe(422);
+
+    const upload = await request(grant.uploadUrl, { method: 'PUT', body: png, headers: { 'x-image-grant': grant.uploadToken, 'content-type': 'image/png', 'content-length': String(png.byteLength) } });
+    expect(upload.status, await upload.clone().text()).toBe(200);
+    const complete = await request(grant.completeUrl, { method: 'POST', headers: { 'x-image-grant': grant.uploadToken } });
+    expect(complete.status).toBe(200);
+    const contentHash = await sha256Hex(JSON.stringify({ title: '测试文章', body: '<p>正文</p>', publishedAt: null, imageHashes: [sha] }));
+    const ingestIdempotencyKey = await sha256Hex(`article-v1\0example\0news\0${origin}/article/1\0${contentHash}`);
+    const article = { articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '<p>正文</p>', contentHash, ingestIdempotencyKey, images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }] };
+    const result = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', runId: 'run-1', articles: [article], statistics: { articleCount: 1 } }), headers: { 'content-type': 'application/json' } });
+    expect(result.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_images').first<number>('count')).toBe(1);
+
+    const secondTask = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,category_slug,rules_version,payload_json,status,progress,next_run_at,created_at,updated_at)
+      VALUES('duplicate-task','listing','2026-12-05',?,?,?,?,?,'queued','queued',?,?,?) RETURNING id`).bind(sourceId, columnId, 'news', 1, JSON.stringify({ listUrl: `${origin}/list` }), new Date().toISOString(), new Date().toISOString(), new Date().toISOString()).first<{ id: number }>();
+    const secondClaim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-b' }), headers: { 'content-type': 'application/json' } });
+    const task2 = (await secondClaim.json() as { tasks: Array<Record<string, unknown>> }).tasks.find((item) => item.taskId === String(secondTask?.id));
+    expect(task2).toBeTruthy();
+    const duplicate = await request(`/api/collector/tasks/${task2!.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task2!.leaseToken, status: 'completed', articles: [article] }), headers: { 'content-type': 'application/json' } });
+    expect(duplicate.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM sync_changes').first<number>('count')).toBe(1);
+  });
+});

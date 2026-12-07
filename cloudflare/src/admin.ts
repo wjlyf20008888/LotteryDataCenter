@@ -1,0 +1,369 @@
+import { beijingDate, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
+import { storeImageFromResponse } from './collector';
+import { withCollectionBudget } from './collection-db';
+import { cleanupExpiredArchives, forceWithdraw } from './lifecycle';
+import { listCalendar } from './db';
+import { clearAdminCookie, getAdminSession, revokeAdminSession, signInAdmin } from './admin-auth';
+import { hasTrustedRequestSource, issueLoginCsrf, sessionCsrfToken, trustedAdminOrigin, verifyLoginCsrf, verifySessionCsrf } from './admin-csrf';
+import { isAdminPepper, normalizeAdminUsername } from './admin-password';
+import { handleCollectionAdminApi } from './collection-admin';
+import { createColumn, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
+import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
+import {
+  adminModules, adminPage, adminStylesheet, articleDetailContent, articleListContent, calendarContent, collectionContent, dashboardContent,
+  lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
+} from './admin-view';
+
+const bodyLimit = 4096;
+const moduleStatus = {
+  '/admin/articles': ['SELECT 1 FROM articles WHERE is_deleted = 0 LIMIT 1', '暂无图文资料。'],
+  '/admin/images': ['SELECT 1 FROM images WHERE is_deleted = 0 LIMIT 1', '暂无图片资源。'],
+  '/admin/issues': ['SELECT 1 FROM issues LIMIT 1', '暂无开奖资料。'],
+  '/admin/sources': ['SELECT 1 FROM sources LIMIT 1', '暂无已登记来源。'],
+  '/admin/collection': ['SELECT 1 FROM collection_tasks LIMIT 1', '暂无采集任务。'],
+  '/admin/sync': ['SELECT 1 FROM sync_changes LIMIT 1', '暂无增量同步记录。'],
+} as const;
+
+function redirect(location: string, cookie?: string, status = 303): Response {
+  const headers = new Headers({ location, 'cache-control': 'private, no-store' });
+  if (cookie) headers.set('set-cookie', cookie);
+  return new Response(null, { status, headers });
+}
+
+function methodNotAllowed(allowed: string): Response {
+  return new Response('请求方法不受支持。', {
+    status: 405,
+    headers: { allow: allowed, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
+  });
+}
+
+async function smallBody(request: Request, type: string): Promise<string | null> {
+  const contentType = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (contentType !== type || !request.body) return null;
+  const reader = request.body.getReader();
+  const bytes = new Uint8Array(bodyLimit);
+  let offset = 0;
+  try {
+    while (true) {
+      const chunk = await reader.read();
+      if (chunk.done) return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
+      if (offset + chunk.value.byteLength > bodyLimit) {
+        await reader.cancel();
+        return null;
+      }
+      bytes.set(chunk.value, offset);
+      offset += chunk.value.byteLength;
+    }
+  } catch {
+    return null;
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function showLogin(request: Request, env: Env, origin: string, message = '', status = 200, headers: Record<string, string> = {}): Promise<Response> {
+  const challenge = await issueLoginCsrf(request, env, origin);
+  if (!challenge) return loginPage(null, '登录服务尚未配置。', 503);
+  if (challenge.cookie) headers['set-cookie'] = challenge.cookie;
+  return loginPage(challenge.token, message, status, headers);
+}
+
+async function handleLogin(request: Request, env: Env, origin: string): Promise<Response> {
+  if (request.method === 'GET') {
+    if (await getAdminSession(request, env)) return redirect('/admin', undefined, 302);
+    return showLogin(request, env, origin);
+  }
+  if (request.method !== 'POST') return methodNotAllowed('GET, POST');
+  if (!hasTrustedRequestSource(request, origin)) return loginPage(null, '登录请求来源无效。请重新打开登录页。', 403);
+  if (!isAdminPepper(env.ADMIN_PASSWORD_PEPPER)) return loginPage(null, '登录服务尚未配置。', 503);
+  const body = await smallBody(request, 'application/x-www-form-urlencoded');
+  if (body === null) return showLogin(request, env, origin, '登录表单无效。', 400);
+  const form = new URLSearchParams(body);
+  if (!await verifyLoginCsrf(request, env, origin, form.get('csrf') ?? '')) {
+    return showLogin(request, env, origin, '登录或校验令牌已失效。请重新提交表单。', 403);
+  }
+  if (await getAdminSession(request, env)) return redirect('/admin');
+  const username = normalizeAdminUsername(form.get('username') ?? '');
+  const result = await signInAdmin(request, env, username, form.get('password') ?? '');
+  switch (result.status) {
+    case 'ok': return redirect('/admin', result.cookie);
+    case 'limited': return showLogin(request, env, origin, '登录尝试过多，请稍后再试。', 429, { 'retry-after': '900' });
+    case 'unavailable': return loginPage(null, '登录服务尚未配置。', 503);
+    default: return showLogin(request, env, origin, '账号或密码不正确。', 401);
+  }
+}
+
+async function dashboardMetrics(env: Env) {
+  const metrics = await env.DB.prepare(`
+    SELECT (SELECT COUNT(*) FROM archives) AS archives,
+           (SELECT COUNT(*) FROM published_articles) AS articles,
+           (SELECT COUNT(*) FROM published_images) AS images,
+           (SELECT COUNT(*) FROM collection_tasks WHERE status = 'failed') AS failed
+  `).first<{ archives: number; articles: number; images: number; failed: number }>();
+  if (!metrics) throw new Error('D1 returned no dashboard aggregates');
+  return metrics;
+}
+
+async function pageForm(request: Request): Promise<URLSearchParams | null> {
+  const body = await smallBody(request, 'application/x-www-form-urlencoded');
+  return body === null ? null : new URLSearchParams(body);
+}
+
+function formNumber(form: URLSearchParams, key: string): number {
+  const value = Number(form.get(key));
+  if (!Number.isSafeInteger(value)) throw new Error(`${key} is invalid`);
+  return value;
+}
+
+function sourceInputFromForm(form: URLSearchParams): SourceInput {
+  const licenseStatus = form.get('licenseStatus')?.trim();
+  const accessStatus = form.get('accessStatus')?.trim();
+  return {
+    sourceKey: form.get('sourceKey') ?? '', name: form.get('name') ?? '', baseUrl: form.get('baseUrl') ?? '',
+    homepageUrl: form.get('homepageUrl') ?? '', lotteryId: form.get('lotteryId') ?? '', isEnabled: form.has('isEnabled') ? form.get('isEnabled') === '1' : true,
+    requestTimeoutMs: form.has('requestTimeoutMs') ? formNumber(form, 'requestTimeoutMs') : undefined,
+    concurrencyLimit: form.has('concurrencyLimit') ? formNumber(form, 'concurrencyLimit') : undefined,
+    retryLimit: form.has('retryLimit') ? formNumber(form, 'retryLimit') : undefined,
+    ...(licenseStatus ? { licenseStatus: licenseStatus as SourceInput['licenseStatus'] } : {}),
+    ...(accessStatus ? { accessStatus } : {}),
+  };
+}
+
+function columnInputFromForm(form: URLSearchParams): ColumnInput {
+  return {
+    columnKey: form.get('columnKey') ?? '', name: form.get('columnName') ?? '', listUrl: form.get('listUrl') ?? '',
+    parsingRules: {
+      articleLinkSelector: form.get('articleLinkSelector') ?? '', titleSelector: form.get('titleSelector') ?? '', bodySelector: form.get('bodySelector') ?? '',
+    },
+    schedule: { intervalMinutes: formNumber(form, 'intervalMinutes'), startTime: form.get('startTime') ?? '', endTime: form.get('endTime') ?? '', timezone: 'Asia/Shanghai' },
+    isEnabled: form.has('isEnabled') ? form.get('isEnabled') === '1' : true,
+  };
+}
+
+async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
+  if (request.method !== 'POST' || !session) return null;
+  const isCollectionAction = path === '/admin/sources/create' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete)$/.test(path);
+  if (!isCollectionAction) return null;
+  if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+  const form = await pageForm(request);
+  if (!form || !await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+  try {
+    if (path === '/admin/sources/create') {
+      await createSource(env, sourceInputFromForm(form));
+      return redirect('/admin/sources');
+    }
+    const sourceEdit = path.match(/^\/admin\/sources\/(\d+)\/edit$/);
+    if (sourceEdit) {
+      await updateSource(env, Number(sourceEdit[1]), sourceInputFromForm(form));
+      return redirect('/admin/sources');
+    }
+    const sourceColumnCreate = path.match(/^\/admin\/sources\/(\d+)\/columns\/create$/);
+    if (sourceColumnCreate) {
+      await createColumn(env, Number(sourceColumnCreate[1]), columnInputFromForm(form));
+      return redirect('/admin/sources');
+    }
+    const columnEdit = path.match(/^\/admin\/columns\/(\d+)\/edit$/);
+    if (columnEdit) {
+      await updateColumn(env, Number(columnEdit[1]), columnInputFromForm(form));
+      return redirect('/admin/sources');
+    }
+    const deleteSource = path.match(/^\/admin\/sources\/(\d+)\/delete$/);
+    if (deleteSource) {
+      const apiResponse = await handleCollectionAdminApi(new Request(new URL(`/api/admin/sources/${deleteSource[1]}`, request.url), { method: 'DELETE' }), env, `/api/admin/sources/${deleteSource[1]}`);
+      if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '来源删除失败。', apiResponse?.status ?? 400);
+      return redirect('/admin/sources');
+    }
+    const deleteColumn = path.match(/^\/admin\/columns\/(\d+)\/delete$/);
+    if (deleteColumn) {
+      const apiResponse = await handleCollectionAdminApi(new Request(new URL(`/api/admin/columns/${deleteColumn[1]}`, request.url), { method: 'DELETE' }), env, `/api/admin/columns/${deleteColumn[1]}`);
+      if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '栏目删除失败。', apiResponse?.status ?? 400);
+      return redirect('/admin/sources');
+    }
+    const apiPath = path.replace(/^\/admin\//, '/api/admin/');
+    if (/^\/admin\/columns\/\d+\/run$/.test(path) || /^\/admin\/tasks\/\d+\/(cancel|retry|dispatch)$/.test(path)) {
+      const apiResponse = await handleCollectionAdminApi(new Request(new URL(apiPath, request.url), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }), env, apiPath);
+      if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '任务操作失败。', apiResponse?.status ?? 400);
+      return redirect(path.includes('/tasks/') ? '/admin/collection' : '/admin/collection');
+    }
+    return null;
+  } catch (error) {
+    return errorResponse(error instanceof Error ? error.message : String(error), 400);
+  }
+}
+
+export async function handleAdminPage(request: Request, env: Env, url: URL): Promise<Response> {
+  const path = url.pathname.replace(/\/$/, '');
+  const origin = trustedAdminOrigin(request, env);
+  if (!origin) return errorResponse('后台访问地址无效。', 403);
+  if (path === '/admin/style.css') return request.method === 'GET' ? adminStylesheet() : methodNotAllowed('GET');
+  if (path === '/admin/login') return handleLogin(request, env, origin);
+  const session = await getAdminSession(request, env);
+  if (path === '/admin/logout') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    if (session) {
+      const body = await smallBody(request, 'application/x-www-form-urlencoded');
+      if (!body || !await verifySessionCsrf(env, origin, session.tokenHash, new URLSearchParams(body).get('csrf') ?? '')) {
+        return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+      }
+      await revokeAdminSession(env, session);
+    }
+    return redirect('/admin/login', clearAdminCookie(request, env));
+  }
+  if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
+  const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
+  if (collectionMutation) return collectionMutation;
+  if (path === '/admin/lifecycle/cleanup') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) {
+      return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    }
+    if (form.get('confirmed') !== 'yes') return errorResponse('请确认清理操作。', 400);
+    await cleanupExpiredArchives(env);
+    return redirect('/admin/lifecycle?done=1');
+  }
+  if (request.method !== 'GET') return methodNotAllowed('GET');
+  const articleDetail = path.match(/^\/admin\/articles\/(\d+)$/);
+  const page = adminModules.find((entry) => entry.path === (articleDetail ? '/admin/articles' : path));
+  if (!page) return errorResponse('后台页面不存在。', 404);
+  const csrf = await sessionCsrfToken(env, origin, session.tokenHash);
+  if (!csrf) return errorResponse('登录服务尚未配置。', 503);
+
+  if (articleDetail) {
+    const article = await getAdminArticle(env, Number(articleDetail[1]));
+    if (!article) return errorResponse('文章不存在。', 404);
+    const page = adminModules.find((entry) => entry.path === '/admin/articles')!;
+    return adminPage(page, session, env.SCHEDULED_JOBS_ENABLED === 'true', beijingDate(), articleDetailContent(article), csrf);
+  }
+
+  const date = beijingDate();
+  let content: string;
+  switch (page.path) {
+    case '/admin': content = dashboardContent(await dashboardMetrics(env)); break;
+    case '/admin/calendar': {
+      const { start, end } = retentionWindow(date);
+      content = calendarContent(await listCalendar(env, start, end));
+      break;
+    }
+    case '/admin/lifecycle': content = lifecycleContent(url.searchParams.get('done') === '1', csrf); break;
+    case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf); break;
+    case '/admin/collection': {
+      const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
+        t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
+        s.source_key AS sourceKey,c.column_key AS columnKey FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
+        ORDER BY t.id DESC LIMIT 100`).all();
+      content = collectionContent(rows.results ?? [], csrf);
+      break;
+    }
+    case '/admin/articles': {
+      const query = parseArticleListQuery(url.searchParams);
+      content = articleListContent(await listAdminArticles(env, query), query, await listArticleFilterOptions(env));
+      break;
+    }
+    case '/admin/settings': content = settingsContent(session); break;
+    default: {
+      const [query, emptyMessage] = moduleStatus[page.path];
+      const row = await env.DB.prepare(query).first();
+      content = moduleStatusContent(row !== null, emptyMessage);
+      break;
+    }
+  }
+  return adminPage(page, session, env.SCHEDULED_JOBS_ENABLED === 'true', date, content, csrf);
+}
+
+export async function handleAdminApi(request: Request, env: Env, path: string): Promise<Response> {
+  const origin = trustedAdminOrigin(request, env);
+  if (!origin) return errorResponse('后台访问地址无效。', 403);
+  const session = await getAdminSession(request, env);
+  if (!session) return errorResponse('请先登录。', 401);
+  if (request.method !== 'GET') {
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, request.headers.get('x-csrf-token') ?? '')) {
+      return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    }
+  }
+  if (path === '/api/admin/articles') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const query = parseArticleListQuery(new URL(request.url).searchParams);
+    return jsonResponse(await listAdminArticles(env, query));
+  }
+  const articleDetail = path.match(/^\/api\/admin\/articles\/(\d+)$/);
+  if (articleDetail) {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const article = await getAdminArticle(env, Number(articleDetail[1]));
+    return article ? jsonResponse(article) : errorResponse('文章不存在。', 404);
+  }
+  const articleImage = path.match(/^\/api\/admin\/articles\/(\d+)\/images\/(\d+)$/);
+  if (articleImage) {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const image = await getAdminArticleImage(env, Number(articleImage[1]), Number(articleImage[2]));
+    if (!image) return errorResponse('图片不存在。', 404);
+    const object = await env.IMAGES_BUCKET.get(image.objectKey);
+    if (!object?.body) return errorResponse('图片对象不存在。', 404);
+    return new Response(object.body, {
+      headers: {
+        'cache-control': 'private, no-store',
+        'content-type': object.httpMetadata?.contentType || image.contentType,
+        'x-content-type-options': 'nosniff',
+        etag: object.httpEtag,
+      },
+    });
+  }
+  const collection = await handleCollectionAdminApi(request, env, path);
+  if (collection) return collection;
+  if (path === '/api/admin/session') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    return jsonResponse({
+      username: session.username,
+      expiresAt: new Date(session.expiresAt * 1000).toISOString(),
+      csrfToken: await sessionCsrfToken(env, origin, session.tokenHash),
+    });
+  }
+  if (path === '/api/admin/image-cpu-test') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    if (env.IMAGE_CPU_TEST_ENABLED !== 'true') return errorResponse('测试接口未启用。', 404);
+    const fixture = new URL(request.url).searchParams.get('fixture');
+    if (fixture !== '78kb' && fixture !== '256kb') return errorResponse('测试图片参数无效。', 400);
+    const sourceBase = env.IMAGE_CPU_TEST_SOURCE_BASE_URL || new URL(request.url).origin;
+    const source = new URL(`/__preview/image-fixtures/${fixture}.jpg`, sourceBase).toString();
+    const fixtureObject = await env.IMAGES_BUCKET.get(`test/round3/${fixture}.jpg`);
+    if (!fixtureObject?.body) return errorResponse('测试图片不存在。', 404);
+    const fixtureResponse = new Response(fixtureObject.body, {
+      status: 200,
+      headers: {
+        'content-type': fixtureObject.httpMetadata?.contentType || 'image/jpeg',
+        'content-length': String(fixtureObject.size),
+      },
+    });
+    let d1Calls = 0;
+    try {
+      const image = await withCollectionBudget(env, 'queue', (counted) => storeImageFromResponse(counted, source, fixtureResponse), (stats) => { d1Calls = stats.queries; });
+      return jsonResponse({ ok: true, fixture, imageDownloadMode: 'r2-fixture-stream', imageStoreD1Calls: d1Calls, ...image });
+    } catch (error) {
+      return jsonResponse({ ok: false, fixture, imageStoreD1Calls: d1Calls, error: error instanceof Error ? error.message : String(error) }, 500);
+    }
+  }
+  if (path === '/api/admin/cleanup') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    return jsonResponse(await cleanupExpiredArchives(env));
+  }
+  if (path === '/api/admin/withdraw') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { date?: unknown; reason?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); }
+    catch { return errorResponse('请求不是有效的 JSON。'); }
+    if (typeof body?.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.date) ||
+        typeof body.reason !== 'string' || !body.reason.trim() || body.reason.length > 500) {
+      return errorResponse('请填写有效的日期和撤回原因。');
+    }
+    const date = new Date(body.date + 'T00:00:00Z');
+    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== body.date) return errorResponse('日期无效。');
+    await forceWithdraw(env, body.date, session.username, body.reason.trim());
+    return jsonResponse({ ok: true });
+  }
+  return errorResponse('管理接口不存在。', 404);
+}

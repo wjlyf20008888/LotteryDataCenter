@@ -27,6 +27,14 @@ function optionalNonNegativeNumber(value: unknown, field: string): number | unde
   return value;
 }
 
+function optionalPositiveInteger(value: unknown, field: string, max: number): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > max) {
+    throw new Error(`${field} must be an integer from 1 to ${max}`);
+  }
+  return value;
+}
+
 function parseRules(value: unknown): ParsingRules {
   if (!value || typeof value !== 'object') {
     throw new Error('parsingRules must be an object');
@@ -75,6 +83,7 @@ function parseTask(value: unknown, index: number): CollectorTask {
     requestTimeoutMs: optionalPositiveNumber(task.requestTimeoutMs, `tasks[${index}].requestTimeoutMs`),
     maxRetries: optionalNonNegativeNumber(task.maxRetries, `tasks[${index}].maxRetries`),
     retryBaseDelayMs: optionalPositiveNumber(task.retryBaseDelayMs, `tasks[${index}].retryBaseDelayMs`),
+    articleLimit: optionalPositiveInteger(task.articleLimit, `tasks[${index}].articleLimit`, 100),
   };
 }
 

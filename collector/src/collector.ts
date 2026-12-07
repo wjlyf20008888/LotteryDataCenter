@@ -219,6 +219,7 @@ export class Collector {
     const maxRetries = clampNonNegativeInteger(task.maxRetries, this.defaultMaxRetries, 5);
     const retryBaseDelayMs = task.retryBaseDelayMs ?? this.defaultRetryBaseDelayMs;
     const articleConcurrency = clampInteger(task.concurrencyLimit, 2, 4);
+    const articleLimit = task.articleLimit;
     let cursor = parseIncrementalCursor(task.incrementalCursor, task.listUrl);
     let firstFailureCursor: IncrementalCursor | undefined;
     let resumeReason: ResumeReason | undefined;
@@ -304,7 +305,15 @@ export class Collector {
           }
         };
 
-        const remaining = page.articleUrls.slice(cursor.articleIndex);
+        const processedArticleCount = articles.length + local.skippedArticleCount;
+        if (articleLimit !== undefined && processedArticleCount >= articleLimit) {
+          break;
+        }
+        const remainingLimit = articleLimit === undefined ? undefined : articleLimit - processedArticleCount;
+        const scheduledEnd = remainingLimit === undefined
+          ? page.articleUrls.length
+          : Math.min(page.articleUrls.length, cursor.articleIndex + remainingLimit);
+        const remaining = page.articleUrls.slice(cursor.articleIndex, scheduledEnd);
         await runWithConcurrency(remaining, articleConcurrency, async (articleUrl, remainingIndex) => {
           const index = cursor.articleIndex + remainingIndex;
           if (stopScheduling || !context.isAvailable()) {
@@ -314,8 +323,8 @@ export class Collector {
           await runArticle(articleUrl, index);
         });
 
-        const pendingIndex = pageResults.findIndex((result, index) => index >= cursor.articleIndex && (!result || result.kind === 'pending'));
-        const failedIndex = pageResults.findIndex((result, index) => index >= cursor.articleIndex && result?.kind === 'failed');
+        const pendingIndex = pageResults.findIndex((result, index) => index >= cursor.articleIndex && index < scheduledEnd && (!result || result.kind === 'pending'));
+        const failedIndex = pageResults.findIndex((result, index) => index >= cursor.articleIndex && index < scheduledEnd && result?.kind === 'failed');
         if (failedIndex >= 0) {
           const candidate = { pageUrl, articleIndex: failedIndex };
           rememberResume(candidate, 'article-failure');
@@ -323,6 +332,10 @@ export class Collector {
         if (pendingIndex >= 0 || !context.isAvailable()) {
           status = 'partial';
           rememberResume({ pageUrl, articleIndex: pendingIndex >= 0 ? pendingIndex : Math.max(cursor.articleIndex, nextIndex) }, 'time-budget');
+          break;
+        }
+
+        if (articleLimit !== undefined && articles.length + local.skippedArticleCount >= articleLimit) {
           break;
         }
 

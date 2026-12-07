@@ -186,7 +186,7 @@ async function findLease(env: Env, taskId: number, token: string, now = nowIso()
     t.lease_expires_at AS leaseExpiresAt,t.retry_count AS retryCount,t.cancel_requested AS cancelRequested,
     t.execution_mode AS executionMode,t.fixture_id AS fixtureId,s.source_key AS sourceKey,s.base_url AS baseUrl,c.column_key AS columnKey
     FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
-    WHERE t.id=? AND t.lease_token=? AND t.status='running' AND t.lease_expires_at>? AND s.is_enabled=1 AND c.is_enabled=1`).bind(taskId, token, now).first<LeaseRow>();
+    WHERE t.id=? AND t.lease_token=? AND t.status='running' AND t.lease_expires_at>? AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'`).bind(taskId, token, now).first<LeaseRow>();
 }
 
 async function claimableTask(env: Env, id: number, clock: Date, executionMode: ExecutionMode): Promise<{ task: ClaimedTask; row: ClaimRow } | null> {
@@ -198,7 +198,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
     t.payload_json AS payload,t.resume_state_json AS resumeState,t.lease_token AS token,t.lease_expires_at AS leaseExpiresAt,t.lease_generation AS leaseGeneration,
     t.execution_mode AS executionMode,t.fixture_id AS fixtureId
     FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
-    WHERE t.id=? AND s.is_enabled=1 AND c.is_enabled=1`).bind(task.id).first<ClaimRow>();
+    WHERE t.id=? AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'`).bind(task.id).first<ClaimRow>();
   if (!row) throw new Error('Claimed task configuration is missing');
   return { task, row };
 }
@@ -220,6 +220,7 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     requestTimeoutMs: row.requestTimeoutMs,
     maxRetries: row.retryLimit,
     retryBaseDelayMs: Number(payload.retryBaseDelayMs ?? 250),
+    articleLimit: payload.articleLimit === undefined ? undefined : Number(payload.articleLimit),
     rulesVersion: row.rulesVersion,
     executionMode: 'normal',
   };
@@ -253,7 +254,7 @@ async function claimTasks(request: Request, env: Env, executionMode: ExecutionMo
   const now = nowIso();
   await recoverExpiredDynamicTasks(env, new Date(now), executionMode);
   const candidates = await env.DB.prepare(`SELECT t.id FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
-    WHERE t.column_id IS NOT NULL AND t.status='queued' AND t.cancel_requested=0 AND s.is_enabled=1 AND c.is_enabled=1
+    WHERE t.column_id IS NOT NULL AND t.status='queued' AND t.cancel_requested=0 AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'
     AND t.execution_mode=? AND (? = 'normal' OR (t.fixture_id IN (${[...fixtureAllowlist].map(() => '?').join(',')})
       AND s.base_url='https://fixture.invalid/' AND c.list_url LIKE 'https://fixture.invalid/fixtures/%'))
     AND (t.next_run_at IS NULL OR t.next_run_at<=?) ORDER BY t.id LIMIT ?`)
