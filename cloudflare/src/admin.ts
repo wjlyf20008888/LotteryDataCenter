@@ -1,4 +1,4 @@
-import { beijingDate, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
+import { beijingDate, beijingDayUtcRange, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
 import { cleanupExpiredArchives, forceWithdraw } from './lifecycle';
@@ -263,18 +263,18 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       if (view === 'gallery') {
         content = imageGalleryContent(await listAdminImages(env, parseImageListQuery(url.searchParams)), parseImageListQuery(url.searchParams));
       } else if (view === 'overview') {
-        const today = beijingDate();
+        const today = beijingDayUtcRange(beijingDate());
         const stats = await env.DB.prepare(`SELECT
           (SELECT MAX(issue_no) FROM articles WHERE is_deleted=0 AND issue_no IS NOT NULL) AS currentIssue,
           (SELECT COUNT(*) FROM source_columns WHERE is_enabled=1) AS activeChannels,
           (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND issue_no=(SELECT MAX(issue_no) FROM articles WHERE is_deleted=0)) AS articles,
           (SELECT COUNT(*) FROM images WHERE is_deleted=0) AS images,
-          (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND substr(collected_at,1,10)=?) AS todayArticles,
-          (SELECT COUNT(*) FROM images WHERE is_deleted=0 AND substr(created_at,1,10)=?) AS todayImages,
+          (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND collected_at>=? AND collected_at<?) AS todayArticles,
+          (SELECT COUNT(*) FROM images WHERE is_deleted=0 AND created_at>=? AND created_at<?) AS todayImages,
           (SELECT COUNT(*) FROM image_uploads WHERE status='confirmed') AS uploadedImages,
           (SELECT COUNT(*) FROM image_uploads WHERE status IN ('failed','rejected')) AS failedImages,
           (SELECT COUNT(*) FROM image_uploads WHERE status IN ('issued','uploading')) AS pending,
-          (SELECT COUNT(*)-COUNT(DISTINCT sha256) FROM images WHERE is_deleted=0) AS duplicates`).bind(today, today).first<Record<string, unknown>>();
+          (SELECT COUNT(*)-COUNT(DISTINCT sha256) FROM images WHERE is_deleted=0) AS duplicates`).bind(today.start, today.end, today.start, today.end).first<Record<string, unknown>>();
         content = articleOverviewContent({
           currentIssue: stats?.currentIssue == null ? null : Number(stats.currentIssue), activeChannels: Number(stats?.activeChannels ?? 0), articles: Number(stats?.articles ?? 0), images: Number(stats?.images ?? 0),
           todayArticles: Number(stats?.todayArticles ?? 0), todayImages: Number(stats?.todayImages ?? 0), uploadedImages: Number(stats?.uploadedImages ?? 0), failedImages: Number(stats?.failedImages ?? 0), pending: Number(stats?.pending ?? 0), duplicates: Number(stats?.duplicates ?? 0),

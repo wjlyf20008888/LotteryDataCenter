@@ -141,6 +141,26 @@ export function beijingHourMinute(input = new Date()): string {
   }).format(input);
 }
 
+export function formatBeijingDateTime(value: string | number | Date | null | undefined): string {
+  if (value === null || value === undefined || value === '') return '—';
+  const date = value instanceof Date ? value : new Date(value);
+  if (!Number.isFinite(date.getTime())) return '—';
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day} ${values.hour}:${values.minute}:${values.second}`;
+}
+
+export function beijingDayUtcRange(date: string): { start: string; end: string } {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new Error('Invalid Beijing date');
+  const start = new Date(`${date}T00:00:00+08:00`);
+  const end = new Date(`${addDays(date, 1)}T00:00:00+08:00`);
+  return { start: start.toISOString(), end: end.toISOString() };
+}
+
 export function addDays(date: string, days: number): string {
   // Use a UTC calendar anchor so local timezone conversion cannot shift the date.
   const value = new Date(`${date}T00:00:00Z`);

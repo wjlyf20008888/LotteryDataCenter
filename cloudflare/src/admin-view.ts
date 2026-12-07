@@ -1,7 +1,7 @@
 import type { AdminSession } from './admin-auth';
 import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery } from './article-admin';
 import type { SourceOverview } from './collection-config';
-import type { CalendarRow } from './domain';
+import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 
 export const adminModules = [
@@ -137,7 +137,7 @@ export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): 
 }
 
 function adminDate(value: string | null | undefined): string {
-  return value ? value.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC') : '—';
+  return formatBeijingDateTime(value);
 }
 
 function safeExternalHref(value: string): string {
@@ -237,8 +237,6 @@ export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all',
   ];
   return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}<span class="nav-divider">采集分栏目</span>${channels.map(([label, key]) => `<a${activeChannel === key ? ' aria-current="page"' : ''} href="/admin/articles?view=all&channel=${encodeURIComponent(key)}">${label}</a>`).join('')}</nav>`;
 }
-
-function imageDate(value: string): string { return value.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC'); }
 
 export function articleOverviewContent(stats: { currentIssue: number | null; activeChannels: number; articles: number; images: number; todayArticles: number; todayImages: number; uploadedImages: number; failedImages: number; pending: number; duplicates: number }): string {
   return `${articleCenterNav('overview')}<div class="metrics">${[

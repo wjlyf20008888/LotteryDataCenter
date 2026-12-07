@@ -121,4 +121,12 @@ describe('admin article center', () => {
     expect(await gallery.text()).toContain('图片图库');
     expect((await request('/admin/images')).status).toBe(404);
   });
+
+  it('interprets collected date filters as Beijing calendar dates over stored UTC', async () => {
+    await env.DB.prepare("UPDATE articles SET collected_at='2026-12-06T16:00:00.000Z' WHERE id=2").run();
+    await env.DB.prepare("UPDATE articles SET collected_at='2026-12-07T16:00:00.000Z' WHERE id=1").run();
+    const response = await request('/api/admin/articles?collectedFrom=2026-12-07&collectedTo=2026-12-07');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ total: 1, items: [expect.objectContaining({ id: 2 })] });
+  });
 });

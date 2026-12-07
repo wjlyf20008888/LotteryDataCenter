@@ -1,4 +1,4 @@
-import type { Env } from './domain';
+import { beijingDayUtcRange, type Env } from './domain';
 
 export interface ArticleListQuery {
   q: string;
@@ -120,12 +120,12 @@ function buildWhere(query: ArticleListQuery): { sql: string; params: Array<strin
     params.push(query.columnId);
   }
   if (query.collectedFrom) {
-    conditions.push('substr(a.collected_at,1,10)>=?');
-    params.push(query.collectedFrom);
+    conditions.push('a.collected_at>=?');
+    params.push(beijingDayUtcRange(query.collectedFrom).start);
   }
   if (query.collectedTo) {
-    conditions.push('substr(a.collected_at,1,10)<=?');
-    params.push(query.collectedTo);
+    conditions.push('a.collected_at<?');
+    params.push(beijingDayUtcRange(query.collectedTo).end);
   }
   return { sql: conditions.join(' AND '), params };
 }

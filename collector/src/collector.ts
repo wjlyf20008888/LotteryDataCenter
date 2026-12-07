@@ -221,6 +221,7 @@ export class Collector {
     const retryBaseDelayMs = task.retryBaseDelayMs ?? this.defaultRetryBaseDelayMs;
     const articleConcurrency = clampInteger(task.concurrencyLimit, 2, 4);
     const articleLimit = task.articleLimit;
+    const imageBudget = task.imageLimit === undefined ? undefined : { remaining: task.imageLimit };
     let cursor = parseIncrementalCursor(task.incrementalCursor, task.listUrl);
     let firstFailureCursor: IncrementalCursor | undefined;
     let resumeReason: ResumeReason | undefined;
@@ -290,7 +291,7 @@ export class Collector {
               pageResults[index] = { kind: 'skipped', index };
               return;
             }
-            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs);
+            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget);
             articles.push(article);
             local.articleCount += 1;
             pageResults[index] = { kind: 'success', index };
@@ -430,7 +431,7 @@ export class Collector {
     }
   }
 
-  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<ArticleRecord> {
+  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }): Promise<ArticleRecord> {
     let html: string;
     try {
       html = await this.fetchText(client, articleUrl, task, context, local, maxRetries, retryBaseDelayMs);
@@ -470,7 +471,10 @@ export class Collector {
       detectedIssue: candidate.issueNo,
       requireCurrentIssue: task.requireCurrentIssue,
     }).accepted);
-    const imageCandidates = task.imageLimit === undefined ? acceptedCandidates : acceptedCandidates.slice(0, task.imageLimit);
+    const imageCandidates = imageBudget
+      ? acceptedCandidates.slice(0, imageBudget.remaining)
+      : task.imageLimit === undefined ? acceptedCandidates : acceptedCandidates.slice(0, task.imageLimit);
+    if (imageBudget) imageBudget.remaining -= imageCandidates.length;
     for (const candidate of imageCandidates) {
       context.ensureAvailable();
       const rawImageUrl = candidate.url;

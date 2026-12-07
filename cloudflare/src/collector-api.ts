@@ -93,6 +93,7 @@ interface LeaseRow {
   columnKey: string | null;
   executionMode: ExecutionMode;
   fixtureId: string | null;
+  payload: string;
 }
 
 interface CollectorArticleInput {
@@ -185,9 +186,29 @@ function leaseSeconds(env: Env): number {
 async function findLease(env: Env, taskId: number, token: string, now = nowIso()): Promise<LeaseRow | null> {
   return env.DB.prepare(`SELECT t.id,t.id AS taskId,t.source_id AS sourceId,t.column_id AS columnId,t.lease_token AS leaseToken,t.lease_generation AS leaseGeneration,
     t.lease_expires_at AS leaseExpiresAt,t.retry_count AS retryCount,t.cancel_requested AS cancelRequested,
-    t.execution_mode AS executionMode,t.fixture_id AS fixtureId,s.source_key AS sourceKey,s.base_url AS baseUrl,c.column_key AS columnKey
+    t.execution_mode AS executionMode,t.fixture_id AS fixtureId,t.payload_json AS payload,s.source_key AS sourceKey,s.base_url AS baseUrl,c.column_key AS columnKey
     FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
     WHERE t.id=? AND t.lease_token=? AND t.status='running' AND t.lease_expires_at>? AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'`).bind(taskId, token, now).first<LeaseRow>();
+}
+
+function taskLimit(value: unknown, fallback: number, name: string, max: number): number {
+  const parsed = value === undefined ? fallback : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) throw new Error(`${name} is invalid`);
+  return parsed;
+}
+
+function taskLimits(raw: string): { articleLimit: number; imageLimit: number } {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+  } catch {
+    throw new Error('Task payload is invalid');
+  }
+  return {
+    articleLimit: taskLimit(payload.articleLimit, 1, 'articleLimit', maxArticlesPerResult),
+    imageLimit: taskLimit(payload.imageLimit, 1, 'imageLimit', 100),
+  };
 }
 
 async function claimableTask(env: Env, id: number, clock: Date, executionMode: ExecutionMode): Promise<{ task: ClaimedTask; row: ClaimRow } | null> {
@@ -206,7 +227,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
 
 function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
   const payload = (() => { try { return JSON.parse(row.payload) as Record<string, unknown>; } catch { return {}; } })();
-  const articleLimit = payload.articleLimit === undefined ? 1 : Number(payload.articleLimit);
+  const limits = taskLimits(row.payload);
   return {
     taskId: String(task.id),
     leaseToken: task.token,
@@ -224,10 +245,10 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     retryBaseDelayMs: Number(payload.retryBaseDelayMs ?? 250),
     // A missing limit must fail closed. The Collector treats this as the
     // maximum number of articles for one task, never as unlimited work.
-    articleLimit,
+    articleLimit: limits.articleLimit,
     currentIssue: payload.currentIssue === undefined ? undefined : Number(payload.currentIssue),
     requireCurrentIssue: payload.requireCurrentIssue === true,
-    imageLimit: payload.imageLimit === undefined ? undefined : Number(payload.imageLimit),
+    imageLimit: limits.imageLimit,
     rulesVersion: row.rulesVersion,
     executionMode: 'normal',
   };
@@ -586,7 +607,13 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
   if (articles.length > maxArticlesPerResult || articles.some((article) => !validArticle(article))) return error('采集文章结果无效。');
   const now = nowIso();
   try {
-    if (status === 'completed') for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
+    const limits = taskLimits(lease.payload);
+    if (status === 'completed') {
+      const imageCount = (articles as CollectorArticleInput[]).reduce((sum, article) => sum + (article.images?.length ?? 0), 0);
+      if (articles.length > limits.articleLimit) return error('采集结果超过 articleLimit。', 422);
+      if (imageCount > limits.imageLimit) return error('采集结果超过 imageLimit。', 422);
+      for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
+    }
     const resume = body.resumeState === undefined ? null : boundedJson(body.resumeState, 32768, 'resumeState');
     const statistics = boundedJson(body.statistics ?? {}, 32768, 'statistics');
     const retryableFailure = status === 'failed' && lease.retryCount + 1 < 5;

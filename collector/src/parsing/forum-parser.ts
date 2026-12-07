@@ -3,6 +3,7 @@ import type { ParsedArticle, ParsingRules } from '../types.js';
 import { resolveLatestIssue } from '../current-issue.js';
 import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './image-parsers.js';
 import { extractArticleTitle, normalizeText } from './title-parser.js';
+import { parsePublishedAt } from './published-date.js';
 
 export function parseForumPostPage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
   const $ = load(html);
@@ -10,7 +11,7 @@ export function parseForumPostPage(html: string, baseUrl: string, rules: Parsing
   const body = normalizeText($(rules.bodySelector).first().text());
   if (!title) throw new Error(`Forum post title not found with selector: ${rules.titleSelector}`);
   if (!body) throw new Error(`Forum post body not found with selector: ${rules.bodySelector}`);
-  const publishedAt = rules.dateSelector ? normalizeText($(rules.dateSelector).first().text()) || undefined : undefined;
+  const publishedAt = rules.dateSelector ? parsePublishedAt(normalizeText($(rules.dateSelector).first().text())) : undefined;
   const selector = rules.imageSelector || rules.imageSelectors?.join(',');
   const candidates = rules.imageMode === 'gallery'
     ? parseGalleryImageCandidates(html, baseUrl)

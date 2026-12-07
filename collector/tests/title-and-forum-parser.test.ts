@@ -22,6 +22,19 @@ test('title fallback handles missing preferred node, whitespace and multiple h1 
   assert.throws(() => parseArticlePage('<div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=3', rules), /title/);
 });
 
+test('normalizes a published timestamp as UTC while parsing the source local time as Beijing time', () => {
+  const parsed = parseArticlePage(
+    '<div class="big-tit"><h1>341期：日期测试</h1></div><time class="date">2026年12月07日 08:02</time><div class="big-con">正文</div>',
+    'https://993345.com/article.aspx?id=3',
+    { ...rules, dateSelector: '.date' },
+  );
+  assert.equal(parsed.publishedAt, '2026-12-07T00:02:00.000Z');
+  const withoutDate = parseArticlePage('<h1>341期：无日期</h1><div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=4', rules);
+  assert.equal(withoutDate.publishedAt, undefined);
+  const explicitUtc = parseArticlePage('<h1>341期：UTC日期</h1><time class="date">2026-12-07T08:02:00.000Z</time><div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=5', { ...rules, dateSelector: '.date' });
+  assert.equal(explicitUtc.publishedAt, '2026-12-07T08:02:00.000Z');
+});
+
 test('forum parser supports a single text-only post and current issue filtering', () => {
   const forumRules = { ...rules, parserMode: 'forum' as const, forumPageMode: 'single' as const };
   const html = '<div class="big-tit"><h1>341期：精华帖子</h1></div><div class="big-con">第一段&nbsp;正文<br>第二段</div>';

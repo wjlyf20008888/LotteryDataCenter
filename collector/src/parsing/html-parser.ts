@@ -4,6 +4,7 @@ import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGallery
 import { resolveIssue } from '../current-issue.js';
 import { parseForumPostPage } from './forum-parser.js';
 import { extractArticleTitle, normalizeText } from './title-parser.js';
+import { parsePublishedAt } from './published-date.js';
 
 function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {
   const value = attribute ? $(element as never).attr(attribute) : $(element as never).attr('href');
@@ -62,7 +63,7 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
     throw new Error(`Article body not found with selector: ${rules.bodySelector}`);
   }
 
-  const publishedAt = rules.dateSelector ? normalizeText($(rules.dateSelector).first().text()) || undefined : undefined;
+  const publishedAt = rules.dateSelector ? parsePublishedAt(normalizeText($(rules.dateSelector).first().text())) : undefined;
   const imageUrls: string[] = [];
   const seen = new Set<string>();
   const selector = rules.imageSelector || rules.imageSelectors?.join(',');

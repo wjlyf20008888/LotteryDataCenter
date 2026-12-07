@@ -88,6 +88,29 @@ describe('dynamic collection management and collector contract', () => {
     expect(task).toMatchObject({ articleLimit: 1, executionMode: 'normal' });
   });
 
+  it('rejects a completed result that exceeds task article or image limits before any commit', async () => {
+    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ currentIssue: 341, articleLimit: 1, imageLimit: 1, maxRetries: 0 }),
+    }), env, '/api/admin/columns/1/run');
+    expect(response?.status).toBe(201);
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'limit-guard-worker', maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
+    const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
+    const article = (key: string) => ({ articleKey: key, sourceUrl: `${origin}/article/${key}`, title: key, body: 'body', contentHash: 'a'.repeat(64), ingestIdempotencyKey: 'b'.repeat(64) });
+    const tooManyArticles = await request(`/api/collector/tasks/${task.taskId}/result`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', articles: [article('a'), article('b')] }),
+    });
+    expect(tooManyArticles.status).toBe(422);
+    const tooManyImages = await request(`/api/collector/tasks/${task.taskId}/result`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', articles: [{ ...article('c'), images: [{}, {}] }] }),
+    });
+    expect(tooManyImages.status).toBe(422);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(Number(task.taskId)).first<string>('status')).toBe('running');
+  });
+
   it('rejects unsafe source and column URLs at registration while preserving direct admin creation', () => {
     for (const baseUrl of [
       'http://public.example.test',

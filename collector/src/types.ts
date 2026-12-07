@@ -31,13 +31,13 @@ export interface CollectorTask {
   requestTimeoutMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
-  /** Maximum number of article pages to commit for this task. */
+  /** Maximum number of distinct articles to process and submit for this task. */
   articleLimit?: number;
   /** Current issue supplied by the control plane; never hard-coded by the collector. */
   currentIssue?: number;
   /** Reject an article when its issue is unknown or does not equal currentIssue. */
   requireCurrentIssue?: boolean;
-  /** Maximum number of accepted images to download for one article. */
+  /** Maximum number of images to download and submit for this task. */
   imageLimit?: number;
 }
 
