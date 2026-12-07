@@ -55,12 +55,14 @@ function optionalInteger(body: Record<string, unknown> | null, key: string, min:
 async function manualRun(env: Env, columnId: number, request: Request): Promise<Response> {
   const body = await jsonBody(request);
   const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
+  const articleLimit = optionalInteger(body, 'articleLimit', 1, 100);
   const imageLimit = optionalInteger(body, 'imageLimit', 0, 100);
   const maxRetries = optionalInteger(body, 'maxRetries', 0, 10);
   const row = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.rules_version AS rulesVersion,
-    s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit
+    s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit,
+    c.article_limit AS articleLimit,c.image_limit AS imageLimit
     FROM source_columns c JOIN sources s ON s.id=c.source_id WHERE c.id=? AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'`).bind(columnId).first<{
-      id: number; sourceId: number; columnKey: string; listUrl: string; rulesJson: string; rulesVersion: number; requestTimeoutMs: number; concurrencyLimit: number; retryLimit: number;
+      id: number; sourceId: number; columnKey: string; listUrl: string; rulesJson: string; rulesVersion: number; articleLimit: number; imageLimit: number; requestTimeoutMs: number; concurrencyLimit: number; retryLimit: number;
     }>();
   if (!row) return bad('栏目不存在或已停用。', 404);
   const listUrl = new URL(row.listUrl);
@@ -71,8 +73,9 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   const key = `manual:${row.id}:${crypto.randomUUID()}`;
   const statement = enqueueTask(env, {
     key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion,
-    payload: { columnId: row.id, listUrl: row.listUrl, categoryId, page: 1, maxPages: parsingRules.maxPages ?? 1, articleLimit: 1,
-      imageLimit: imageLimit ?? 1, ...(currentIssue === undefined ? {} : { currentIssue, requireCurrentIssue: true }),
+    payload: { columnId: row.id, listUrl: row.listUrl, categoryId, page: 1, maxPages: parsingRules.maxPages ?? 1,
+      articleLimit: articleLimit ?? row.articleLimit, imageLimit: imageLimit ?? row.imageLimit,
+      ...(currentIssue === undefined ? {} : { currentIssue, requireCurrentIssue: true }),
       parsingRules, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
   const inserted = await statement.run();
@@ -89,6 +92,8 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
     dispatched: dispatch?.status === 'accepted',
     dispatchMode: dispatch ? 'github-actions' : 'collector-poll',
     dispatchStatus: dispatch?.status ?? 'disabled',
+    articleLimit: articleLimit ?? row.articleLimit,
+    imageLimit: imageLimit ?? row.imageLimit,
   }, 201);
 }
 

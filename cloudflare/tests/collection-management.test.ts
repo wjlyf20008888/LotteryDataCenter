@@ -88,6 +88,41 @@ describe('dynamic collection management and collector contract', () => {
     expect(task).toMatchObject({ articleLimit: 1, executionMode: 'normal' });
   });
 
+  it('persists independent article/image bounds and carries them into manual and scheduled tasks', async () => {
+    await updateColumn(env, columnId, {
+      columnKey: 'news', name: '受控栏目', listUrl: `${origin}/list.aspx?id=1`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+      articleLimit: 5, imageLimit: 3, autoScheduleEnabled: true,
+      schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai' },
+    });
+    const source = await listSourceOverviews(env);
+    expect(source[0].columns[0]).toMatchObject({ articleLimit: 5, imageLimit: 3, autoScheduleEnabled: 1 });
+    const manual = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', { method: 'POST' }), env, '/api/admin/columns/1/run');
+    expect(manual?.status).toBe(201);
+    expect(await manual?.json()).toMatchObject({ articleLimit: 5, imageLimit: 3 });
+    const manualPayload = await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks WHERE column_id=? ORDER BY id DESC LIMIT 1').bind(columnId).first<{ payload: string }>();
+    expect(JSON.parse(manualPayload!.payload)).toMatchObject({ articleLimit: 5, imageLimit: 3 });
+    const scheduled = await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
+    expect(scheduled).toBe(1);
+    expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(0);
+    const scheduledPayload = await env.DB.prepare("SELECT payload_json AS payload FROM collection_tasks WHERE column_id=? AND task_key LIKE 'dynamic:%'").bind(columnId).first<{ payload: string }>();
+    expect(JSON.parse(scheduledPayload!.payload)).toMatchObject({ articleLimit: 5, imageLimit: 3 });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE column_id=?').bind(columnId).first<number>('count')).toBe(1);
+  });
+
+  it('excludes a column from automatic scheduling without disabling manual collection', async () => {
+    await updateColumn(env, columnId, {
+      columnKey: 'news', name: '手动栏目', listUrl: `${origin}/list.aspx?id=1`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+      articleLimit: 2, imageLimit: 0, autoScheduleEnabled: false,
+      schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai' },
+    });
+    expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(0);
+    const manual = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', { method: 'POST' }), env, '/api/admin/columns/1/run');
+    expect(manual?.status).toBe(201);
+    expect(await manual?.json()).toMatchObject({ articleLimit: 2, imageLimit: 0 });
+  });
+
   it('rejects a completed result that exceeds task article or image limits before any commit', async () => {
     const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', {
       method: 'POST', headers: { 'content-type': 'application/json' },
@@ -134,12 +169,30 @@ describe('dynamic collection management and collector contract', () => {
     const html = sourcesContent([{
       id: 1, sourceKey: 'managed', name: '管理员来源', baseUrl: origin, homepageUrl: origin, lotteryId: null,
       licenseStatus: 'approved', accessStatus: 'unknown', isEnabled: 1, requestTimeoutMs: 15000,
-      concurrencyLimit: 1, retryLimit: 1, rulesVersion: 1, createdAt: '', updatedAt: '', columns: [],
+      concurrencyLimit: 1, retryLimit: 1, rulesVersion: 1, createdAt: '', updatedAt: '', columns: [{
+        id: 1, sourceId: 1, columnKey: 'news', name: '受控栏目', listUrl: `${origin}/news`,
+        rules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+        schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai', articleLimit: 5, imageLimit: 3, autoScheduleEnabled: true },
+        articleLimit: 5, imageLimit: 3, autoScheduleEnabled: 1, isEnabled: 1, rulesVersion: 1,
+        lastRunAt: null, nextRunAt: null, createdAt: '', updatedAt: '',
+      }],
     }], 'csrf-token');
     expect(html).toContain('name="licenseStatus"');
     expect(html).toContain('name="accessStatus"');
     expect(html).toContain('/admin/sources/1/delete');
     expect(collectionContent([{ id: 2, sourceKey: 'managed', columnKey: 'news', taskType: 'listing', status: 'queued', progress: 'queued', retryCount: 0 }], 'csrf-token')).toContain('/admin/tasks/2/dispatch');
+    expect(html).toContain('name="articleLimit"');
+    expect(html).toContain('name="imageLimit"');
+    expect(html).toContain('name="autoScheduleEnabled"');
+  });
+
+  it('rejects unsafe or unbounded per-column collection limits', () => {
+    const base = { columnKey: 'bounded', name: 'Bounded', listUrl: 'https://managed.example.test/news', parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' } };
+    expect(() => validateColumnInput({ ...base, articleLimit: 0 })).toThrow();
+    expect(() => validateColumnInput({ ...base, articleLimit: 101 })).toThrow();
+    expect(() => validateColumnInput({ ...base, imageLimit: -1 })).toThrow();
+    expect(() => validateColumnInput({ ...base, imageLimit: 101 })).toThrow();
+    expect(() => validateColumnInput({ ...base, autoScheduleEnabled: 'yes' as unknown as boolean })).toThrow();
   });
 
   it('creates admin-owned sources as approved and enabled with safe defaults', async () => {

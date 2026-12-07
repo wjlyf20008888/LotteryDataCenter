@@ -304,7 +304,11 @@ async function fetchText(url: string): Promise<string> {
   }
 }
 
-interface ListingPayload { categoryId?: number; listUrl?: string; page: number; maxPages: number; articleLimit?: number }
+interface ListingPayload {
+  categoryId?: number; listUrl?: string; page: number; maxPages: number;
+  articleLimit?: number; imageLimit?: number; maxRetries?: number; articleOffset?: number;
+  scheduleWindowKey?: string; listingTaskId?: number;
+}
 
 async function sourceBaseUrl(env: Env, sourceId: number | null): Promise<string> {
   if (sourceId === null) return env.SOURCE_BASE_URL;
@@ -321,11 +325,16 @@ async function collectListing(env: Env, task: ClaimedTask, clock: Clock): Promis
     const fromUrl = Number(parsed.searchParams.get('id'));
     categoryId = Number.isSafeInteger(fromUrl) && fromUrl > 0 ? fromUrl : undefined;
   }
-  const { page, maxPages, articleLimit } = payload;
+  const { page, maxPages, articleLimit, imageLimit, maxRetries, scheduleWindowKey } = payload;
   if (typeof categoryId !== 'number' || !Number.isSafeInteger(categoryId) || categoryId < 1 || ![1, 2].includes(page)
       || ![1, 2].includes(maxPages) || page > maxPages || !task.category) throw new Error('Invalid listing task');
 
-  if (articleLimit !== undefined && (!Number.isSafeInteger(articleLimit) || articleLimit < 1 || articleLimit > 100)) {
+  const effectiveArticleLimit = articleLimit === undefined ? 1 : articleLimit;
+  const effectiveImageLimit = imageLimit === undefined ? 1 : imageLimit;
+  const articleOffset = payload.articleOffset === undefined ? 0 : payload.articleOffset;
+  if (!Number.isSafeInteger(effectiveArticleLimit) || effectiveArticleLimit < 1 || effectiveArticleLimit > 100
+      || !Number.isSafeInteger(effectiveImageLimit) || effectiveImageLimit < 0 || effectiveImageLimit > 100
+      || !Number.isSafeInteger(articleOffset) || articleOffset < 0 || articleOffset > 100) {
     throw new Error('Invalid listing task');
   }
   const baseUrl = await sourceBaseUrl(env, task.sourceId);
@@ -333,26 +342,32 @@ async function collectListing(env: Env, task: ClaimedTask, clock: Clock): Promis
   const listing = parseListing(html, baseUrl, task.category, page);
   const sourceId = task.sourceId ?? await ensureSource(env, env.SOURCE_KEY, env.SOURCE_BASE_URL);
   const now = clock().toISOString();
+  const remaining = Math.max(effectiveArticleLimit - articleOffset, 0);
+  const listingTaskId = payload.listingTaskId ?? task.id;
   const candidates = listing.articles
-    .slice(0, articleLimit ?? listing.articles.length)
-    .map((article) => ({ id: article.sourceArticleId, date: article.archiveDate ?? task.date }));
+    .slice(0, remaining)
+    .map((article) => ({ id: article.sourceArticleId, date: article.archiveDate ?? task.date, imageLimit: effectiveImageLimit, maxRetries, scheduleWindowKey, listingTaskId }));
   const writes = [
     env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,source_id,source_article_id,category_slug,archive_date,
-      status,progress,next_run_at,created_at,updated_at)
+      payload_json,status,progress,next_run_at,created_at,updated_at)
       SELECT 'article:' || CAST(? AS INTEGER) || ':' || json_extract(value,'$.id'),'article',?,json_extract(value,'$.id'),?,json_extract(value,'$.date'),
+        json_object('imageLimit',json_extract(value,'$.imageLimit'),'maxRetries',json_extract(value,'$.maxRetries'),
+          'scheduleWindowKey',json_extract(value,'$.scheduleWindowKey'),'listingTaskId',json_extract(value,'$.listingTaskId')),
         'queued','queued',?,?,? FROM json_each(?) WHERE ${ownsTask}
       ON CONFLICT(task_key) DO NOTHING`)
       .bind(sourceId, sourceId, task.category, now, now, now, JSON.stringify(candidates), ...taskOwner(task, now)),
   ];
   const nextPage = page < maxPages ? findNextPageUrl(html, baseUrl) : undefined;
-  if (nextPage) {
+  if (nextPage && articleOffset + candidates.length < effectiveArticleLimit) {
     const next = new URL(nextPage);
     const expected = new URL(buildListUrl(baseUrl, categoryId, page + 1));
     if (next.origin === expected.origin && next.pathname === expected.pathname
         && next.searchParams.get('id') === String(categoryId) && next.searchParams.get('page') === String(page + 1)) {
       writes.push(enqueueTask(env, {
         key: `${task.key}:next`, type: 'listing', date: task.date, sourceId, category: task.category,
-        payload: { categoryId, page: page + 1, maxPages },
+        payload: { categoryId, page: page + 1, maxPages, articleLimit: effectiveArticleLimit,
+          imageLimit: effectiveImageLimit, maxRetries, articleOffset: articleOffset + candidates.length,
+          scheduleWindowKey, listingTaskId },
       }, now, task));
     }
   }

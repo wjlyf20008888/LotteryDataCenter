@@ -318,10 +318,13 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
         <label>间隔（分钟）<input name="intervalMinutes" type="number" min="1" max="1440" value="30" required></label>
         <label>开始时间<input name="startTime" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" value="08:00" required></label>
         <label>结束时间<input name="endTime" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" value="20:30" required></label>
+        <label>每次最多文章数<input name="articleLimit" type="number" min="1" max="100" value="1" required></label>
+        <label>每次最多图片数<input name="imageLimit" type="number" min="0" max="100" value="1" required></label>
         <label>文章链接选择器<input name="articleLinkSelector" required></label>
         <label>标题选择器<input name="titleSelector" required></label>
         <label>正文选择器<input name="bodySelector" required></label>
       </div>
+      <label><input type="checkbox" name="autoScheduleEnabled" value="1" checked> 启用自动调度</label>
       <button type="submit">新增栏目</button>
     </form>
   </details>`;
@@ -339,11 +342,15 @@ function columnEditForm(column: SourceOverview['columns'][number], csrf: string)
         <label>间隔（分钟）<input name="intervalMinutes" type="number" min="1" max="1440" value="${escapeHtml(schedule.intervalMinutes ?? 30)}" required></label>
         <label>开始时间<input name="startTime" value="${escapeHtml(schedule.startTime ?? '08:00')}" required></label>
         <label>结束时间<input name="endTime" value="${escapeHtml(schedule.endTime ?? '20:30')}" required></label>
+        <label>每次最多文章数<input name="articleLimit" type="number" min="1" max="100" value="${escapeHtml(column.articleLimit ?? schedule.articleLimit ?? 1)}" required></label>
+        <label>每次最多图片数<input name="imageLimit" type="number" min="0" max="100" value="${escapeHtml(column.imageLimit ?? schedule.imageLimit ?? 1)}" required></label>
         <label>文章链接选择器<input name="articleLinkSelector" value="${escapeHtml(column.rules.articleLinkSelector)}" required></label>
         <label>标题选择器<input name="titleSelector" value="${escapeHtml(column.rules.titleSelector)}" required></label>
         <label>正文选择器<input name="bodySelector" value="${escapeHtml(column.rules.bodySelector)}" required></label>
       </div>
       <label><input type="checkbox" name="isEnabled" value="1"${checked(column.isEnabled === 1)}> 启用栏目</label>
+      <label><input type="checkbox" name="autoScheduleEnabled" value="1"${checked(column.autoScheduleEnabled === 1)}> 启用自动调度</label>
+      <div class="muted">当前调度：${escapeHtml(column.lastRunAt ?? '尚未运行')} · 下次运行：${escapeHtml(column.nextRunAt ?? '待计算')}</div>
       <div class="actions"><button type="submit">保存栏目</button>
         <button formaction="/admin/columns/${column.id}/delete" type="submit" class="secondary">删除栏目</button>
         <button formaction="/admin/columns/${column.id}/run" type="submit">立即采集</button></div>

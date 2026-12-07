@@ -25,7 +25,10 @@ export interface ColumnConfig {
   name: string;
   listUrl: string;
   rules: CollectorParsingRules;
-  schedule: Record<string, unknown>;
+  schedule: CollectionScheduleConfig;
+  articleLimit: number;
+  imageLimit: number;
+  autoScheduleEnabled: number;
   isEnabled: number;
   rulesVersion: number;
   lastRunAt: string | null;
@@ -65,7 +68,21 @@ export interface ColumnInput {
   listUrl: string;
   parsingRules: CollectorParsingRules;
   schedule?: Record<string, unknown>;
+  articleLimit?: number;
+  imageLimit?: number;
+  autoScheduleEnabled?: boolean;
   isEnabled?: boolean;
+}
+
+export interface CollectionScheduleConfig {
+  times?: string[];
+  intervalMinutes: number;
+  startTime: string;
+  endTime: string;
+  timezone: 'Asia/Shanghai';
+  articleLimit: number;
+  imageLimit: number;
+  autoScheduleEnabled: boolean;
 }
 
 function text(value: unknown, field: string, max = 200): string {
@@ -111,6 +128,12 @@ function positiveInt(value: unknown, field: string, fallback: number, max: numbe
   return Number(value);
 }
 
+function boundedInt(value: unknown, field: string, fallback: number, min: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || Number(value) < min || Number(value) > max) throw new Error(`${field} is invalid`);
+  return Number(value);
+}
+
 function licenseStatus(value: unknown, field = 'licenseStatus'): LicenseStatus {
   if (typeof value !== 'string' || !sourceLicenseStatuses.includes(value as LicenseStatus)) throw new Error(`${field} is invalid`);
   return value as LicenseStatus;
@@ -151,8 +174,11 @@ export function validateParsingRules(value: unknown): CollectorParsingRules {
   return result;
 }
 
-export function validateSchedule(value: unknown): Record<string, unknown> {
-  if (value === undefined) return { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai' };
+export function validateSchedule(value: unknown): CollectionScheduleConfig {
+  if (value === undefined) return {
+    intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai',
+    articleLimit: 1, imageLimit: 1, autoScheduleEnabled: true,
+  };
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('schedule is invalid');
   const schedule = value as Record<string, unknown>;
   const times = schedule.times;
@@ -162,7 +188,17 @@ export function validateSchedule(value: unknown): Record<string, unknown> {
     if (schedule[key] !== undefined && (typeof schedule[key] !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(schedule[key] as string))) throw new Error(`schedule.${key} is invalid`);
   }
   if (schedule.timezone !== undefined && schedule.timezone !== 'Asia/Shanghai') throw new Error('Only Asia/Shanghai is supported');
-  return { ...schedule, timezone: 'Asia/Shanghai' };
+  const articleLimit = boundedInt(schedule.articleLimit, 'schedule.articleLimit', 1, 1, 100);
+  const imageLimit = boundedInt(schedule.imageLimit, 'schedule.imageLimit', 1, 0, 100);
+  if (schedule.autoScheduleEnabled !== undefined && typeof schedule.autoScheduleEnabled !== 'boolean') throw new Error('schedule.autoScheduleEnabled is invalid');
+  return {
+    ...schedule,
+    intervalMinutes: positiveInt(schedule.intervalMinutes, 'schedule.intervalMinutes', 30, 1440),
+    startTime: typeof schedule.startTime === 'string' ? schedule.startTime : '08:00',
+    endTime: typeof schedule.endTime === 'string' ? schedule.endTime : '20:30',
+    timezone: 'Asia/Shanghai', articleLimit, imageLimit,
+    autoScheduleEnabled: schedule.autoScheduleEnabled === undefined ? true : schedule.autoScheduleEnabled,
+  };
 }
 
 export function validateSourceInput(input: SourceInput, options: UrlValidationOptions = {}): Required<SourceInput> {
@@ -183,26 +219,38 @@ export function validateSourceInput(input: SourceInput, options: UrlValidationOp
   };
 }
 
-export function validateColumnInput(input: ColumnInput, options: UrlValidationOptions = {}): { columnKey: string; name: string; listUrl: string; rulesJson: string; scheduleJson: string; isEnabled: number } {
+export function validateColumnInput(input: ColumnInput, options: UrlValidationOptions = {}): {
+  columnKey: string; name: string; listUrl: string; rulesJson: string; scheduleJson: string;
+  articleLimit: number; imageLimit: number; autoScheduleEnabled: number; isEnabled: number;
+} {
   if (input.isEnabled !== undefined && typeof input.isEnabled !== 'boolean') throw new Error('isEnabled must be boolean');
+  if (input.autoScheduleEnabled !== undefined && typeof input.autoScheduleEnabled !== 'boolean') throw new Error('autoScheduleEnabled must be boolean');
+  const schedule = validateSchedule(input.schedule);
+  const articleLimit = boundedInt(input.articleLimit ?? schedule.articleLimit, 'articleLimit', 1, 1, 100);
+  const imageLimit = boundedInt(input.imageLimit ?? schedule.imageLimit, 'imageLimit', 1, 0, 100);
+  const autoScheduleEnabled = input.autoScheduleEnabled ?? schedule.autoScheduleEnabled;
+  const normalizedSchedule = { ...schedule, articleLimit, imageLimit, autoScheduleEnabled };
   return {
     columnKey: text(input.columnKey, 'columnKey', 80).toLowerCase(),
     name: text(input.name, 'name', 120),
     listUrl: url(input.listUrl, 'listUrl', options),
     rulesJson: JSON.stringify(validateParsingRules(input.parsingRules)),
-    scheduleJson: JSON.stringify(validateSchedule(input.schedule)),
+    scheduleJson: JSON.stringify(normalizedSchedule),
+    articleLimit, imageLimit, autoScheduleEnabled: autoScheduleEnabled ? 1 : 0,
     isEnabled: input.isEnabled === false ? 0 : 1,
   };
 }
 
 function parseColumn(row: Record<string, unknown>): ColumnConfig {
   let rules: CollectorParsingRules;
-  let schedule: Record<string, unknown>;
+  let schedule: CollectionScheduleConfig;
   try { rules = validateParsingRules(JSON.parse(String(row.rulesJson))); } catch { throw new Error(`Column ${row.id} has invalid rules`); }
   try { schedule = validateSchedule(JSON.parse(String(row.scheduleJson))); } catch { throw new Error(`Column ${row.id} has invalid schedule`); }
   return {
     id: Number(row.id), sourceId: Number(row.sourceId), columnKey: String(row.columnKey), name: String(row.name), listUrl: String(row.listUrl),
-    rules, schedule, isEnabled: Number(row.isEnabled), rulesVersion: Number(row.rulesVersion), lastRunAt: row.lastRunAt ? String(row.lastRunAt) : null,
+    rules, schedule, articleLimit: Number(row.articleLimit ?? schedule.articleLimit), imageLimit: Number(row.imageLimit ?? schedule.imageLimit),
+    autoScheduleEnabled: Number(row.autoScheduleEnabled ?? (schedule.autoScheduleEnabled ? 1 : 0)),
+    isEnabled: Number(row.isEnabled), rulesVersion: Number(row.rulesVersion), lastRunAt: row.lastRunAt ? String(row.lastRunAt) : null,
     nextRunAt: row.nextRunAt ? String(row.nextRunAt) : null, createdAt: String(row.createdAt), updatedAt: String(row.updatedAt),
   };
 }
@@ -213,7 +261,8 @@ export async function listSourceOverviews(env: Env): Promise<SourceOverview[]> {
     request_timeout_ms AS requestTimeoutMs,concurrency_limit AS concurrencyLimit,retry_limit AS retryLimit,rules_version AS rulesVersion,
     created_at AS createdAt,updated_at AS updatedAt FROM sources ORDER BY id`).all<Record<string, unknown>>();
   const columns = await env.DB.prepare(`SELECT id,source_id AS sourceId,column_key AS columnKey,name,list_url AS listUrl,rules_json AS rulesJson,
-    schedule_json AS scheduleJson,is_enabled AS isEnabled,rules_version AS rulesVersion,last_run_at AS lastRunAt,next_run_at AS nextRunAt,
+    schedule_json AS scheduleJson,article_limit AS articleLimit,image_limit AS imageLimit,auto_schedule_enabled AS autoScheduleEnabled,
+    is_enabled AS isEnabled,rules_version AS rulesVersion,last_run_at AS lastRunAt,next_run_at AS nextRunAt,
     created_at AS createdAt,updated_at AS updatedAt FROM source_columns ORDER BY source_id,id`).all<Record<string, unknown>>();
   const bySource = new Map<number, ColumnConfig[]>();
   for (const row of columns.results ?? []) {
@@ -266,16 +315,17 @@ export async function createColumn(env: Env, sourceId: number, input: ColumnInpu
   const source = await env.DB.prepare('SELECT id FROM sources WHERE id=?').bind(sourceId).first<{ id: number }>();
   if (!source) throw new Error('source not found');
   const now = nowIso();
-  const row = await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,is_enabled,rules_version,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,1,?,?) RETURNING id`).bind(sourceId, value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.isEnabled, now, now).first<{ id: number }>();
+  const row = await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,article_limit,image_limit,auto_schedule_enabled,is_enabled,rules_version,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?) RETURNING id`).bind(sourceId, value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson,
+      value.articleLimit, value.imageLimit, value.autoScheduleEnabled, value.isEnabled, now, now).first<{ id: number }>();
   if (!row) throw new Error('column was not created');
   return row.id;
 }
 
 export async function updateColumn(env: Env, id: number, input: ColumnInput): Promise<void> {
   const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
-  const result = await env.DB.prepare(`UPDATE source_columns SET column_key=?,name=?,list_url=?,rules_json=?,schedule_json=?,is_enabled=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
-    .bind(value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.isEnabled, nowIso(), id).run();
+  const result = await env.DB.prepare(`UPDATE source_columns SET column_key=?,name=?,list_url=?,rules_json=?,schedule_json=?,article_limit=?,image_limit=?,auto_schedule_enabled=?,is_enabled=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
+    .bind(value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.articleLimit, value.imageLimit, value.autoScheduleEnabled, value.isEnabled, nowIso(), id).run();
   if (result.meta.changes !== 1) throw new Error('column not found');
 }
 

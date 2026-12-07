@@ -136,6 +136,9 @@ function columnInputFromForm(form: URLSearchParams): ColumnInput {
       articleLinkSelector: form.get('articleLinkSelector') ?? '', titleSelector: form.get('titleSelector') ?? '', bodySelector: form.get('bodySelector') ?? '',
     },
     schedule: { intervalMinutes: formNumber(form, 'intervalMinutes'), startTime: form.get('startTime') ?? '', endTime: form.get('endTime') ?? '', timezone: 'Asia/Shanghai' },
+    articleLimit: formNumber(form, 'articleLimit'),
+    imageLimit: formNumber(form, 'imageLimit'),
+    autoScheduleEnabled: form.has('autoScheduleEnabled') && form.get('autoScheduleEnabled') === '1',
     isEnabled: form.has('isEnabled') ? form.get('isEnabled') === '1' : true,
   };
 }

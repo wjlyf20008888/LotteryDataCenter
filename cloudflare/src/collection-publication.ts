@@ -2,24 +2,33 @@ import { enqueueTask, finishTask, ownsTask, taskOwner, type ClaimedTask } from '
 import { LOTTERY_ID, sha256Hex, type Env, type ParsedArticle } from './domain';
 
 export async function stageArticle(env: Env, task: ClaimedTask, article: ParsedArticle, now: string): Promise<void> {
+  let payload: { imageLimit?: unknown; maxRetries?: unknown; scheduleWindowKey?: unknown } = {};
+  try { payload = JSON.parse(task.payload) as typeof payload; } catch { /* fail closed below */ }
+  const imageLimit = payload.imageLimit === undefined ? 1 : Number(payload.imageLimit);
+  if (!Number.isSafeInteger(imageLimit) || imageLimit < 0 || imageLimit > 100) throw new Error('Invalid image limit');
+  const boundedArticle = { ...article, imageUrls: article.imageUrls.slice(0, imageLimit) };
+  const images = JSON.stringify(boundedArticle.imageUrls);
+  const maxRetries = Number.isSafeInteger(payload.maxRetries) && Number(payload.maxRetries) >= 0 && Number(payload.maxRetries) <= 10
+    ? Number(payload.maxRetries) : undefined;
+  const scheduleWindowKey = typeof payload.scheduleWindowKey === 'string' ? payload.scheduleWindowKey : undefined;
   const owner = taskOwner(task, now);
-  const images = JSON.stringify(article.imageUrls);
   await env.DB.batch([
     env.DB.prepare(`INSERT INTO collection_article_stage(task_id,source_id,article_json)
       SELECT ?,?,? WHERE ${ownsTask} ON CONFLICT(task_id) DO NOTHING`)
-      .bind(task.id, task.sourceId, JSON.stringify(article), ...owner),
+      .bind(task.id, task.sourceId, JSON.stringify(boundedArticle), ...owner),
     env.DB.prepare(`INSERT INTO collection_stage_images(stage_id,sort_order,source_url)
       SELECT ?,CAST(key AS INTEGER),value FROM json_each(?) WHERE ${ownsTask}
       ON CONFLICT(stage_id,sort_order) DO NOTHING`).bind(task.id, images, ...owner),
     env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,archive_date,status,progress,payload_json,next_run_at,created_at,updated_at)
-      SELECT 'image:' || CAST(? AS INTEGER) || ':' || key,'image',?,'queued','queued',json_object('stageId',?,'position',CAST(key AS INTEGER)),?,?,?
+      SELECT 'image:' || CAST(? AS INTEGER) || ':' || key,'image',?,'queued','queued',json_object('stageId',?,'position',CAST(key AS INTEGER),'maxRetries',?),?,?,?
       FROM json_each(?) WHERE ${ownsTask} ON CONFLICT(task_key) DO NOTHING`)
-      .bind(task.id, task.date, task.id, now, now, now, images, ...owner),
+      .bind(task.id, task.date, task.id, maxRetries ?? null, now, now, now, images, ...owner),
     enqueueTask(env, {
       key: `publish:${task.id}`, type: 'publish', date: task.date,
-      status: article.imageUrls.length ? 'waiting' : 'queued', payload: { stageId: task.id },
+      status: boundedArticle.imageUrls.length ? 'waiting' : 'queued',
+      payload: { stageId: task.id, ...(maxRetries === undefined ? {} : { maxRetries }), ...(scheduleWindowKey ? { scheduleWindowKey } : {}) },
     }, now, task),
-    finishTask(env, task, now, `staged:${article.imageUrls.length}`),
+    finishTask(env, task, now, `staged:${boundedArticle.imageUrls.length}`),
   ]);
 }
 
@@ -58,7 +67,14 @@ export async function publishStagedArticle(
   if (images.length !== article.imageUrls.length || images.some((image) => !image.sha)) {
     throw new Error('Article images are incomplete');
   }
+  let publishPayload: { scheduleWindowKey?: unknown } = {};
+  try { publishPayload = JSON.parse(task.payload) as typeof publishPayload; } catch { /* optional for manual/legacy tasks */ }
+  const scheduleWindowKey = typeof publishPayload.scheduleWindowKey === 'string' ? publishPayload.scheduleWindowKey : undefined;
   const version = await sha256Hex(JSON.stringify([article, images.map(({ sha }) => sha)]));
+  const prior = await env.DB.prepare('SELECT content_hash AS contentHash FROM articles WHERE source_id=? AND source_article_id=?')
+    .bind(stage.sourceId, article.sourceArticleId).first<{ contentHash: string }>();
+  const isNewArticle = !prior;
+  const isUpdatedArticle = Boolean(prior && prior.contentHash !== version);
   const now = clock().toISOString();
   const owner = taskOwner(task, now);
   const identity = [stage.sourceId, article.sourceArticleId] as const;
@@ -119,4 +135,13 @@ export async function publishStagedArticle(
   );
   const results = await env.DB.batch(statements);
   if (results.at(-1)?.meta.changes !== 1) throw new Error('Publication lost its lease or image references');
+  if (scheduleWindowKey) {
+    const noUpdate = !isNewArticle && !isUpdatedArticle;
+    await env.DB.prepare(`UPDATE collection_schedule_runs SET status=?,candidate_count=candidate_count+1,
+      new_article_count=new_article_count+?,existing_article_count=existing_article_count+?,
+      updated_article_count=updated_article_count+?,skipped_count=skipped_count+?,
+      new_image_count=new_image_count+?,checked_at=? WHERE window_key=?`)
+      .bind(noUpdate ? 'no_update' : 'checked', isNewArticle ? 1 : 0, isNewArticle ? 0 : 1,
+        isUpdatedArticle ? 1 : 0, noUpdate ? 1 : 0, images.length, now, scheduleWindowKey).run();
+  }
 }

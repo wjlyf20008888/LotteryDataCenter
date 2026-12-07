@@ -66,6 +66,8 @@ interface ClaimRow {
   listUrl: string;
   rulesJson: string;
   rulesVersion: number;
+  articleLimit: number;
+  imageLimit: number;
   requestTimeoutMs: number;
   concurrencyLimit: number;
   retryLimit: number;
@@ -197,7 +199,7 @@ function taskLimit(value: unknown, fallback: number, name: string, max: number):
   return parsed;
 }
 
-function taskLimits(raw: string): { articleLimit: number; imageLimit: number } {
+function taskLimits(raw: string, fallbackArticleLimit = 1, fallbackImageLimit = 1): { articleLimit: number; imageLimit: number } {
   let payload: Record<string, unknown> = {};
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -206,8 +208,8 @@ function taskLimits(raw: string): { articleLimit: number; imageLimit: number } {
     throw new Error('Task payload is invalid');
   }
   return {
-    articleLimit: taskLimit(payload.articleLimit, 1, 'articleLimit', maxArticlesPerResult),
-    imageLimit: taskLimit(payload.imageLimit, 1, 'imageLimit', 100),
+    articleLimit: taskLimit(payload.articleLimit, fallbackArticleLimit, 'articleLimit', maxArticlesPerResult),
+    imageLimit: taskLimit(payload.imageLimit, fallbackImageLimit, 'imageLimit', 100),
   };
 }
 
@@ -216,7 +218,8 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
   if (!task || task.columnId === null || task.sourceId === null) return null;
   const row = await env.DB.prepare(`SELECT t.id,t.task_key AS key,t.task_type AS type,t.archive_date AS date,t.source_id AS sourceId,
     t.column_id AS columnId,s.source_key AS sourceKey,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,
-    c.rules_version AS rulesVersion,s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit,
+    c.rules_version AS rulesVersion,c.article_limit AS articleLimit,c.image_limit AS imageLimit,
+    s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit,
     t.payload_json AS payload,t.resume_state_json AS resumeState,t.lease_token AS token,t.lease_expires_at AS leaseExpiresAt,t.lease_generation AS leaseGeneration,
     t.execution_mode AS executionMode,t.fixture_id AS fixtureId
     FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
@@ -227,7 +230,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
 
 function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
   const payload = (() => { try { return JSON.parse(row.payload) as Record<string, unknown>; } catch { return {}; } })();
-  const limits = taskLimits(row.payload);
+  const limits = taskLimits(row.payload, row.articleLimit, row.imageLimit);
   return {
     taskId: String(task.id),
     leaseToken: task.token,

@@ -45,6 +45,16 @@ const leaseMs = 120_000;
 const dispatchDelayMs = 120_000;
 const dispatchSize = 16;
 
+function configuredMaxFailures(task: ClaimedTask): number {
+  try {
+    const value = JSON.parse(task.payload) as { maxRetries?: unknown };
+    if (Number.isSafeInteger(value.maxRetries) && Number(value.maxRetries) >= 0 && Number(value.maxRetries) <= 10) return Number(value.maxRetries);
+  } catch {
+    // A malformed payload remains fail-closed at the platform default.
+  }
+  return maxFailures;
+}
+
 export const ownsTask = `EXISTS (SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?)`;
 export const taskOwner = (task: ClaimedTask, now: string) => [task.id, task.token, now] as const;
 
@@ -96,7 +106,7 @@ export function finishTask(
 
 export async function failTask(env: Env, task: ClaimedTask, error: unknown, clock: Date): Promise<void> {
   const now = clock.toISOString();
-  const terminal = task.retryCount + 1 >= maxFailures;
+  const terminal = task.retryCount + 1 >= configuredMaxFailures(task);
   const next = terminal ? null : new Date(clock.getTime() + 60_000 * 2 ** task.retryCount).toISOString();
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
   await env.DB.prepare(`
@@ -112,13 +122,13 @@ export async function recoverExpiredDynamicTasks(env: Env, clock: Date, executio
   const now = clock.toISOString();
   await env.DB.prepare(`
     UPDATE collection_tasks SET
-      status=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN retry_count+1>=?1 THEN 'failed' ELSE 'queued' END,
-      progress=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN retry_count+1>=?1 THEN 'failed' ELSE 'lease_expired_retry' END,
-      next_run_at=CASE WHEN cancel_requested=1 OR retry_count+1>=?1 THEN NULL
+      status=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN 'failed' ELSE 'queued' END,
+      progress=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN 'failed' ELSE 'lease_expired_retry' END,
+      next_run_at=CASE WHEN cancel_requested=1 OR retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN NULL
         ELSE strftime('%Y-%m-%dT%H:%M:%fZ', ?2, '+' || ((1 << MIN(retry_count,4)) * 60) || ' seconds') END,
-      finished_at=CASE WHEN cancel_requested=1 OR retry_count+1>=?1 THEN ?2 ELSE NULL END,
+      finished_at=CASE WHEN cancel_requested=1 OR retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN ?2 ELSE NULL END,
       retry_count=retry_count+CASE WHEN cancel_requested=1 THEN 0 ELSE 1 END,
-      retry_after=CASE WHEN cancel_requested=1 OR retry_count+1>=?1 THEN NULL
+      retry_after=CASE WHEN cancel_requested=1 OR retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN NULL
         ELSE strftime('%Y-%m-%dT%H:%M:%fZ', ?2, '+' || ((1 << MIN(retry_count,4)) * 60) || ' seconds') END,
       last_error=CASE WHEN cancel_requested=1 THEN 'Task cancelled' ELSE 'Task lease expired' END,
       updated_at=?2,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL

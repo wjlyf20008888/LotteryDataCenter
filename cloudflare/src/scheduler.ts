@@ -26,7 +26,9 @@ export async function runScheduled(env: Env, scheduledAt = new Date(), clock = n
     if (env.LEGACY_SCHEDULER_ENABLED !== 'false' && time >= '08:00' && time <= '20:30' && minute % 30 === 0) {
       for (const category of categories) jobs.push({
         key: `listing:${date}T${time}:${category.categoryId}:1`, type: 'listing', date, category: category.slug,
-        payload: { categoryId: category.categoryId, page: 1, maxPages: 2 },
+        // Legacy jobs are explicit too; missing bounds must never mean
+        // unlimited pagination. Dynamic source columns use their own D1 config.
+        payload: { categoryId: category.categoryId, page: 1, maxPages: 2, articleLimit: 2, imageLimit: 1 },
       });
     }
     if ((hour === 21 && minute >= 36) || hour === 22 || hour === 23) {

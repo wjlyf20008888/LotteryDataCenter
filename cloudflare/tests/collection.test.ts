@@ -147,6 +147,22 @@ describe('local collection queue and publication', () => {
     expect((await task('source-specific-listing')).status).toBe('succeeded');
   });
 
+  it.each([1, 2, 5, 10])('enforces articleLimit=%s across listing pages', async (articleLimit) => {
+    const listingId = await enqueue({
+      key: `bounded-listing-${articleLimit}`, type: 'listing', category: '挂牌图文',
+      payload: { categoryId: 1, page: 1, maxPages: 2, articleLimit, imageLimit: 0 },
+    });
+    await deliver(listingId);
+    const next = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind(`bounded-listing-${articleLimit}:next`).first<{ id: number }>();
+    if (next) await deliver(next.id);
+    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_tasks WHERE task_type='article' AND task_key LIKE ?")
+      .bind(`article:${listingId}:%`).first<number>('count');
+    expect(count).toBe(Math.min(articleLimit, 2));
+    const imageLimit = await env.DB.prepare("SELECT payload_json AS payload FROM collection_tasks WHERE task_type='article' AND task_key LIKE ? ORDER BY id LIMIT 1")
+      .bind(`article:${listingId}:%`).first<{ payload: string }>();
+    expect(JSON.parse(imageLimit!.payload)).toMatchObject({ imageLimit: 0 });
+  });
+
   it('backs off failures, recovers an interrupted claim by type, and rejects an obsolete lease', async () => {
     const id = await enqueue({ key: 'recovery', type: 'listing', category: '挂牌图文', payload: { categoryId: 1, page: 1, maxPages: 1 } });
     const claims = await Promise.all([claimTask(env, id, clock), claimTask(env, id, clock)]);
