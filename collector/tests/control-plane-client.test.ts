@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { assertArticleLimit, CloudflareCollectorClient, ControlPlaneError } from '../src/index.js';
+
+test('fails closed when a claimed task omits articleLimit', async () => {
+  const client = new CloudflareCollectorClient({
+    baseUrl: 'https://preview.example.invalid',
+    token: 'local-test-token',
+    fetchImpl: async () => new Response(JSON.stringify({ tasks: [{
+      taskId: '6',
+      leaseToken: 'local-lease',
+      leaseExpiresAt: '2026-12-07T08:30:00.000Z',
+      leaseGeneration: 1,
+      rulesVersion: 1,
+      sourceId: '993345',
+      columnId: 'mystery-gallery',
+      listUrl: 'https://993345.com/list.aspx?id=89',
+      parsingRules: { articleLinkSelector: 'a[href*="article.aspx"]', titleSelector: 'h1', bodySelector: 'body' },
+    }] }), { status: 200, headers: { 'content-type': 'application/json' } }),
+  });
+
+  await assert.rejects(() => client.runBatch(1), (error: unknown) => {
+    return error instanceof ControlPlaneError && error.status === 502 && /explicit articleLimit/.test(error.message);
+  });
+});
+
+test('final submission guard rejects a result that exceeds articleLimit', () => {
+  assert.doesNotThrow(() => assertArticleLimit('6', 1, [{}]));
+  assert.throws(() => assertArticleLimit('6', 1, new Array(10).fill({})), /ARTICLE_LIMIT_EXCEEDED/);
+  assert.throws(() => assertArticleLimit('6', 0, []), /INVALID_ARTICLE_LIMIT/);
+});

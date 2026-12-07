@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { HttpClient } from '../src/http/client.js';
-import { Collector, InMemoryCollectorStore, JsonFileCollectorStore, UrlPolicy, UnsafeUrlError, parseCollectorJob } from '../src/index.js';
+import { assertArticleLimit, Collector, InMemoryCollectorStore, JsonFileCollectorStore, UrlPolicy, UnsafeUrlError, parseCollectorJob } from '../src/index.js';
 
 interface MockServer {
   baseUrl: string;
@@ -65,6 +65,17 @@ async function startMockServer(): Promise<MockServer> {
     }
     if (path === '/site-a/a3') {
       send(res, 200, articleHtml('A3', '第三篇正文'), 'text/html; charset=utf-8');
+      return;
+    }
+
+    if (path === '/limit/list') {
+      const links = Array.from({ length: 10 }, (_, index) => `<a class="a-link" href="/limit/article-${index + 1}">限制测试${index + 1}</a>`).join('');
+      send(res, 200, links, 'text/html; charset=utf-8');
+      return;
+    }
+    if (/^\/limit\/article-\d+$/.test(path)) {
+      const number = path.slice('/limit/article-'.length);
+      send(res, 200, articleHtml(`限制测试${number}`, `限制测试正文${number}`), 'text/html; charset=utf-8');
       return;
     }
 
@@ -352,6 +363,51 @@ test('honors a task articleLimit without scheduling the remaining listing links'
   }
 });
 
+test('D74 regression: ten valid candidates with articleLimit one submit only one article', async () => {
+  const mock = await startMockServer();
+  try {
+    const collector = new Collector({ urlPolicy: testPolicy(), store: new InMemoryCollectorStore() });
+    const limitedTask = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+      listUrl: `${mock.baseUrl}/limit/list`,
+      articleLimit: 1,
+      parsingRules: { articleLinkSelector: 'a.a-link', titleSelector: 'h1.title', bodySelector: '.content' },
+    })] }).tasks[0];
+    const result = await collector.run({ taskConcurrencyLimit: 4, tasks: [limitedTask] });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.statistics.articleCount, 1);
+    assert.equal(result.statistics.imageCount, 0);
+    assert.equal(result.results[0].articles.length, 1);
+    assert.equal(mock.requests.get('/limit/article-1') ?? 0, 1);
+    for (let index = 2; index <= 10; index += 1) assert.equal(mock.requests.get(`/limit/article-${index}`) ?? 0, 0);
+    assert.doesNotThrow(() => assertArticleLimit(limitedTask.taskId, limitedTask.articleLimit, result.results[0].articles));
+    assert.throws(() => assertArticleLimit(limitedTask.taskId, 1, new Array(10).fill({})), /ARTICLE_LIMIT_EXCEEDED/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('enforces the articleLimit matrix independently of maxTasks', async () => {
+  const mock = await startMockServer();
+  try {
+    for (const limit of [1, 2, 5, 10]) {
+      const collector = new Collector({ urlPolicy: testPolicy(), store: new InMemoryCollectorStore() });
+      const limitedTask = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+        taskId: `limit-${limit}`,
+        listUrl: `${mock.baseUrl}/limit/list`,
+        articleLimit: limit,
+        parsingRules: { articleLinkSelector: 'a.a-link', titleSelector: 'h1.title', bodySelector: '.content', maxPages: 3 },
+      })] }).tasks[0];
+      const result = await collector.run({ taskConcurrencyLimit: 1, tasks: [limitedTask] });
+      assert.equal(result.status, 'completed');
+      assert.equal(result.statistics.articleCount, limit);
+      assert.equal(result.results[0].articles.length, limit);
+      assert.equal(result.statistics.skippedArticleCount, 0);
+    }
+  } finally {
+    await mock.close();
+  }
+});
+
 test('incremental rerun skips processed articles and does not redownload images', async () => {
   const mock = await startMockServer();
   try {
@@ -500,6 +556,27 @@ test('downloads JPEG, PNG, WebP and unknown-length images with SHA-256 integrity
     assert.equal(result.results[0].articles[0].images.length, 4);
     assert.deepEqual(result.results[0].articles[0].images.map((image) => image.contentType), ['image/jpeg', 'image/png', 'image/webp', 'image/png']);
     assert.equal(result.statistics.downloadBytes, jpeg.length + sharedPng.length + webp.length + Buffer.byteLength('no-length'));
+  } finally {
+    await mock.close();
+  }
+});
+
+test('enforces imageLimit independently from articleLimit', async () => {
+  const mock = await startMockServer();
+  try {
+    const collector = new Collector({ urlPolicy: testPolicy() });
+    const limitedImages = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+      listUrl: `${mock.baseUrl}/formats/list`,
+      taskId: 'image-limit',
+      articleLimit: 1,
+      imageLimit: 1,
+      parsingRules: { articleLinkSelector: 'a.detail', titleSelector: 'h1.title', bodySelector: '.content', imageSelector: 'img.photo' },
+    })] }).tasks[0];
+    const result = await collector.run({ tasks: [limitedImages] });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.statistics.articleCount, 1);
+    assert.equal(result.statistics.imageCount, 1);
+    assert.equal(result.results[0].articles[0].images.length, 1);
   } finally {
     await mock.close();
   }

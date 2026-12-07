@@ -8,7 +8,7 @@ export { parseArticleImageCandidates, parseCarouselImageCandidates, parseGallery
 export { NINE_NINE_THREE_THREE_FOUR_FIVE_CHANNELS, NINE_NINE_THREE_THREE_FOUR_FIVE_FORUM_CHANNELS, NINE_NINE_THREE_THREE_FOUR_FIVE_HOSTS } from './parsing/993345-rules.js';
 export { parseForumPostPage } from './parsing/forum-parser.js';
 export { resolveGalleryIssue } from './parsing/gallery-issue-resolver.js';
-export { CloudflareCollectorClient, ControlPlaneError, resolveControlPlaneUrl } from './control-plane/client.js';
+export { assertArticleLimit, CloudflareCollectorClient, ControlPlaneError, resolveControlPlaneUrl } from './control-plane/client.js';
 export { FixtureCollectorClient } from './fixture-client.js';
 export { verifyPreviewFixtureToken } from './fixture-auth-probe.js';
 export { FIXTURE_ALLOWLIST, createFixtureFetch, fixtureUrl, loadFixture } from './fixture-catalog.js';

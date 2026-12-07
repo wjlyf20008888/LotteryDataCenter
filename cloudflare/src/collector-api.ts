@@ -206,6 +206,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
 
 function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
   const payload = (() => { try { return JSON.parse(row.payload) as Record<string, unknown>; } catch { return {}; } })();
+  const articleLimit = payload.articleLimit === undefined ? 1 : Number(payload.articleLimit);
   return {
     taskId: String(task.id),
     leaseToken: task.token,
@@ -221,7 +222,9 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     requestTimeoutMs: row.requestTimeoutMs,
     maxRetries: row.retryLimit,
     retryBaseDelayMs: Number(payload.retryBaseDelayMs ?? 250),
-    articleLimit: payload.articleLimit === undefined ? undefined : Number(payload.articleLimit),
+    // A missing limit must fail closed. The Collector treats this as the
+    // maximum number of articles for one task, never as unlimited work.
+    articleLimit,
     currentIssue: payload.currentIssue === undefined ? undefined : Number(payload.currentIssue),
     requireCurrentIssue: payload.requireCurrentIssue === true,
     imageLimit: payload.imageLimit === undefined ? undefined : Number(payload.imageLimit),

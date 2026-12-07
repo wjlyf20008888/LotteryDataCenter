@@ -73,6 +73,35 @@ export class ControlPlaneDiagnosticError extends Error {
   }
 }
 
+/**
+ * Defense-in-depth check immediately before a task result is submitted.
+ * The collector should stop scheduling before this point; if it does not,
+ * fail closed instead of allowing an oversized result into the control plane.
+ */
+export function assertArticleLimit(taskId: string, articleLimit: number | undefined, articles: readonly unknown[]): void {
+  if (articleLimit === undefined) return;
+  if (!Number.isSafeInteger(articleLimit) || articleLimit < 1 || articleLimit > 100) {
+    throw new ControlPlaneDiagnosticError({
+      stage: 'control-plane',
+      name: 'InvalidArticleLimit',
+      code: 'INVALID_ARTICLE_LIMIT',
+      networkClass: 'UNKNOWN',
+      message: `invalid articleLimit for task ${taskId}`,
+      taskId,
+    });
+  }
+  if (articles.length > articleLimit) {
+    throw new ControlPlaneDiagnosticError({
+      stage: 'control-plane',
+      name: 'ArticleLimitExceeded',
+      code: 'ARTICLE_LIMIT_EXCEEDED',
+      networkClass: 'UNKNOWN',
+      message: `collector returned ${articles.length} articles for articleLimit ${articleLimit}`,
+      taskId,
+    });
+  }
+}
+
 const diagnosticPrefix = 'COLLECTOR_DIAGNOSTIC:';
 
 function safeDiagnosticMessage(value: string): string {
@@ -199,6 +228,9 @@ function asLeasedTask(value: unknown): LeasedCollectorTask {
   if (typeof raw.leaseToken !== 'string' || typeof raw.leaseExpiresAt !== 'string' || !Number.isSafeInteger(raw.leaseGeneration) || !Number.isSafeInteger(raw.rulesVersion)) {
     throw new ControlPlaneError(502, 'Cloudflare returned an incomplete task lease');
   }
+  if (raw.articleLimit === undefined) {
+    throw new ControlPlaneError(502, 'Cloudflare returned a task without an explicit articleLimit');
+  }
   const task = parseCollectorJob({ tasks: [value] }).tasks[0];
   return { ...task, leaseToken: raw.leaseToken, leaseExpiresAt: raw.leaseExpiresAt, leaseGeneration: Number(raw.leaseGeneration), rulesVersion: Number(raw.rulesVersion) };
 }
@@ -299,6 +331,13 @@ export class CloudflareCollectorClient {
     if (!taskResult) {
       await this.submitFailure(task, runId, 'Collector returned no task result');
       return { taskId: task.taskId, status: 'failed', runId, error: 'Collector returned no task result' };
+    }
+    try {
+      assertArticleLimit(task.taskId, task.articleLimit, taskResult.articles);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      await this.submitFailure(task, runId, message);
+      return { taskId: task.taskId, status: 'failed', runId, error: message };
     }
     await this.progress(task, runId, taskResult.status, taskResult.resumeState, taskStatistics(taskResult));
     await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/result`, {

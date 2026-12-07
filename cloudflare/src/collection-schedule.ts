@@ -84,6 +84,10 @@ export async function enqueueDueDynamicColumns(env: Env, scheduledAt = new Date(
         requestTimeoutMs: row.requestTimeoutMs,
         concurrencyLimit: row.concurrencyLimit,
         maxRetries: row.retryLimit,
+        // Dynamic tasks must carry explicit bounds. The Collector rejects a
+        // missing articleLimit instead of silently expanding the collection.
+        articleLimit: 1,
+        imageLimit: 1,
       },
     }, now);
   }));

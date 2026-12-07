@@ -212,7 +212,7 @@ describe('dynamic collection management and collector contract', () => {
     const payload = await claim.json() as { tasks: Array<Record<string, unknown>> };
     expect(payload.tasks).toHaveLength(1);
     const task = payload.tasks[0];
-    expect(task).toMatchObject({ sourceId: 'example', columnId: 'news', listUrl: `${origin}/list.aspx?id=1`, concurrencyLimit: 1, leaseGeneration: 1, rulesVersion: 1 });
+    expect(task).toMatchObject({ sourceId: 'example', columnId: 'news', listUrl: `${origin}/list.aspx?id=1`, concurrencyLimit: 1, articleLimit: 1, imageLimit: 1, leaseGeneration: 1, rulesVersion: 1 });
 
     const duplicateClaim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-b', maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
     expect((await duplicateClaim.json() as { tasks: unknown[] }).tasks).toHaveLength(0);
@@ -340,6 +340,7 @@ describe('dynamic collection management and collector contract', () => {
     const secondClaim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-b' }), headers: { 'content-type': 'application/json' } });
     const task2 = (await secondClaim.json() as { tasks: Array<Record<string, unknown>> }).tasks.find((item) => item.taskId === String(secondTask?.id));
     expect(task2).toBeTruthy();
+    expect(task2?.articleLimit).toBe(1);
     const duplicate = await request(`/api/collector/tasks/${task2!.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task2!.leaseToken, status: 'completed', articles: [article] }), headers: { 'content-type': 'application/json' } });
     expect(duplicate.status).toBe(200);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
