@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseMaxTasks, PREVIEW_CONTROL_PLANE_ORIGIN, readActionsRunnerConfig } from '../src/actions-runner.js';
+import { actionsExitCode, parseMaxTasks, PREVIEW_CONTROL_PLANE_ORIGIN, readActionsRunnerConfig } from '../src/actions-runner.js';
 import { ControlPlaneError, resolveControlPlaneUrl } from '../src/control-plane/client.js';
 
 const baseEnv = {
@@ -54,4 +54,12 @@ test('control-plane grants cannot redirect the collector token to another origin
   assert.equal(resolveControlPlaneUrl(base, '/api/collector/images/grant'), 'https://collector.example.test/api/collector/images/grant');
   assert.throws(() => resolveControlPlaneUrl(base, 'https://evil.example.test/upload'), (error: unknown) => error instanceof ControlPlaneError && error.status === 502);
   assert.throws(() => resolveControlPlaneUrl(base, '//evil.example.test/upload'), (error: unknown) => error instanceof ControlPlaneError && error.status === 502);
+});
+
+test('partial and failed normal collector results return non-zero exit codes', () => {
+  assert.equal(actionsExitCode([]), 0);
+  assert.equal(actionsExitCode([{ status: 'completed' }]), 0);
+  assert.equal(actionsExitCode([{ status: 'partial' }]), 1);
+  assert.equal(actionsExitCode([{ status: 'failed' }]), 1);
+  assert.equal(actionsExitCode([{ status: 'completed' }, { status: 'partial' }]), 1);
 });
