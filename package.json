@@ -9,6 +9,7 @@
     "start": "node dist/collector/src/cli.js",
     "collector:run": "node dist/collector/src/actions-runner.js",
     "collector:fixture": "node dist/collector/src/fixture-runner.js",
+    "collector:fixture:auth-probe": "node dist/collector/src/fixture-auth-probe-runner.js",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test dist/collector/tests/*.test.js"
   },

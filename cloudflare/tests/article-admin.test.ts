@@ -95,4 +95,15 @@ describe('admin article center', () => {
     const after = await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<{ count: number }>();
     expect(after?.count).toBe(before?.count);
   });
+
+  it('merges the image center into the article center and keeps the image API session-protected', async () => {
+    expect((await request('/api/admin/images', {})).status).toBe(401);
+    const images = await request('/api/admin/images?limit=10');
+    expect(images.status).toBe(200);
+    expect(await images.json()).toMatchObject({ total: 1, items: [expect.objectContaining({ id: 1, articleCount: 1, sourceName: '金多宝心水论坛' })] });
+    const gallery = await request('/admin/articles?view=gallery');
+    expect(gallery.status).toBe(200);
+    expect(await gallery.text()).toContain('图片图库');
+    expect((await request('/admin/images')).status).toBe(404);
+  });
 });

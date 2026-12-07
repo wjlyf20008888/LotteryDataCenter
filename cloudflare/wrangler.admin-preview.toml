@@ -1,0 +1,60 @@
+name = "lottery-data-center-preview"
+account_id = "3e0ba8165b1c80d43e80eb7bf397ca22"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = true
+
+[triggers]
+crons = []
+
+# Both entries target the dedicated preview D1.
+[[d1_databases]]
+binding = "DB"
+database_name = "lottery-data-admin-cpu-preview"
+database_id = "d648ac78-5e57-44b8-9e08-d275d9a58104"
+migrations_dir = "migrations"
+
+[[previews.d1_databases]]
+binding = "DB"
+database_name = "lottery-data-admin-cpu-preview"
+database_id = "d648ac78-5e57-44b8-9e08-d275d9a58104"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "IMAGES_BUCKET"
+bucket_name = "lottery-data-image-cpu-preview"
+
+[vars]
+GITHUB_ACTIONS_DISPATCH_ENABLED = "false"
+FIXTURE_API_ENABLED = "false"
+FIXTURE_AUTH_PROBE_ENABLED = "false"
+WORKER_ENVIRONMENT = "preview"
+GITHUB_API_BASE_URL = "https://api.github.com"
+GITHUB_OWNER = "liming12345688"
+GITHUB_REPO = "LotteryDataCenter"
+GITHUB_WORKFLOW_ID = "collector-preview.yml"
+GITHUB_WORKFLOW_REF = "main"
+ADMIN_ALLOWED_ORIGINS = "https://lottery-data-center-preview.liming12345688.workers.dev"
+SCHEDULED_JOBS_ENABLED = "false"
+DYNAMIC_SCHEDULER_ENABLED = "false"
+LEGACY_SCHEDULER_ENABLED = "false"
+SOURCE_BASE_URL = "https://disabled.invalid"
+SOURCE_KEY = "preview-disabled"
+IMAGE_ALLOWED_HOSTS = "lottery-data-center-preview.liming12345688.workers.dev,xamtu.49tu.vip,tk.tutu.finance"
+IMAGE_MAX_BYTES = "10485760"
+IMAGE_CONNECT_TIMEOUT_MS = "5000"
+IMAGE_TOTAL_TIMEOUT_MS = "15000"
+IMAGE_READ_IDLE_TIMEOUT_MS = "5000"
+IMAGE_MAX_REDIRECTS = "3"
+IMAGE_CPU_TEST_ENABLED = "false"
+IMAGE_CPU_TEST_SOURCE_BASE_URL = "https://lottery-data-center-preview.liming12345688.workers.dev"
+
+[previews.observability]
+enabled = true
+head_sampling_rate = 1
+
+[previews.observability.logs]
+enabled = true
+invocation_logs = true
+persist = true

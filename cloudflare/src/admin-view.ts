@@ -2,12 +2,12 @@ import type { AdminSession } from './admin-auth';
 import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery } from './article-admin';
 import type { SourceOverview } from './collection-config';
 import type { CalendarRow } from './domain';
+import type { AdminImageListResult, ImageListQuery } from './image-admin';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
   { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
-  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '图文资料检索和内容审核入口。' },
-  { path: '/admin/images', title: '图片资源', group: '资料管理', description: '图片索引、引用与存储管理入口。' },
+  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及八个采集分栏目。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
   { path: '/admin/collection', title: '采集任务', group: '采集管理', description: '任务队列、调度记录和失败重试入口。' },
@@ -121,7 +121,7 @@ export function dashboardContent(metrics: { archives: number; articles: number; 
   return `<div class="metrics">${[
     ['归档日期', metrics.archives, '/admin/calendar'],
     ['已发布图文', metrics.articles, '/admin/articles'],
-    ['已发布图片', metrics.images, '/admin/images'],
+    ['已发布图片', metrics.images, '/admin/articles?view=gallery'],
     ['失败任务', metrics.failed, '/admin/collection'],
   ].map(([title, count, path]) =>
     `<a class="panel metric" href="${path}"><span>${title}</span><strong>${escapeHtml(count)}</strong></a>`).join('')}</div>
@@ -201,7 +201,8 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
       <td>${article.hasImages ? `有（${article.imageCount}）` : '无'}</td>
       <td><a href="/admin/articles/${article.id}">查看详情</a></td>
     </tr>`).join('') : '<tr><td colspan="9">没有符合条件的文章。</td></tr>';
-  return `<section class="panel">
+  return `${articleCenterNav('all')}
+  <section class="panel">
     <form class="config-form article-filters" method="get" action="/admin/articles">
       <div class="form-grid">
         <label>标题、正文或 URL<input name="q" value="${escapeHtml(query.q)}" maxlength="120" placeholder="搜索文章"></label>
@@ -220,6 +221,38 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
     </table>
     <div class="actions pagination">${previous}${next}</div>
   </section>`;
+}
+
+function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all'): string {
+  const links = [
+    ['overview', '资料总览', '/admin/articles?view=overview'],
+    ['all', '全部资料', '/admin/articles'],
+    ['gallery', '图片图库', '/admin/articles?view=gallery'],
+  ] as const;
+  const channels = [
+    ['金牌彩图', '102'], ['白姐彩图', '88'], ['看图解码', '86'], ['十二码中特图', '040'],
+    ['玄机图库', '89'], ['四不像图', '108'], ['精华帖子', 'gsb'], ['高手精帖', 'gsb2'],
+  ];
+  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}<span class="nav-divider">采集分栏目</span>${channels.map(([label, key]) => `<a href="/admin/articles?view=all&channel=${encodeURIComponent(key)}">${label}</a>`).join('')}</nav>`;
+}
+
+function imageDate(value: string): string { return value.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC'); }
+
+export function articleOverviewContent(stats: { currentIssue: number | null; activeChannels: number; articles: number; images: number; todayArticles: number; todayImages: number; uploadedImages: number; failedImages: number; pending: number; duplicates: number }): string {
+  return `${articleCenterNav('overview')}<div class="metrics">${[
+    ['当前采集期数', stats.currentIssue ?? '待识别'], ['有效栏目', stats.activeChannels], ['当期文章', stats.articles], ['当期图片', stats.images],
+    ['今日新增文章', stats.todayArticles], ['今日新增图片', stats.todayImages], ['上传成功', stats.uploadedImages], ['上传失败', stats.failedImages],
+    ['待处理', stats.pending], ['重复数据', stats.duplicates],
+  ].map(([label, value]) => `<div class="panel metric"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><section class="panel"><p class="muted">统计来自当前 Worker 绑定的 D1 articles、images、article_images、image_uploads 和 source_columns。</p></section>`;
+}
+
+export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery): string {
+  const pages = Math.max(1, Math.ceil(result.total / result.limit));
+  const currentPage = Math.floor(result.offset / result.limit) + 1;
+  const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/articles?view=gallery&offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
+  const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/articles?view=gallery&offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
+  const rows = result.items.length ? result.items.map((image) => `<tr><td>${image.id}</td><td><a href="${escapeHtml(image.url)}"><img class="gallery-thumb" src="${escapeHtml(image.url)}" alt="图片 ${image.id}" loading="lazy"></a></td><td>${escapeHtml(image.articleTitle ?? '独立图库图片')}</td><td>${escapeHtml(image.sourceName ?? '—')}</td><td>${escapeHtml(image.columnName ?? '—')}</td><td>${image.issueNo ?? '待识别'}</td><td>${escapeHtml(image.contentType)}</td><td>${image.byteSize}</td><td>${image.articleCount}</td><td><code>${escapeHtml(image.sha256.slice(0, 16))}…</code></td></tr>`).join('') : '<tr><td colspan="10">没有图片。</td></tr>';
+  return `${articleCenterNav('gallery')}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery"><div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
 }
 
 export function articleDetailContent(article: AdminArticleDetail): string {
@@ -434,6 +467,10 @@ export function adminStylesheet(): Response {
     .secondary { background: #fff; color: var(--primary); }
     .content { max-width: 1230px; padding: clamp(1rem, 3vw, 2.2rem); }
     .intro { margin: .45rem 0 1.35rem; }
+    .article-center-nav { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 1rem; padding: .7rem; background: #eef5f4; border-radius: .55rem; }
+    .article-center-nav a { padding: .3rem .55rem; border-radius: .35rem; text-decoration: none; }
+    .article-center-nav a[aria-current="page"] { background: var(--primary); color: #fff; }
+    .article-center-nav .nav-divider { color: var(--muted); padding: .3rem .2rem; font-weight: 650; }
     .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .9rem; margin-bottom: 1rem; }
     .dashboard-empty { margin: 0 0 1rem; }
     .panel { background: white; border: 1px solid var(--line); border-radius: .65rem; padding: 1.1rem; }
@@ -468,6 +505,7 @@ export function adminStylesheet(): Response {
     .article-images figure { margin: 0; }
     .article-images img { display: block; width: 100%; max-height: 260px; object-fit: contain; background: #f3f6fa; border: 1px solid var(--line); border-radius: .35rem; }
     .article-images figcaption { margin-top: .35rem; color: var(--muted); font-size: .82rem; overflow-wrap: anywhere; }
+    .gallery-thumb { display: block; width: 72px; height: 52px; object-fit: contain; background: #f3f6fa; border: 1px solid var(--line); border-radius: .3rem; }
     dt { font-weight: 650; }
     dd + dt { margin-top: .65rem; }
     @media (max-width: 820px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

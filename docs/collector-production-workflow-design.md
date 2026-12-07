@@ -26,13 +26,16 @@ duplicate trigger waits or exits rather than cancelling the owner of a lease.
 
 ## Credentials and minimum permissions
 
-- Cloudflare stores a GitHub App installation token as the secret
-  `GITHUB_APP_TOKEN`; the App needs `Actions: write` on this private
+- Cloudflare stores `GITHUB_APP_ID`, `GITHUB_APP_INSTALLATION_ID`, and
+  `GITHUB_APP_PRIVATE_KEY` as Worker Secrets and mints a short-lived
+  installation token. The App needs `Actions: write` on this private
   repository. `Contents: read` is needed only if the workflow checks out
   private code. It must not have Contents write, Administration, or Secrets
   management permissions.
 - The runner receives `COLLECTOR_API_BASE_URL` and
-  `COLLECTOR_INGEST_TOKEN` as repository or environment secrets. The token is
+  `COLLECTOR_INGEST_TOKEN` as repository or environment secrets. This is the
+  same independent value configured in Cloudflare as `COLLECTOR_API_TOKEN`; the
+  legacy runner-side name is retained for compatibility. The token is
   independent from the Admin session and is never printed.
 - The runner receives no R2 management credential. Images use the per-task,
   short-lived Cloudflare grant and stable SHA-256 object key.
@@ -59,6 +62,8 @@ available.
 ## Rollout gate
 
 Before enabling this design, separately approve the production D1 migration,
-Cloudflare `GITHUB_APP_TOKEN`, the collector token, repository environment
+Cloudflare GitHub App Secrets (`GITHUB_APP_ID`,
+`GITHUB_APP_INSTALLATION_ID`, `GITHUB_APP_PRIVATE_KEY`), the collector token,
+repository environment
 protection, and a low-volume canary. The current repository has none of these
 production secrets and does not call the production API by default.

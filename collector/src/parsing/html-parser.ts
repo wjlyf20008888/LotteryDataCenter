@@ -1,5 +1,7 @@
 import { load, type CheerioAPI } from 'cheerio';
 import type { ListPage, ParsedArticle, ParsingRules } from '../types.js';
+import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './image-parsers.js';
+import { resolveIssue } from '../current-issue.js';
 
 function normalizeText(value: string): string {
   return value
@@ -68,8 +70,9 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
   const publishedAt = rules.dateSelector ? normalizeText($(rules.dateSelector).first().text()) || undefined : undefined;
   const imageUrls: string[] = [];
   const seen = new Set<string>();
-  if (rules.imageSelector) {
-    $(rules.imageSelector).each((_, element) => {
+  const selector = rules.imageSelector || rules.imageSelectors?.join(',');
+  if (selector) {
+    $(selector).each((_, element) => {
       const raw = $(element).attr(rules.imageAttribute ?? 'src')?.trim();
       if (!raw) {
         return;
@@ -81,5 +84,11 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
       }
     });
   }
-  return { title, body, publishedAt, imageUrls };
+  const candidates = rules.imageMode === 'gallery'
+    ? parseGalleryImageCandidates(html, baseUrl)
+    : rules.imageMode === 'carousel'
+      ? parseCarouselImageCandidates(html, baseUrl)
+      : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
+  const issueText = rules.issueSelector ? normalizeText($(rules.issueSelector).first().text()) : `${title}\n${body}`;
+  return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) };
 }

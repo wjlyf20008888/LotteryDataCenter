@@ -1,0 +1,195 @@
+import { beijingDate, jsonResponse, nowIso, type Env } from './domain';
+import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
+import { enqueueTask } from './collection-tasks';
+import { dispatchCollectorTask, dispatchDueCollectorBatch, prepareCollectorTaskDispatch } from './github-dispatch';
+
+async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
+  const declared = Number(request.headers.get('content-length') ?? '0');
+  if (declared > 64 * 1024) return null;
+  try {
+    const text = await request.text();
+    if (text.length > 64 * 1024) return null;
+    const value = JSON.parse(text) as unknown;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function response(data: unknown, status = 200): Response {
+  return jsonResponse(data, status, { 'cache-control': 'private, no-store' });
+}
+
+function bad(message: string, status = 400): Response {
+  return response({ error: message }, status);
+}
+
+function methodNotAllowed(allow: string): Response {
+  return new Response(null, { status: 405, headers: { allow, 'cache-control': 'private, no-store' } });
+}
+
+function failure(error: unknown): Response {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/UNIQUE constraint failed/i.test(message)) return bad('来源标识或栏目标识已存在。', 409);
+  if (/dependent records|cannot be deleted/i.test(message)) return bad('目标仍有依赖记录，不能删除。', 409);
+  if (/not found/i.test(message)) return bad('目标配置不存在。', 404);
+  if (/invalid|must be|is required|JSON/i.test(message)) return bad(message, 400);
+  console.error('collection admin operation failed', error);
+  return bad('管理操作失败。', 500);
+}
+
+function idFrom(path: string, prefix: string): number | null {
+  const match = path.match(new RegExp(`^${prefix.replaceAll('/', '\\/')}\\/(\\d+)(?:$|\\/)`));
+  return match ? Number(match[1]) : null;
+}
+
+async function manualRun(env: Env, columnId: number): Promise<Response> {
+  const row = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.rules_version AS rulesVersion,
+    s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit
+    FROM source_columns c JOIN sources s ON s.id=c.source_id WHERE c.id=? AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'`).bind(columnId).first<{
+      id: number; sourceId: number; columnKey: string; listUrl: string; rulesJson: string; rulesVersion: number; requestTimeoutMs: number; concurrencyLimit: number; retryLimit: number;
+    }>();
+  if (!row) return bad('栏目不存在或已停用。', 404);
+  const listUrl = new URL(row.listUrl);
+  const categoryId = Number(listUrl.searchParams.get('id'));
+  if (!Number.isSafeInteger(categoryId) || categoryId < 1) return bad('列表地址缺少有效栏目编号。');
+  const parsingRules = JSON.parse(row.rulesJson) as { maxPages?: number };
+  const now = nowIso();
+  const key = `manual:${row.id}:${crypto.randomUUID()}`;
+  const statement = enqueueTask(env, {
+    key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion,
+    payload: { columnId: row.id, listUrl: row.listUrl, categoryId, page: 1, maxPages: parsingRules.maxPages ?? 1, articleLimit: 1,
+      parsingRules, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: row.retryLimit },
+  }, now);
+  const inserted = await statement.run();
+  const task = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind(key).first<{ id: number }>();
+  if (!task) return bad('任务创建失败。', 500);
+  // Dynamic tasks are owned by the GitHub collector. They must stay out of the
+  // legacy Cloudflare Queue consumer; the collector claims durable queued work.
+  const dispatch = env.GITHUB_ACTIONS_DISPATCH_ENABLED === 'true'
+    ? await dispatchDueCollectorBatch(env, new Date())
+    : null;
+  return response({
+    ok: true,
+    taskId: task.id,
+    dispatched: dispatch?.status === 'accepted',
+    dispatchMode: dispatch ? 'github-actions' : 'collector-poll',
+    dispatchStatus: dispatch?.status ?? 'disabled',
+  }, 201);
+}
+
+export async function handleCollectionAdminApi(request: Request, env: Env, path: string): Promise<Response | undefined> {
+  try {
+    if (path === '/api/admin/sources') {
+      if (request.method === 'GET') return response({ items: await listSourceOverviews(env) });
+      if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'GET, POST' } });
+      const body = await jsonBody(request);
+      if (!body) return bad('请求 JSON 无效。');
+      const id = await createSource(env, body as unknown as SourceInput);
+      return response({ ok: true, id }, 201);
+    }
+
+    const sourceId = idFrom(path, '/api/admin/sources');
+    if (sourceId !== null && path.endsWith('/columns')) {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      const body = await jsonBody(request);
+      if (!body) return bad('请求 JSON 无效。');
+      const id = await createColumn(env, sourceId, body as unknown as ColumnInput);
+      return response({ ok: true, id }, 201);
+    }
+    if (sourceId !== null && path === `/api/admin/sources/${sourceId}`) {
+      if (request.method === 'DELETE') {
+        await deleteSource(env, sourceId);
+        return response({ ok: true });
+      }
+      if (request.method !== 'PATCH' && request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'PATCH, POST' } });
+      const body = await jsonBody(request);
+      if (!body) return bad('请求 JSON 无效。');
+      await updateSource(env, sourceId, body as unknown as SourceInput);
+      return response({ ok: true });
+    }
+    if (sourceId !== null && path === `/api/admin/sources/${sourceId}/enabled` && request.method === 'POST') {
+      const body = await jsonBody(request);
+      if (typeof body?.enabled !== 'boolean') return bad('enabled 必须是布尔值。');
+      await setSourceEnabled(env, sourceId, body.enabled);
+      return response({ ok: true });
+    }
+    if (sourceId !== null && path === `/api/admin/sources/${sourceId}/enabled`) return methodNotAllowed('POST');
+
+    const columnId = idFrom(path, '/api/admin/columns');
+    if (columnId !== null && path === `/api/admin/columns/${columnId}`) {
+      if (request.method === 'DELETE') {
+        await deleteColumn(env, columnId);
+        return response({ ok: true });
+      }
+      if (request.method !== 'PATCH' && request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'PATCH, POST' } });
+      const body = await jsonBody(request);
+      if (!body) return bad('请求 JSON 无效。');
+      await updateColumn(env, columnId, body as unknown as ColumnInput);
+      return response({ ok: true });
+    }
+    if (columnId !== null && path === `/api/admin/columns/${columnId}/enabled` && request.method === 'POST') {
+      const body = await jsonBody(request);
+      if (typeof body?.enabled !== 'boolean') return bad('enabled 必须是布尔值。');
+      await setColumnEnabled(env, columnId, body.enabled);
+      return response({ ok: true });
+    }
+    if (columnId !== null && path === `/api/admin/columns/${columnId}/enabled`) return methodNotAllowed('POST');
+    if (columnId !== null && path === `/api/admin/columns/${columnId}/run`) {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      return manualRun(env, columnId);
+    }
+
+    if (path === '/api/admin/tasks' && request.method === 'GET') {
+      const limit = Math.max(1, Math.min(100, Number(new URL(request.url).searchParams.get('limit') ?? '50') || 50));
+      const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
+        t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
+        s.source_key AS sourceKey,c.column_key AS columnKey FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
+        ORDER BY t.id DESC LIMIT ?`).bind(limit).all();
+      return response({ items: rows.results ?? [] });
+    }
+    if (path === '/api/admin/tasks') return methodNotAllowed('GET');
+    const taskId = idFrom(path, '/api/admin/tasks');
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch`) {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      const result = await dispatchCollectorTask(env, taskId);
+      if (result.status === 'accepted') return response({ ok: true, taskId, ...result }, 202);
+      if (result.status === 'disabled') {
+        const prepared = await prepareCollectorTaskDispatch(env, taskId);
+        if (prepared.status === 'accepted') return response({ ok: true, taskId, ...prepared, manualWorkflow: true }, 202);
+        if (prepared.status === 'duplicate') return bad('任务已有进行中的分发记录。', 409);
+        return bad('任务不存在、未到期或不满足手动分发条件。', 409);
+      }
+      if (result.status === 'duplicate') return bad('任务已有进行中的分发记录。', 409);
+      if (result.status === 'failed') return bad('GitHub Actions 分发失败。', 502);
+      return bad('任务不存在、未到期或不满足分发条件。', 409);
+    }
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method !== 'POST') return methodNotAllowed('POST');
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method === 'POST') {
+      const existing = await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string }>();
+      if (!existing) return bad('任务不存在。', 404);
+      if (!['queued', 'running'].includes(existing.status)) return bad('任务当前状态不允许取消。', 409);
+      const now = nowIso();
+      const result = await env.DB.prepare(`UPDATE collection_tasks SET cancel_requested=1,status='cancelled',progress='cancelled',
+        finished_at=?,next_run_at=NULL,retry_after=NULL,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,updated_at=?
+        WHERE id=? AND status IN ('queued','running')`).bind(now, now, taskId).run();
+      return result.meta.changes === 1 ? response({ ok: true }) : bad('任务状态已变化，请刷新后重试。', 409);
+    }
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/retry` && request.method !== 'POST') return methodNotAllowed('POST');
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/retry` && request.method === 'POST') {
+      const existing = await env.DB.prepare('SELECT status,column_id AS columnId FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string; columnId: number | null }>();
+      if (!existing) return bad('任务不存在。', 404);
+      if (!['failed', 'cancelled'].includes(existing.status)) return bad('任务当前状态不允许重试。', 409);
+      const result = await env.DB.prepare(`UPDATE collection_tasks SET status='queued',progress='manual_retry',retry_after=NULL,next_run_at=?,last_error=NULL,
+        cancel_requested=0,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,updated_at=? WHERE id=? AND status IN ('failed','cancelled')`).bind(nowIso(), nowIso(), taskId).run();
+      if (result.meta.changes !== 1) return bad('任务状态已变化，请刷新后重试。', 409);
+      // Only legacy tasks use the old Queue. Dynamic tasks remain durable queued
+      // work for the GitHub collector and are never sent to that consumer.
+      if (existing.columnId === null && env.COLLECTION_QUEUE) await env.COLLECTION_QUEUE.sendBatch([{ body: { taskId } }]);
+      return response({ ok: true, taskId, dispatchMode: existing.columnId === null ? 'legacy-queue' : 'collector-poll' });
+    }
+    return undefined;
+  } catch (e) {
+    return failure(e);
+  }
+}

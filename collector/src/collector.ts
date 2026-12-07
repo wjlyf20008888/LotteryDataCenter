@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readResponseText, HttpClient, HttpStatusError, TimeBudgetExceededError, type RequestEvent } from './http/client.js';
 import { ImageDownloader, ImageDownloadError, type DownloadedImage } from './images/image-downloader.js';
 import { parseArticlePage, parseListPage } from './parsing/html-parser.js';
+import { evaluateIssue } from './current-issue.js';
 import { UrlPolicy } from './security/url-policy.js';
 import { parseIncrementalCursor, serializeIncrementalCursor } from './task.js';
 import { InMemoryCollectorStore, type CollectorStore } from './storage/memory-store.js';
@@ -448,9 +449,31 @@ export class Collector {
       throw new StageError('article', articleUrl, error instanceof Error ? error.message : String(error), false);
     }
 
+    const issueDecision = evaluateIssue({
+      currentIssue: task.currentIssue,
+      detectedIssue: parsed.issueNo,
+      requireCurrentIssue: task.requireCurrentIssue,
+    });
+    if (!issueDecision.accepted) {
+      const reason = issueDecision.reason === 'issue-mismatch'
+        ? `article issue ${issueDecision.detectedIssue ?? 'unknown'} does not match current issue ${task.currentIssue}`
+        : `current issue gate pending: ${issueDecision.reason}`;
+      throw new StageError('article', articleUrl, reason, false);
+    }
+
     const images: ImageMetadata[] = [];
-    for (const rawImageUrl of parsed.imageUrls) {
+    const candidates: Array<{ url: string; issueNo?: number; kind: 'article' | 'gallery' | 'carousel' }> = parsed.imageCandidates?.length
+      ? parsed.imageCandidates
+      : parsed.imageUrls.map((url) => ({ url, kind: 'article' as const }));
+    const acceptedCandidates = candidates.filter((candidate) => evaluateIssue({
+      currentIssue: task.currentIssue,
+      detectedIssue: candidate.issueNo,
+      requireCurrentIssue: task.requireCurrentIssue,
+    }).accepted);
+    const imageCandidates = task.imageLimit === undefined ? acceptedCandidates : acceptedCandidates.slice(0, task.imageLimit);
+    for (const candidate of imageCandidates) {
       context.ensureAvailable();
+      const rawImageUrl = candidate.url;
       const imageUrl = (await this.urlPolicy.validate(rawImageUrl, articleUrl)).href;
       const cached = await this.store.getImageBySourceUrl(imageUrl);
       if (cached) {
@@ -484,6 +507,7 @@ export class Collector {
       title: parsed.title,
       body: parsed.body,
       publishedAt: parsed.publishedAt,
+      issueNo: parsed.issueNo,
       sourceUrl: articleUrl,
       images,
       contentHash: createHash('sha256').update(JSON.stringify({

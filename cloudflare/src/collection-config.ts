@@ -1,0 +1,304 @@
+import { nowIso, type CollectorParsingRules, type Env } from './domain';
+
+export interface SourceConfig {
+  id: number;
+  sourceKey: string;
+  name: string;
+  baseUrl: string;
+  homepageUrl: string;
+  lotteryId: string | null;
+  licenseStatus: string;
+  accessStatus: string;
+  isEnabled: number;
+  requestTimeoutMs: number;
+  concurrencyLimit: number;
+  retryLimit: number;
+  rulesVersion: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ColumnConfig {
+  id: number;
+  sourceId: number;
+  columnKey: string;
+  name: string;
+  listUrl: string;
+  rules: CollectorParsingRules;
+  schedule: Record<string, unknown>;
+  isEnabled: number;
+  rulesVersion: number;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SourceOverview extends SourceConfig {
+  columns: ColumnConfig[];
+}
+
+export interface SourceInput {
+  sourceKey: string;
+  name: string;
+  baseUrl: string;
+  homepageUrl?: string;
+  lotteryId?: string;
+  licenseStatus?: LicenseStatus;
+  accessStatus?: string;
+  isEnabled?: boolean;
+  requestTimeoutMs?: number;
+  concurrencyLimit?: number;
+  retryLimit?: number;
+}
+
+interface UrlValidationOptions {
+  allowLocalTestEndpoints?: boolean;
+}
+
+export type LicenseStatus = 'approved' | 'pending_review' | 'rejected' | 'suspended' | 'expired';
+export const sourceLicenseStatuses: readonly LicenseStatus[] = ['approved', 'pending_review', 'rejected', 'suspended', 'expired'];
+
+export interface ColumnInput {
+  columnKey: string;
+  name: string;
+  listUrl: string;
+  parsingRules: CollectorParsingRules;
+  schedule?: Record<string, unknown>;
+  isEnabled?: boolean;
+}
+
+function text(value: unknown, field: string, max = 200): string {
+  if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(`${field} is invalid`);
+  return value.trim();
+}
+
+function isPrivateIpv4(hostname: string): boolean {
+  const parts = hostname.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
+  const [a, b] = parts;
+  return a === 0 || a === 10 || a === 127 || a === 169 && b === 254
+    || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168
+    || a === 100 && b >= 64 && b <= 127 || a >= 224;
+}
+
+function isUnsafeRegistrationHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!normalized || normalized === 'localhost' || normalized === 'local' || normalized === 'internal'
+    || normalized.endsWith('.localhost') || normalized.endsWith('.local') || normalized.endsWith('.internal')
+    || normalized === 'metadata.google.internal' || normalized === 'metadata.google'
+    || normalized === 'instance-data.ec2.internal' || normalized.includes(':')) return true;
+  return isPrivateIpv4(normalized);
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  return normalized === 'localhost' || normalized === '127.0.0.1' || normalized === '::1';
+}
+
+function url(value: unknown, field: string, options: UrlValidationOptions = {}): string {
+  const parsed = new URL(text(value, field, 2048));
+  const localTestEndpoint = options.allowLocalTestEndpoints === true && parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+  if ((!localTestEndpoint && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.hash
+    || (!localTestEndpoint && parsed.port && parsed.port !== '443')
+    || (!localTestEndpoint && isUnsafeRegistrationHostname(parsed.hostname))) throw new Error(`${field} must be a public HTTPS URL`);
+  return parsed.toString();
+}
+
+function positiveInt(value: unknown, field: string, fallback: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || Number(value) < 1 || Number(value) > max) throw new Error(`${field} is invalid`);
+  return Number(value);
+}
+
+function licenseStatus(value: unknown, field = 'licenseStatus'): LicenseStatus {
+  if (typeof value !== 'string' || !sourceLicenseStatuses.includes(value as LicenseStatus)) throw new Error(`${field} is invalid`);
+  return value as LicenseStatus;
+}
+
+export function validateParsingRules(value: unknown): CollectorParsingRules {
+  if (!value || typeof value !== 'object') throw new Error('parsingRules is invalid');
+  const rules = value as Record<string, unknown>;
+  const required = (key: string) => text(rules[key], `parsingRules.${key}`, 500);
+  const result: CollectorParsingRules = {
+    articleLinkSelector: required('articleLinkSelector'),
+    titleSelector: required('titleSelector'),
+    bodySelector: required('bodySelector'),
+  };
+  for (const key of ['articleLinkAttribute', 'dateSelector', 'imageSelector', 'imageAttribute', 'nextPageSelector', 'nextPageAttribute'] as const) {
+    if (rules[key] !== undefined) result[key] = text(rules[key], `parsingRules.${key}`, 500);
+  }
+  for (const key of ['imageSelectors', 'imageAttributes'] as const) {
+    if (rules[key] !== undefined) {
+      if (!Array.isArray(rules[key]) || rules[key].length === 0 || rules[key].some((item) => typeof item !== 'string' || !item.trim())) throw new Error(`parsingRules.${key} is invalid`);
+      result[key] = (rules[key] as string[]).map((item) => item.trim());
+    }
+  }
+  if (rules.imageMode !== undefined) {
+    if (rules.imageMode !== 'article' && rules.imageMode !== 'gallery' && rules.imageMode !== 'carousel') throw new Error('parsingRules.imageMode is invalid');
+    result.imageMode = rules.imageMode;
+  }
+  if (rules.issueSelector !== undefined) result.issueSelector = text(rules.issueSelector, 'parsingRules.issueSelector', 500);
+  if (rules.maxPages !== undefined) result.maxPages = positiveInt(rules.maxPages, 'parsingRules.maxPages', 1, 100);
+  return result;
+}
+
+export function validateSchedule(value: unknown): Record<string, unknown> {
+  if (value === undefined) return { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai' };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('schedule is invalid');
+  const schedule = value as Record<string, unknown>;
+  const times = schedule.times;
+  if (times !== undefined && (!Array.isArray(times) || times.some((item) => typeof item !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(item)))) throw new Error('schedule.times is invalid');
+  if (schedule.intervalMinutes !== undefined) positiveInt(schedule.intervalMinutes, 'schedule.intervalMinutes', 30, 1440);
+  for (const key of ['startTime', 'endTime'] as const) {
+    if (schedule[key] !== undefined && (typeof schedule[key] !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(schedule[key] as string))) throw new Error(`schedule.${key} is invalid`);
+  }
+  if (schedule.timezone !== undefined && schedule.timezone !== 'Asia/Shanghai') throw new Error('Only Asia/Shanghai is supported');
+  return { ...schedule, timezone: 'Asia/Shanghai' };
+}
+
+export function validateSourceInput(input: SourceInput, options: UrlValidationOptions = {}): Required<SourceInput> {
+  if (input.isEnabled !== undefined && typeof input.isEnabled !== 'boolean') throw new Error('isEnabled must be boolean');
+  if (input.accessStatus !== undefined) text(input.accessStatus, 'accessStatus', 40);
+  return {
+    sourceKey: text(input.sourceKey, 'sourceKey', 80).toLowerCase(),
+    name: text(input.name, 'name', 120),
+    baseUrl: url(input.baseUrl, 'baseUrl', options),
+    homepageUrl: url(input.homepageUrl ?? input.baseUrl, 'homepageUrl', options),
+    lotteryId: input.lotteryId ? text(input.lotteryId, 'lotteryId', 100) : '',
+    licenseStatus: input.licenseStatus === undefined ? 'approved' : licenseStatus(input.licenseStatus),
+    accessStatus: input.accessStatus === undefined ? 'unknown' : text(input.accessStatus, 'accessStatus', 40),
+    isEnabled: input.isEnabled ?? true,
+    requestTimeoutMs: positiveInt(input.requestTimeoutMs, 'requestTimeoutMs', 15000, 120000),
+    concurrencyLimit: positiveInt(input.concurrencyLimit, 'concurrencyLimit', 1, 8),
+    retryLimit: positiveInt(input.retryLimit, 'retryLimit', 1, 5),
+  };
+}
+
+export function validateColumnInput(input: ColumnInput, options: UrlValidationOptions = {}): { columnKey: string; name: string; listUrl: string; rulesJson: string; scheduleJson: string; isEnabled: number } {
+  if (input.isEnabled !== undefined && typeof input.isEnabled !== 'boolean') throw new Error('isEnabled must be boolean');
+  return {
+    columnKey: text(input.columnKey, 'columnKey', 80).toLowerCase(),
+    name: text(input.name, 'name', 120),
+    listUrl: url(input.listUrl, 'listUrl', options),
+    rulesJson: JSON.stringify(validateParsingRules(input.parsingRules)),
+    scheduleJson: JSON.stringify(validateSchedule(input.schedule)),
+    isEnabled: input.isEnabled === false ? 0 : 1,
+  };
+}
+
+function parseColumn(row: Record<string, unknown>): ColumnConfig {
+  let rules: CollectorParsingRules;
+  let schedule: Record<string, unknown>;
+  try { rules = validateParsingRules(JSON.parse(String(row.rulesJson))); } catch { throw new Error(`Column ${row.id} has invalid rules`); }
+  try { schedule = validateSchedule(JSON.parse(String(row.scheduleJson))); } catch { throw new Error(`Column ${row.id} has invalid schedule`); }
+  return {
+    id: Number(row.id), sourceId: Number(row.sourceId), columnKey: String(row.columnKey), name: String(row.name), listUrl: String(row.listUrl),
+    rules, schedule, isEnabled: Number(row.isEnabled), rulesVersion: Number(row.rulesVersion), lastRunAt: row.lastRunAt ? String(row.lastRunAt) : null,
+    nextRunAt: row.nextRunAt ? String(row.nextRunAt) : null, createdAt: String(row.createdAt), updatedAt: String(row.updatedAt),
+  };
+}
+
+export async function listSourceOverviews(env: Env): Promise<SourceOverview[]> {
+  const sources = await env.DB.prepare(`SELECT id,source_key AS sourceKey,name,base_url AS baseUrl,homepage_url AS homepageUrl,
+    lottery_id AS lotteryId,license_status AS licenseStatus,access_status AS accessStatus,is_enabled AS isEnabled,
+    request_timeout_ms AS requestTimeoutMs,concurrency_limit AS concurrencyLimit,retry_limit AS retryLimit,rules_version AS rulesVersion,
+    created_at AS createdAt,updated_at AS updatedAt FROM sources ORDER BY id`).all<Record<string, unknown>>();
+  const columns = await env.DB.prepare(`SELECT id,source_id AS sourceId,column_key AS columnKey,name,list_url AS listUrl,rules_json AS rulesJson,
+    schedule_json AS scheduleJson,is_enabled AS isEnabled,rules_version AS rulesVersion,last_run_at AS lastRunAt,next_run_at AS nextRunAt,
+    created_at AS createdAt,updated_at AS updatedAt FROM source_columns ORDER BY source_id,id`).all<Record<string, unknown>>();
+  const bySource = new Map<number, ColumnConfig[]>();
+  for (const row of columns.results ?? []) {
+    const column = parseColumn(row);
+    const list = bySource.get(column.sourceId) ?? [];
+    list.push(column);
+    bySource.set(column.sourceId, list);
+  }
+  return (sources.results ?? []).map((row) => ({
+    id: Number(row.id), sourceKey: String(row.sourceKey), name: String(row.name), baseUrl: String(row.baseUrl), homepageUrl: String(row.homepageUrl ?? row.baseUrl),
+    lotteryId: row.lotteryId ? String(row.lotteryId) : null, licenseStatus: String(row.licenseStatus), accessStatus: String(row.accessStatus), isEnabled: Number(row.isEnabled),
+    requestTimeoutMs: Number(row.requestTimeoutMs), concurrencyLimit: Number(row.concurrencyLimit), retryLimit: Number(row.retryLimit), rulesVersion: Number(row.rulesVersion),
+    createdAt: String(row.createdAt), updatedAt: String(row.updatedAt), columns: bySource.get(Number(row.id)) ?? [],
+  }));
+}
+
+export async function createSource(env: Env, input: SourceInput): Promise<number> {
+  const value = validateSourceInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const now = nowIso();
+  const row = await env.DB.prepare(`INSERT INTO sources(source_key,name,base_url,homepage_url,lottery_id,license_status,access_status,is_enabled,
+    request_timeout_ms,concurrency_limit,retry_limit,rules_version,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`)
+    .bind(value.sourceKey, value.name, value.baseUrl, value.homepageUrl, value.lotteryId || null, value.licenseStatus, value.accessStatus,
+      value.isEnabled ? 1 : 0, value.requestTimeoutMs, value.concurrencyLimit, value.retryLimit, 1, now, now)
+    .first<{ id: number }>();
+  if (!row) throw new Error('source was not created');
+  return row.id;
+}
+
+export async function updateSource(env: Env, id: number, input: SourceInput): Promise<void> {
+  const value = validateSourceInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const existing = await env.DB.prepare('SELECT license_status AS licenseStatus, access_status AS accessStatus FROM sources WHERE id=?').bind(id).first<{ licenseStatus: string; accessStatus: string }>();
+  if (!existing) throw new Error('source not found');
+  const result = await env.DB.prepare(`UPDATE sources SET source_key=?,name=?,base_url=?,homepage_url=?,lottery_id=?,license_status=?,access_status=?,is_enabled=?,request_timeout_ms=?,
+    concurrency_limit=?,retry_limit=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
+    .bind(value.sourceKey, value.name, value.baseUrl, value.homepageUrl, value.lotteryId || null,
+      input.licenseStatus === undefined ? existing.licenseStatus : value.licenseStatus,
+      input.accessStatus === undefined ? existing.accessStatus : value.accessStatus,
+      value.isEnabled ? 1 : 0, value.requestTimeoutMs, value.concurrencyLimit, value.retryLimit, nowIso(), id).run();
+  if (result.meta.changes !== 1) throw new Error('source not found');
+}
+
+export async function setSourceEnabled(env: Env, id: number, enabled: boolean): Promise<void> {
+  const result = await env.DB.prepare('UPDATE sources SET is_enabled=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, nowIso(), id).run();
+  if (result.meta.changes !== 1) throw new Error('source not found');
+}
+
+export async function createColumn(env: Env, sourceId: number, input: ColumnInput): Promise<number> {
+  const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const source = await env.DB.prepare('SELECT id FROM sources WHERE id=?').bind(sourceId).first<{ id: number }>();
+  if (!source) throw new Error('source not found');
+  const now = nowIso();
+  const row = await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,is_enabled,rules_version,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,1,?,?) RETURNING id`).bind(sourceId, value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.isEnabled, now, now).first<{ id: number }>();
+  if (!row) throw new Error('column was not created');
+  return row.id;
+}
+
+export async function updateColumn(env: Env, id: number, input: ColumnInput): Promise<void> {
+  const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const result = await env.DB.prepare(`UPDATE source_columns SET column_key=?,name=?,list_url=?,rules_json=?,schedule_json=?,is_enabled=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
+    .bind(value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.isEnabled, nowIso(), id).run();
+  if (result.meta.changes !== 1) throw new Error('column not found');
+}
+
+export async function setColumnEnabled(env: Env, id: number, enabled: boolean): Promise<void> {
+  const result = await env.DB.prepare('UPDATE source_columns SET is_enabled=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, nowIso(), id).run();
+  if (result.meta.changes !== 1) throw new Error('column not found');
+}
+
+async function dependentCount(env: Env, table: string, column: string, id: number): Promise<number> {
+  const row = await env.DB.prepare(`SELECT COUNT(*) AS count FROM ${table} WHERE ${column}=?`).bind(id).first<{ count: number }>();
+  return Number(row?.count ?? 0);
+}
+
+export async function deleteSource(env: Env, id: number): Promise<void> {
+  const counts = await Promise.all([
+    dependentCount(env, 'collection_tasks', 'source_id', id),
+    dependentCount(env, 'articles', 'source_id', id),
+    dependentCount(env, 'issues', 'source_id', id),
+    dependentCount(env, 'collector_ingest_ledger', 'source_id', id),
+  ]);
+  if (counts.some((count) => count > 0)) throw new Error('source has dependent records and cannot be deleted');
+  const result = await env.DB.prepare('DELETE FROM sources WHERE id=?').bind(id).run();
+  if (result.meta.changes !== 1) throw new Error('source not found');
+}
+
+export async function deleteColumn(env: Env, id: number): Promise<void> {
+  const counts = await Promise.all([
+    dependentCount(env, 'collection_tasks', 'column_id', id),
+    dependentCount(env, 'collector_ingest_ledger', 'column_id', id),
+  ]);
+  if (counts.some((count) => count > 0)) throw new Error('column has dependent records and cannot be deleted');
+  const result = await env.DB.prepare('DELETE FROM source_columns WHERE id=?').bind(id).run();
+  if (result.meta.changes !== 1) throw new Error('column not found');
+}

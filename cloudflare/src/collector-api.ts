@@ -101,6 +101,7 @@ interface CollectorArticleInput {
   title: string;
   body: string;
   publishedAt?: string;
+  issueNo?: number;
   images?: Array<{
     sourceUrl: string;
     finalUrl: string;
@@ -221,6 +222,9 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     maxRetries: row.retryLimit,
     retryBaseDelayMs: Number(payload.retryBaseDelayMs ?? 250),
     articleLimit: payload.articleLimit === undefined ? undefined : Number(payload.articleLimit),
+    currentIssue: payload.currentIssue === undefined ? undefined : Number(payload.currentIssue),
+    requireCurrentIssue: payload.requireCurrentIssue === true,
+    imageLimit: payload.imageLimit === undefined ? undefined : Number(payload.imageLimit),
     rulesVersion: row.rulesVersion,
     executionMode: 'normal',
   };
@@ -505,6 +509,10 @@ async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticle
   if (sourceUrl.origin !== new URL(task.baseUrl).origin || sourceUrl.username || sourceUrl.password || sourceUrl.hash) throw new Error('Article source URL is outside the configured source');
   if (task.executionMode === 'fixture' && (new URL(task.baseUrl).origin !== 'https://fixture.invalid' || !sourceUrl.pathname.startsWith('/fixtures/'))) throw new Error('Fixture article URL is outside the fixed fixture namespace');
   const images = article.images ?? [];
+  let taskPayload: Record<string, unknown> = {};
+  try { taskPayload = JSON.parse((await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks WHERE id=?').bind(task.taskId).first<{ payload: string }>())?.payload ?? '{}') as Record<string, unknown>; } catch { taskPayload = {}; }
+  const currentIssue = typeof taskPayload.currentIssue === 'number' ? taskPayload.currentIssue : undefined;
+  if (taskPayload.requireCurrentIssue === true && (currentIssue === undefined || article.issueNo !== currentIssue)) throw new Error('Article issue does not match the current issue gate');
   if (images.some((image) => image.storageStatus !== 'uploaded' || !image.r2ObjectKey || !supportedImages.has(image.contentType))) throw new Error('Article contains images that are not confirmed uploaded');
   const imageRows = images.length ? await env.DB.prepare(`SELECT id,sha256,object_key AS objectKey,content_type AS contentType,byte_size AS byteSize FROM images WHERE sha256 IN (${images.map(() => '?').join(',')}) AND is_deleted=0`).bind(...images.map((image) => image.sha256)).all<{ id: number; sha256: string; objectKey: string; contentType: string; byteSize: number }>() : { results: [] };
   const byHash = new Map((imageRows.results ?? []).map((row) => [row.sha256, row]));
@@ -534,11 +542,11 @@ async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticle
       SELECT ?,?,?,?,?,?,'received',?,? WHERE EXISTS
       (SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND lease_generation=? AND status='running' AND lease_expires_at>? AND cancel_requested=0)
       ON CONFLICT(ingest_idempotency_key) DO UPDATE SET updated_at=excluded.updated_at`).bind(article.ingestIdempotencyKey, task.taskId, task.sourceId, task.columnId, article.articleKey, article.contentHash, now, now, task.taskId, task.leaseToken, task.leaseGeneration, now),
-    env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction)
-      SELECT 'new_macau_mark_six',?,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1 WHERE EXISTS
+    env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction,issue_no)
+      SELECT 'new_macau_mark_six',?,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE EXISTS
       (SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND lease_generation=? AND status='running' AND lease_expires_at>? AND cancel_requested=0)
       ON CONFLICT(source_id,source_article_id) DO UPDATE SET category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0 WHERE articles.content_hash<>excluded.content_hash`)
-      .bind(task.sourceId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, task.taskId, task.leaseToken, task.leaseGeneration, now),
+      .bind(task.sourceId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, task.taskId, task.leaseToken, task.leaseGeneration, now),
     env.DB.prepare('SELECT id FROM articles WHERE source_id=? AND source_article_id=?').bind(task.sourceId, article.articleKey),
   );
   const result = await env.DB.batch(statements);

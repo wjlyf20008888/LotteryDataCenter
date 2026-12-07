@@ -9,15 +9,15 @@ import { isAdminPepper, normalizeAdminUsername } from './admin-password';
 import { handleCollectionAdminApi } from './collection-admin';
 import { createColumn, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
+import { listAdminImages, parseImageListQuery } from './image-admin';
 import {
-  adminModules, adminPage, adminStylesheet, articleDetailContent, articleListContent, calendarContent, collectionContent, dashboardContent,
+  adminModules, adminPage, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, dashboardContent, imageGalleryContent,
   lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
 const moduleStatus = {
   '/admin/articles': ['SELECT 1 FROM articles WHERE is_deleted = 0 LIMIT 1', '暂无图文资料。'],
-  '/admin/images': ['SELECT 1 FROM images WHERE is_deleted = 0 LIMIT 1', '暂无图片资源。'],
   '/admin/issues': ['SELECT 1 FROM issues LIMIT 1', '暂无开奖资料。'],
   '/admin/sources': ['SELECT 1 FROM sources LIMIT 1', '暂无已登记来源。'],
   '/admin/collection': ['SELECT 1 FROM collection_tasks LIMIT 1', '暂无采集任务。'],
@@ -259,8 +259,30 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       break;
     }
     case '/admin/articles': {
-      const query = parseArticleListQuery(url.searchParams);
-      content = articleListContent(await listAdminArticles(env, query), query, await listArticleFilterOptions(env));
+      const view = url.searchParams.get('view');
+      if (view === 'gallery') {
+        content = imageGalleryContent(await listAdminImages(env, parseImageListQuery(url.searchParams)), parseImageListQuery(url.searchParams));
+      } else if (view === 'overview') {
+        const today = beijingDate();
+        const stats = await env.DB.prepare(`SELECT
+          (SELECT MAX(issue_no) FROM articles WHERE is_deleted=0 AND issue_no IS NOT NULL) AS currentIssue,
+          (SELECT COUNT(*) FROM source_columns WHERE is_enabled=1) AS activeChannels,
+          (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND issue_no=(SELECT MAX(issue_no) FROM articles WHERE is_deleted=0)) AS articles,
+          (SELECT COUNT(*) FROM images WHERE is_deleted=0) AS images,
+          (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND substr(collected_at,1,10)=?) AS todayArticles,
+          (SELECT COUNT(*) FROM images WHERE is_deleted=0 AND substr(created_at,1,10)=?) AS todayImages,
+          (SELECT COUNT(*) FROM image_uploads WHERE status='confirmed') AS uploadedImages,
+          (SELECT COUNT(*) FROM image_uploads WHERE status IN ('failed','rejected')) AS failedImages,
+          (SELECT COUNT(*) FROM image_uploads WHERE status IN ('issued','uploading')) AS pending,
+          (SELECT COUNT(*)-COUNT(DISTINCT sha256) FROM images WHERE is_deleted=0) AS duplicates`).bind(today, today).first<Record<string, unknown>>();
+        content = articleOverviewContent({
+          currentIssue: stats?.currentIssue == null ? null : Number(stats.currentIssue), activeChannels: Number(stats?.activeChannels ?? 0), articles: Number(stats?.articles ?? 0), images: Number(stats?.images ?? 0),
+          todayArticles: Number(stats?.todayArticles ?? 0), todayImages: Number(stats?.todayImages ?? 0), uploadedImages: Number(stats?.uploadedImages ?? 0), failedImages: Number(stats?.failedImages ?? 0), pending: Number(stats?.pending ?? 0), duplicates: Number(stats?.duplicates ?? 0),
+        });
+      } else {
+        const query = parseArticleListQuery(url.searchParams);
+        content = articleListContent(await listAdminArticles(env, query), query, await listArticleFilterOptions(env));
+      }
       break;
     }
     case '/admin/settings': content = settingsContent(session); break;
@@ -289,6 +311,19 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     if (request.method !== 'GET') return methodNotAllowed('GET');
     const query = parseArticleListQuery(new URL(request.url).searchParams);
     return jsonResponse(await listAdminArticles(env, query));
+  }
+  if (path === '/api/admin/images') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    return jsonResponse(await listAdminImages(env, parseImageListQuery(new URL(request.url).searchParams)));
+  }
+  const imageContent = path.match(/^\/api\/admin\/images\/(\d+)\/content$/);
+  if (imageContent) {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const image = await env.DB.prepare('SELECT object_key AS objectKey,content_type AS contentType FROM images WHERE id=? AND is_deleted=0').bind(Number(imageContent[1])).first<{ objectKey: string; contentType: string }>();
+    if (!image) return errorResponse('图片不存在。', 404);
+    const object = await env.IMAGES_BUCKET.get(image.objectKey);
+    if (!object?.body) return errorResponse('图片对象不存在。', 404);
+    return new Response(object.body, { headers: { 'cache-control': 'private, no-store', 'content-type': object.httpMetadata?.contentType || image.contentType, 'x-content-type-options': 'nosniff', etag: object.httpEtag } });
   }
   const articleDetail = path.match(/^\/api\/admin\/articles\/(\d+)$/);
   if (articleDetail) {

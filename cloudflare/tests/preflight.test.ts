@@ -157,11 +157,12 @@ describe('Cloudflare local deployment preflight', () => {
       .bind(await sha256Hex(token)).first<string>('token_hash');
     expect(stored).not.toBe(token);
     expect(stored).toHaveLength(64);
-    for (const path of ['', '/calendar', '/articles', '/images', '/issues', '/sources', '/collection', '/lifecycle', '/sync', '/settings']) {
+    for (const path of ['', '/calendar', '/articles', '/issues', '/sources', '/collection', '/lifecycle', '/sync', '/settings']) {
       const page = await adminRequest('/admin' + path, { headers });
       expect(page.status).toBe(200);
       expect(await page.text()).toContain('后台导航');
     }
+    expect((await adminRequest('/admin/images', { headers })).status).toBe(404);
     const identity = await (await adminRequest('/api/admin/session', { headers })).json<{ csrfToken: string }>();
     expect(identity).toMatchObject({ username: 'test-admin', expiresAt: expect.any(String), csrfToken: expect.stringMatching(/^[0-9a-f]{64}$/) });
     expect((await adminRequest('/api/v1/categories', { headers })).status).toBe(401);
@@ -199,7 +200,7 @@ describe('Cloudflare local deployment preflight', () => {
     expect(await active.text()).toContain('调度已开启');
     for (const [path, text] of [
       ['calendar', '最近 14 天暂无归档资料'], ['articles', '共 0 篇'],
-      ['images', '暂无图片资源'], ['issues', '暂无开奖资料'], ['sources', '暂无已登记来源'],
+      ['articles?view=gallery', '没有图片'], ['issues', '暂无开奖资料'], ['sources', '暂无已登记来源'],
       ['collection', '暂无采集任务'], ['sync', '暂无增量同步记录'],
     ]) {
       const page = await adminRequest('/admin/' + path, { headers: { cookie } });

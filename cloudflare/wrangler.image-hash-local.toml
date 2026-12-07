@@ -1,0 +1,12 @@
+name = "lottery-data-image-hash-local"
+main = "src/image-hash-digest-stream-local.ts"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+
+[dev]
+ip = "127.0.0.1"
+port = 8801
+
+[vars]
+SCHEDULED_JOBS_ENABLED = "false"

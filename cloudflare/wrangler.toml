@@ -1,0 +1,43 @@
+name = "lottery-data-center"
+account_id = "3e0ba8165b1c80d43e80eb7bf397ca22"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+[triggers]
+crons = []
+
+[[d1_databases]]
+binding = "DB"
+database_name = "lottery-data"
+database_id = "c740fd1b-379f-4972-ad4a-9224024c64d3"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "IMAGES_BUCKET"
+bucket_name = "lottery-data-images"
+
+[vars]
+ADMIN_ALLOWED_ORIGINS = "https://lottery-data-center.liming12345688.workers.dev"
+SCHEDULED_JOBS_ENABLED = "false"
+DYNAMIC_SCHEDULER_ENABLED = "false"
+LEGACY_SCHEDULER_ENABLED = "false"
+GITHUB_ACTIONS_DISPATCH_ENABLED = "false"
+FIXTURE_API_ENABLED = "false"
+WORKER_ENVIRONMENT = "production"
+GITHUB_API_BASE_URL = "https://api.github.com"
+GITHUB_OWNER = "liming12345688"
+GITHUB_REPO = "LotteryDataCenter"
+GITHUB_WORKFLOW_ID = "collector-production.yml"
+GITHUB_WORKFLOW_REF = "main"
+SOURCE_BASE_URL = "https://993345.com"
+SOURCE_KEY = "993345"
+
+# Set ADMIN_TOKEN as a Workers Secret. Use --secrets-file at initial deploy.
+# ADMIN_TOKEN is intentionally not stored in this file.
+# Configure ADMIN_PASSWORD_PEPPER as a separate Worker Secret during the approved admin release.
+# GitHub App Secrets are configured only through an approved interactive `wrangler secret put`:
+# GITHUB_APP_ID, GITHUB_APP_INSTALLATION_ID, GITHUB_APP_PRIVATE_KEY, COLLECTOR_API_TOKEN.
+# The dispatch switch above remains false until production approval.
+

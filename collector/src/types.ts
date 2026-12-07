@@ -8,6 +8,10 @@ export interface ParsingRules {
   dateSelector?: string;
   imageSelector?: string;
   imageAttribute?: string;
+  imageSelectors?: string[];
+  imageAttributes?: string[];
+  imageMode?: 'article' | 'gallery' | 'carousel';
+  issueSelector?: string;
   nextPageSelector?: string;
   nextPageAttribute?: string;
   maxPages?: number;
@@ -27,6 +31,12 @@ export interface CollectorTask {
   retryBaseDelayMs?: number;
   /** Maximum number of article pages to commit for this task. */
   articleLimit?: number;
+  /** Current issue supplied by the control plane; never hard-coded by the collector. */
+  currentIssue?: number;
+  /** Reject an article when its issue is unknown or does not equal currentIssue. */
+  requireCurrentIssue?: boolean;
+  /** Maximum number of accepted images to download for one article. */
+  imageLimit?: number;
 }
 
 export interface CollectorJob {
@@ -52,6 +62,7 @@ export interface ArticleRecord {
   title: string;
   body: string;
   publishedAt?: string;
+  issueNo?: number;
   sourceUrl: string;
   images: ImageMetadata[];
   contentHash: string;
@@ -116,6 +127,14 @@ export interface ParsedArticle {
   body: string;
   publishedAt?: string;
   imageUrls: string[];
+  issueNo?: number;
+  imageCandidates?: ImageCandidate[];
+}
+
+export interface ImageCandidate {
+  url: string;
+  issueNo?: number;
+  kind: 'article' | 'gallery' | 'carousel';
 }
 
 export interface IncrementalCursor {

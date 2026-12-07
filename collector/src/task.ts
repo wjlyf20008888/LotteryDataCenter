@@ -51,10 +51,24 @@ function parseRules(value: unknown): ParsingRules {
     dateSelector: rules.dateSelector === undefined ? undefined : requiredString(rules.dateSelector, 'parsingRules.dateSelector'),
     imageSelector: rules.imageSelector === undefined ? undefined : requiredString(rules.imageSelector, 'parsingRules.imageSelector'),
     imageAttribute: rules.imageAttribute === undefined ? undefined : requiredString(rules.imageAttribute, 'parsingRules.imageAttribute'),
+    imageSelectors: rules.imageSelectors === undefined ? undefined : parseStringArray(rules.imageSelectors, 'parsingRules.imageSelectors'),
+    imageAttributes: rules.imageAttributes === undefined ? undefined : parseStringArray(rules.imageAttributes, 'parsingRules.imageAttributes'),
+    imageMode: rules.imageMode === undefined ? undefined : parseImageMode(rules.imageMode),
+    issueSelector: rules.issueSelector === undefined ? undefined : requiredString(rules.issueSelector, 'parsingRules.issueSelector'),
     nextPageSelector: rules.nextPageSelector === undefined ? undefined : requiredString(rules.nextPageSelector, 'parsingRules.nextPageSelector'),
     nextPageAttribute: rules.nextPageAttribute === undefined ? undefined : requiredString(rules.nextPageAttribute, 'parsingRules.nextPageAttribute'),
     maxPages,
   };
+}
+
+function parseStringArray(value: unknown, field: string): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.some((item) => typeof item !== 'string' || item.trim().length === 0)) throw new Error(`${field} must be a non-empty string array`);
+  return value.map((item) => (item as string).trim());
+}
+
+function parseImageMode(value: unknown): ParsingRules['imageMode'] {
+  if (value !== 'article' && value !== 'gallery' && value !== 'carousel') throw new Error('parsingRules.imageMode is invalid');
+  return value;
 }
 
 function parseTask(value: unknown, index: number): CollectorTask {
@@ -84,6 +98,9 @@ function parseTask(value: unknown, index: number): CollectorTask {
     maxRetries: optionalNonNegativeNumber(task.maxRetries, `tasks[${index}].maxRetries`),
     retryBaseDelayMs: optionalPositiveNumber(task.retryBaseDelayMs, `tasks[${index}].retryBaseDelayMs`),
     articleLimit: optionalPositiveInteger(task.articleLimit, `tasks[${index}].articleLimit`, 100),
+    currentIssue: optionalPositiveInteger(task.currentIssue, `tasks[${index}].currentIssue`, 9999),
+    requireCurrentIssue: task.requireCurrentIssue === undefined ? undefined : task.requireCurrentIssue === true,
+    imageLimit: optionalPositiveInteger(task.imageLimit, `tasks[${index}].imageLimit`, 32),
   };
 }
 
