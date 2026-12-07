@@ -2,15 +2,8 @@ import { load, type CheerioAPI } from 'cheerio';
 import type { ListPage, ParsedArticle, ParsingRules } from '../types.js';
 import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './image-parsers.js';
 import { resolveIssue } from '../current-issue.js';
-
-function normalizeText(value: string): string {
-  return value
-    .replace(/\u00a0/g, ' ')
-    .replace(/[ \t]+/g, ' ')
-    .replace(/\s*\n\s*/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-}
+import { parseForumPostPage } from './forum-parser.js';
+import { extractArticleTitle, normalizeText } from './title-parser.js';
 
 function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {
   const value = attribute ? $(element as never).attr(attribute) : $(element as never).attr('href');
@@ -28,6 +21,7 @@ function resolveUrl(raw: string, baseUrl: string): string {
 }
 
 export function parseListPage(html: string, baseUrl: string, rules: ParsingRules): ListPage {
+  if (rules.parserMode === 'forum' && rules.forumPageMode === 'single') return { articleUrls: [baseUrl] };
   const $ = load(html);
   const articleUrls: string[] = [];
   const seen = new Set<string>();
@@ -57,8 +51,9 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
 }
 
 export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
+  if (rules.parserMode === 'forum') return parseForumPostPage(html, baseUrl, rules);
   const $ = load(html);
-  const title = normalizeText($(rules.titleSelector).first().text());
+  const title = extractArticleTitle($, rules.titleSelector);
   const body = normalizeText($(rules.bodySelector).first().text());
   if (!title) {
     throw new Error(`Article title not found with selector: ${rules.titleSelector}`);
@@ -90,5 +85,5 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
       ? parseCarouselImageCandidates(html, baseUrl)
       : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
   const issueText = rules.issueSelector ? normalizeText($(rules.issueSelector).first().text()) : `${title}\n${body}`;
-  return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) };
+  return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo };
 }

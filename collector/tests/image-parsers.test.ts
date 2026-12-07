@@ -15,3 +15,8 @@ test('gallery and carousel parsers expose candidates without downloading bytes',
   const carousel = parseCarouselImageCandidates(html, 'https://993345.com/tk.aspx?id=040');
   assert.deepEqual(carousel.map((item) => item.issueNo), [341, 340]);
 });
+
+test('independent gallery parsing never treats an image URL path as issue evidence', () => {
+  const candidates = parseGalleryImageCandidates('<img src="https://tk.tutu.finance/aomen/2026/col/341/djyc.jpg" alt="刘半仙">', 'https://993345.com/tk.aspx?id=040');
+  assert.equal(candidates[0]?.issueNo, undefined);
+});

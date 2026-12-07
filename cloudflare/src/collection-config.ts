@@ -138,6 +138,14 @@ export function validateParsingRules(value: unknown): CollectorParsingRules {
     if (rules.imageMode !== 'article' && rules.imageMode !== 'gallery' && rules.imageMode !== 'carousel') throw new Error('parsingRules.imageMode is invalid');
     result.imageMode = rules.imageMode;
   }
+  if (rules.parserMode !== undefined) {
+    if (rules.parserMode !== 'article' && rules.parserMode !== 'forum') throw new Error('parsingRules.parserMode is invalid');
+    result.parserMode = rules.parserMode;
+  }
+  if (rules.forumPageMode !== undefined) {
+    if (rules.forumPageMode !== 'single' && rules.forumPageMode !== 'linked') throw new Error('parsingRules.forumPageMode is invalid');
+    result.forumPageMode = rules.forumPageMode;
+  }
   if (rules.issueSelector !== undefined) result.issueSelector = text(rules.issueSelector, 'parsingRules.issueSelector', 500);
   if (rules.maxPages !== undefined) result.maxPages = positiveInt(rules.maxPages, 'parsingRules.maxPages', 1, 100);
   return result;

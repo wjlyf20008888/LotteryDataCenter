@@ -2,6 +2,7 @@ import type { Env } from './domain';
 
 export interface ArticleListQuery {
   q: string;
+  channel?: string;
   sourceId?: number;
   columnId?: number;
   collectedFrom?: string;
@@ -101,6 +102,13 @@ function buildWhere(query: ArticleListQuery): { sql: string; params: Array<strin
     conditions.push('(a.title LIKE ? OR a.body_text LIKE ? OR a.source_url LIKE ?)');
     params.push(value, value, value);
   }
+  if (query.channel) {
+    conditions.push(`EXISTS (SELECT 1 FROM collector_ingest_ledger l
+      JOIN source_columns channel_column ON channel_column.id=l.column_id
+      WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id
+        AND channel_column.column_key=? AND l.status='committed')`);
+    params.push(query.channel);
+  }
   if (query.sourceId !== undefined) {
     conditions.push('a.source_id=?');
     params.push(query.sourceId);
@@ -132,10 +140,12 @@ function dateFilter(value: string | null): string | undefined {
 }
 
 export function parseArticleListQuery(search: URLSearchParams): ArticleListQuery {
+  const channel = (search.get('channel') ?? '').trim().slice(0, 80);
   const sourceId = positiveInt(search.get('sourceId'), 0, Number.MAX_SAFE_INTEGER);
   const columnId = positiveInt(search.get('columnId'), 0, Number.MAX_SAFE_INTEGER);
   return {
     q: (search.get('q') ?? '').trim().slice(0, 120),
+    channel: channel || undefined,
     sourceId: sourceId > 0 ? sourceId : undefined,
     columnId: columnId > 0 ? columnId : undefined,
     collectedFrom: dateFilter(search.get('collectedFrom')),

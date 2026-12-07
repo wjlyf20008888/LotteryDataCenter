@@ -26,10 +26,6 @@ export function parseMaxTasks(raw: string | undefined): number {
   return value;
 }
 
-export function actionsExitCode(results: Array<{ status: 'completed' | 'partial' | 'failed' | 'rejected' }>): number {
-  return results.length > 0 && results.some((result) => result.status !== 'completed') ? 1 : 0;
-}
-
 export function readActionsRunnerConfig(env: NodeJS.ProcessEnv = process.env): ActionsRunnerConfig {
   const baseUrl = required(env, 'COLLECTOR_API_BASE_URL');
   let parsed: URL;
@@ -88,7 +84,7 @@ export async function runActionsBatch(config?: ActionsRunnerConfig): Promise<num
       resultCounts: counts,
       wallTimeMs: Math.round(performance.now() - started),
     }));
-    return actionsExitCode(batch.results);
+    return batch.results.some((result) => result.status === 'failed' || result.status === 'rejected') ? 1 : 0;
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     return 1;

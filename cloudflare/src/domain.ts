@@ -86,6 +86,8 @@ export interface CollectorParsingRules {
   imageSelectors?: string[];
   imageAttributes?: string[];
   imageMode?: 'article' | 'gallery' | 'carousel';
+  parserMode?: 'article' | 'forum';
+  forumPageMode?: 'single' | 'linked';
   issueSelector?: string;
   nextPageSelector?: string;
   nextPageAttribute?: string;

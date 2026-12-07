@@ -4,6 +4,7 @@ import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wr
 import { hashAdminPassword } from '../src/admin-password';
 import { nowIso, type Env } from '../src/domain';
 import worker from '../src/index';
+import { articleCenterNav } from '../src/admin-view';
 
 const origin = 'https://article-admin.test';
 const password = 'article-admin-test-password';
@@ -74,6 +75,20 @@ describe('admin article center', () => {
     expect(html).toContain('341期：夜雨精选');
     expect(html).toContain('Fixture 文章');
     expect(html).not.toContain('此入口的详情与业务操作将在后续阶段提供');
+  });
+
+  it('filters by channel and renders clickable seven-channel navigation', async () => {
+    const filtered = await request('/api/admin/articles?channel=xinsui-48');
+    expect(filtered.status).toBe(200);
+    expect(await filtered.json()).toMatchObject({ total: 1, items: [expect.objectContaining({ id: 2 })] });
+    const nav = articleCenterNav('all', 'gold-color');
+    expect(nav).toContain('href="/admin/articles?view=all&channel=gold-color"');
+    expect(nav).toContain('aria-current="page"');
+    expect(nav).not.toContain('十二码中特图');
+    expect(nav).toContain('玄机图库');
+    expect(nav).toContain('四不像图');
+    expect(nav).toContain('精华帖子');
+    expect(nav).toContain('高手精帖');
   });
 
   it('supports article detail, pagination and image associations without writing D1', async () => {

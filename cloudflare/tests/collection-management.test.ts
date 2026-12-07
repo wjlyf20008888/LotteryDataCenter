@@ -75,8 +75,13 @@ describe('dynamic collection management and collector contract', () => {
   });
 
   it('propagates the manual one-article limit to the collector task contract', async () => {
-    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', { method: 'POST' }), env, '/api/admin/columns/1/run');
+    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ currentIssue: 341, imageLimit: 1, maxRetries: 0 }),
+    }), env, '/api/admin/columns/1/run');
     expect(response?.status).toBe(201);
+    const stored = await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks ORDER BY id DESC LIMIT 1').first<{ payload: string }>();
+    expect(JSON.parse(stored!.payload)).toMatchObject({ articleLimit: 1, imageLimit: 1, currentIssue: 341, requireCurrentIssue: true, maxRetries: 0 });
     const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'article-limit-worker', maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
     expect(claim.status).toBe(200);
     const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];

@@ -54,6 +54,8 @@ function parseRules(value: unknown): ParsingRules {
     imageSelectors: rules.imageSelectors === undefined ? undefined : parseStringArray(rules.imageSelectors, 'parsingRules.imageSelectors'),
     imageAttributes: rules.imageAttributes === undefined ? undefined : parseStringArray(rules.imageAttributes, 'parsingRules.imageAttributes'),
     imageMode: rules.imageMode === undefined ? undefined : parseImageMode(rules.imageMode),
+    parserMode: rules.parserMode === undefined ? undefined : parseParserMode(rules.parserMode),
+    forumPageMode: rules.forumPageMode === undefined ? undefined : parseForumPageMode(rules.forumPageMode),
     issueSelector: rules.issueSelector === undefined ? undefined : requiredString(rules.issueSelector, 'parsingRules.issueSelector'),
     nextPageSelector: rules.nextPageSelector === undefined ? undefined : requiredString(rules.nextPageSelector, 'parsingRules.nextPageSelector'),
     nextPageAttribute: rules.nextPageAttribute === undefined ? undefined : requiredString(rules.nextPageAttribute, 'parsingRules.nextPageAttribute'),
@@ -68,6 +70,16 @@ function parseStringArray(value: unknown, field: string): string[] {
 
 function parseImageMode(value: unknown): ParsingRules['imageMode'] {
   if (value !== 'article' && value !== 'gallery' && value !== 'carousel') throw new Error('parsingRules.imageMode is invalid');
+  return value;
+}
+
+function parseParserMode(value: unknown): ParsingRules['parserMode'] {
+  if (value !== 'article' && value !== 'forum') throw new Error('parsingRules.parserMode is invalid');
+  return value;
+}
+
+function parseForumPageMode(value: unknown): ParsingRules['forumPageMode'] {
+  if (value !== 'single' && value !== 'linked') throw new Error('parsingRules.forumPageMode is invalid');
   return value;
 }
 

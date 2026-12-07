@@ -43,7 +43,20 @@ function idFrom(path: string, prefix: string): number | null {
   return match ? Number(match[1]) : null;
 }
 
-async function manualRun(env: Env, columnId: number): Promise<Response> {
+function optionalInteger(body: Record<string, unknown> | null, key: string, min: number, max: number): number | undefined {
+  if (!body || !(key in body)) return undefined;
+  const value = body[key];
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${key} 必须是 ${min} 到 ${max} 之间的整数。`);
+  }
+  return value;
+}
+
+async function manualRun(env: Env, columnId: number, request: Request): Promise<Response> {
+  const body = await jsonBody(request);
+  const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
+  const imageLimit = optionalInteger(body, 'imageLimit', 0, 100);
+  const maxRetries = optionalInteger(body, 'maxRetries', 0, 10);
   const row = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.rules_version AS rulesVersion,
     s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit
     FROM source_columns c JOIN sources s ON s.id=c.source_id WHERE c.id=? AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'`).bind(columnId).first<{
@@ -59,7 +72,8 @@ async function manualRun(env: Env, columnId: number): Promise<Response> {
   const statement = enqueueTask(env, {
     key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion,
     payload: { columnId: row.id, listUrl: row.listUrl, categoryId, page: 1, maxPages: parsingRules.maxPages ?? 1, articleLimit: 1,
-      parsingRules, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: row.retryLimit },
+      imageLimit: imageLimit ?? 1, ...(currentIssue === undefined ? {} : { currentIssue, requireCurrentIssue: true }),
+      parsingRules, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
   const inserted = await statement.run();
   const task = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind(key).first<{ id: number }>();
@@ -137,7 +151,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     if (columnId !== null && path === `/api/admin/columns/${columnId}/enabled`) return methodNotAllowed('POST');
     if (columnId !== null && path === `/api/admin/columns/${columnId}/run`) {
       if (request.method !== 'POST') return methodNotAllowed('POST');
-      return manualRun(env, columnId);
+      return manualRun(env, columnId, request);
     }
 
     if (path === '/api/admin/tasks' && request.method === 'GET') {

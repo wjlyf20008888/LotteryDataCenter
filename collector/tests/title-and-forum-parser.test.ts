@@ -1,0 +1,40 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseArticlePage, parseListPage } from '../src/parsing/html-parser.js';
+import { parseForumPostPage } from '../src/parsing/forum-parser.js';
+import { resolveGalleryIssue } from '../src/parsing/gallery-issue-resolver.js';
+
+const rules = {
+  articleLinkSelector: 'a.detail',
+  titleSelector: '.big-tit,h1',
+  bodySelector: '.big-con',
+  imageSelector: '.big-con img',
+} as const;
+
+test('prefers .big-tit h1 and excludes a page announcement from the title', () => {
+  const parsed = parseArticlePage('<div class="big-tit">页面提示语<h1>341期：&amp; 精选</h1></div><h1>网站公告</h1><div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=1', rules);
+  assert.equal(parsed.title, '341期：& 精选');
+});
+
+test('title fallback handles missing preferred node, whitespace and multiple h1 elements', () => {
+  const parsed = parseArticlePage('<h1>  341期：普通标题  </h1><h1>其他标题</h1><div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=2', rules);
+  assert.equal(parsed.title, '341期：普通标题');
+  assert.throws(() => parseArticlePage('<div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=3', rules), /title/);
+});
+
+test('forum parser supports a single text-only post and current issue filtering', () => {
+  const forumRules = { ...rules, parserMode: 'forum' as const, forumPageMode: 'single' as const };
+  const html = '<div class="big-tit"><h1>341期：精华帖子</h1></div><div class="big-con">第一段&nbsp;正文<br>第二段</div>';
+  assert.deepEqual(parseListPage(html, 'https://993345.com/bbs.aspx?id=001', forumRules).articleUrls, ['https://993345.com/bbs.aspx?id=001']);
+  const parsed = parseForumPostPage(html, 'https://993345.com/bbs.aspx?id=001', forumRules);
+  assert.equal(parsed.issueNo, 341);
+  assert.match(parsed.body, /第一段/);
+  assert.equal(parsed.imageCandidates?.length, 0);
+});
+
+test('strict gallery resolver accepts visible matching evidence and rejects URL-only evidence', () => {
+  assert.equal(resolveGalleryIssue({ currentIssue: 341, pageText: '标题 341期', imageText: '341期 图片' }).accepted, true);
+  assert.equal(resolveGalleryIssue({ currentIssue: 341, pageText: '标题 341期', imageText: '图片文件' }).reason, 'unknown-image-issue');
+  assert.equal(resolveGalleryIssue({ currentIssue: 341, pageText: '标题 341期', imageText: '340期 图片' }).reason, 'issue-mismatch');
+  assert.equal(resolveGalleryIssue({ currentIssue: 341, pageText: '标题', imageText: 'https://tk.tutu.finance/aomen/2026/col/341/x.jpg' }).reason, 'unknown-page-issue');
+});

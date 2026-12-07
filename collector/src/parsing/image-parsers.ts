@@ -26,7 +26,7 @@ function isAdOrDecoration($: CheerioAPI, element: unknown, url: string): boolean
   return /(logo|icon|avatar|banner|ad[-_ ]|advert|sponsor|qrcode|二维码|广告|装饰)/u.test(text);
 }
 
-function candidatesFromElements($: CheerioAPI, elements: ReturnType<CheerioAPI>, baseUrl: string, kind: ImageCandidate['kind']): ImageCandidate[] {
+function candidatesFromElements($: CheerioAPI, elements: ReturnType<CheerioAPI>, baseUrl: string, kind: ImageCandidate['kind'], includeUrlIssueEvidence = true): ImageCandidate[] {
   const output: ImageCandidate[] = [];
   const seen = new Set<string>();
   elements.each((_, element) => {
@@ -38,7 +38,7 @@ function candidatesFromElements($: CheerioAPI, elements: ReturnType<CheerioAPI>,
       const url = resolveUrl(raw, baseUrl);
       if (!url || seen.has(url) || isAdOrDecoration($, element, url)) continue;
       seen.add(url);
-      const context = `${node.attr('alt') ?? ''} ${node.parent().text()} ${url}`;
+      const context = includeUrlIssueEvidence ? `${node.attr('alt') ?? ''} ${node.parent().text()} ${url}` : `${node.attr('alt') ?? ''} ${node.parent().text()}`;
       output.push({ url, issueNo: resolveIssue(context), kind });
     }
   });
@@ -53,7 +53,7 @@ export function parseArticleImageCandidates(html: string, baseUrl: string, selec
 export function parseGalleryImageCandidates(html: string, baseUrl: string): ImageCandidate[] {
   const $ = load(html);
   const selector = '.gallery img, .photo-list img, .image-list img, [data-gallery] img, a[href*=".jpg"] img, a[href*=".png"] img, img';
-  return candidatesFromElements($, $(selector), baseUrl, 'gallery');
+  return candidatesFromElements($, $(selector), baseUrl, 'gallery', false);
 }
 
 export function parseCarouselImageCandidates(html: string, baseUrl: string): ImageCandidate[] {

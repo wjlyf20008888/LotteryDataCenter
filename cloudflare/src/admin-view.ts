@@ -7,7 +7,7 @@ import type { AdminImageListResult, ImageListQuery } from './image-admin';
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
   { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
-  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及八个采集分栏目。' },
+  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及七个采集分栏目。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
   { path: '/admin/collection', title: '采集任务', group: '采集管理', description: '任务队列、调度记录和失败重试入口。' },
@@ -167,6 +167,7 @@ function htmlToText(value: string): string {
 function articleQueryString(query: Partial<ArticleListQuery>, offset: number): string {
   const params = new URLSearchParams();
   if (query.q) params.set('q', query.q);
+  if (query.channel) params.set('channel', query.channel);
   if (query.sourceId !== undefined) params.set('sourceId', String(query.sourceId));
   if (query.columnId !== undefined) params.set('columnId', String(query.columnId));
   if (query.collectedFrom) params.set('collectedFrom', query.collectedFrom);
@@ -201,9 +202,10 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
       <td>${article.hasImages ? `有（${article.imageCount}）` : '无'}</td>
       <td><a href="/admin/articles/${article.id}">查看详情</a></td>
     </tr>`).join('') : '<tr><td colspan="9">没有符合条件的文章。</td></tr>';
-  return `${articleCenterNav('all')}
+  return `${articleCenterNav('all', query.channel)}
   <section class="panel">
-    <form class="config-form article-filters" method="get" action="/admin/articles">
+      <form class="config-form article-filters" method="get" action="/admin/articles">
+        ${query.channel ? `<input type="hidden" name="channel" value="${escapeHtml(query.channel)}">` : ''}
       <div class="form-grid">
         <label>标题、正文或 URL<input name="q" value="${escapeHtml(query.q)}" maxlength="120" placeholder="搜索文章"></label>
         <label>来源<select name="sourceId">${sourceOptions}</select></label>
@@ -223,17 +225,17 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
   </section>`;
 }
 
-function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all'): string {
+export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all', activeChannel?: string): string {
   const links = [
     ['overview', '资料总览', '/admin/articles?view=overview'],
     ['all', '全部资料', '/admin/articles'],
     ['gallery', '图片图库', '/admin/articles?view=gallery'],
   ] as const;
   const channels = [
-    ['金牌彩图', '102'], ['白姐彩图', '88'], ['看图解码', '86'], ['十二码中特图', '040'],
-    ['玄机图库', '89'], ['四不像图', '108'], ['精华帖子', 'gsb'], ['高手精帖', 'gsb2'],
+    ['金牌彩图', 'gold-color'], ['白姐彩图', 'white-sister-color'], ['看图解码', 'image-code'],
+    ['玄机图库', 'mystery-gallery'], ['四不像图', 'four-looks'], ['精华帖子', 'featured-posts'], ['高手精帖', 'expert-posts'],
   ];
-  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}<span class="nav-divider">采集分栏目</span>${channels.map(([label, key]) => `<a href="/admin/articles?view=all&channel=${encodeURIComponent(key)}">${label}</a>`).join('')}</nav>`;
+  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}<span class="nav-divider">采集分栏目</span>${channels.map(([label, key]) => `<a${activeChannel === key ? ' aria-current="page"' : ''} href="/admin/articles?view=all&channel=${encodeURIComponent(key)}">${label}</a>`).join('')}</nav>`;
 }
 
 function imageDate(value: string): string { return value.replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC'); }
