@@ -11,6 +11,7 @@ import { createColumn, createSource, listSourceOverviews, updateColumn, updateSo
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
 import { listAdminImages, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
+import { runGitHubPreflight } from './github-app';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
   lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
@@ -375,6 +376,10 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
       expiresAt: new Date(session.expiresAt * 1000).toISOString(),
       csrfToken: await sessionCsrfToken(env, origin, session.tokenHash),
     });
+  }
+  if (path === '/api/admin/github/preflight') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    return jsonResponse(await runGitHubPreflight(env));
   }
   if (path === '/api/admin/image-cpu-test') {
     if (request.method !== 'GET') return methodNotAllowed('GET');

@@ -11,18 +11,108 @@ export type GitHubApiErrorCategory =
   | 'invalid_response'
   | 'configuration';
 
+export type GitHubDiagnosticStage =
+  | 'jwt_signing'
+  | 'installation_token'
+  | 'repository_access'
+  | 'workflow_access'
+  | 'workflow_dispatch';
+
+export type GitHubDiagnosticCode =
+  | 'invalid_app_id'
+  | 'invalid_installation_id'
+  | 'invalid_private_key'
+  | 'jwt_invalid'
+  | 'installation_token_forbidden'
+  | 'repository_access_forbidden'
+  | 'workflow_access_forbidden'
+  | 'actions_permission_denied'
+  | 'workflow_dispatch_forbidden'
+  | 'github_rate_limited'
+  | 'github_network_error'
+  | 'github_timeout'
+  | 'unknown_github_error';
+
+export interface GitHubApiDiagnostic {
+  operation: string;
+  stage: GitHubDiagnosticStage;
+  httpStatus?: number;
+  githubRequestId?: string;
+  githubErrorType?: string;
+  githubErrorMessage?: string;
+  documentationUrl?: string;
+  timestamp: string;
+  durationMs: number;
+  code: GitHubDiagnosticCode;
+}
+
+export interface GitHubApiErrorDetails {
+  operation?: string;
+  stage?: GitHubDiagnosticStage;
+  requestId?: string;
+  githubErrorType?: string;
+  githubErrorMessage?: string;
+  documentationUrl?: string;
+  timestamp?: string;
+  durationMs?: number;
+  code?: GitHubDiagnosticCode;
+  retryAfterSeconds?: number;
+}
+
 export class GitHubApiError extends Error {
   readonly category: GitHubApiErrorCategory;
   readonly status: number | undefined;
   readonly retryAfterSeconds: number | undefined;
+  readonly diagnosticDetails: GitHubApiDiagnostic | undefined;
 
-  constructor(category: GitHubApiErrorCategory, message: string, status?: number, retryAfterSeconds?: number) {
+  constructor(category: GitHubApiErrorCategory, message: string, status?: number, retryAfterSeconds?: number, details?: GitHubApiErrorDetails) {
     super(message);
     this.name = 'GitHubApiError';
     this.category = category;
     this.status = status;
     this.retryAfterSeconds = retryAfterSeconds;
+    this.diagnosticDetails = details?.stage && details.operation ? {
+      operation: details.operation,
+      stage: details.stage,
+      ...(status === undefined ? {} : { httpStatus: status }),
+      ...(details.requestId ? { githubRequestId: details.requestId } : {}),
+      ...(details.githubErrorType ? { githubErrorType: details.githubErrorType } : {}),
+      ...(details.githubErrorMessage ? { githubErrorMessage: details.githubErrorMessage } : {}),
+      ...(details.documentationUrl ? { documentationUrl: details.documentationUrl } : {}),
+      timestamp: details.timestamp ?? new Date().toISOString(),
+      durationMs: details.durationMs ?? 0,
+      code: details.code ?? diagnosticCode(category, details.stage),
+    } : undefined;
   }
+
+  diagnostic(): GitHubApiDiagnostic | undefined { return this.diagnosticDetails; }
+}
+
+function diagnosticCode(category: GitHubApiErrorCategory, stage: GitHubDiagnosticStage): GitHubDiagnosticCode {
+  if (category === 'rate_limited') return 'github_rate_limited';
+  if (category === 'network') return 'github_network_error';
+  if (stage === 'jwt_signing') return 'jwt_invalid';
+  if (stage === 'installation_token' && category === 'forbidden') return 'installation_token_forbidden';
+  if (stage === 'repository_access' && category === 'forbidden') return 'repository_access_forbidden';
+  if (stage === 'workflow_access' && category === 'forbidden') return 'workflow_access_forbidden';
+  if (stage === 'workflow_dispatch' && category === 'forbidden') return 'workflow_dispatch_forbidden';
+  return 'unknown_github_error';
+}
+
+function configurationDiagnosticCode(message: string, stage: GitHubDiagnosticStage): GitHubDiagnosticCode {
+  if (/app id/iu.test(message)) return 'invalid_app_id';
+  if (/installation id/iu.test(message)) return 'invalid_installation_id';
+  if (/private key/iu.test(message)) return 'invalid_private_key';
+  return diagnosticCode('configuration', stage);
+}
+
+function safeDiagnosticText(value: unknown, limit = 300): string | undefined {
+  if (typeof value !== 'string' || !value.trim()) return undefined;
+  return value.replace(/Bearer\s+[^\s]+/giu, 'Bearer [redacted]')
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gu, '[redacted-key]')
+    .replace(/[\r\n\t]+/gu, ' ')
+    .trim()
+    .slice(0, limit);
 }
 
 export interface GitHubAppConfig {
@@ -45,10 +135,13 @@ interface CachedInstallationToken {
 interface InstallationTokenResponse {
   token?: unknown;
   expires_at?: unknown;
+  repository_selection?: unknown;
+  permissions?: unknown;
+  repositories?: unknown;
 }
 
 let cachedToken: CachedInstallationToken | null = null;
-let tokenRequest: { cacheKey: string; promise: Promise<string> } | null = null;
+let tokenRequest: { cacheKey: string; promise: Promise<GitHubInstallationTokenResult> } | null = null;
 let importedKey: { pem: string; promise: Promise<CryptoKey> } | null = null;
 
 const tokenRefreshSkewMs = 60_000;
@@ -170,8 +263,8 @@ function validateId(value: string | undefined, name: string): string {
   return value;
 }
 
-export function getGitHubAppConfig(env: Env): GitHubAppConfig | null {
-  if (env.GITHUB_ACTIONS_DISPATCH_ENABLED !== 'true') return null;
+export function getGitHubAppConfig(env: Env, options: { allowDisabled?: boolean } = {}): GitHubAppConfig | null {
+  if (env.GITHUB_ACTIONS_DISPATCH_ENABLED !== 'true' && !options.allowDisabled) return null;
   if (!env.GITHUB_API_BASE_URL || !env.GITHUB_OWNER || !env.GITHUB_REPO || !env.GITHUB_WORKFLOW_ID || !env.GITHUB_WORKFLOW_REF) {
     configurationError('GitHub Actions dispatch configuration is incomplete');
   }
@@ -223,16 +316,64 @@ function retryAfterSeconds(response: Response): number | undefined {
   return Number.isFinite(raw) && raw >= 0 ? Math.min(3_600, Math.ceil(raw)) : undefined;
 }
 
-function responseError(response: Response, operation: string): GitHubApiError {
-  return new GitHubApiError(categoryForStatus(response.status), `${operation} failed`, response.status, retryAfterSeconds(response));
+export async function responseError(response: Response, operation: string, stage: GitHubDiagnosticStage, startedAt: number): Promise<GitHubApiError> {
+  let body: unknown = null;
+  try { body = await response.clone().json(); } catch { /* GitHub may return an empty or non-JSON body. */ }
+  const record = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+  const category = categoryForStatus(response.status);
+  const retryAfter = retryAfterSeconds(response);
+  const details: GitHubApiErrorDetails = {
+    operation,
+    stage,
+    requestId: safeDiagnosticText(response.headers.get('x-github-request-id'), 120),
+    githubErrorType: safeDiagnosticText(record.type, 120),
+    githubErrorMessage: safeDiagnosticText(record.message, 300),
+    documentationUrl: safeDiagnosticText(record.documentation_url, 300),
+    timestamp: new Date().toISOString(),
+    durationMs: Math.max(0, Date.now() - startedAt),
+    retryAfterSeconds: retryAfter,
+    code: diagnosticCode(category, stage),
+  };
+  return new GitHubApiError(category, `${operation} failed`, response.status, retryAfter, details);
+}
+
+export function networkError(operation: string, stage: GitHubDiagnosticStage, error: unknown, startedAt: number): GitHubApiError {
+  const timeout = error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
+  return new GitHubApiError('network', `${operation} ${timeout ? 'timed out' : 'request failed'}`, undefined, undefined, {
+    operation, stage, timestamp: new Date().toISOString(), durationMs: Math.max(0, Date.now() - startedAt),
+    code: timeout ? 'github_timeout' : 'github_network_error',
+    githubErrorType: safeDiagnosticText(error instanceof Error ? error.name : undefined),
+  });
 }
 
 function cacheKey(config: GitHubAppConfig): string {
   return `${config.apiUrl}|${config.owner}|${config.repo}|${config.installationId}`;
 }
 
-async function requestInstallationToken(config: GitHubAppConfig, fetchImpl: typeof fetch, nowMs: number): Promise<string> {
-  const jwt = await createGitHubAppJwtForConfig(config, nowMs);
+export interface GitHubInstallationTokenResult {
+  token: string;
+  expiresAt: string;
+  expiresAtMs: number;
+  permissions: Record<string, string>;
+  repositories: Array<{ fullName: string; id?: number }>;
+  repositorySelection?: string;
+  responseStatus: number;
+  requestId?: string;
+}
+
+async function requestInstallationToken(config: GitHubAppConfig, fetchImpl: typeof fetch, nowMs: number, cacheResult = true): Promise<GitHubInstallationTokenResult> {
+  const startedAt = Date.now();
+  let jwt: string;
+  try {
+    jwt = await createGitHubAppJwtForConfig(config, nowMs);
+  } catch (error) {
+    if (error instanceof GitHubApiError && error.diagnosticDetails) throw error;
+    const code = error instanceof Error && /private key/iu.test(error.message) ? 'invalid_private_key' : 'jwt_invalid';
+    throw new GitHubApiError('configuration', 'GitHub App JWT signing failed', undefined, undefined, {
+      operation: 'create_app_jwt', stage: 'jwt_signing', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt,
+      code, githubErrorMessage: safeDiagnosticText(error instanceof Error ? error.message : String(error)),
+    });
+  }
   const endpoint = `${config.apiUrl}/app/installations/${encodeURIComponent(config.installationId)}/access_tokens`;
   let response: Response;
   try {
@@ -241,25 +382,51 @@ async function requestInstallationToken(config: GitHubAppConfig, fetchImpl: type
       headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'content-type': 'application/json' },
       body: JSON.stringify({ repositories: [config.repo] }),
     });
-  } catch {
-    throw new GitHubApiError('network', 'GitHub installation token request failed');
+  } catch (error) {
+    throw networkError('create_installation_token', 'installation_token', error, startedAt);
   }
-  if (!response.ok) throw responseError(response, 'GitHub installation token request');
+  if (!response.ok) throw await responseError(response, 'GitHub installation token request', 'installation_token', startedAt);
   let body: InstallationTokenResponse;
   try {
     body = await response.json() as InstallationTokenResponse;
   } catch {
-    throw new GitHubApiError('invalid_response', 'GitHub installation token response is invalid');
+    throw new GitHubApiError('invalid_response', 'GitHub installation token response is invalid', response.status, undefined, {
+      operation: 'create_installation_token', stage: 'installation_token', timestamp: new Date().toISOString(),
+      durationMs: Date.now() - startedAt, code: 'unknown_github_error', requestId: safeDiagnosticText(response.headers.get('x-github-request-id'), 120),
+    });
   }
   if (typeof body.token !== 'string' || !body.token || typeof body.expires_at !== 'string') {
-    throw new GitHubApiError('invalid_response', 'GitHub installation token response is incomplete');
+    throw new GitHubApiError('invalid_response', 'GitHub installation token response is incomplete', response.status, undefined, {
+      operation: 'create_installation_token', stage: 'installation_token', timestamp: new Date().toISOString(),
+      durationMs: Date.now() - startedAt, code: 'unknown_github_error', requestId: safeDiagnosticText(response.headers.get('x-github-request-id'), 120),
+    });
   }
   const expiresAtMs = Date.parse(body.expires_at);
   if (!Number.isFinite(expiresAtMs) || expiresAtMs <= nowMs) {
-    throw new GitHubApiError('invalid_response', 'GitHub installation token expiry is invalid');
+    throw new GitHubApiError('invalid_response', 'GitHub installation token expiry is invalid', response.status, undefined, {
+      operation: 'create_installation_token', stage: 'installation_token', timestamp: new Date().toISOString(),
+      durationMs: Date.now() - startedAt, code: 'unknown_github_error', requestId: safeDiagnosticText(response.headers.get('x-github-request-id'), 120),
+    });
   }
-  cachedToken = { cacheKey: cacheKey(config), token: body.token, expiresAtMs };
-  return body.token;
+  const permissions = body.permissions && typeof body.permissions === 'object' ? Object.fromEntries(
+    Object.entries(body.permissions as Record<string, unknown>).filter((entry): entry is [string, string] => typeof entry[1] === 'string'),
+  ) : {};
+  const repositories = Array.isArray(body.repositories) ? body.repositories.flatMap((item) => {
+    if (!item || typeof item !== 'object') return [];
+    const value = item as Record<string, unknown>;
+    return typeof value.full_name === 'string' ? [{ fullName: value.full_name, ...(typeof value.id === 'number' ? { id: value.id } : {}) }] : [];
+  }) : [];
+  if (cacheResult) cachedToken = { cacheKey: cacheKey(config), token: body.token, expiresAtMs };
+  return {
+    token: body.token,
+    expiresAt: body.expires_at,
+    expiresAtMs,
+    permissions,
+    repositories,
+    ...(typeof body.repository_selection === 'string' ? { repositorySelection: body.repository_selection } : {}),
+    responseStatus: response.status,
+    requestId: safeDiagnosticText(response.headers.get('x-github-request-id'), 120),
+  };
 }
 
 async function createGitHubAppJwtForConfig(config: GitHubAppConfig, nowMs: number): Promise<string> {
@@ -285,12 +452,159 @@ export async function getGitHubInstallationToken(env: Env, fetchImpl: typeof fet
   if (!config) configurationError('GitHub Actions dispatch is disabled');
   const key = cacheKey(config);
   if (cachedToken?.cacheKey === key && cachedToken.expiresAtMs - tokenRefreshSkewMs > nowMs) return cachedToken.token;
-  if (tokenRequest?.cacheKey === key) return tokenRequest.promise;
+  if (tokenRequest?.cacheKey === key) return (await tokenRequest.promise).token;
   const promise = requestInstallationToken(config, fetchImpl, nowMs).finally(() => {
     if (tokenRequest?.promise === promise) tokenRequest = null;
   });
   tokenRequest = { cacheKey: key, promise };
-  return promise;
+  return (await promise).token;
+}
+
+interface GitHubRepositoryResponse {
+  full_name?: unknown;
+  html_url?: unknown;
+  default_branch?: unknown;
+  permissions?: unknown;
+}
+
+interface GitHubWorkflowResponse {
+  id?: unknown;
+  name?: unknown;
+  path?: unknown;
+  state?: unknown;
+  html_url?: unknown;
+}
+
+export interface GitHubPreflightResult {
+  ok: boolean;
+  dispatchEnabled: boolean;
+  appId?: string;
+  installationId?: string;
+  repository?: { fullName: string; url?: string; permissions: Record<string, boolean> };
+  workflow?: { id: string; path: string; state?: string; url?: string; workflowDispatch: boolean };
+  installationToken?: { responseStatus: number; expiresAt: string; repositorySelection?: string; repositories: string[]; permissions: Record<string, string>; requestId?: string };
+  diagnostic?: GitHubApiDiagnostic;
+}
+
+async function readJsonResponse<T>(response: Response): Promise<T> {
+  return await response.json() as T;
+}
+
+function toBooleanPermissions(value: unknown): Record<string, boolean> {
+  if (!value || typeof value !== 'object') return {};
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, permission]) => [key, permission === true || permission === 'write' || permission === 'admin'])) as Record<string, boolean>;
+}
+
+function preflightFailure(error: unknown, fallbackStage: GitHubDiagnosticStage, startedAt: number): GitHubPreflightResult {
+  if (error instanceof GitHubApiError && error.diagnosticDetails) {
+    return { ok: false, dispatchEnabled: false, diagnostic: error.diagnosticDetails };
+  }
+  const diagnostic: GitHubApiDiagnostic = {
+    operation: 'github_preflight',
+    stage: fallbackStage,
+    timestamp: new Date().toISOString(),
+    durationMs: Math.max(0, Date.now() - startedAt),
+    code: error instanceof GitHubApiError ? diagnosticCode(error.category, fallbackStage)
+      : error instanceof Error ? configurationDiagnosticCode(error.message, fallbackStage) : 'unknown_github_error',
+    ...(error instanceof GitHubApiError && error.status === undefined ? {} : { httpStatus: error instanceof GitHubApiError ? error.status : undefined }),
+    ...(error instanceof Error ? { githubErrorMessage: safeDiagnosticText(error.message) } : {}),
+  };
+  return { ok: false, dispatchEnabled: false, diagnostic };
+}
+
+export async function runGitHubPreflight(env: Env, fetchImpl: typeof fetch = fetch, nowMs = Date.now()): Promise<GitHubPreflightResult> {
+  const startedAt = Date.now();
+  let config: GitHubAppConfig | null = null;
+  let currentStage: GitHubDiagnosticStage = 'jwt_signing';
+  try {
+    config = getGitHubAppConfig(env, { allowDisabled: true });
+    if (!config) return { ok: false, dispatchEnabled: false, diagnostic: {
+      operation: 'github_preflight', stage: 'jwt_signing', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'unknown_github_error',
+      githubErrorMessage: 'GitHub App configuration is not available',
+    } };
+    currentStage = 'installation_token';
+    const tokenResult = await requestInstallationToken(config, fetchImpl, nowMs, false);
+    const expectedFullName = `${config.owner}/${config.repo}`;
+    if (tokenResult.repositories.length > 0 && !tokenResult.repositories.some((item) => item.fullName === expectedFullName)) {
+      throw new GitHubApiError('forbidden', 'GitHub installation token does not include the configured repository', undefined, undefined, {
+        operation: 'check_installation_repository', stage: 'installation_token', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'installation_token_forbidden',
+      });
+    }
+    const headers = { authorization: `Bearer ${tokenResult.token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
+    currentStage = 'repository_access';
+    const repositoryEndpoint = `${config.apiUrl}/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`;
+    let repositoryResponse: Response;
+    try { repositoryResponse = await fetchImpl(repositoryEndpoint, { headers }); }
+    catch (error) { throw networkError('read_repository', 'repository_access', error, startedAt); }
+    if (!repositoryResponse.ok) throw await responseError(repositoryResponse, 'GitHub repository access', 'repository_access', startedAt);
+    const repositoryBody = await readJsonResponse<GitHubRepositoryResponse>(repositoryResponse);
+    if (repositoryBody.full_name !== expectedFullName) {
+      throw new GitHubApiError('invalid_response', 'GitHub repository identity does not match configuration', repositoryResponse.status, undefined, {
+        operation: 'read_repository', stage: 'repository_access', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'repository_access_forbidden',
+        requestId: safeDiagnosticText(repositoryResponse.headers.get('x-github-request-id'), 120),
+      });
+    }
+    if (repositoryBody.default_branch !== undefined && repositoryBody.default_branch !== config.ref) {
+      throw new GitHubApiError('bad_request', 'GitHub repository default branch does not match configuration', repositoryResponse.status, undefined, {
+        operation: 'check_repository_default_branch', stage: 'repository_access', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'repository_access_forbidden',
+        requestId: safeDiagnosticText(repositoryResponse.headers.get('x-github-request-id'), 120),
+      });
+    }
+    currentStage = 'workflow_access';
+    const workflowEndpoint = `${config.apiUrl}/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/actions/workflows/${encodeURIComponent(config.workflow)}`;
+    let workflowResponse: Response;
+    try { workflowResponse = await fetchImpl(workflowEndpoint, { headers }); }
+    catch (error) { throw networkError('read_workflow', 'workflow_access', error, startedAt); }
+    if (!workflowResponse.ok) throw await responseError(workflowResponse, 'GitHub workflow access', 'workflow_access', startedAt);
+    const workflowBody = await readJsonResponse<GitHubWorkflowResponse>(workflowResponse);
+    const workflowPath = typeof workflowBody.path === 'string' ? workflowBody.path : `.github/workflows/${config.workflow}`;
+    const contentPath = workflowPath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+    const contentEndpoint = `${config.apiUrl}/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}/contents/${contentPath}?ref=${encodeURIComponent(config.ref)}`;
+    let contentResponse: Response;
+    try { contentResponse = await fetchImpl(contentEndpoint, { headers }); }
+    catch (error) { throw networkError('read_workflow_content', 'workflow_access', error, startedAt); }
+    if (!contentResponse.ok) throw await responseError(contentResponse, 'GitHub workflow content access', 'workflow_access', startedAt);
+    const contentBody = await readJsonResponse<{ content?: unknown; encoding?: unknown }>(contentResponse);
+    const decodedWorkflow = typeof contentBody.content === 'string' && contentBody.encoding === 'base64' ? atob(contentBody.content.replace(/\s+/gu, '')) : '';
+    const workflowDispatch = /(^|\n)\s*workflow_dispatch\s*:/u.test(decodedWorkflow);
+    const repositoryPermissions = toBooleanPermissions(repositoryBody.permissions);
+    const actionsWrite = tokenResult.permissions.actions === 'write' || repositoryPermissions.actions === true;
+    if (!actionsWrite) {
+      throw new GitHubApiError('forbidden', 'GitHub App installation token lacks Actions write permission', undefined, undefined, {
+        operation: 'check_actions_permission', stage: 'workflow_access', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'actions_permission_denied',
+      });
+    }
+    if (!workflowDispatch) {
+      throw new GitHubApiError('bad_request', 'Workflow does not declare workflow_dispatch', workflowResponse.status, undefined, {
+        operation: 'check_workflow_dispatch', stage: 'workflow_access', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'workflow_access_forbidden',
+      });
+    }
+    return {
+      ok: true,
+      dispatchEnabled: env.GITHUB_ACTIONS_DISPATCH_ENABLED === 'true',
+      appId: config.appId,
+      installationId: config.installationId,
+      installationToken: {
+        responseStatus: tokenResult.responseStatus,
+        expiresAt: tokenResult.expiresAt,
+        ...(tokenResult.repositorySelection ? { repositorySelection: tokenResult.repositorySelection } : {}),
+        repositories: tokenResult.repositories.map((item) => item.fullName),
+        permissions: tokenResult.permissions,
+        requestId: tokenResult.requestId,
+      },
+      repository: { fullName: expectedFullName, ...(typeof repositoryBody.html_url === 'string' ? { url: repositoryBody.html_url } : {}), permissions: repositoryPermissions },
+      workflow: {
+        id: typeof workflowBody.id === 'number' || typeof workflowBody.id === 'string' ? String(workflowBody.id) : config.workflow,
+        path: workflowPath,
+        ...(typeof workflowBody.state === 'string' ? { state: workflowBody.state } : {}),
+        ...(typeof workflowBody.html_url === 'string' ? { url: workflowBody.html_url } : {}),
+        workflowDispatch,
+      },
+    };
+  } catch (error) {
+    const failed = preflightFailure(error, currentStage, startedAt);
+    return { ...failed, ...(config ? { appId: config.appId, installationId: config.installationId, dispatchEnabled: env.GITHUB_ACTIONS_DISPATCH_ENABLED === 'true' } : {}) };
+  }
 }
 
 export function invalidateGitHubInstallationToken(): void {

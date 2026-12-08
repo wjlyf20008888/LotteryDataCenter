@@ -5,6 +5,8 @@ import {
   getGitHubAppConfig,
   getGitHubInstallationToken,
   invalidateGitHubInstallationToken,
+  networkError,
+  responseError,
   type GitHubApiErrorCategory,
   type GitHubAppConfig,
 } from './github-app';
@@ -60,6 +62,14 @@ function retryDelaySeconds(error: unknown, env: Env): number {
 }
 
 function safeFailureMessage(error: unknown): string {
+  if (error instanceof GitHubApiError) {
+    const diagnostic = error.diagnostic();
+    const parts = [`GitHub API ${error.category}`];
+    if (diagnostic?.code) parts.push(`code=${diagnostic.code}`);
+    if (diagnostic?.httpStatus) parts.push(`status=${diagnostic.httpStatus}`);
+    if (diagnostic?.githubRequestId) parts.push(`request_id=${diagnostic.githubRequestId}`);
+    return parts.join(' ');
+  }
   return `GitHub API ${errorCategory(error)}`;
 }
 
@@ -69,27 +79,18 @@ function errorHttpStatus(error: unknown): number | null {
 
 async function callWorkflowDispatch(config: GitHubAppConfig, token: string, taskIds: number[], fetchImpl: typeof fetch): Promise<Response> {
   const endpoint = `${config.apiUrl}/repos/${config.owner}/${config.repo}/actions/workflows/${encodeURIComponent(config.workflow)}/dispatches`;
+  const startedAt = Date.now();
   try {
     const response = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'x-github-api-version': '2022-11-28' },
       body: JSON.stringify({ ref: config.ref, inputs: { dispatchKey: `collector:${taskIds.join('-')}`, maxTasks: String(taskIds.length) } }),
     });
-    if (!response.ok) {
-      const category = response.status === 401 ? 'unauthorized'
-        : response.status === 403 ? 'forbidden'
-          : response.status === 404 ? 'not_found'
-            : response.status === 429 ? 'rate_limited'
-              : response.status >= 500 && response.status <= 599 ? 'server' : 'bad_request';
-      const retryAfterHeader = response.headers.get('retry-after');
-      const retryAfter = retryAfterHeader?.trim() ? Number(retryAfterHeader) : Number.NaN;
-      throw new GitHubApiError(category, 'GitHub workflow dispatch failed', response.status,
-        Number.isFinite(retryAfter) && retryAfter >= 0 ? Math.min(3600, Math.ceil(retryAfter)) : undefined);
-    }
+    if (!response.ok) throw await responseError(response, 'GitHub workflow dispatch', 'workflow_dispatch', startedAt);
     return response;
   } catch (error) {
     if (error instanceof GitHubApiError) throw error;
-    throw new GitHubApiError('network', 'GitHub workflow dispatch request failed');
+    throw networkError('dispatch_workflow', 'workflow_dispatch', error, startedAt);
   }
 }
 
