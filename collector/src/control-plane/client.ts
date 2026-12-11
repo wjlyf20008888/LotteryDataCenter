@@ -102,6 +102,20 @@ export function assertArticleLimit(taskId: string, articleLimit: number | undefi
   }
 }
 
+export function assertAutomaticBounds(task: CollectorTask, result: TaskRunResult): void {
+  if (task.articleLimitMode !== 'auto' && task.imageLimitMode !== 'auto') return;
+  const maxArticles = task.maxArticles ?? 100;
+  const maxImages = task.maxImages ?? 32;
+  const imageCount = result.articles.reduce((sum, article) => sum + article.images.length, 0);
+  if (result.articles.length > maxArticles || imageCount > maxImages) {
+    throw new ControlPlaneDiagnosticError({
+      stage: 'control-plane', name: 'AutomaticSafetyLimitExceeded', code: 'AUTO_SAFETY_LIMIT_EXCEEDED',
+      networkClass: 'UNKNOWN', message: `automatic safety limit exceeded for task ${task.taskId}`,
+      taskId: task.taskId,
+    });
+  }
+}
+
 const diagnosticPrefix = 'COLLECTOR_DIAGNOSTIC:';
 
 function safeDiagnosticMessage(value: string): string {
@@ -228,8 +242,11 @@ function asLeasedTask(value: unknown): LeasedCollectorTask {
   if (typeof raw.leaseToken !== 'string' || typeof raw.leaseExpiresAt !== 'string' || !Number.isSafeInteger(raw.leaseGeneration) || !Number.isSafeInteger(raw.rulesVersion)) {
     throw new ControlPlaneError(502, 'Cloudflare returned an incomplete task lease');
   }
-  if (raw.articleLimit === undefined) {
-    throw new ControlPlaneError(502, 'Cloudflare returned a task without an explicit articleLimit');
+  const autoMode = raw.articleLimitMode === 'auto';
+  if (!autoMode && raw.articleLimit === undefined) throw new ControlPlaneError(502, 'Cloudflare returned a task without an explicit articleLimit');
+  if (autoMode && (!Number.isSafeInteger(raw.maxPages) || !Number.isSafeInteger(raw.maxRequests)
+    || !Number.isSafeInteger(raw.maxArticles) || !Number.isSafeInteger(raw.maxImages))) {
+    throw new ControlPlaneError(502, 'Cloudflare returned an Auto task without safety limits');
   }
   const task = parseCollectorJob({ tasks: [value] }).tasks[0];
   return { ...task, leaseToken: raw.leaseToken, leaseExpiresAt: raw.leaseExpiresAt, leaseGeneration: Number(raw.leaseGeneration), rulesVersion: Number(raw.rulesVersion) };
@@ -322,7 +339,7 @@ export class CloudflareCollectorClient {
     await this.progress(task, runId, 'running');
     const collector = new Collector({
       ...this.collectorOptions,
-      store: new InMemoryCollectorStore(),
+      store: new InMemoryCollectorStore(task.knownArticles ?? []),
       onImage: (image) => this.uploadImage(task, image, runId),
     });
     let result: CollectionRunResult;
@@ -339,6 +356,7 @@ export class CloudflareCollectorClient {
     }
     try {
       assertArticleLimit(task.taskId, task.articleLimit, taskResult.articles);
+      assertAutomaticBounds(task, taskResult);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await this.submitFailure(task, runId, message);
@@ -378,7 +396,7 @@ export class CloudflareCollectorClient {
   private async uploadImage(task: LeasedCollectorTask, image: DownloadedImage, taskRunId: string): Promise<ImageStorageResult> {
     const grantPayload = await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/image-grants`, {
       method: 'POST',
-      body: JSON.stringify({ leaseToken: task.leaseToken, images: [{ sha256: image.sha256, contentType: image.contentType, byteSize: image.byteLength }] }),
+      body: JSON.stringify({ leaseToken: task.leaseToken, images: [{ sha256: image.sha256, contentType: image.contentType, byteSize: image.byteLength, sourceUrl: image.sourceUrl }] }),
     }) as { grants?: Array<{ grantId?: string; uploadToken: string; uploadUrl: string; completeUrl: string; objectKey: string }> };
     const grant = grantPayload.grants?.[0];
     if (!grant) throw new ControlPlaneError(502, 'Cloudflare returned no image grant');

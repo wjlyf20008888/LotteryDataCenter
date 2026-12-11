@@ -1,6 +1,6 @@
 import { readFile, mkdir, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import type { ArticleRecord, ImageMetadata } from '../types.js';
+import type { ArticleRecord, ImageMetadata, KnownArticleSnapshot } from '../types.js';
 import type { CollectorStore } from './memory-store.js';
 
 interface StoreFile {
@@ -44,6 +44,10 @@ export class JsonFileCollectorStore implements CollectorStore {
 
   async hasArticle(articleKey: string): Promise<boolean> {
     return this.articles.has(articleKey);
+  }
+
+  async getArticle(articleKey: string): Promise<KnownArticleSnapshot | undefined> {
+    return this.articles.get(articleKey);
   }
 
   async saveArticle(article: ArticleRecord): Promise<void> {

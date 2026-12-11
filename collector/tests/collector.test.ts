@@ -408,6 +408,31 @@ test('enforces the articleLimit matrix independently of maxTasks', async () => {
   }
 });
 
+test('Auto mode discovers current candidates and resumes at a safety boundary', async () => {
+  const mock = await startMockServer();
+  try {
+    const collector = new Collector({ urlPolicy: testPolicy(), store: new InMemoryCollectorStore() });
+    const autoTask = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+      articleLimitMode: 'auto', imageLimitMode: 'auto', maxPages: 3, maxArticles: 2, maxRequests: 30, maxImages: 10,
+    })] }).tasks[0];
+    const first = await collector.run({ tasks: [autoTask] });
+    assert.equal(first.status, 'partial');
+    assert.equal(first.results[0].articles.length, 2);
+    assert.equal(first.results[0].resumeState?.reason, 'page-limit');
+
+    const continuation = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+      taskId: 'auto-continuation', articleLimitMode: 'auto', imageLimitMode: 'auto', maxPages: 3, maxArticles: 100, maxRequests: 30, maxImages: 10,
+      incrementalCursor: first.results[0].incrementalCursor, knownArticles: first.results[0].articles,
+    })] }).tasks[0];
+    const second = await collector.run({ tasks: [continuation] });
+    assert.equal(second.status, 'completed');
+    assert.equal(second.results[0].articles.length, 1);
+    assert.equal(second.results[0].articles[0].title, 'A3');
+  } finally {
+    await mock.close();
+  }
+});
+
 test('incremental rerun skips processed articles and does not redownload images', async () => {
   const mock = await startMockServer();
   try {

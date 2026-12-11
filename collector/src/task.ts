@@ -1,4 +1,4 @@
-import type { CollectorJob, CollectorTask, ParsingRules } from './types.js';
+import type { CollectorJob, CollectorTask, ImageMetadata, KnownArticleSnapshot, ParsingRules } from './types.js';
 
 function requiredString(value: unknown, field: string): string {
   if (typeof value !== 'string' || value.trim().length === 0) {
@@ -35,6 +35,34 @@ function optionalPositiveInteger(value: unknown, field: string, max: number): nu
   return value;
 }
 
+function parseLimitMode(value: unknown, field: string): 'fixed' | 'auto' | undefined {
+  if (value === undefined) return undefined;
+  if (value !== 'fixed' && value !== 'auto') throw new Error(`${field} must be fixed or auto`);
+  return value;
+}
+
+function parseKnownArticles(value: unknown): KnownArticleSnapshot[] | undefined {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || value.length > 500) throw new Error('knownArticles must contain at most 500 items');
+  return value.map((item, index) => {
+    if (!item || typeof item !== 'object') throw new Error(`knownArticles[${index}] must be an object`);
+    const raw = item as Record<string, unknown>;
+    if (typeof raw.articleKey !== 'string' || typeof raw.title !== 'string' || typeof raw.body !== 'string' || !Array.isArray(raw.images)) {
+      throw new Error(`knownArticles[${index}] is invalid`);
+    }
+    const images = (raw.images as unknown[]).map((image, imageIndex) => {
+      if (!image || typeof image !== 'object') throw new Error(`knownArticles[${index}].images[${imageIndex}] is invalid`);
+      const value = image as Record<string, unknown>;
+      if (typeof value.sourceUrl !== 'string' || typeof value.finalUrl !== 'string' || typeof value.sha256 !== 'string'
+        || typeof value.contentType !== 'string' || !Number.isSafeInteger(value.byteLength)
+        || (value.storageStatus !== 'uploaded' && value.storageStatus !== 'local-only' && value.storageStatus !== 'upload-pending')) {
+        throw new Error(`knownArticles[${index}].images[${imageIndex}] is invalid`);
+      }
+      return value as unknown as ImageMetadata;
+    });
+    return { articleKey: raw.articleKey, title: raw.title, body: raw.body, publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : undefined, images };
+  });
+}
 function parseRules(value: unknown): ParsingRules {
   if (!value || typeof value !== 'object') {
     throw new Error('parsingRules must be an object');
@@ -110,9 +138,19 @@ function parseTask(value: unknown, index: number): CollectorTask {
     maxRetries: optionalNonNegativeNumber(task.maxRetries, `tasks[${index}].maxRetries`),
     retryBaseDelayMs: optionalPositiveNumber(task.retryBaseDelayMs, `tasks[${index}].retryBaseDelayMs`),
     articleLimit: optionalPositiveInteger(task.articleLimit, `tasks[${index}].articleLimit`, 100),
+    articleLimitMode: parseLimitMode(task.articleLimitMode, `tasks[${index}].articleLimitMode`),
     currentIssue: optionalPositiveInteger(task.currentIssue, `tasks[${index}].currentIssue`, 9999),
     requireCurrentIssue: task.requireCurrentIssue === undefined ? undefined : task.requireCurrentIssue === true,
     imageLimit: optionalPositiveInteger(task.imageLimit, `tasks[${index}].imageLimit`, 32),
+    imageLimitMode: parseLimitMode(task.imageLimitMode, `tasks[${index}].imageLimitMode`),
+    maxPages: optionalPositiveInteger(task.maxPages, `tasks[${index}].maxPages`, 100),
+    maxRequests: optionalPositiveInteger(task.maxRequests, `tasks[${index}].maxRequests`, 1000),
+    maxArticles: optionalPositiveInteger(task.maxArticles, `tasks[${index}].maxArticles`, 500),
+    maxImages: task.maxImages === undefined ? undefined : (() => {
+      if (typeof task.maxImages !== 'number' || !Number.isSafeInteger(task.maxImages) || task.maxImages < 0 || task.maxImages > 100) throw new Error(`tasks[${index}].maxImages must be an integer from 0 to 100`);
+      return task.maxImages;
+    })(),
+    knownArticles: parseKnownArticles(task.knownArticles),
   };
 }
 

@@ -31,14 +31,32 @@ export interface CollectorTask {
   requestTimeoutMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
-  /** Maximum number of distinct articles to process and submit for this task. */
+  /** Maximum number of article pages to commit for this task. */
   articleLimit?: number;
+  /** Automatic discovery mode; fixed articleLimit is intentionally omitted. */
+  articleLimitMode?: 'fixed' | 'auto';
   /** Current issue supplied by the control plane; never hard-coded by the collector. */
   currentIssue?: number;
   /** Reject an article when its issue is unknown or does not equal currentIssue. */
   requireCurrentIssue?: boolean;
-  /** Maximum number of images to download and submit for this task. */
+  /** Maximum number of accepted images to download for one article. */
   imageLimit?: number;
+  /** Automatic image discovery mode; fixed imageLimit is intentionally omitted. */
+  imageLimitMode?: 'fixed' | 'auto';
+  /** Safety ceilings used only to stop an Auto run and resume it later. */
+  maxPages?: number;
+  maxRequests?: number;
+  maxArticles?: number;
+  maxImages?: number;
+  knownArticles?: KnownArticleSnapshot[];
+}
+
+export interface KnownArticleSnapshot {
+  articleKey: string;
+  title: string;
+  body: string;
+  publishedAt?: string;
+  images: ImageMetadata[];
 }
 
 export interface CollectorJob {

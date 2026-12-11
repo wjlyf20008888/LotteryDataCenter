@@ -60,6 +60,13 @@ class StageError extends Error {
   }
 }
 
+class SafetyLimitExceededError extends Error {
+  constructor(readonly reason: 'max-pages' | 'max-requests' | 'max-articles' | 'max-images' | 'time-budget') {
+    super(`collection safety limit reached: ${reason}`);
+    this.name = 'SafetyLimitExceededError';
+  }
+}
+
 class TaskContext {
   private readonly deadline: number;
   private readonly controller = new AbortController();
@@ -221,7 +228,14 @@ export class Collector {
     const retryBaseDelayMs = task.retryBaseDelayMs ?? this.defaultRetryBaseDelayMs;
     const articleConcurrency = clampInteger(task.concurrencyLimit, 2, 4);
     const articleLimit = task.articleLimit;
-    const imageBudget = task.imageLimit === undefined ? undefined : { remaining: task.imageLimit };
+    const autoMode = task.articleLimitMode === 'auto' || articleLimit === undefined;
+    const maxPages = task.maxPages ?? task.parsingRules.maxPages ?? 20;
+    const maxRequests = task.maxRequests;
+    const maxArticles = autoMode ? (task.maxArticles ?? 100) : undefined;
+    const maxImages = autoMode ? task.maxImages : undefined;
+    const imageBudget = task.imageLimitMode === 'auto' || task.imageLimit === undefined
+      ? undefined
+      : { remaining: task.imageLimit };
     let cursor = parseIncrementalCursor(task.incrementalCursor, task.listUrl);
     let firstFailureCursor: IncrementalCursor | undefined;
     let resumeReason: ResumeReason | undefined;
@@ -251,7 +265,7 @@ export class Collector {
     };
 
     try {
-      while (context.isAvailable() && pageCount < (task.parsingRules.maxPages ?? 20)) {
+      while (context.isAvailable() && pageCount < maxPages) {
         const pageUrl = (await this.urlPolicy.validate(cursor.pageUrl)).href;
         if (visitedPages.has(pageUrl)) {
           addFailure('list', pageUrl, new Error('Pagination loop detected'), false);
@@ -265,7 +279,7 @@ export class Collector {
         try {
           listHtml = await this.fetchText(client, pageUrl, task, context, local, maxRetries, retryBaseDelayMs);
         } catch (error) {
-          if (error instanceof TimeBudgetExceededError) {
+          if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
             status = 'partial';
             rememberResume(cursor, 'time-budget');
             break;
@@ -286,17 +300,18 @@ export class Collector {
           }
           try {
             const canonicalUrl = (await this.urlPolicy.validate(articleUrl, pageUrl)).href;
-            if (await this.store.hasArticle(canonicalUrl)) {
+            const known = await this.store.getArticle(canonicalUrl);
+            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, known);
+            if (!article) {
               local.skippedArticleCount += 1;
               pageResults[index] = { kind: 'skipped', index };
               return;
             }
-            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget);
             articles.push(article);
             local.articleCount += 1;
             pageResults[index] = { kind: 'success', index };
           } catch (error) {
-            if (error instanceof TimeBudgetExceededError) {
+            if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
               stopScheduling = true;
               pageResults[index] = { kind: 'pending', index };
               return;
@@ -308,10 +323,21 @@ export class Collector {
         };
 
         const processedArticleCount = articles.length + local.skippedArticleCount;
-        if (articleLimit !== undefined && processedArticleCount >= articleLimit) {
+        const processingLimit = articleLimit ?? maxArticles;
+        if (processingLimit !== undefined && processedArticleCount >= processingLimit) {
+          if (autoMode && articleLimit === undefined) {
+            const hasMoreCandidates = nextIndex < page.articleUrls.length || Boolean(page.nextPageUrl);
+            if (hasMoreCandidates) {
+              status = 'partial';
+              const resume = nextIndex < page.articleUrls.length
+                ? { pageUrl, articleIndex: Math.max(cursor.articleIndex, nextIndex) }
+                : { pageUrl: page.nextPageUrl as string, articleIndex: 0 };
+              rememberResume(resume, 'page-limit');
+            }
+          }
           break;
         }
-        const remainingLimit = articleLimit === undefined ? undefined : articleLimit - processedArticleCount;
+        const remainingLimit = processingLimit === undefined ? undefined : processingLimit - processedArticleCount;
         const scheduledEnd = remainingLimit === undefined
           ? page.articleUrls.length
           : Math.min(page.articleUrls.length, cursor.articleIndex + remainingLimit);
@@ -340,12 +366,23 @@ export class Collector {
         if (articleLimit !== undefined && articles.length + local.skippedArticleCount >= articleLimit) {
           break;
         }
+        if (autoMode && maxArticles !== undefined && articles.length + local.skippedArticleCount >= maxArticles) {
+          const hasMoreCandidates = nextIndex < page.articleUrls.length || Boolean(page.nextPageUrl);
+          if (hasMoreCandidates) {
+            status = 'partial';
+            const resume = nextIndex < page.articleUrls.length
+              ? { pageUrl, articleIndex: Math.max(cursor.articleIndex, nextIndex) }
+              : { pageUrl: page.nextPageUrl as string, articleIndex: 0 };
+            rememberResume(resume, 'page-limit');
+          }
+          break;
+        }
 
         pageCount += 1;
         if (!page.nextPageUrl) {
           break;
         }
-        if (pageCount >= (task.parsingRules.maxPages ?? 20)) {
+        if (pageCount >= maxPages) {
           status = 'partial';
           rememberResume({ pageUrl: page.nextPageUrl, articleIndex: 0 }, 'page-limit');
           break;
@@ -357,7 +394,7 @@ export class Collector {
         rememberResume(cursor, 'time-budget');
       }
     } catch (error) {
-      if (error instanceof TimeBudgetExceededError) {
+      if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
         status = 'partial';
         rememberResume(cursor, 'time-budget');
       } else {
@@ -405,6 +442,9 @@ export class Collector {
 
   private async fetchText(client: HttpClient, url: string, task: CollectorTask, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<string> {
     context.ensureAvailable();
+    if (task.maxRequests !== undefined && local.requestCount >= task.maxRequests) {
+      throw new SafetyLimitExceededError('max-requests');
+    }
     try {
       const managed = await client.requestWithRetry(url, {
         timeoutMs: task.requestTimeoutMs ?? this.defaultRequestTimeoutMs,
@@ -431,12 +471,12 @@ export class Collector {
     }
   }
 
-  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }): Promise<ArticleRecord> {
+  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot): Promise<ArticleRecord | undefined> {
     let html: string;
     try {
       html = await this.fetchText(client, articleUrl, task, context, local, maxRetries, retryBaseDelayMs);
     } catch (error) {
-      if (error instanceof TimeBudgetExceededError) {
+      if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
         throw error;
       }
       const summary = summarizeError(error);
@@ -471,14 +511,27 @@ export class Collector {
       detectedIssue: candidate.issueNo,
       requireCurrentIssue: task.requireCurrentIssue,
     }).accepted);
+    const validatedCandidates = [] as Array<{ url: string; issueNo?: number; kind: 'article' | 'gallery' | 'carousel' }>;
+    for (const candidate of acceptedCandidates) {
+      validatedCandidates.push({ ...candidate, url: (await this.urlPolicy.validate(candidate.url, articleUrl)).href });
+    }
+    if (known && known.title === parsed.title && known.body === parsed.body && known.publishedAt === parsed.publishedAt
+      && known.images.length === validatedCandidates.length
+      && validatedCandidates.every((candidate, index) => known.images[index]?.sourceUrl === candidate.url)) {
+      return undefined;
+    }
     const imageCandidates = imageBudget
-      ? acceptedCandidates.slice(0, imageBudget.remaining)
-      : task.imageLimit === undefined ? acceptedCandidates : acceptedCandidates.slice(0, task.imageLimit);
+      ? validatedCandidates.slice(0, imageBudget.remaining)
+      : task.imageLimitMode === 'auto' || task.imageLimit === undefined
+        ? validatedCandidates
+        : validatedCandidates.slice(0, task.imageLimit);
     if (imageBudget) imageBudget.remaining -= imageCandidates.length;
     for (const candidate of imageCandidates) {
       context.ensureAvailable();
-      const rawImageUrl = candidate.url;
-      const imageUrl = (await this.urlPolicy.validate(rawImageUrl, articleUrl)).href;
+      if (task.maxImages !== undefined && local.imageCount + local.reusedImageCount >= task.maxImages) {
+        throw new SafetyLimitExceededError('max-images');
+      }
+      const imageUrl = candidate.url;
       const cached = await this.store.getImageBySourceUrl(imageUrl);
       if (cached) {
         local.skippedImageCount += 1;
@@ -496,7 +549,7 @@ export class Collector {
         }
         images.push({ ...outcome.image, sourceUrl: imageUrl });
       } catch (error) {
-        if (error instanceof TimeBudgetExceededError) {
+        if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
           throw error;
         }
         const summary = summarizeError(error);
