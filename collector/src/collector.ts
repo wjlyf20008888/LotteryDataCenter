@@ -496,10 +496,9 @@ export class Collector {
       requireCurrentIssue: task.requireCurrentIssue,
     });
     if (!issueDecision.accepted) {
-      const reason = issueDecision.reason === 'issue-mismatch'
-        ? `article issue ${issueDecision.detectedIssue ?? 'unknown'} does not match current issue ${task.currentIssue}`
-        : `current issue gate pending: ${issueDecision.reason}`;
-      throw new StageError('article', articleUrl, reason, false);
+      // A stale or unclassifiable candidate is a safe skip, not a task-wide
+      // failure. Continue scanning the remaining pages for valid current data.
+      return undefined;
     }
 
     const images: ImageMetadata[] = [];

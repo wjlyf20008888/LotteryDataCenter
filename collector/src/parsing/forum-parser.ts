@@ -1,6 +1,6 @@
 import { load } from 'cheerio';
 import type { ParsedArticle, ParsingRules } from '../types.js';
-import { resolveLatestIssue } from '../current-issue.js';
+import { resolveIssue, resolveLatestIssue } from '../current-issue.js';
 import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './image-parsers.js';
 import { extractArticleTitle, normalizeText } from './title-parser.js';
 import { parsePublishedAt } from './published-date.js';
@@ -19,5 +19,11 @@ export function parseForumPostPage(html: string, baseUrl: string, rules: Parsing
       ? parseCarouselImageCandidates(html, baseUrl)
       : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
   const issueText = rules.issueSelector ? normalizeText($(rules.issueSelector).first().text()) : `${title}\n${body}`;
-  return { title, body, publishedAt, imageUrls: candidates.map((candidate) => candidate.url), imageCandidates: candidates, issueNo: resolveLatestIssue(issueText) };
+  // A single-page forum entry is a chronological data table: its last visible
+  // issue is the current row. Linked forum posts must use explicit title/label
+  // evidence and must never infer an issue from historical body text.
+  const issueNo = rules.forumPageMode === 'single'
+    ? resolveLatestIssue(issueText)
+    : resolveIssue(rules.issueSelector ? issueText : title);
+  return { title, body, publishedAt, imageUrls: candidates.map((candidate) => candidate.url), imageCandidates: candidates, issueNo };
 }
