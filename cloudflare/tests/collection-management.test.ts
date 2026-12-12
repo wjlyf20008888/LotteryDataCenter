@@ -111,6 +111,15 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE column_id=?').bind(columnId).first<number>('count')).toBe(1);
   });
 
+  it('loads legacy numeric auto-schedule flags without breaking source management', async () => {
+    await env.DB.prepare('UPDATE source_columns SET schedule_json=? WHERE id=?').bind(JSON.stringify({
+      intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai',
+      articleLimit: 5, imageLimit: 3, autoScheduleEnabled: 1,
+    }), columnId).run();
+    const source = await listSourceOverviews(env);
+    expect(source[0].columns[0].schedule.autoScheduleEnabled).toBe(true);
+  });
+
   it('excludes a column from automatic scheduling without disabling manual collection', async () => {
     await updateColumn(env, columnId, {
       columnKey: 'news', name: '手动栏目', listUrl: `${origin}/list.aspx?id=1`,
@@ -181,7 +190,10 @@ describe('dynamic collection management and collector contract', () => {
     expect(html).toContain('name="licenseStatus"');
     expect(html).toContain('name="accessStatus"');
     expect(html).toContain('/admin/sources/1/delete');
-    expect(collectionContent([{ id: 2, sourceKey: 'managed', columnKey: 'news', taskType: 'listing', status: 'queued', progress: 'queued', retryCount: 0 }], 'csrf-token')).toContain('/admin/tasks/2/dispatch');
+    const collectionHtml = collectionContent([{ id: 2, sourceKey: 'managed', columnKey: 'news', taskType: 'listing', status: 'queued', progress: 'queued', retryCount: 0 }], 'csrf-token');
+    expect(collectionHtml).toContain('/admin/tasks/2/dispatch');
+    expect(collectionHtml).toContain('task-delete-form');
+    expect(collectionHtml).toContain('/admin/tasks/2/delete');
     expect(html).toContain('name="articleLimit"');
     expect(html).toContain('name="imageLimit"');
     expect(html).toContain('name="autoScheduleEnabled"');
@@ -388,6 +400,23 @@ describe('dynamic collection management and collector contract', () => {
     const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
     const progress = await request(`/api/collector/tasks/${task.taskId}/progress`, { method: 'POST', body: JSON.stringify({ leaseToken: 'wrong-token', progress: 'bad' }), headers: { 'content-type': 'application/json' } });
     expect(progress.status).toBe(409);
+  });
+
+  it('deletes only unclaimed task records and reports the D1/GitHub queue split', async () => {
+    await enqueueTask(env, {
+      key: 'safe-delete-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const task = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind('safe-delete-task').first<{ id: number }>();
+    const summary = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/collection-queue-summary'), env, '/api/admin/collection-queue-summary');
+    expect(summary?.status).toBe(200);
+    expect(await summary?.json()).toMatchObject({ d1Queued: expect.any(Number), d1WaitingDispatch: expect.any(Number), githubQueued: expect.any(Number) });
+    const deleted = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/tasks/delete', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ taskIds: [task!.id] }),
+    }), env, '/api/admin/tasks/delete');
+    expect(deleted?.status).toBe(200);
+    expect(await deleted?.json()).toMatchObject({ deleted: [task!.id], skipped: [] });
+    expect(await env.DB.prepare('SELECT id FROM collection_tasks WHERE id=?').bind(task!.id).first()).toBeNull();
   });
 
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {

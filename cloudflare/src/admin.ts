@@ -157,7 +157,7 @@ function columnInputFromForm(form: URLSearchParams): ColumnInput {
 
 async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
   if (request.method !== 'POST' || !session) return null;
-  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete)$/.test(path);
+  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete)$/.test(path);
   if (!isCollectionAction) return null;
   if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
   const form = await pageForm(request);
@@ -200,8 +200,17 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
       if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '栏目删除失败。', apiResponse?.status ?? 400);
       return redirect('/admin/sources');
     }
+    if (path === '/admin/tasks/delete') {
+      const taskIds = form.getAll('taskId').map((value) => Number(value)).filter((value) => Number.isSafeInteger(value) && value > 0);
+      const apiPath = '/api/admin/tasks/delete';
+      const apiResponse = await handleCollectionAdminApi(new Request(new URL(apiPath, request.url), {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ taskIds }),
+      }), env, apiPath);
+      if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '任务删除失败。', apiResponse?.status ?? 400);
+      return redirect('/admin/collection');
+    }
     const apiPath = path.replace(/^\/admin\//, '/api/admin/');
-    if (/^\/admin\/columns\/\d+\/run$/.test(path) || /^\/admin\/tasks\/\d+\/(cancel|retry|dispatch)$/.test(path)) {
+    if (/^\/admin\/columns\/\d+\/run$/.test(path) || /^\/admin\/tasks\/\d+\/(cancel|retry|dispatch|delete)$/.test(path)) {
       const apiResponse = await handleCollectionAdminApi(new Request(new URL(apiPath, request.url), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }), env, apiPath);
       if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '任务操作失败。', apiResponse?.status ?? 400);
       return redirect(path.includes('/tasks/') ? '/admin/collection' : '/admin/collection');

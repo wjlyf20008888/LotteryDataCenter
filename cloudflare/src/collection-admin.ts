@@ -137,6 +137,98 @@ export async function getDispatchDetail(env: Env, taskId: number): Promise<Respo
   return detail ? response(detail) : bad('任务不存在。', 404);
 }
 
+export async function getCollectionQueueSummary(env: Env): Promise<Record<string, number>> {
+  const taskCounts = await env.DB.prepare(`SELECT
+      SUM(CASE WHEN status='queued' THEN 1 ELSE 0 END) AS d1Queued,
+      SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS d1Running,
+      SUM(CASE WHEN status='succeeded' THEN 1 ELSE 0 END) AS d1Succeeded,
+      SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS d1Failed
+    FROM collection_tasks`).first<Record<string, number>>();
+  const waiting = await env.DB.prepare(`SELECT COUNT(*) AS count
+    FROM collection_tasks t
+    WHERE t.status='queued'
+      AND NOT EXISTS (
+        SELECT 1 FROM collector_dispatches d
+        WHERE json_valid(d.task_ids_json)=1
+          AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=t.id)
+      )`).first<{ count: number }>();
+  const dispatchCounts = await env.DB.prepare(`SELECT
+      SUM(CASE WHEN dispatch_state IN ('pending','dispatching','accepted','queued','starting') THEN 1 ELSE 0 END) AS githubQueued,
+      SUM(CASE WHEN dispatch_state='running' THEN 1 ELSE 0 END) AS githubRunning,
+      SUM(CASE WHEN external_run_id IS NOT NULL AND dispatch_state NOT IN ('succeeded','partial','failed','timeout','disabled','cancelled') THEN 1 ELSE 0 END) AS githubTrackedRuns
+    FROM collector_dispatches`).first<Record<string, number>>();
+  return {
+    d1Queued: Number(taskCounts?.d1Queued ?? 0),
+    d1Running: Number(taskCounts?.d1Running ?? 0),
+    d1Succeeded: Number(taskCounts?.d1Succeeded ?? 0),
+    d1Failed: Number(taskCounts?.d1Failed ?? 0),
+    d1WaitingDispatch: Number(waiting?.count ?? 0),
+    githubQueued: Number(dispatchCounts?.githubQueued ?? 0),
+    githubRunning: Number(dispatchCounts?.githubRunning ?? 0),
+    githubTrackedRuns: Number(dispatchCounts?.githubTrackedRuns ?? 0),
+  };
+}
+
+type TaskDeleteResult = {
+  deleted: number[];
+  skipped: Array<{ id: number; reason: string }>;
+};
+
+/**
+ * Delete only task records that have no execution or business-data evidence.
+ * Articles, images, ledgers, runs, grants and active dispatches are never
+ * removed by this operation.
+ */
+export async function deleteCollectionTasks(env: Env, rawTaskIds: number[]): Promise<TaskDeleteResult> {
+  const taskIds = [...new Set(rawTaskIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (!taskIds.length) throw new Error('至少选择一个采集任务。');
+  const deleted: number[] = [];
+  const skipped: Array<{ id: number; reason: string }> = [];
+
+  for (const taskId of taskIds) {
+    const row = await env.DB.prepare(`SELECT t.id,t.status,
+        (SELECT COUNT(*) FROM collector_runs r WHERE r.task_id=t.id) AS runCount,
+        (SELECT COUNT(*) FROM collector_ingest_ledger l WHERE l.task_id=t.id) AS ledgerCount,
+        (SELECT COUNT(*) FROM collection_article_stage s WHERE s.task_id=t.id) AS stageCount,
+        (SELECT COUNT(*) FROM image_upload_grants g WHERE g.task_id=t.id) AS grantCount,
+        (SELECT COUNT(*) FROM collector_dispatches d WHERE json_valid(d.task_ids_json)=1
+          AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=t.id)) AS dispatchCount
+      FROM collection_tasks t WHERE t.id=?`).bind(taskId).first<{
+        id: number; status: string; runCount: number; ledgerCount: number; stageCount: number; grantCount: number; dispatchCount: number;
+      }>();
+    if (!row) {
+      skipped.push({ id: taskId, reason: '任务不存在' });
+      continue;
+    }
+    if (row.status === 'running') {
+      skipped.push({ id: taskId, reason: '任务正在执行' });
+      continue;
+    }
+    if (row.status === 'succeeded') {
+      skipped.push({ id: taskId, reason: '已完成任务保留审计记录' });
+      continue;
+    }
+    if (Number(row.dispatchCount) > 0) {
+      skipped.push({ id: taskId, reason: '已有分发记录，请先确认分发状态' });
+      continue;
+    }
+    if (Number(row.runCount) > 0 || Number(row.ledgerCount) > 0 || Number(row.stageCount) > 0 || Number(row.grantCount) > 0) {
+      skipped.push({ id: taskId, reason: '已有执行或业务数据记录，不能删除' });
+      continue;
+    }
+    if (!['queued', 'failed', 'cancelled', 'no_update', 'retry_wait', 'partial'].includes(row.status)) {
+      skipped.push({ id: taskId, reason: `状态 ${row.status} 不允许删除` });
+      continue;
+    }
+    deleted.push(taskId);
+  }
+
+  if (deleted.length) {
+    await env.DB.batch(deleted.map((taskId) => env.DB.prepare('DELETE FROM collection_tasks WHERE id=?').bind(taskId)));
+  }
+  return { deleted, skipped };
+}
+
 async function manualRun(env: Env, columnId: number, request: Request): Promise<Response> {
   const body = await jsonBody(request);
   const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
@@ -215,6 +307,10 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
       const setting = await setCollectionControl(env, body.key, body.enabled, typeof body.updatedBy === 'string' ? body.updatedBy : 'admin-api');
       return response({ ok: true, setting });
     }
+    if (path === '/api/admin/collection-queue-summary') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
+      return response(await getCollectionQueueSummary(env));
+    }
     if (path === '/api/admin/sources') {
       if (request.method === 'GET') return response({ items: await listSourceOverviews(env) });
       if (request.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'GET, POST' } });
@@ -283,8 +379,19 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
         ORDER BY t.id DESC LIMIT ?`).bind(limit).all();
       return response({ items: rows.results ?? [] });
     }
+    if (path === '/api/admin/tasks/delete') {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      const body = await jsonBody(request);
+      const ids = Array.isArray(body?.taskIds) ? body.taskIds.filter((id): id is number => typeof id === 'number') : [];
+      if (!ids.length) return bad('至少选择一个采集任务。');
+      return response(await deleteCollectionTasks(env, ids));
+    }
     if (path === '/api/admin/tasks') return methodNotAllowed('GET');
     const taskId = idFrom(path, '/api/admin/tasks');
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/delete`) {
+      if (request.method !== 'POST' && request.method !== 'DELETE') return methodNotAllowed('POST, DELETE');
+      return response(await deleteCollectionTasks(env, [taskId]));
+    }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch` && request.method === 'GET') {
       return getDispatchDetail(env, taskId);
     }

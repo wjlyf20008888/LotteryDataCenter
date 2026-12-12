@@ -232,7 +232,10 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
   const timeBudgetSeconds = positiveInt(schedule.timeBudgetSeconds, 'schedule.timeBudgetSeconds', 180, 900);
   const maxImages = boundedInt(schedule.maxImages, 'schedule.maxImages', 32, 0, 100);
   const maxArticles = positiveInt(schedule.maxArticles, 'schedule.maxArticles', 100, 500);
-  if (schedule.autoScheduleEnabled !== undefined && typeof schedule.autoScheduleEnabled !== 'boolean') throw new Error('schedule.autoScheduleEnabled is invalid');
+  const storedAutoSchedule = schedule.autoScheduleEnabled;
+  if (storedAutoSchedule !== undefined && storedAutoSchedule !== true && storedAutoSchedule !== false && storedAutoSchedule !== 0 && storedAutoSchedule !== 1) {
+    throw new Error('schedule.autoScheduleEnabled is invalid');
+  }
   return {
     ...schedule,
     intervalMinutes: positiveInt(schedule.intervalMinutes, 'schedule.intervalMinutes', 30, 1440),
@@ -240,7 +243,10 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
     endTime: typeof schedule.endTime === 'string' ? schedule.endTime : '20:30',
     timezone: 'Asia/Shanghai', articleLimit, imageLimit,
     maxPages, maxRequests, timeBudgetSeconds, maxImages, maxArticles,
-    autoScheduleEnabled: schedule.autoScheduleEnabled === undefined ? true : schedule.autoScheduleEnabled === true,
+    // Older Preview rows stored this flag as SQLite-style 0/1 inside JSON.
+    // Normalize both representations so one malformed legacy row cannot make
+    // the entire Source Management page return an internal error.
+    autoScheduleEnabled: storedAutoSchedule === undefined ? true : storedAutoSchedule === true || storedAutoSchedule === 1,
   };
 }
 

@@ -394,16 +394,23 @@ export function sourcesContent(sources: SourceOverview[], csrf: string): string 
 
 export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string): string {
   if (!rows.length) return '<section class="panel"><p>暂无采集任务。</p></section>';
-  const label: Record<string, string> = { queued: '排队中', running: '执行中', succeeded: '已完成', failed: '失败', cancelled: '已取消', partial: '部分完成' };
+  const label: Record<string, string> = {
+    queued: '排队中', dispatching: '正在分发', dispatched: '已分发，等待执行', claimed: '已领取', running: '采集中',
+    partial: '部分完成', retry_wait: '等待重试', paused: '已暂停', succeeded: '已完成', no_update: '无新增内容',
+    failed: '采集失败', cancelled: '已取消',
+  };
+  const deletable = new Set(['queued', 'failed', 'cancelled', 'no_update', 'retry_wait', 'partial']);
   const body = rows.map((row) => {
     const status = String(row.status ?? '');
     const resume = row.resumeState ? `续采：${escapeHtml(String(row.resumeState).slice(0, 160))}` : '';
     const id = escapeHtml(row.id);
     const dispatch = status === 'queued' && row.columnKey ? `<form class="dispatch-form" action="/admin/tasks/${id}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
-    return `<tr data-task-id="${id}"><td>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}</td></tr>`;
+    const deleteCheckbox = deletable.has(status) ? `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}">` : '—';
+    const deleteButton = deletable.has(status) ? `<form class="inline-form" action="/admin/tasks/${id}/delete" method="post" onsubmit="return confirm('确认删除任务 ${id}？仅删除任务记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="submit">删除</button></form>` : '';
+    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}</td></tr>`;
   }).join('');
-  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p></section>
-  <section class="panel table-wrap"><table><thead><tr><th>ID</th><th>来源/栏目</th><th>类型</th><th>Task 状态</th><th>Collector 状态</th><th>Dispatch 状态</th><th>GitHub Run</th><th>错误</th><th>操作</th></tr></thead><tbody>${body}</tbody></table></section>
+  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p><div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认删除选中的任务？已执行或已有业务数据的任务会被安全跳过。');">${csrfField(csrf)}<button class="secondary" type="submit">批量删除选中任务</button></form><p class="muted">删除只清理没有执行记录、入库记录或活动分发的任务，不会删除文章、图片或 R2 对象。</p></section>
+  <section class="panel table-wrap"><table><thead><tr><th>选择/ID</th><th>来源/栏目</th><th>类型</th><th>Task 状态</th><th>Collector 状态</th><th>Dispatch 状态</th><th>GitHub Run</th><th>错误</th><th>操作</th></tr></thead><tbody>${body}</tbody></table></section>
   <script src="/admin/app.js" defer></script>`;
 }
 
@@ -455,6 +462,7 @@ export function adminScript(): Response {
   const escape = (value) => String(value ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
   const rows = [...document.querySelectorAll('[data-task-id]')];
   const started = Date.now();
+  const queueSummary = document.querySelector('#queue-reconciliation');
   const update = (row, data) => {
     const cell = row.querySelector('.dispatch-cell');
     const runCell = row.querySelector('.github-run-cell');
@@ -471,8 +479,23 @@ export function adminScript(): Response {
     await Promise.all(rows.map(async (row) => { const id = row.getAttribute('data-task-id'); if (!id) return; try { const response = await fetch('/api/admin/tasks/' + encodeURIComponent(id) + '/dispatch', { credentials: 'same-origin', cache: 'no-store' }); if (response.ok) update(row, await response.json()); } catch (_) {} }));
     if (Date.now() - started < 600000) window.setTimeout(refresh, Date.now() - started < 120000 ? 3000 : 10000);
   };
+  const refreshQueueSummary = async () => {
+    if (!queueSummary) return;
+    try {
+      const response = await fetch('/api/admin/collection-queue-summary', { credentials: 'same-origin', cache: 'no-store' });
+      if (!response.ok) throw new Error('summary');
+      const s = await response.json();
+      const mismatch = Number(s.d1WaitingDispatch || 0);
+      queueSummary.innerHTML = '<strong>队列分层：</strong> D1 排队任务 ' + escape(s.d1Queued) + '；尚未创建 Dispatch ' + escape(s.d1WaitingDispatch) + '；GitHub 已接收/排队 ' + escape(s.githubQueued) + '；Collector 执行中 ' + escape(s.githubRunning) + '。<br><small>' + (mismatch ? 'D1 排队不等于 GitHub 队列：仍有 ' + escape(mismatch) + ' 个任务没有有效 Dispatch，本页不会自动补发历史任务。' : '已创建 Dispatch 的任务与 GitHub 控制面状态一致。') + '</small>';
+      queueSummary.classList.toggle('queue-warning', mismatch > 0);
+    } catch (_) {
+      queueSummary.textContent = '队列状态暂时无法读取，请刷新后重试。';
+    }
+  };
   document.querySelectorAll('.dispatch-form').forEach((form) => form.addEventListener('submit', () => { const button = form.querySelector('button'); if (button) { button.disabled = true; button.textContent = '正在分发'; } }));
   refresh();
+  refreshQueueSummary();
+  if (queueSummary) window.setInterval(refreshQueueSummary, 10000);
 })();`;
   return new Response(script, { headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'private, no-store' } });
 }
@@ -597,6 +620,8 @@ export function adminStylesheet(): Response {
     .dispatch-failed, .dispatch-cancelled, .dispatch-disabled { color: #8b2c24; background: #fff0ee; border-color: #edc5bc; }
     .dispatch-detail dl { display: grid; grid-template-columns: minmax(10rem, 16rem) minmax(0, 1fr); gap: .5rem 1rem; }
     .dispatch-detail dd { overflow-wrap: anywhere; }
+    .queue-reconciliation { margin: .75rem 0; padding: .65rem .8rem; border: 1px solid #cbd7e2; border-radius: .45rem; background: #f6f9fb; line-height: 1.6; }
+    .queue-reconciliation.queue-warning { border-color: #e5bb62; background: #fff8e8; }
     small { color: var(--muted); white-space: normal; }
     .table-wrap { overflow-x: auto; }
     table { border-collapse: collapse; width: 100%; white-space: nowrap; }
