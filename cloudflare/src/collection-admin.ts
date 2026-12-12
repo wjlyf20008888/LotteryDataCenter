@@ -220,11 +220,19 @@ export async function deleteCollectionTasks(env: Env, rawTaskIds: number[]): Pro
       skipped.push({ id: taskId, reason: `状态 ${row.status} 不允许删除` });
       continue;
     }
-    deleted.push(taskId);
-  }
-
-  if (deleted.length) {
-    await env.DB.batch(deleted.map((taskId) => env.DB.prepare('DELETE FROM collection_tasks WHERE id=?').bind(taskId)));
+    const deletedRow = await env.DB.prepare(`DELETE FROM collection_tasks
+      WHERE id=? AND status IN ('queued','failed','cancelled','no_update','retry_wait','partial')
+        AND NOT EXISTS (SELECT 1 FROM collector_runs r WHERE r.task_id=collection_tasks.id)
+        AND NOT EXISTS (SELECT 1 FROM collector_ingest_ledger l WHERE l.task_id=collection_tasks.id)
+        AND NOT EXISTS (SELECT 1 FROM collection_article_stage s WHERE s.task_id=collection_tasks.id)
+        AND NOT EXISTS (SELECT 1 FROM image_upload_grants g WHERE g.task_id=collection_tasks.id)
+        AND NOT EXISTS (
+          SELECT 1 FROM collector_dispatches d
+          WHERE json_valid(d.task_ids_json)=1
+            AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=collection_tasks.id)
+        )`).bind(taskId).run();
+    if (deletedRow.meta.changes === 1) deleted.push(taskId);
+    else skipped.push({ id: taskId, reason: '任务状态或关联记录已变化，未删除' });
   }
   return { deleted, skipped };
 }
