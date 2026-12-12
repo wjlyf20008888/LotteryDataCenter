@@ -11,6 +11,8 @@ import {
   type GitHubAppConfig,
 } from './github-app';
 
+const githubUserAgent = 'LotteryDataCenter-Preview';
+
 interface DispatchTaskRow { id: number; }
 interface DispatchRow {
   dispatchKey: string;
@@ -83,7 +85,7 @@ async function callWorkflowDispatch(config: GitHubAppConfig, token: string, task
   try {
     const response = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'x-github-api-version': '2022-11-28' },
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'x-github-api-version': '2022-11-28', 'user-agent': githubUserAgent },
       body: JSON.stringify({ ref: config.ref, inputs: { dispatchKey: `collector:${taskIds.join('-')}`, maxTasks: String(taskIds.length) } }),
     });
     if (!response.ok) throw await responseError(response, 'GitHub workflow dispatch', 'workflow_dispatch', startedAt);
