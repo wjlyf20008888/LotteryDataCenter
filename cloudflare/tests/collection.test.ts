@@ -134,7 +134,7 @@ describe('local collection queue and publication', () => {
     await deliver(next.id);
     expect((await task('article:1:101')).type).toBe('article');
     expect(fixtureFetch.mock.calls[1][0]).toBe(origin + '/list.aspx?id=1&page=2');
-    expect(metrics).toHaveBeenCalledWith('collection.d1', { kind: 'cron', queries: 2, limit: 16 });
+    expect(metrics).toHaveBeenCalledWith('collection.d1', { kind: 'cron', queries: 2, limit: 64 });
     expect(metrics).toHaveBeenCalledWith('collection.d1', { kind: 'queue', queries: 3, limit: 16 });
   });
 
@@ -205,6 +205,16 @@ describe('local collection queue and publication', () => {
     })).rejects.toThrow('Collection invocation D1 budget exhausted');
     expect(sentBatch).toHaveBeenCalledTimes(16);
     expect(metrics).toHaveBeenCalledWith('collection.d1', { kind: 'queue', queries: 16, limit: 16 });
+  });
+
+  it('allows the cron budget to finish a seven-column dynamic window', async () => {
+    const sentBatch = vi.fn((statements: D1PreparedStatement[]) => env.DB.batch(statements));
+    const observedDb = { prepare: (sql: string) => env.DB.prepare(sql), batch: sentBatch } as unknown as D1Database;
+    await expect(withCollectionBudget({ ...env, DB: observedDb }, 'cron', async ({ DB }) => {
+      for (let i = 0; i < 65; i++) await DB.batch([DB.prepare('SELECT 1')]);
+    })).rejects.toThrow('Collection invocation D1 budget exhausted');
+    expect(sentBatch).toHaveBeenCalledTimes(64);
+    expect(metrics).toHaveBeenCalledWith('collection.d1', { kind: 'cron', queries: 64, limit: 64 });
   });
 
   it('redelivers registered work after a queue send fails', async () => {

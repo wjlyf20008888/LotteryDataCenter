@@ -10,7 +10,11 @@ export interface CollectionBudgetStats {
 export async function withCollectionBudget<T>(
   env: Env, kind: 'cron' | 'queue', work: (counted: Env) => Promise<T>, onComplete?: (stats: CollectionBudgetStats) => void,
 ): Promise<T> {
-  const limit = 16;
+  // A cron invocation may inspect and enqueue several enabled columns in one
+  // window. Keep the tighter queue budget, but allow the seven-column dynamic
+  // scheduler to finish its per-column read/insert/update sequence instead of
+  // stopping after the fourth column.
+  const limit = kind === 'cron' ? 64 : 16;
   let queries = 0;
   function spend() {
     if (queries >= limit) throw new Error('Collection invocation D1 budget exhausted');
