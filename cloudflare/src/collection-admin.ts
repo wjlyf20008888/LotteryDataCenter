@@ -237,6 +237,68 @@ export async function deleteCollectionTasks(env: Env, rawTaskIds: number[]): Pro
   return { deleted, skipped };
 }
 
+/**
+ * Destructive control-plane cleanup. This removes task execution/control
+ * records, but never removes articles, images or R2 objects. A live lease or
+ * an active dispatch is still protected so an administrator cannot interrupt
+ * a collector that is currently running.
+ */
+export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[]): Promise<TaskDeleteResult> {
+  const taskIds = [...new Set(rawTaskIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  if (!taskIds.length) throw new Error('至少选择一个采集任务。');
+  const now = nowIso();
+  const deleted: number[] = [];
+  const skipped: Array<{ id: number; reason: string }> = [];
+  const rows = await env.DB.prepare(`SELECT id,status,lease_token AS leaseToken,lease_expires_at AS leaseExpiresAt
+    FROM collection_tasks WHERE id IN (${taskIds.map(() => '?').join(',')})`).bind(...taskIds).all<{
+      id: number; status: string; leaseToken: string | null; leaseExpiresAt: string | null;
+    }>();
+  const byId = new Map((rows.results ?? []).map((row) => [row.id, row]));
+  const dispatchRows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,task_ids_json AS taskIdsJson
+    FROM collector_dispatches`).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string }>();
+  const dispatches = dispatchRows.results ?? [];
+  const eligible: number[] = [];
+  for (const taskId of taskIds) {
+    const row = byId.get(taskId);
+    if (!row) { skipped.push({ id: taskId, reason: '任务不存在' }); continue; }
+    const liveLease = Boolean(row.leaseToken && (!row.leaseExpiresAt || row.leaseExpiresAt > now));
+    const liveDispatch = dispatches.some((dispatch) => {
+      if (!['requested', 'accepted'].includes(dispatch.status) || !['not_started', 'started', 'partial'].includes(dispatch.runnerStatus)) return false;
+      return parseTaskIds(dispatch.taskIdsJson).includes(taskId);
+    });
+    if (row.status === 'running' || liveLease || liveDispatch) {
+      skipped.push({ id: taskId, reason: '任务仍在执行、租约有效或存在活动分发，拒绝彻底删除' });
+      continue;
+    }
+    eligible.push(taskId);
+  }
+  if (!eligible.length) return { deleted, skipped };
+  const eligibleSet = new Set(eligible);
+  const statements: D1PreparedStatement[] = [];
+  for (const dispatch of dispatches) {
+    const ids = parseTaskIds(dispatch.taskIdsJson);
+    const remaining = ids.filter((id) => !eligibleSet.has(id));
+    if (remaining.length === ids.length) continue;
+    if (remaining.length) {
+      statements.push(env.DB.prepare('UPDATE collector_dispatches SET task_ids_json=?,updated_at=? WHERE dispatch_key=?')
+        .bind(JSON.stringify(remaining), now, dispatch.dispatchKey));
+    } else {
+      statements.push(env.DB.prepare('DELETE FROM collector_dispatches WHERE dispatch_key=?').bind(dispatch.dispatchKey));
+    }
+  }
+  for (const taskId of eligible) {
+    statements.push(env.DB.prepare('DELETE FROM collection_stage_images WHERE stage_id IN (SELECT task_id FROM collection_article_stage WHERE task_id=?)').bind(taskId));
+    statements.push(env.DB.prepare('DELETE FROM collection_article_stage WHERE task_id=?').bind(taskId));
+    statements.push(env.DB.prepare('DELETE FROM collector_ingest_ledger WHERE task_id=?').bind(taskId));
+    statements.push(env.DB.prepare('DELETE FROM image_upload_grants WHERE task_id=?').bind(taskId));
+    statements.push(env.DB.prepare('DELETE FROM collector_runs WHERE task_id=?').bind(taskId));
+    statements.push(env.DB.prepare('DELETE FROM collection_tasks WHERE id=?').bind(taskId));
+  }
+  await env.DB.batch(statements);
+  deleted.push(...eligible);
+  return { deleted, skipped };
+}
+
 async function manualRun(env: Env, columnId: number, request: Request): Promise<Response> {
   const body = await jsonBody(request);
   const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
@@ -396,11 +458,22 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
       if (!ids.length) return bad('至少选择一个采集任务。');
       return response(await deleteCollectionTasks(env, ids));
     }
+    if (path === '/api/admin/tasks/force-delete') {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      const body = await jsonBody(request);
+      const ids = Array.isArray(body?.taskIds) ? body.taskIds.filter((id): id is number => typeof id === 'number') : [];
+      if (!ids.length) return bad('至少选择一个采集任务。');
+      return response(await forceDeleteCollectionTasks(env, ids));
+    }
     if (path === '/api/admin/tasks') return methodNotAllowed('GET');
     const taskId = idFrom(path, '/api/admin/tasks');
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/delete`) {
       if (request.method !== 'POST' && request.method !== 'DELETE') return methodNotAllowed('POST, DELETE');
       return response(await deleteCollectionTasks(env, [taskId]));
+    }
+    if (taskId !== null && path === `/api/admin/tasks/${taskId}/force-delete`) {
+      if (request.method !== 'POST' && request.method !== 'DELETE') return methodNotAllowed('POST, DELETE');
+      return response(await forceDeleteCollectionTasks(env, [taskId]));
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch` && request.method === 'GET') {
       return getDispatchDetail(env, taskId);

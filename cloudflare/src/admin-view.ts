@@ -392,7 +392,7 @@ export function sourcesContent(sources: SourceOverview[], csrf: string): string 
   <section class="source-stack">${sources.length ? sources.map((source) => sourceEditForm(source, csrf)).join('') : '<section class="panel"><p>暂无已登记来源。</p></section>'}</section>`;
 }
 
-export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string): string {
+export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string, taskDeleteNotice?: string): string {
   if (!rows.length) return '<section class="panel"><p>暂无采集任务。</p></section>';
   const label: Record<string, string> = {
     queued: '排队中', dispatching: '正在分发', dispatched: '已分发，等待执行', claimed: '已领取', running: '采集中',
@@ -405,11 +405,13 @@ export function collectionContent(rows: Array<Record<string, unknown>>, csrf: st
     const resume = row.resumeState ? `续采：${escapeHtml(String(row.resumeState).slice(0, 160))}` : '';
     const id = escapeHtml(row.id);
     const dispatch = status === 'queued' && row.columnKey ? `<form class="dispatch-form" action="/admin/tasks/${id}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
-    const deleteCheckbox = deletable.has(status) ? `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}">` : '—';
+    const deleteCheckbox = `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}" title="安全删除会按策略跳过不可删除任务；彻底删除会删除任务控制记录">`;
     const deleteButton = deletable.has(status) ? `<form class="inline-form" action="/admin/tasks/${id}/delete" method="post" onsubmit="return confirm('确认删除任务 ${id}？仅删除任务记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="submit">删除</button></form>` : '';
-    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}</td></tr>`;
+    const forceDeleteButton = `<form class="inline-form" action="/admin/tasks/${id}/force-delete" method="post" onsubmit="return confirm('确认彻底删除任务 ${id}？只删除任务、执行记录、Ledger 和分发控制记录，不删除文章、图片或 R2 对象；正在执行的任务仍会被保护。');">${csrfField(csrf)}<button class="danger" type="submit">彻底删除</button></form>`;
+    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}${forceDeleteButton}</td></tr>`;
   }).join('');
-  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p><div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认删除选中的任务？已执行或已有业务数据的任务会被安全跳过。');">${csrfField(csrf)}<button class="secondary" type="submit">批量删除选中任务</button></form><p class="muted">删除只清理没有执行记录、入库记录或活动分发的任务，不会删除文章、图片或 R2 对象。</p></section>
+  const notice = taskDeleteNotice ? `<p class="notice success" role="status">${escapeHtml(taskDeleteNotice)}</p>` : '';
+  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p>${notice}<div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认按所选方式处理任务？安全删除会跳过有执行证据的任务；彻底删除只清理任务控制记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="button" id="select-all-tasks">选择所有任务</button> <button class="secondary" type="submit" name="deleteMode" value="safe">安全删除选中任务</button> <button class="danger" type="submit" name="deleteMode" value="force">彻底删除选中任务</button></form><p class="muted">安全删除遵守保护策略；彻底删除跳过历史证据检查，但仍保护正在执行、有效租约和活动分发的任务。两种方式都不会删除文章、图片或 R2 对象。</p></section>
   <section class="panel table-wrap"><table><thead><tr><th>选择/ID</th><th>来源/栏目</th><th>类型</th><th>Task 状态</th><th>Collector 状态</th><th>Dispatch 状态</th><th>GitHub Run</th><th>错误</th><th>操作</th></tr></thead><tbody>${body}</tbody></table></section>
   <script src="/admin/app.js" defer></script>`;
 }
@@ -493,6 +495,13 @@ export function adminScript(): Response {
     }
   };
   document.querySelectorAll('.dispatch-form').forEach((form) => form.addEventListener('submit', () => { const button = form.querySelector('button'); if (button) { button.disabled = true; button.textContent = '正在分发'; } }));
+  const selectAll = document.querySelector('#select-all-tasks');
+  if (selectAll) selectAll.addEventListener('click', () => {
+    const boxes = [...document.querySelectorAll('#task-delete-form input[name="taskId"]')];
+    const shouldSelect = boxes.some((box) => !box.checked);
+    boxes.forEach((box) => { box.checked = shouldSelect; });
+    selectAll.textContent = shouldSelect ? '取消全选任务' : '选择所有任务';
+  });
   refresh();
   refreshQueueSummary();
   if (queueSummary) window.setInterval(refreshQueueSummary, 10000);
@@ -514,15 +523,27 @@ export function calendarContent(rows: CalendarRow[]): string {
   </table></section>`;
 }
 
-export function lifecycleContent(done: boolean, csrf: string): string {
+export function lifecycleContent(done: boolean, csrf: string, today: string, manual?: { date: string; articles: number; images: number }): string {
   return `<section class="panel">
     ${done ? '<p class="notice success" role="status">云端到期清理已执行。</p>' : ''}
     <h2>自然到期清理</h2>
-    <p>此操作清理云端过期归档。客户端已经保存的资料仍然保留。</p>
+    <p>系统自动清理超过 14 天的云端资料；客户端已经保存的资料仍然保留。</p>
     <form class="actions" action="/admin/lifecycle/cleanup" method="post">
       ${csrfField(csrf)}
       <label><input type="checkbox" name="confirmed" value="yes" required> 我确认执行</label>
       <button type="submit">执行过期清理</button>
+    </form>
+  </section>
+  <section class="panel">
+    ${manual ? `<p class="notice success" role="status">已按日期清理 ${escapeHtml(manual.date)} 的全部栏目资料：文章 ${manual.articles} 篇，关联图片 ${manual.images} 张。</p>` : ''}
+    <h2>按日期清理全部栏目</h2>
+    <p>只选择日期，不区分栏目；会处理该日期下全部栏目的云端资料。此操作不会物理删除文章、图片或 R2 对象。</p>
+    <form class="actions" action="/admin/lifecycle/date-cleanup" method="post" onsubmit="return confirm('确认清理所选日期的全部栏目资料？此操作会将资料撤回，且不可通过后台恢复。');">
+      ${csrfField(csrf)}
+      <label>资料日期<input type="date" name="date" value="${escapeHtml(today)}" required></label>
+      <label>清理原因<input name="reason" maxlength="500" required placeholder="例如：手动清理指定日期资料"></label>
+      <label><input type="checkbox" name="confirmed" value="yes" required> 我确认清理当天全部栏目</label>
+      <button class="danger" type="submit">执行日期清理</button>
     </form>
   </section>`;
 }

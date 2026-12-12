@@ -1,7 +1,7 @@
 import { beijingDate, beijingDayUtcRange, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
-import { cleanupExpiredArchives, forceWithdraw } from './lifecycle';
+import { cleanupArchiveDate, cleanupExpiredArchives, forceWithdraw } from './lifecycle';
 import { listCalendar } from './db';
 import { clearAdminCookie, getAdminSession, revokeAdminSession, signInAdmin } from './admin-auth';
 import { hasTrustedRequestSource, issueLoginCsrf, sessionCsrfToken, trustedAdminOrigin, verifyLoginCsrf, verifySessionCsrf } from './admin-csrf';
@@ -157,7 +157,7 @@ function columnInputFromForm(form: URLSearchParams): ColumnInput {
 
 async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
   if (request.method !== 'POST' || !session) return null;
-  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete)$/.test(path);
+  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
   if (!isCollectionAction) return null;
   if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
   const form = await pageForm(request);
@@ -202,15 +202,17 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
     }
     if (path === '/admin/tasks/delete') {
       const taskIds = form.getAll('taskId').map((value) => Number(value)).filter((value) => Number.isSafeInteger(value) && value > 0);
-      const apiPath = '/api/admin/tasks/delete';
+      const force = form.get('deleteMode') === 'force';
+      const apiPath = force ? '/api/admin/tasks/force-delete' : '/api/admin/tasks/delete';
       const apiResponse = await handleCollectionAdminApi(new Request(new URL(apiPath, request.url), {
         method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ taskIds }),
       }), env, apiPath);
       if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '任务删除失败。', apiResponse?.status ?? 400);
-      return redirect('/admin/collection');
+      const result = await apiResponse.json() as { deleted?: number[]; skipped?: Array<unknown> };
+      return redirect(`/admin/collection?deleted=${Number(result.deleted?.length ?? 0)}&skipped=${Number(result.skipped?.length ?? 0)}&mode=${force ? 'force' : 'safe'}`);
     }
     const apiPath = path.replace(/^\/admin\//, '/api/admin/');
-    if (/^\/admin\/columns\/\d+\/run$/.test(path) || /^\/admin\/tasks\/\d+\/(cancel|retry|dispatch|delete)$/.test(path)) {
+    if (/^\/admin\/columns\/\d+\/run$/.test(path) || /^\/admin\/tasks\/\d+\/(cancel|retry|dispatch|delete|force-delete)$/.test(path)) {
       const apiResponse = await handleCollectionAdminApi(new Request(new URL(apiPath, request.url), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }), env, apiPath);
       if (!apiResponse || !apiResponse.ok) return errorResponse(await apiResponse?.text() || '任务操作失败。', apiResponse?.status ?? 400);
       return redirect(path.includes('/tasks/') ? '/admin/collection' : '/admin/collection');
@@ -244,6 +246,22 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/lifecycle/date-cleanup') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const date = form.get('date') ?? '';
+    const reason = (form.get('reason') ?? '').trim();
+    if (form.get('confirmed') !== 'yes') return errorResponse('请确认按日期清理。', 400);
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return errorResponse('请选择有效日期。', 400);
+    const parsed = new Date(`${date}T00:00:00Z`);
+    if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) return errorResponse('日期无效。', 400);
+    if (!reason || reason.length > 500) return errorResponse('请填写清理原因。', 400);
+    const result = await cleanupArchiveDate(env, date, session.username, reason);
+    return redirect(`/admin/lifecycle?manual=1&date=${encodeURIComponent(result.date)}&articles=${result.articles}&images=${result.images}`);
+  }
   if (path === '/admin/lifecycle/cleanup') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -286,7 +304,11 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       content = calendarContent(await listCalendar(env, start, end));
       break;
     }
-    case '/admin/lifecycle': content = lifecycleContent(url.searchParams.get('done') === '1', csrf); break;
+    case '/admin/lifecycle': content = lifecycleContent(url.searchParams.get('done') === '1', csrf, date, url.searchParams.get('manual') === '1' ? {
+      date: url.searchParams.get('date') ?? date,
+      articles: Number(url.searchParams.get('articles') ?? 0),
+      images: Number(url.searchParams.get('images') ?? 0),
+    } : undefined); break;
     case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf); break;
     case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), csrf); break;
     case '/admin/collection': {
@@ -294,7 +316,13 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
         s.source_key AS sourceKey,c.column_key AS columnKey FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
         ORDER BY t.id DESC LIMIT 100`).all();
-      content = collectionContent(rows.results ?? [], csrf);
+      const deleted = Number(url.searchParams.get('deleted') ?? 'NaN');
+      const skipped = Number(url.searchParams.get('skipped') ?? 'NaN');
+      const mode = url.searchParams.get('mode') === 'force' ? '彻底删除' : '安全删除';
+      const taskDeleteNotice = Number.isSafeInteger(deleted) && Number.isSafeInteger(skipped)
+        ? `${mode}完成：已处理 ${deleted} 个，跳过 ${skipped} 个。`
+        : undefined;
+      content = collectionContent(rows.results ?? [], csrf, taskDeleteNotice);
       break;
     }
     case '/admin/articles': {

@@ -98,6 +98,20 @@ export async function forceWithdraw(env: Env, date: string, actor: string, reaso
   ).bind(actor, date, JSON.stringify({ reason }), now).run();
 }
 
+/**
+ * Explicitly withdraw every article for one archive date, regardless of
+ * source column. This is the date-scoped manual cleanup used by the admin UI;
+ * it never deletes articles, images or R2 objects physically.
+ */
+export async function cleanupArchiveDate(env: Env, date: string, actor: string, reason: string): Promise<{ date: string; articles: number; images: number }> {
+  const counts = await env.DB.prepare(`SELECT
+      (SELECT COUNT(*) FROM articles WHERE archive_date=? AND is_deleted=0) AS articles,
+      (SELECT COUNT(DISTINCT ai.image_id) FROM article_images ai JOIN articles a ON a.id=ai.article_id WHERE a.archive_date=? AND a.is_deleted=0) AS images`)
+    .bind(date, date).first<{ articles: number; images: number }>();
+  await forceWithdraw(env, date, actor, reason);
+  return { date, articles: Number(counts?.articles ?? 0), images: Number(counts?.images ?? 0) };
+}
+
 export async function markRetentionException(env: Env, date: string, actor: string, reason: string, expiresAt?: string): Promise<void> {
   await env.DB.prepare(
     `INSERT INTO retention_exceptions(archive_date, reason, expires_at, created_at) VALUES(?, ?, ?, ?)

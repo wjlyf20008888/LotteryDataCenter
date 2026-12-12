@@ -7,7 +7,7 @@ import { createColumn, createSource, listSourceOverviews, setColumnEnabled, setS
 import { enqueueDueDynamicColumns } from '../src/collection-schedule';
 import { runScheduled } from '../src/scheduler';
 import { handleCollectionAdminApi } from '../src/collection-admin';
-import { collectionContent, sourcesContent } from '../src/admin-view';
+import { collectionContent, lifecycleContent, sourcesContent } from '../src/admin-view';
 import { claimTask, enqueueTask } from '../src/collection-tasks';
 import { sha256Hex, type Env } from '../src/domain';
 
@@ -201,7 +201,7 @@ describe('dynamic collection management and collector contract', () => {
         id: 1, sourceId: 1, columnKey: 'news', name: '受控栏目', listUrl: `${origin}/news`,
         rules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
         schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai', articleLimit: 5, imageLimit: 3, autoScheduleEnabled: true },
-        articleLimit: 5, imageLimit: 3, autoScheduleEnabled: 1, isEnabled: 1, rulesVersion: 1,
+        articleLimit: 5, imageLimit: 3, articleLimitMode: 'fixed', imageLimitMode: 'fixed', autoScheduleEnabled: 1, isEnabled: 1, rulesVersion: 1,
         lastRunAt: null, nextRunAt: null, createdAt: '', updatedAt: '',
       }],
     }], 'csrf-token');
@@ -212,6 +212,13 @@ describe('dynamic collection management and collector contract', () => {
     expect(collectionHtml).toContain('/admin/tasks/2/dispatch');
     expect(collectionHtml).toContain('task-delete-form');
     expect(collectionHtml).toContain('/admin/tasks/2/delete');
+    expect(collectionHtml).toContain('选择所有任务');
+    expect(collectionHtml).toContain('彻底删除选中任务');
+    expect(collectionHtml).toContain('/admin/tasks/2/force-delete');
+    const lifecycleHtml = lifecycleContent(false, 'csrf-token', '2026-12-12');
+    expect(lifecycleHtml).toContain('/admin/lifecycle/date-cleanup');
+    expect(lifecycleHtml).toContain('name="date"');
+    expect(lifecycleHtml).toContain('name="reason"');
     expect(html).toContain('name="articleLimit"');
     expect(html).toContain('name="imageLimit"');
     expect(html).toContain('name="autoScheduleEnabled"');
@@ -435,6 +442,18 @@ describe('dynamic collection management and collector contract', () => {
     expect(deleted?.status).toBe(200);
     expect(await deleted?.json()).toMatchObject({ deleted: [task!.id], skipped: [] });
     expect(await env.DB.prepare('SELECT id FROM collection_tasks WHERE id=?').bind(task!.id).first()).toBeNull();
+
+    await enqueueTask(env, {
+      key: 'force-delete-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const forceTask = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind('force-delete-task').first<{ id: number }>();
+    const forced = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/tasks/force-delete', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ taskIds: [forceTask!.id] }),
+    }), env, '/api/admin/tasks/force-delete');
+    expect(forced?.status).toBe(200);
+    expect(await forced?.json()).toMatchObject({ deleted: [forceTask!.id], skipped: [] });
+    expect(await env.DB.prepare('SELECT id FROM collection_tasks WHERE id=?').bind(forceTask!.id).first()).toBeNull();
   });
 
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {
