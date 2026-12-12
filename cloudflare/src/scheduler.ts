@@ -47,7 +47,10 @@ export async function runScheduled(env: Env, scheduledAt = new Date(), clock = n
       // only the durable dynamic-task batch is sent; legacy Queue dispatch
       // below remains restricted to column_id IS NULL tasks.
       if (await isControlEffective(env, 'github_dispatch')) {
-        await dispatchDueCollectorBatch(counted, clock);
+        // Do not let an old queued task from a previous window enter the new
+        // automatic batch. Manual dispatch remains able to target a task
+        // explicitly; scheduled dispatch is scoped to this window only.
+        await dispatchDueCollectorBatch(counted, clock, undefined, undefined, `dynamic:${date}T${time}:column:`);
       }
     }
     // Dynamic GitHub tasks are persisted in D1 and do not use the legacy

@@ -109,6 +109,38 @@ describe('GitHub Actions dispatch boundary', () => {
     expect(columnId).toBeGreaterThan(0);
   });
 
+  it('scopes scheduled dispatch to the current dynamic window', async () => {
+    const oldColumn = await createColumn(env, sourceId, {
+      columnKey: 'old-window', name: '旧窗口', listUrl: 'https://source.test/old-window',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+      autoScheduleEnabled: false,
+    });
+    await enqueueTask(env, {
+      key: 'dynamic:2026-12-04T23:30:column:old:v1', type: 'listing', date: '2026-12-04', sourceId,
+      columnId: oldColumn, category: 'old-window', rulesVersion: 1, payload: { listUrl: 'https://source.test/old-window' },
+    }, '2026-12-05T00:00:00.000Z').run();
+    await createColumn(env, sourceId, {
+      columnKey: 'current-window', name: '当前窗口', listUrl: 'https://source.test/current-window',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(1);
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(installationTokenResponse())
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+    const result = await dispatchDueCollectorBatch(
+      env,
+      new Date('2026-12-05T00:00:00.000Z'),
+      fetchImpl,
+      undefined,
+      'dynamic:2026-12-05T08:00:column:',
+    );
+    expect(result.status).toBe('accepted');
+    expect(result.taskIds).toHaveLength(1);
+    const dispatched = await env.DB.prepare('SELECT task_key AS taskKey FROM collection_tasks WHERE id=?')
+      .bind(result.taskIds![0]).first<{ taskKey: string }>();
+    expect(dispatched?.taskKey).toContain('dynamic:2026-12-05T08:00:column:');
+  });
+
   it('does not dispatch a queued task after its source becomes non-approved', async () => {
     const columnId = await createColumn(env, sourceId, {
       columnKey: 'blocked', name: '未授权栏目', listUrl: 'https://source.test/blocked',

@@ -6,7 +6,10 @@ workers_dev = true
 preview_urls = true
 
 [triggers]
-crons = []
+# Cloudflare cron expressions are evaluated in UTC; the Worker converts
+# scheduledTime to Asia/Shanghai before applying the business windows.
+# 08:00-20:30 Beijing, every 30 minutes; 02:00/03:00 maintenance; 21:36 draw check.
+crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *"]
 
 # Both entries target the dedicated preview D1.
 [[d1_databases]]
