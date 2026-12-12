@@ -98,11 +98,13 @@ export type LimitMode = 'fixed' | 'auto';
 const autoForumColumns = new Set(['gold-color', 'white-sister-color', 'image-code', 'mystery-gallery', 'four-looks', 'featured-posts', 'expert-posts']);
 const forumColumns = new Set(['featured-posts', 'expert-posts']);
 
-// The stored expert landing page is an old archive. Keep the source record
-// unchanged, but route new manual and scheduled runs to the current page.
+// The stored forum landing pages are individual child pages. The live site
+// publishes the current featured/expert post links on its homepage, so route
+// new manual and scheduled runs to that index without mutating the stored
+// source record.
 export function normalizeCollectorListUrl(columnKey: string, listUrl: string): string {
-  if (columnKey === 'expert-posts' && /993345\.com\/gsb\.aspx\?id=5261(?:$|[&#])/.test(listUrl)) {
-    return 'https://993345.com/gsb.aspx?id=5262';
+  if ((columnKey === 'featured-posts' || columnKey === 'expert-posts') && /993345\.com\//.test(listUrl)) {
+    return 'https://993345.com/';
   }
   return listUrl;
 }
@@ -110,8 +112,12 @@ export function normalizeCollectorListUrl(columnKey: string, listUrl: string): s
 /** Keep the two 993345 forum columns safe when an older D1 rule snapshot is incomplete. */
 export function normalizeCollectorRules(columnKey: string, value: CollectorParsingRules): CollectorParsingRules {
   if (!forumColumns.has(columnKey)) return value;
+  const articleLinkSelector = columnKey === 'featured-posts'
+    ? 'a[href*="/bbs.aspx"]'
+    : 'a[href*="/gsb.aspx"],a[href*="/gsb1.aspx"]';
   return {
     ...value,
+    articleLinkSelector,
     parserMode: 'forum',
     forumPageMode: 'single',
     titleSelector: '.big-tit h1,h1',

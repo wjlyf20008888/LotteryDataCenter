@@ -47,6 +47,15 @@ test('forum parser supports a single text-only post and current issue filtering'
   assert.equal(parsed.imageCandidates?.length, 0);
 });
 
+test('forum single mode expands an index page before parsing child pages', () => {
+  const forumRules = { ...rules, parserMode: 'forum' as const, forumPageMode: 'single' as const };
+  const html = '<a class="detail" href="/bbs.aspx?id=001">精华一</a><a class="detail" href="/bbs.aspx?id=002">精华二</a>';
+  assert.deepEqual(parseListPage(html, 'https://993345.com/', forumRules).articleUrls, [
+    'https://993345.com/bbs.aspx?id=001',
+    'https://993345.com/bbs.aspx?id=002',
+  ]);
+});
+
 test('forum parser resolves the newest issue in a cumulative single post', () => {
   const forumRules = { ...rules, parserMode: 'forum' as const, forumPageMode: 'single' as const };
   const html = '<div class="big-tit"><h1>资料汇总</h1></div><div class="big-con">第345期：旧记录<br>第346期：当前记录</div>';

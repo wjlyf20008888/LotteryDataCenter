@@ -22,8 +22,13 @@ function resolveUrl(raw: string, baseUrl: string): string {
 }
 
 export function parseListPage(html: string, baseUrl: string, rules: ParsingRules): ListPage {
-  if (rules.parserMode === 'forum' && rules.forumPageMode === 'single') return { articleUrls: [baseUrl] };
   const $ = load(html);
+  // Forum child pages are themselves the article. Forum index pages, such as
+  // 993345.com's homepage, contain links to many child pages and must be
+  // expanded before the child-page parser is applied. This keeps the existing
+  // single-page issue extraction while allowing full forum discovery.
+  if (rules.parserMode === 'forum' && rules.forumPageMode === 'single'
+    && $(rules.articleLinkSelector).length === 0) return { articleUrls: [baseUrl] };
   const articleUrls: string[] = [];
   const seen = new Set<string>();
   $(rules.articleLinkSelector).each((_, element) => {
