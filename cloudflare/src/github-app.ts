@@ -146,6 +146,7 @@ let importedKey: { pem: string; promise: Promise<CryptoKey> } | null = null;
 
 const tokenRefreshSkewMs = 60_000;
 const appJwtLifetimeSeconds = 540;
+const githubUserAgent = 'LotteryDataCenter-Preview';
 
 function configurationError(message: string): never {
   throw new GitHubApiError('configuration', message);
@@ -379,7 +380,7 @@ async function requestInstallationToken(config: GitHubAppConfig, fetchImpl: type
   try {
     response = await fetchImpl(endpoint, {
       method: 'POST',
-      headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'content-type': 'application/json' },
+      headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': githubUserAgent },
       body: JSON.stringify({ repositories: [config.repo] }),
     });
   } catch (error) {
@@ -530,7 +531,7 @@ export async function runGitHubPreflight(env: Env, fetchImpl: typeof fetch = fet
         operation: 'check_installation_repository', stage: 'installation_token', timestamp: new Date().toISOString(), durationMs: Date.now() - startedAt, code: 'installation_token_forbidden',
       });
     }
-    const headers = { authorization: `Bearer ${tokenResult.token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28' };
+    const headers = { authorization: `Bearer ${tokenResult.token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': githubUserAgent };
     currentStage = 'repository_access';
     const repositoryEndpoint = `${config.apiUrl}/repos/${encodeURIComponent(config.owner)}/${encodeURIComponent(config.repo)}`;
     let repositoryResponse: Response;
