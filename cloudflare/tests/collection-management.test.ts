@@ -120,6 +120,24 @@ describe('dynamic collection management and collector contract', () => {
     expect(source[0].columns[0].schedule.autoScheduleEnabled).toBe(true);
   });
 
+  it('allows manual runs for legacy 993345 forum URLs after homepage normalization', async () => {
+    const forumSource = await createSource(env, { sourceKey: 'forum-manual', name: '手动论坛来源', baseUrl: 'https://forum-manual.example.test' });
+    const forumColumn = await createColumn(env, forumSource, {
+      columnKey: 'featured-posts', name: '精华帖子', listUrl: 'https://993345.com/bbs.aspx?id=001',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+      schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai' },
+    });
+    const manual = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/columns/${forumColumn}/run`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ currentIssue: 341 }),
+    }), env, `/api/admin/columns/${forumColumn}/run`);
+    expect(manual?.status).toBe(201);
+    const body = await manual?.json() as { taskId: number };
+    expect(body).toHaveProperty('taskId');
+    const stored = await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks WHERE id=?').bind(body.taskId).first<{ payload: string }>();
+    expect(JSON.parse(stored!.payload)).toMatchObject({ listUrl: 'https://993345.com/', requireCurrentIssue: true });
+    expect(JSON.parse(stored!.payload)).not.toHaveProperty('categoryId');
+  });
+
   it('excludes a column from automatic scheduling without disabling manual collection', async () => {
     await updateColumn(env, columnId, {
       columnKey: 'news', name: '手动栏目', listUrl: `${origin}/list.aspx?id=1`,

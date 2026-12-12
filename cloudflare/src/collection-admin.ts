@@ -255,8 +255,10 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   if (!row) return bad('栏目不存在或已停用。', 404);
   const effectiveListUrl = normalizeCollectorListUrl(row.columnKey, row.listUrl);
   const listUrl = new URL(effectiveListUrl);
-  const categoryId = Number(listUrl.searchParams.get('id'));
-  if (!Number.isSafeInteger(categoryId) || categoryId < 1) return bad('列表地址缺少有效栏目编号。');
+  const forumColumn = row.columnKey === 'featured-posts' || row.columnKey === 'expert-posts';
+  const parsedCategoryId = Number(listUrl.searchParams.get('id'));
+  if (!forumColumn && (!Number.isSafeInteger(parsedCategoryId) || parsedCategoryId < 1)) return bad('列表地址缺少有效栏目编号。');
+  const categoryId = Number.isSafeInteger(parsedCategoryId) && parsedCategoryId > 0 ? parsedCategoryId : undefined;
   const parsingRules = normalizeCollectorRules(row.columnKey, JSON.parse(row.rulesJson) as CollectorParsingRules);
   const schedule = JSON.parse(row.scheduleJson) as Record<string, unknown>;
   const autoArticle = row.articleLimitMode === 'auto';
@@ -270,7 +272,7 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   const key = `manual:${row.id}:${crypto.randomUUID()}`;
   const statement = enqueueTask(env, {
     key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion,
-    payload: { columnId: row.id, listUrl: effectiveListUrl, categoryId, page: 1, maxPages: effectiveMaxPages, scheduleWindowKey: key,
+    payload: { columnId: row.id, listUrl: effectiveListUrl, ...(categoryId === undefined ? {} : { categoryId }), page: 1, maxPages: effectiveMaxPages, scheduleWindowKey: key,
       collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
       ...(autoArticle ? { articleLimitMode: 'auto' } : { articleLimit: articleLimit ?? row.articleLimit, articleLimitMode: 'fixed' }),
       ...(autoImage ? { imageLimitMode: 'auto' } : { imageLimit: imageLimit ?? row.imageLimit, imageLimitMode: 'fixed' }),
