@@ -31,7 +31,6 @@ function redirect(location: string, cookie?: string, status = 303): Response {
   if (cookie) headers.set('set-cookie', cookie);
   return new Response(null, { status, headers });
 }
-
 function methodNotAllowed(allowed: string): Response {
   return new Response('请求方法不受支持。', {
     status: 405,
@@ -132,14 +131,25 @@ function sourceInputFromForm(form: URLSearchParams): SourceInput {
 }
 
 function columnInputFromForm(form: URLSearchParams): ColumnInput {
+  const articleLimitMode = form.get('articleLimitMode') === 'auto' ? 'auto' : 'fixed';
+  const imageLimitMode = form.get('imageLimitMode') === 'auto' ? 'auto' : 'fixed';
   return {
     columnKey: form.get('columnKey') ?? '', name: form.get('columnName') ?? '', listUrl: form.get('listUrl') ?? '',
     parsingRules: {
       articleLinkSelector: form.get('articleLinkSelector') ?? '', titleSelector: form.get('titleSelector') ?? '', bodySelector: form.get('bodySelector') ?? '',
     },
-    schedule: { intervalMinutes: formNumber(form, 'intervalMinutes'), startTime: form.get('startTime') ?? '', endTime: form.get('endTime') ?? '', timezone: 'Asia/Shanghai' },
+    schedule: {
+      intervalMinutes: formNumber(form, 'intervalMinutes'), startTime: form.get('startTime') ?? '', endTime: form.get('endTime') ?? '', timezone: 'Asia/Shanghai',
+      maxPages: form.has('maxPages') ? formNumber(form, 'maxPages') : 20,
+      maxRequests: form.has('maxRequests') ? formNumber(form, 'maxRequests') : 120,
+      timeBudgetSeconds: form.has('timeBudgetSeconds') ? formNumber(form, 'timeBudgetSeconds') : 180,
+      maxImages: form.has('maxImages') ? formNumber(form, 'maxImages') : 32,
+      maxArticles: form.has('maxArticles') ? formNumber(form, 'maxArticles') : 100,
+    },
     articleLimit: formNumber(form, 'articleLimit'),
     imageLimit: formNumber(form, 'imageLimit'),
+    articleLimitMode,
+    imageLimitMode,
     autoScheduleEnabled: form.has('autoScheduleEnabled') && form.get('autoScheduleEnabled') === '1',
     isEnabled: form.has('isEnabled') ? form.get('isEnabled') === '1' : true,
   };

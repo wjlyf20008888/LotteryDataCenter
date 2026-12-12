@@ -1,9 +1,10 @@
-import { beijingDate, jsonResponse, nowIso, type Env } from './domain';
-import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
+import { beijingDate, jsonResponse, nowIso, type CollectorParsingRules, type Env } from './domain';
+import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, normalizeCollectorListUrl, normalizeCollectorRules, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { enqueueTask } from './collection-tasks';
 import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
 import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
+import { resolveCurrentIssue } from './current-issue';
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
@@ -17,7 +18,6 @@ async function jsonBody(request: Request): Promise<Record<string, unknown> | nul
     return null;
   }
 }
-
 function response(data: unknown, status = 200): Response {
   return jsonResponse(data, status, { 'cache-control': 'private, no-store' });
 }
@@ -143,29 +143,47 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   const articleLimit = optionalInteger(body, 'articleLimit', 1, 100);
   const imageLimit = optionalInteger(body, 'imageLimit', 0, 100);
   const maxRetries = optionalInteger(body, 'maxRetries', 0, 10);
-  const row = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.rules_version AS rulesVersion,
-    s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit,
-    c.article_limit AS articleLimit,c.image_limit AS imageLimit
+  const row = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.schedule_json AS scheduleJson,c.rules_version AS rulesVersion,
+    c.article_limit AS articleLimit,c.image_limit AS imageLimit,c.article_limit_mode AS articleLimitMode,c.image_limit_mode AS imageLimitMode,
+    (SELECT MAX(a.issue_no) FROM articles a WHERE a.source_id=c.source_id AND a.is_deleted=0) AS currentIssue,
+    (SELECT COUNT(*) FROM collector_ingest_ledger l WHERE l.source_id=c.source_id AND l.column_id=c.id AND l.status='committed') AS committedCount,
+    s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit
     FROM source_columns c JOIN sources s ON s.id=c.source_id WHERE c.id=? AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'`).bind(columnId).first<{
-      id: number; sourceId: number; columnKey: string; listUrl: string; rulesJson: string; rulesVersion: number; articleLimit: number; imageLimit: number; requestTimeoutMs: number; concurrencyLimit: number; retryLimit: number;
+      id: number; sourceId: number; columnKey: string; listUrl: string; rulesJson: string; scheduleJson: string; rulesVersion: number; articleLimit: number; imageLimit: number; articleLimitMode: 'fixed' | 'auto'; imageLimitMode: 'fixed' | 'auto'; currentIssue: number | null; committedCount: number;
+      requestTimeoutMs: number; concurrencyLimit: number; retryLimit: number;
     }>();
   if (!row) return bad('栏目不存在或已停用。', 404);
-  const listUrl = new URL(row.listUrl);
+  const effectiveListUrl = normalizeCollectorListUrl(row.columnKey, row.listUrl);
+  const listUrl = new URL(effectiveListUrl);
   const categoryId = Number(listUrl.searchParams.get('id'));
   if (!Number.isSafeInteger(categoryId) || categoryId < 1) return bad('列表地址缺少有效栏目编号。');
-  const parsingRules = JSON.parse(row.rulesJson) as { maxPages?: number };
+  const parsingRules = normalizeCollectorRules(row.columnKey, JSON.parse(row.rulesJson) as CollectorParsingRules);
+  const schedule = JSON.parse(row.scheduleJson) as Record<string, unknown>;
+  const autoArticle = row.articleLimitMode === 'auto';
+  const autoImage = row.imageLimitMode === 'auto';
+  const issueResolution = await resolveCurrentIssue(env);
+  const resolvedIssue = issueResolution?.targetIssue
+    ?? (env.WORKER_ENVIRONMENT === 'local' ? currentIssue ?? (row.currentIssue === null ? undefined : row.currentIssue) : undefined);
+  if ((autoArticle || autoImage) && resolvedIssue === undefined) return bad('当前期无法确定，Auto 采集已安全停止。', 409);
+  const effectiveMaxPages = autoArticle || autoImage ? Number(schedule.maxPages ?? 20) : (parsingRules.maxPages ?? 1);
   const now = nowIso();
   const key = `manual:${row.id}:${crypto.randomUUID()}`;
   const statement = enqueueTask(env, {
     key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion,
-    payload: { columnId: row.id, listUrl: row.listUrl, categoryId, page: 1, maxPages: parsingRules.maxPages ?? 1,
-      articleLimit: articleLimit ?? row.articleLimit, imageLimit: imageLimit ?? row.imageLimit,
-      ...(currentIssue === undefined ? {} : { currentIssue, requireCurrentIssue: true }),
-      parsingRules, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
+    payload: { columnId: row.id, listUrl: effectiveListUrl, categoryId, page: 1, maxPages: effectiveMaxPages, scheduleWindowKey: key,
+      collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
+      ...(autoArticle ? { articleLimitMode: 'auto' } : { articleLimit: articleLimit ?? row.articleLimit, articleLimitMode: 'fixed' }),
+      ...(autoImage ? { imageLimitMode: 'auto' } : { imageLimit: imageLimit ?? row.imageLimit, imageLimitMode: 'fixed' }),
+      maxRequests: Number(schedule.maxRequests ?? 120), timeBudgetSeconds: Number(schedule.timeBudgetSeconds ?? 180),
+      maxImages: Number(schedule.maxImages ?? 32), maxArticles: Number(schedule.maxArticles ?? 100),
+      ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, requireCurrentIssue: true, currentIssueResolution: issueResolution }),
+      parsingRules: { ...parsingRules, maxPages: effectiveMaxPages }, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
   const inserted = await statement.run();
   const task = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind(key).first<{ id: number }>();
   if (!task) return bad('任务创建失败。', 500);
+  await env.DB.prepare(`INSERT OR IGNORE INTO collection_schedule_runs(window_key,column_id,checked_at,task_count,status)
+    VALUES(?,?,?,1,'queued')`).bind(key, row.id, now).run();
   // Dynamic tasks are owned by the GitHub collector. They must stay out of the
   // legacy Cloudflare Queue consumer; the collector claims durable queued work.
   const dispatch = await isControlEffective(env, 'github_dispatch')
@@ -179,6 +197,11 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
     dispatchStatus: dispatch?.status ?? 'disabled',
     articleLimit: articleLimit ?? row.articleLimit,
     imageLimit: imageLimit ?? row.imageLimit,
+    articleLimitMode: row.articleLimitMode,
+    imageLimitMode: row.imageLimitMode,
+    collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
+    currentIssue: resolvedIssue ?? null,
+    currentIssueResolution: issueResolution ?? null,
   }, 201);
 }
 

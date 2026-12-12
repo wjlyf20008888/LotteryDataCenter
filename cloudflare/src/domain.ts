@@ -34,6 +34,7 @@ export interface Env {
   GITHUB_APP_ID?: string;
   GITHUB_APP_INSTALLATION_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
+  CURRENT_ISSUE_API_URL?: string;
   COLLECTOR_DISPATCH_START_TIMEOUT_SECONDS?: string;
   COLLECTOR_DISPATCH_STALE_SECONDS?: string;
   COLLECTION_QUEUE?: Queue<{ taskId: number }>;

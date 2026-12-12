@@ -3,6 +3,7 @@ import { handleFixtureAuthProbe } from './fixture-auth';
 import { claimTask, recoverExpiredDynamicTasks, type ClaimedTask, type ExecutionMode } from './collection-tasks';
 import { nowIso, sha256Hex, type CollectorParsingRules, type CollectorResumeState, type Env } from './domain';
 import { dispatchStaleSeconds } from './github-dispatch';
+import { normalizeCollectorListUrl, normalizeCollectorRules } from './collection-config';
 
 const maxJsonBytes = 2 * 1024 * 1024;
 const maxArticlesPerResult = 100;
@@ -24,7 +25,6 @@ class ImageUploadFailure extends Error {
     this.name = 'ImageUploadFailure';
   }
 }
-
 function safeImageErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   return message
@@ -68,6 +68,8 @@ interface ClaimRow {
   rulesVersion: number;
   articleLimit: number;
   imageLimit: number;
+  articleLimitMode: 'fixed' | 'auto';
+  imageLimitMode: 'fixed' | 'auto';
   requestTimeoutMs: number;
   concurrencyLimit: number;
   retryLimit: number;
@@ -193,13 +195,37 @@ async function findLease(env: Env, taskId: number, token: string, now = nowIso()
     WHERE t.id=? AND t.lease_token=? AND t.status='running' AND t.lease_expires_at>? AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'`).bind(taskId, token, now).first<LeaseRow>();
 }
 
+type TaskLimits = {
+  articleLimit?: number;
+  imageLimit?: number;
+  articleLimitMode: 'fixed' | 'auto';
+  imageLimitMode: 'fixed' | 'auto';
+  maxPages: number;
+  maxRequests: number;
+  timeBudgetSeconds: number;
+  maxArticles: number;
+  maxImages: number;
+};
+
 function taskLimit(value: unknown, fallback: number, name: string, max: number): number {
+  const parsed = value === undefined ? fallback : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > max || (name === 'articleLimit' && parsed < 1)) throw new Error(`${name} is invalid`);
+  return parsed;
+}
+
+function positiveSafety(value: unknown, fallback: number, name: string, max: number): number {
   const parsed = value === undefined ? fallback : Number(value);
   if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > max) throw new Error(`${name} is invalid`);
   return parsed;
 }
 
-function taskLimits(raw: string, fallbackArticleLimit = 1, fallbackImageLimit = 1): { articleLimit: number; imageLimit: number } {
+function taskLimits(
+  raw: string,
+  fallbackArticleLimit = 1,
+  fallbackImageLimit = 1,
+  fallbackArticleMode: 'fixed' | 'auto' = 'fixed',
+  fallbackImageMode: 'fixed' | 'auto' = 'fixed',
+): TaskLimits {
   let payload: Record<string, unknown> = {};
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -207,10 +233,20 @@ function taskLimits(raw: string, fallbackArticleLimit = 1, fallbackImageLimit = 
   } catch {
     throw new Error('Task payload is invalid');
   }
-  return {
-    articleLimit: taskLimit(payload.articleLimit, fallbackArticleLimit, 'articleLimit', maxArticlesPerResult),
-    imageLimit: taskLimit(payload.imageLimit, fallbackImageLimit, 'imageLimit', 100),
+  const articleLimitMode = payload.articleLimitMode === 'auto' || fallbackArticleMode === 'auto' ? 'auto' : 'fixed';
+  const imageLimitMode = payload.imageLimitMode === 'auto' || fallbackImageMode === 'auto' ? 'auto' : 'fixed';
+  const maxArticles = positiveSafety(payload.maxArticles, 100, 'maxArticles', 500);
+  const maxImages = taskLimit(payload.maxImages, 32, 'maxImages', 100);
+  const result: TaskLimits = {
+    articleLimitMode, imageLimitMode,
+    maxPages: positiveSafety(payload.maxPages, 20, 'maxPages', 100),
+    maxRequests: positiveSafety(payload.maxRequests, 120, 'maxRequests', 1000),
+    timeBudgetSeconds: positiveSafety(payload.timeBudgetSeconds, 180, 'timeBudgetSeconds', 900),
+    maxArticles, maxImages,
   };
+  if (articleLimitMode === 'fixed') result.articleLimit = taskLimit(payload.articleLimit, fallbackArticleLimit, 'articleLimit', maxArticles);
+  if (imageLimitMode === 'fixed') result.imageLimit = taskLimit(payload.imageLimit, fallbackImageLimit, 'imageLimit', 100);
+  return result;
 }
 
 async function claimableTask(env: Env, id: number, clock: Date, executionMode: ExecutionMode): Promise<{ task: ClaimedTask; row: ClaimRow } | null> {
@@ -219,6 +255,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
   const row = await env.DB.prepare(`SELECT t.id,t.task_key AS key,t.task_type AS type,t.archive_date AS date,t.source_id AS sourceId,
     t.column_id AS columnId,s.source_key AS sourceKey,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,
     c.rules_version AS rulesVersion,c.article_limit AS articleLimit,c.image_limit AS imageLimit,
+    c.article_limit_mode AS articleLimitMode,c.image_limit_mode AS imageLimitMode,
     s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit,
     t.payload_json AS payload,t.resume_state_json AS resumeState,t.lease_token AS token,t.lease_expires_at AS leaseExpiresAt,t.lease_generation AS leaseGeneration,
     t.execution_mode AS executionMode,t.fixture_id AS fixtureId
@@ -230,7 +267,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
 
 function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
   const payload = (() => { try { return JSON.parse(row.payload) as Record<string, unknown>; } catch { return {}; } })();
-  const limits = taskLimits(row.payload, row.articleLimit, row.imageLimit);
+  const limits = taskLimits(row.payload, row.articleLimit, row.imageLimit, row.articleLimitMode, row.imageLimitMode);
   return {
     taskId: String(task.id),
     leaseToken: task.token,
@@ -238,20 +275,24 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     leaseGeneration: row.leaseGeneration,
     sourceId: row.sourceKey,
     columnId: row.columnKey,
-    listUrl: row.listUrl,
-    parsingRules: parseRules(row.rulesJson),
+    listUrl: normalizeCollectorListUrl(row.columnKey, row.listUrl),
+    parsingRules: normalizeCollectorRules(row.columnKey, parseRules(row.rulesJson)),
     incrementalCursor: row.resumeState ?? undefined,
     concurrencyLimit: row.concurrencyLimit,
-    timeBudgetSeconds: Number(payload.timeBudgetSeconds ?? 90),
+    timeBudgetSeconds: Number(payload.timeBudgetSeconds ?? limits.timeBudgetSeconds),
     requestTimeoutMs: row.requestTimeoutMs,
     maxRetries: row.retryLimit,
     retryBaseDelayMs: Number(payload.retryBaseDelayMs ?? 250),
-    // A missing limit must fail closed. The Collector treats this as the
-    // maximum number of articles for one task, never as unlimited work.
-    articleLimit: limits.articleLimit,
+    ...(limits.articleLimitMode === 'fixed' ? { articleLimit: limits.articleLimit } : {}),
+    articleLimitMode: limits.articleLimitMode,
     currentIssue: payload.currentIssue === undefined ? undefined : Number(payload.currentIssue),
     requireCurrentIssue: payload.requireCurrentIssue === true,
-    imageLimit: limits.imageLimit,
+    ...(limits.imageLimitMode === 'fixed' ? { imageLimit: limits.imageLimit } : {}),
+    imageLimitMode: limits.imageLimitMode,
+    maxPages: limits.maxPages,
+    maxRequests: limits.maxRequests,
+    maxArticles: limits.maxArticles,
+    maxImages: limits.maxImages,
     rulesVersion: row.rulesVersion,
     executionMode: 'normal',
   };
@@ -653,8 +694,10 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     const limits = taskLimits(lease.payload);
     if (status === 'completed') {
       const imageCount = (articles as CollectorArticleInput[]).reduce((sum, article) => sum + (article.images?.length ?? 0), 0);
-      if (articles.length > limits.articleLimit) return error('采集结果超过 articleLimit。', 422);
-      if (imageCount > limits.imageLimit) return error('采集结果超过 imageLimit。', 422);
+      const articleCeiling = limits.articleLimit ?? limits.maxArticles;
+      const imageCeiling = limits.imageLimit ?? limits.maxImages;
+      if (articles.length > articleCeiling) return error('采集结果超过允许的文章安全上限。', 422);
+      if (imageCount > imageCeiling) return error('采集结果超过允许的图片安全上限。', 422);
       for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
     }
     const resume = body.resumeState === undefined ? null : boundedJson(body.resumeState, 32768, 'resumeState');

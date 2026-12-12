@@ -25,7 +25,6 @@ function escapeHtml(value: unknown): string {
     '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
   })[character] ?? character);
 }
-
 function documentHtml(title: string, body: string): string {
   return `<!doctype html>
 <html lang="zh-CN">
@@ -320,8 +319,15 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
         <label>间隔（分钟）<input name="intervalMinutes" type="number" min="1" max="1440" value="30" required></label>
         <label>开始时间<input name="startTime" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" value="08:00" required></label>
         <label>结束时间<input name="endTime" pattern="^([01]\\d|2[0-3]):[0-5]\\d$" value="20:30" required></label>
-        <label>每次最多文章数<input name="articleLimit" type="number" min="1" max="100" value="1" required></label>
-        <label>每次最多图片数<input name="imageLimit" type="number" min="0" max="100" value="1" required></label>
+        <label>文章数量模式<select name="articleLimitMode"><option value="fixed">固定上限</option><option value="auto" selected>Auto：发现完当前期</option></select></label>
+        <label>图片数量模式<select name="imageLimitMode"><option value="fixed">固定上限</option><option value="auto" selected>Auto：发现完当前期</option></select></label>
+        <label>固定文章上限（Auto 忽略）<input name="articleLimit" type="number" min="1" max="100" value="1" required></label>
+        <label>固定图片上限（Auto 忽略）<input name="imageLimit" type="number" min="0" max="100" value="1" required></label>
+        <label>最大分页<input name="maxPages" type="number" min="1" max="100" value="20" required></label>
+        <label>最大请求数<input name="maxRequests" type="number" min="1" max="1000" value="120" required></label>
+        <label>最大执行秒数<input name="timeBudgetSeconds" type="number" min="1" max="900" value="180" required></label>
+        <label>最大图片数（安全上限）<input name="maxImages" type="number" min="0" max="100" value="32" required></label>
+        <label>最大文章数（安全上限）<input name="maxArticles" type="number" min="1" max="500" value="100" required></label>
         <label>文章链接选择器<input name="articleLinkSelector" required></label>
         <label>标题选择器<input name="titleSelector" required></label>
         <label>正文选择器<input name="bodySelector" required></label>
@@ -344,15 +350,22 @@ function columnEditForm(column: SourceOverview['columns'][number], csrf: string)
         <label>间隔（分钟）<input name="intervalMinutes" type="number" min="1" max="1440" value="${escapeHtml(schedule.intervalMinutes ?? 30)}" required></label>
         <label>开始时间<input name="startTime" value="${escapeHtml(schedule.startTime ?? '08:00')}" required></label>
         <label>结束时间<input name="endTime" value="${escapeHtml(schedule.endTime ?? '20:30')}" required></label>
-        <label>每次最多文章数<input name="articleLimit" type="number" min="1" max="100" value="${escapeHtml(column.articleLimit ?? schedule.articleLimit ?? 1)}" required></label>
-        <label>每次最多图片数<input name="imageLimit" type="number" min="0" max="100" value="${escapeHtml(column.imageLimit ?? schedule.imageLimit ?? 1)}" required></label>
+        <label>文章数量模式<select name="articleLimitMode"><option value="fixed"${column.articleLimitMode === 'fixed' ? ' selected' : ''}>固定上限</option><option value="auto"${column.articleLimitMode === 'auto' ? ' selected' : ''}>Auto：发现完当前期</option></select></label>
+        <label>图片数量模式<select name="imageLimitMode"><option value="fixed"${column.imageLimitMode === 'fixed' ? ' selected' : ''}>固定上限</option><option value="auto"${column.imageLimitMode === 'auto' ? ' selected' : ''}>Auto：发现完当前期</option></select></label>
+        <label>固定文章上限（Auto 忽略）<input name="articleLimit" type="number" min="1" max="100" value="${escapeHtml(column.articleLimit ?? schedule.articleLimit ?? 1)}" required></label>
+        <label>固定图片上限（Auto 忽略）<input name="imageLimit" type="number" min="0" max="100" value="${escapeHtml(column.imageLimit ?? schedule.imageLimit ?? 1)}" required></label>
+        <label>最大分页<input name="maxPages" type="number" min="1" max="100" value="${escapeHtml(schedule.maxPages ?? 20)}" required></label>
+        <label>最大请求数<input name="maxRequests" type="number" min="1" max="1000" value="${escapeHtml(schedule.maxRequests ?? 120)}" required></label>
+        <label>最大执行秒数<input name="timeBudgetSeconds" type="number" min="1" max="900" value="${escapeHtml(schedule.timeBudgetSeconds ?? 180)}" required></label>
+        <label>最大图片数（安全上限）<input name="maxImages" type="number" min="0" max="100" value="${escapeHtml(schedule.maxImages ?? 32)}" required></label>
+        <label>最大文章数（安全上限）<input name="maxArticles" type="number" min="1" max="500" value="${escapeHtml(schedule.maxArticles ?? 100)}" required></label>
         <label>文章链接选择器<input name="articleLinkSelector" value="${escapeHtml(column.rules.articleLinkSelector)}" required></label>
         <label>标题选择器<input name="titleSelector" value="${escapeHtml(column.rules.titleSelector)}" required></label>
         <label>正文选择器<input name="bodySelector" value="${escapeHtml(column.rules.bodySelector)}" required></label>
       </div>
       <label><input type="checkbox" name="isEnabled" value="1"${checked(column.isEnabled === 1)}> 启用栏目</label>
       <label><input type="checkbox" name="autoScheduleEnabled" value="1"${checked(column.autoScheduleEnabled === 1)}> 启用自动调度</label>
-      <div class="muted">当前调度：${escapeHtml(column.lastRunAt ?? '尚未运行')} · 下次运行：${escapeHtml(column.nextRunAt ?? '待计算')}</div>
+      <div class="muted">当前模式：文章 ${escapeHtml(column.articleLimitMode)} / 图片 ${escapeHtml(column.imageLimitMode)} · 当前调度：${escapeHtml(column.lastRunAt ?? '尚未运行')} · 下次运行：${escapeHtml(column.nextRunAt ?? '待计算')}</div>
       <div class="actions"><button type="submit">保存栏目</button>
         <button formaction="/admin/columns/${column.id}/delete" type="submit" class="secondary">删除栏目</button>
         <button formaction="/admin/columns/${column.id}/run" type="submit">立即采集</button></div>

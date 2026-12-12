@@ -17,7 +17,6 @@ export interface SourceConfig {
   createdAt: string;
   updatedAt: string;
 }
-
 export interface ColumnConfig {
   id: number;
   sourceId: number;
@@ -28,6 +27,8 @@ export interface ColumnConfig {
   schedule: CollectionScheduleConfig;
   articleLimit: number;
   imageLimit: number;
+  articleLimitMode: LimitMode;
+  imageLimitMode: LimitMode;
   autoScheduleEnabled: number;
   isEnabled: number;
   rulesVersion: number;
@@ -70,6 +71,8 @@ export interface ColumnInput {
   schedule?: Record<string, unknown>;
   articleLimit?: number;
   imageLimit?: number;
+  articleLimitMode?: LimitMode;
+  imageLimitMode?: LimitMode;
   autoScheduleEnabled?: boolean;
   isEnabled?: boolean;
 }
@@ -82,7 +85,40 @@ export interface CollectionScheduleConfig {
   timezone: 'Asia/Shanghai';
   articleLimit: number;
   imageLimit: number;
+  maxPages?: number;
+  maxRequests?: number;
+  timeBudgetSeconds?: number;
+  maxImages?: number;
+  maxArticles?: number;
   autoScheduleEnabled: boolean;
+}
+
+export type LimitMode = 'fixed' | 'auto';
+
+const autoForumColumns = new Set(['gold-color', 'white-sister-color', 'image-code', 'mystery-gallery', 'four-looks', 'featured-posts', 'expert-posts']);
+const forumColumns = new Set(['featured-posts', 'expert-posts']);
+
+// The stored expert landing page is an old archive. Keep the source record
+// unchanged, but route new manual and scheduled runs to the current page.
+export function normalizeCollectorListUrl(columnKey: string, listUrl: string): string {
+  if (columnKey === 'expert-posts' && /993345\.com\/gsb\.aspx\?id=5261(?:$|[&#])/.test(listUrl)) {
+    return 'https://993345.com/gsb.aspx?id=5262';
+  }
+  return listUrl;
+}
+
+/** Keep the two 993345 forum columns safe when an older D1 rule snapshot is incomplete. */
+export function normalizeCollectorRules(columnKey: string, value: CollectorParsingRules): CollectorParsingRules {
+  if (!forumColumns.has(columnKey)) return value;
+  return {
+    ...value,
+    parserMode: 'forum',
+    forumPageMode: 'single',
+    titleSelector: '.big-tit h1,h1',
+    bodySelector: '.big-con',
+    imageSelector: '.big-con img',
+    imageMode: 'article',
+  };
 }
 
 function text(value: unknown, field: string, max = 200): string {
@@ -178,6 +214,7 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
   if (value === undefined) return {
     intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai',
     articleLimit: 1, imageLimit: 1, autoScheduleEnabled: true,
+    maxPages: 20, maxRequests: 120, timeBudgetSeconds: 180, maxImages: 32, maxArticles: 100,
   };
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('schedule is invalid');
   const schedule = value as Record<string, unknown>;
@@ -190,6 +227,11 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
   if (schedule.timezone !== undefined && schedule.timezone !== 'Asia/Shanghai') throw new Error('Only Asia/Shanghai is supported');
   const articleLimit = boundedInt(schedule.articleLimit, 'schedule.articleLimit', 1, 1, 100);
   const imageLimit = boundedInt(schedule.imageLimit, 'schedule.imageLimit', 1, 0, 100);
+  const maxPages = positiveInt(schedule.maxPages, 'schedule.maxPages', 20, 100);
+  const maxRequests = positiveInt(schedule.maxRequests, 'schedule.maxRequests', 120, 1000);
+  const timeBudgetSeconds = positiveInt(schedule.timeBudgetSeconds, 'schedule.timeBudgetSeconds', 180, 900);
+  const maxImages = boundedInt(schedule.maxImages, 'schedule.maxImages', 32, 0, 100);
+  const maxArticles = positiveInt(schedule.maxArticles, 'schedule.maxArticles', 100, 500);
   if (schedule.autoScheduleEnabled !== undefined && typeof schedule.autoScheduleEnabled !== 'boolean') throw new Error('schedule.autoScheduleEnabled is invalid');
   return {
     ...schedule,
@@ -197,7 +239,8 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
     startTime: typeof schedule.startTime === 'string' ? schedule.startTime : '08:00',
     endTime: typeof schedule.endTime === 'string' ? schedule.endTime : '20:30',
     timezone: 'Asia/Shanghai', articleLimit, imageLimit,
-    autoScheduleEnabled: schedule.autoScheduleEnabled === undefined ? true : schedule.autoScheduleEnabled,
+    maxPages, maxRequests, timeBudgetSeconds, maxImages, maxArticles,
+    autoScheduleEnabled: schedule.autoScheduleEnabled === undefined ? true : schedule.autoScheduleEnabled === true,
   };
 }
 
@@ -221,22 +264,28 @@ export function validateSourceInput(input: SourceInput, options: UrlValidationOp
 
 export function validateColumnInput(input: ColumnInput, options: UrlValidationOptions = {}): {
   columnKey: string; name: string; listUrl: string; rulesJson: string; scheduleJson: string;
-  articleLimit: number; imageLimit: number; autoScheduleEnabled: number; isEnabled: number;
+  articleLimit: number; imageLimit: number; articleLimitMode: LimitMode; imageLimitMode: LimitMode;
+  autoScheduleEnabled: number; isEnabled: number;
 } {
   if (input.isEnabled !== undefined && typeof input.isEnabled !== 'boolean') throw new Error('isEnabled must be boolean');
   if (input.autoScheduleEnabled !== undefined && typeof input.autoScheduleEnabled !== 'boolean') throw new Error('autoScheduleEnabled must be boolean');
   const schedule = validateSchedule(input.schedule);
+  const normalizedColumnKey = text(input.columnKey, 'columnKey', 80).toLowerCase();
+  const articleLimitMode = input.articleLimitMode ?? (autoForumColumns.has(normalizedColumnKey) ? 'auto' : 'fixed');
+  const imageLimitMode = input.imageLimitMode ?? (autoForumColumns.has(normalizedColumnKey) ? 'auto' : 'fixed');
+  if (articleLimitMode !== 'fixed' && articleLimitMode !== 'auto') throw new Error('articleLimitMode is invalid');
+  if (imageLimitMode !== 'fixed' && imageLimitMode !== 'auto') throw new Error('imageLimitMode is invalid');
   const articleLimit = boundedInt(input.articleLimit ?? schedule.articleLimit, 'articleLimit', 1, 1, 100);
   const imageLimit = boundedInt(input.imageLimit ?? schedule.imageLimit, 'imageLimit', 1, 0, 100);
   const autoScheduleEnabled = input.autoScheduleEnabled ?? schedule.autoScheduleEnabled;
-  const normalizedSchedule = { ...schedule, articleLimit, imageLimit, autoScheduleEnabled };
+  const normalizedSchedule = { ...schedule, articleLimit, imageLimit, articleLimitMode, imageLimitMode, autoScheduleEnabled };
   return {
-    columnKey: text(input.columnKey, 'columnKey', 80).toLowerCase(),
+    columnKey: normalizedColumnKey,
     name: text(input.name, 'name', 120),
     listUrl: url(input.listUrl, 'listUrl', options),
     rulesJson: JSON.stringify(validateParsingRules(input.parsingRules)),
     scheduleJson: JSON.stringify(normalizedSchedule),
-    articleLimit, imageLimit, autoScheduleEnabled: autoScheduleEnabled ? 1 : 0,
+    articleLimit, imageLimit, articleLimitMode, imageLimitMode, autoScheduleEnabled: autoScheduleEnabled ? 1 : 0,
     isEnabled: input.isEnabled === false ? 0 : 1,
   };
 }
@@ -249,6 +298,8 @@ function parseColumn(row: Record<string, unknown>): ColumnConfig {
   return {
     id: Number(row.id), sourceId: Number(row.sourceId), columnKey: String(row.columnKey), name: String(row.name), listUrl: String(row.listUrl),
     rules, schedule, articleLimit: Number(row.articleLimit ?? schedule.articleLimit), imageLimit: Number(row.imageLimit ?? schedule.imageLimit),
+    articleLimitMode: row.articleLimitMode === 'auto' ? 'auto' : 'fixed',
+    imageLimitMode: row.imageLimitMode === 'auto' ? 'auto' : 'fixed',
     autoScheduleEnabled: Number(row.autoScheduleEnabled ?? (schedule.autoScheduleEnabled ? 1 : 0)),
     isEnabled: Number(row.isEnabled), rulesVersion: Number(row.rulesVersion), lastRunAt: row.lastRunAt ? String(row.lastRunAt) : null,
     nextRunAt: row.nextRunAt ? String(row.nextRunAt) : null, createdAt: String(row.createdAt), updatedAt: String(row.updatedAt),
@@ -261,7 +312,8 @@ export async function listSourceOverviews(env: Env): Promise<SourceOverview[]> {
     request_timeout_ms AS requestTimeoutMs,concurrency_limit AS concurrencyLimit,retry_limit AS retryLimit,rules_version AS rulesVersion,
     created_at AS createdAt,updated_at AS updatedAt FROM sources ORDER BY id`).all<Record<string, unknown>>();
   const columns = await env.DB.prepare(`SELECT id,source_id AS sourceId,column_key AS columnKey,name,list_url AS listUrl,rules_json AS rulesJson,
-    schedule_json AS scheduleJson,article_limit AS articleLimit,image_limit AS imageLimit,auto_schedule_enabled AS autoScheduleEnabled,
+    schedule_json AS scheduleJson,article_limit AS articleLimit,image_limit AS imageLimit,
+    article_limit_mode AS articleLimitMode,image_limit_mode AS imageLimitMode,auto_schedule_enabled AS autoScheduleEnabled,
     is_enabled AS isEnabled,rules_version AS rulesVersion,last_run_at AS lastRunAt,next_run_at AS nextRunAt,
     created_at AS createdAt,updated_at AS updatedAt FROM source_columns ORDER BY source_id,id`).all<Record<string, unknown>>();
   const bySource = new Map<number, ColumnConfig[]>();
@@ -315,17 +367,17 @@ export async function createColumn(env: Env, sourceId: number, input: ColumnInpu
   const source = await env.DB.prepare('SELECT id FROM sources WHERE id=?').bind(sourceId).first<{ id: number }>();
   if (!source) throw new Error('source not found');
   const now = nowIso();
-  const row = await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,article_limit,image_limit,auto_schedule_enabled,is_enabled,rules_version,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?) RETURNING id`).bind(sourceId, value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson,
-      value.articleLimit, value.imageLimit, value.autoScheduleEnabled, value.isEnabled, now, now).first<{ id: number }>();
+  const row = await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,article_limit,image_limit,article_limit_mode,image_limit_mode,auto_schedule_enabled,is_enabled,rules_version,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).bind(sourceId, value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson,
+    value.articleLimit, value.imageLimit, value.articleLimitMode, value.imageLimitMode, value.autoScheduleEnabled, value.isEnabled, 1, now, now).first<{ id: number }>();
   if (!row) throw new Error('column was not created');
   return row.id;
 }
 
 export async function updateColumn(env: Env, id: number, input: ColumnInput): Promise<void> {
   const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
-  const result = await env.DB.prepare(`UPDATE source_columns SET column_key=?,name=?,list_url=?,rules_json=?,schedule_json=?,article_limit=?,image_limit=?,auto_schedule_enabled=?,is_enabled=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
-    .bind(value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.articleLimit, value.imageLimit, value.autoScheduleEnabled, value.isEnabled, nowIso(), id).run();
+  const result = await env.DB.prepare(`UPDATE source_columns SET column_key=?,name=?,list_url=?,rules_json=?,schedule_json=?,article_limit=?,image_limit=?,article_limit_mode=?,image_limit_mode=?,auto_schedule_enabled=?,is_enabled=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
+    .bind(value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.articleLimit, value.imageLimit, value.articleLimitMode, value.imageLimitMode, value.autoScheduleEnabled, value.isEnabled, nowIso(), id).run();
   if (result.meta.changes !== 1) throw new Error('column not found');
 }
 
