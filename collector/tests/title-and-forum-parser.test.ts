@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { parseArticlePage, parseListPage } from '../src/parsing/html-parser.js';
 import { parseForumPostPage } from '../src/parsing/forum-parser.js';
 import { resolveGalleryIssue } from '../src/parsing/gallery-issue-resolver.js';
+import { forumArticleIdentity } from '../src/collector.js';
+import type { CollectorTask } from '../src/types.js';
 
 const rules = {
   articleLinkSelector: 'a.detail',
@@ -43,6 +45,21 @@ test('forum parser supports a single text-only post and current issue filtering'
   assert.equal(parsed.issueNo, 341);
   assert.match(parsed.body, /第一段/);
   assert.equal(parsed.imageCandidates?.length, 0);
+});
+
+test('forum parser resolves the newest issue in a cumulative single post', () => {
+  const forumRules = { ...rules, parserMode: 'forum' as const, forumPageMode: 'single' as const };
+  const html = '<div class="big-tit"><h1>资料汇总</h1></div><div class="big-con">第345期：旧记录<br>第346期：当前记录</div>';
+  const parsed = parseForumPostPage(html, 'https://993345.com/bbs.aspx?id=001', forumRules);
+  assert.equal(parsed.issueNo, 346);
+});
+
+test('forum rolling listing identity includes the detected issue and cannot overwrite a prior issue', () => {
+  const task = { parsingRules: { parserMode: 'forum', forumPageMode: 'single' } } as CollectorTask;
+  const url = 'https://993345.com/bbs.aspx?id=001';
+  assert.equal(forumArticleIdentity(task, url, 346), `${url}#issue-346`);
+  assert.notEqual(forumArticleIdentity(task, url, 347), forumArticleIdentity(task, url, 346));
+  assert.equal(forumArticleIdentity({ parsingRules: {} } as CollectorTask, url, 346), url);
 });
 
 test('strict gallery resolver accepts visible matching evidence and rejects URL-only evidence', () => {

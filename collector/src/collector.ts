@@ -131,6 +131,22 @@ function summarizeError(error: unknown): { message: string; retryable: boolean }
   return { message: error instanceof Error ? error.message : String(error), retryable: true };
 }
 
+/**
+ * Forum listing pages such as bbs.aspx?id=001 are rolling issue tables, not
+ * immutable article URLs. Keep the source URL unchanged for fetching and
+ * idempotency, but use the detected issue in the business identity so a new
+ * issue cannot overwrite the previous issue's article row.
+ */
+export function forumArticleIdentity(task: CollectorTask, articleUrl: string, issueNo?: number): string {
+  if (task.parsingRules.parserMode === 'forum'
+    && task.parsingRules.forumPageMode === 'single'
+    && Number.isSafeInteger(issueNo)
+    && Number(issueNo) > 0) {
+    return `${articleUrl}#issue-${Number(issueNo)}`;
+  }
+  return articleUrl;
+}
+
 async function runWithConcurrency<T>(items: T[], concurrency: number, worker: (item: T, index: number) => Promise<void>): Promise<void> {
   let nextIndex = 0;
   const runWorker = async (): Promise<void> => {
@@ -300,7 +316,12 @@ export class Collector {
           }
           try {
             const canonicalUrl = (await this.urlPolicy.validate(articleUrl, pageUrl)).href;
-            const known = await this.store.getArticle(canonicalUrl);
+            const knownKey = task.parsingRules.parserMode === 'forum'
+              && task.parsingRules.forumPageMode === 'single'
+              && task.currentIssue !== undefined
+              ? forumArticleIdentity(task, canonicalUrl, task.currentIssue)
+              : canonicalUrl;
+            const known = await this.store.getArticle(knownKey);
             const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, known);
             if (!article) {
               local.skippedArticleCount += 1;
@@ -557,7 +578,7 @@ export class Collector {
     }
 
     const article: ArticleRecord = {
-      articleKey: articleUrl,
+      articleKey: forumArticleIdentity(task, articleUrl, parsed.issueNo),
       sourceId: task.sourceId,
       columnId: task.columnId,
       title: parsed.title,
