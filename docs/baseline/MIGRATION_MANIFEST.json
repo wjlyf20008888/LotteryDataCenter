@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "identity": "full filename plus SHA-256 of Git-normalized UTF-8 migration bytes",
+  "hashBasis": "git-normalized-utf8",
+  "baselineRef": "origin/main",
+  "baselineCommit": "8ff470e7a6cea0b745be6652378fd3b79cf4bdd9",
+  "knownDuplicatePrefixes": [
+    "0013"
+  ],
+  "entries": [
+    { "name": "0001_init.sql", "prefix": "0001", "sha256": "946843733f6536cd45d0ffa8a2dea172fef2058f0f37595ad17ec57e6156c91f" },
+    { "name": "0002_task_source_article_id.sql", "prefix": "0002", "sha256": "c853f5fd284d0c49d0d83233c92dc0b3cee5ddce750efab970965102ba636504" },
+    { "name": "0003_task_category.sql", "prefix": "0003", "sha256": "f81d2a527e4499b9a06caaaeacdb4c84638b1c305c3d3e243b0324149f3cf74b" },
+    { "name": "0004_published_content_views.sql", "prefix": "0004", "sha256": "ec74db920909c1f69ae90144da1cc25e4d5097c6ca3b3d7303ae1dd3e34203a6" },
+    { "name": "0005_admin_auth.sql", "prefix": "0005", "sha256": "657ad6df968695c220a980012b86a252bda697ced0454a282133215d865c9691" },
+    { "name": "0006_collection_execution.sql", "prefix": "0006", "sha256": "bf247996b7eb61033f85df425cbd0282d2b2f7d6d7f1ae2a08e7c0793ad20244" },
+    { "name": "0007_image_upload_ledger.sql", "prefix": "0007", "sha256": "33c4ca72e75090532217a97128339808ef551736332379395e8fb1d5bcffc577" },
+    { "name": "0008_multi_source_management.sql", "prefix": "0008", "sha256": "81d45aa180e0245a9e9077b3ae2432e382fed04f7aed3953dfd39ddea3d873b3" },
+    { "name": "0009_collector_dispatches.sql", "prefix": "0009", "sha256": "b01060ddbdcbd3813a58d83c97795e384de6e24c36b333c3b501ea1fbc543eb4" },
+    { "name": "0010_collector_dispatch_recovery.sql", "prefix": "0010", "sha256": "6ea2234e5bb8175db33cf718362998d4048ae264b0b87fecdaeec3014aa38fe3" },
+    { "name": "0011_fixture_collection.sql", "prefix": "0011", "sha256": "6028ee7c33606c6002742dc9f9a224f30f7e73129409628ff63ce9e450341d56" },
+    { "name": "0012_collection_control_plane.sql", "prefix": "0012", "sha256": "9887fc6a2301837c1dc8ec8af1a9ee4663172975e005256630349e7f77cad75c" },
+    { "name": "0013_auto_collection_modes.sql", "prefix": "0013", "sha256": "ae62451266fa1a7a4abbab7c8b4d7c5f6bc4e591ebd25dbec2a36118b28d0d46" },
+    { "name": "0013_dispatch_status_tracking.sql", "prefix": "0013", "sha256": "71d99c677838a5450ab61492fb6220dfb92f7748aa27a04521d46b0ac921abc2" },
+    { "name": "0014_collection_control_settings.sql", "prefix": "0014", "sha256": "d9e9caecd0f19ab9b34059662694b8bc092f7ecebe1890128ca4529355a36506" },
+    { "name": "0015_forum_issue_identity.sql", "prefix": "0015", "sha256": "bd27e5f29ccff99402955c533f7f9ddcfaf7c832584a5a9ae095b98f6e46fefc" }
+  ],
+  "observedHistoricalVariants": [
+    { "source": "root-current", "name": "0013_auto_collection_modes.sql", "prefix": "0013", "sha256": "e208b63456a87470337fe94c047ec6de10fe34be71b1b572bdb43fda517d1d2e" }
+  ],
+  "approvedDeletions": []
+}
