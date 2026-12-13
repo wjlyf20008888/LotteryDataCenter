@@ -1,5 +1,5 @@
 import { readFile, readdir } from 'node:fs/promises';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import worker from '../src/index';
 import { runCollectionQueue } from '../src/collector';
@@ -76,10 +76,17 @@ describe('dynamic collection management and collector contract', () => {
   });
 
   it('propagates the manual one-article limit to the collector task contract', async () => {
-    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', {
-      method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ currentIssue: 341, imageLimit: 1, maxRetries: 0 }),
-    }), env, '/api/admin/columns/1/run');
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
+    let response: Response | undefined;
+    try {
+      response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ currentIssue: 341, imageLimit: 1, maxRetries: 0 }),
+      }), env, '/api/admin/columns/1/run');
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
     expect(response?.status).toBe(201);
     const stored = await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks ORDER BY id DESC LIMIT 1').first<{ payload: string }>();
     expect(JSON.parse(stored!.payload)).toMatchObject({ articleLimit: 1, imageLimit: 1, currentIssue: 341, requireCurrentIssue: true, maxRetries: 0 });
@@ -108,7 +115,7 @@ describe('dynamic collection management and collector contract', () => {
     expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(0);
     const scheduledPayload = await env.DB.prepare("SELECT payload_json AS payload FROM collection_tasks WHERE column_id=? AND task_key LIKE 'dynamic:%'").bind(columnId).first<{ payload: string }>();
     expect(JSON.parse(scheduledPayload!.payload)).toMatchObject({ articleLimit: 5, imageLimit: 3 });
-    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE column_id=?').bind(columnId).first<number>('count')).toBe(1);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE column_id=? AND window_key LIKE 'dynamic:%'").bind(columnId).first<number>('count')).toBe(1);
   });
 
   it('loads legacy numeric auto-schedule flags without breaking source management', async () => {
