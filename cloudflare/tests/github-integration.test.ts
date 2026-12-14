@@ -7,8 +7,8 @@ import worker from '../src/index';
 import { createColumn, createSource, setSourceEnabled } from '../src/collection-config';
 import { enqueueDueDynamicColumns } from '../src/collection-schedule';
 import type { Env } from '../src/domain';
-import { CloudflareCollectorClient } from '../../github-collector/collector/src/control-plane/client.js';
-import { UrlPolicy } from '../../github-collector/collector/src/security/url-policy.js';
+import { CloudflareCollectorClient } from '../../collector/src/control-plane/client.js';
+import { UrlPolicy } from '../../collector/src/security/url-policy.js';
 
 const collectorToken = 'local-e2e-collector-token';
 const clientToken = 'local-e2e-client-token';

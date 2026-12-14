@@ -1,7 +1,7 @@
 import { enqueueTask } from './collection-tasks';
 import { beijingDate, beijingHourMinute, type CollectorParsingRules, type Env } from './domain';
 import { normalizeCollectorListUrl, normalizeCollectorRules, validateSchedule, type CollectionScheduleConfig, type LimitMode } from './collection-config';
-import { resolveCurrentIssue, type CurrentIssueResolution } from './current-issue';
+import { persistCurrentIssueState, resolveCurrentIssue, type CurrentIssueResolution } from './current-issue';
 
 interface ColumnScheduleRow {
   columnId: number;
@@ -143,6 +143,10 @@ export async function enqueueDueDynamicColumns(env: Env, scheduledAt = new Date(
       resolvedAt: now, basis: 'latest-draw-today', source: 'local-fallback',
     } : undefined;
     const resolved = issueResolution ?? localIssueFallback;
+    let issueEpoch: number | undefined;
+    if (resolved) {
+      issueEpoch = (await persistCurrentIssueState(env, resolved)).issueEpoch;
+    }
     if (autoMode && !resolved) {
       await env.DB.prepare(`INSERT OR IGNORE INTO collection_schedule_runs(window_key,column_id,checked_at,task_count,status,error)
         VALUES(?,?,?,0,'failed',?)`).bind(windowKey, row.columnId, now, 'current issue unavailable').run();
@@ -158,12 +162,13 @@ export async function enqueueDueDynamicColumns(env: Env, scheduledAt = new Date(
       columnId: row.columnId,
       category: row.columnKey,
       rulesVersion: row.rulesVersion,
+      issueEpoch,
       payload: {
         columnId: row.columnId,
         listUrl: effectiveListUrl,
         scheduleWindowKey: windowKey,
         collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
-        ...(!resolved ? {} : { currentIssue: resolved.targetIssue, requireCurrentIssue: true, currentIssueResolution: resolved }),
+        ...(!resolved ? {} : { currentIssue: resolved.targetIssue, issueEpoch, requireCurrentIssue: true, currentIssueResolution: resolved }),
         parsingRules: { ...rules, maxPages: row.articleLimitMode === 'auto' || row.imageLimitMode === 'auto'
           ? validateSchedule(JSON.parse(row.scheduleJson)).maxPages : rules.maxPages },
         requestTimeoutMs: row.requestTimeoutMs,

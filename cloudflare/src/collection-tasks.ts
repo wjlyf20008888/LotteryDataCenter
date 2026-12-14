@@ -10,6 +10,7 @@ export interface TaskSeed {
   sourceId?: number;
   columnId?: number;
   rulesVersion?: number;
+  issueEpoch?: number | null;
   articleId?: string;
   category?: string;
   payload?: unknown;
@@ -26,6 +27,7 @@ export interface ClaimedTask {
   sourceId: number | null;
   columnId: number | null;
   rulesVersion: number | null;
+  issueEpoch: number | null;
   articleId: string | null;
   category: string | null;
   payload: string;
@@ -65,12 +67,12 @@ export function enqueueTask(env: Env, seed: TaskSeed, now: string, parent?: Clai
   if (executionMode === 'fixture' && (!seed.fixtureId || !/^[a-z0-9][a-z0-9-]*$/.test(seed.fixtureId))) throw new Error('Fixture tasks require a valid fixtureId');
   if (executionMode === 'normal' && seed.fixtureId !== undefined) throw new Error('Normal tasks cannot carry a fixtureId');
   return env.DB.prepare(`
-    INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,source_article_id,category_slug,rules_version,payload_json,status,progress,next_run_at,created_at,updated_at,execution_mode,fixture_id)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
+    INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,source_article_id,category_slug,rules_version,issue_epoch,payload_json,status,progress,next_run_at,created_at,updated_at,execution_mode,fixture_id)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?
     WHERE ${parent ? ownsTask : '1'}
     ON CONFLICT(task_key) DO NOTHING
   `).bind(seed.key, seed.type, seed.date, seed.sourceId ?? null, seed.columnId ?? null, seed.articleId ?? null,
-    seed.category ?? null, seed.rulesVersion ?? null, JSON.stringify(seed.payload ?? {}), status,
+    seed.category ?? null, seed.rulesVersion ?? null, seed.issueEpoch ?? null, JSON.stringify(seed.payload ?? {}), status,
     status === 'waiting' ? 'waiting_images' : 'queued', status === 'waiting' ? null : now, now, now, executionMode, seed.fixtureId ?? null,
     ...(parent ? taskOwner(parent, now) : []));
 }
@@ -86,7 +88,7 @@ export async function claimTask(env: Env, id: number, clock: Date, options: { al
       AND (source_id IS NULL OR EXISTS (SELECT 1 FROM sources WHERE sources.id=collection_tasks.source_id AND sources.license_status='approved'))
       AND (next_run_at IS NULL OR next_run_at<=?)
     RETURNING id, task_key AS key, task_type AS type, archive_date AS date, source_id AS sourceId,
-      column_id AS columnId, rules_version AS rulesVersion, source_article_id AS articleId, category_slug AS category,
+      column_id AS columnId, rules_version AS rulesVersion, issue_epoch AS issueEpoch, source_article_id AS articleId, category_slug AS category,
       payload_json AS payload, retry_count AS retryCount, retry_after AS retryAfter, resume_state_json AS resumeState,
       cancel_requested AS cancelRequested, lease_generation AS leaseGeneration, lease_token AS token
   `).bind(crypto.randomUUID(), new Date(clock.getTime() + leaseMs).toISOString(), now, now, now, id, executionMode, now)
@@ -111,7 +113,7 @@ export async function failTask(env: Env, task: ClaimedTask, error: unknown, cloc
   const message = (error instanceof Error ? error.message : String(error)).slice(0, 1000);
   await env.DB.prepare(`
     UPDATE collection_tasks SET status=?,progress=?,retry_count=retry_count+1,next_run_at=?,retry_after=?,last_error=?,
-      updated_at=?,finished_at=?,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL
+      updated_at=?,finished_at=?,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL
       WHERE id=? AND lease_token=? AND status='running' AND lease_expires_at>?
   `).bind(terminal ? 'failed' : 'queued', terminal ? 'failed' : 'retry_wait', next, next, message,
     now, terminal ? now : null, ...taskOwner(task, now)).run();
@@ -131,7 +133,7 @@ export async function recoverExpiredDynamicTasks(env: Env, clock: Date, executio
       retry_after=CASE WHEN cancel_requested=1 OR retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN NULL
         ELSE strftime('%Y-%m-%dT%H:%M:%fZ', ?2, '+' || ((1 << MIN(retry_count,4)) * 60) || ' seconds') END,
       last_error=CASE WHEN cancel_requested=1 THEN 'Task cancelled' ELSE 'Task lease expired' END,
-      updated_at=?2,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL
+      updated_at=?2,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL
     WHERE status='running' AND lease_expires_at<=?2 AND column_id IS NOT NULL AND execution_mode=?3
   `).bind(maxFailures, now, executionMode).run();
 }
@@ -149,7 +151,7 @@ export async function dispatchDueTasks(env: Env, clock: Date): Promise<void> {
         finished_at=CASE WHEN retry_count+1>=?1 THEN ?2 ELSE NULL END,
         retry_count=retry_count+1,retry_after=CASE WHEN retry_count+1>=?1 THEN NULL ELSE strftime('%Y-%m-%dT%H:%M:%fZ', ?2, '+' || ((1 << MIN(retry_count,4)) * 60) || ' seconds') END,
         last_error='Task lease expired',updated_at=?2,
-        lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL
+        lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL
       WHERE id IN (SELECT id FROM collection_tasks WHERE status='running' AND lease_expires_at<=?2
         AND task_type IN (${taskTypes}) AND column_id IS NULL AND execution_mode='normal' ORDER BY lease_expires_at,id LIMIT ?3)
     `).bind(maxFailures, now, dispatchSize),
