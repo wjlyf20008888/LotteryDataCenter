@@ -712,20 +712,41 @@ async function cancelStaleIssueTask(env: Env, lease: LeaseRow, runId: string | u
     WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?`).bind(message, now, now, lease.taskId, lease.leaseToken, now).run();
 }
 
-async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string, now: string, statistics: string, resumeState: string | null): Promise<Response | null> {
+type ResultRunRow = { taskId: number; status: string; resultFingerprint: string | null };
+
+async function replayResultIfTerminal(env: Env, taskId: number, runId: string, resultFingerprint: string): Promise<Response | null> {
+  const replay = await env.DB.prepare("SELECT status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=? AND task_id=? AND status IN ('completed','partial','failed','rejected')")
+    .bind(runId, taskId).first<{ status: string; resultFingerprint: string | null }>();
+  if (!replay) return null;
+  // Runs created before 0017 have no fingerprint. Preserve their historical
+  // replay behavior while enforcing the conflict contract for new Runs.
+  if (replay.resultFingerprint && replay.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
+  return ok({ ok: true, taskId, status: replay.status, runId, replayed: true });
+}
+
+async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string, now: string, statistics: string, resumeState: string | null, resultFingerprint: string): Promise<Response | null> {
   const result = await env.DB.batch([
-    env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,created_at,updated_at)
-      SELECT ?,?,'running',?,?,?,? WHERE EXISTS (
+    env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,result_fingerprint,created_at,updated_at)
+      SELECT ?,?,'running',?,?,?,?,? WHERE EXISTS (
         SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
           AND (active_run_id IS NULL OR active_run_id=?))
-      ON CONFLICT(run_id) DO NOTHING`).bind(runId, lease.taskId, statistics, resumeState, now, now, lease.taskId, lease.leaseToken, now, runId),
+      ON CONFLICT(run_id) DO NOTHING`).bind(runId, lease.taskId, statistics, resumeState, resultFingerprint, now, now, lease.taskId, lease.leaseToken, now, runId),
+    env.DB.prepare(`UPDATE collector_runs SET result_fingerprint=COALESCE(result_fingerprint,?)
+      WHERE run_id=? AND task_id=? AND status='running' AND (result_fingerprint IS NULL OR result_fingerprint=?)`)
+      .bind(resultFingerprint, runId, lease.taskId, resultFingerprint),
     env.DB.prepare(`UPDATE collection_tasks SET active_run_id=?,updated_at=?
       WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
         AND (active_run_id IS NULL OR active_run_id=?)
-        AND EXISTS (SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running')`)
-      .bind(runId, now, lease.taskId, lease.leaseToken, now, runId, runId, lease.taskId),
+        AND EXISTS (SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?)`)
+      .bind(runId, now, lease.taskId, lease.leaseToken, now, runId, runId, lease.taskId, resultFingerprint),
   ]);
-  if (result[1].meta.changes !== 1) return error('任务没有可用的活动 Run 或租约已失效。', 409);
+  if (result[1].meta.changes !== 1) {
+    const conflict = await env.DB.prepare('SELECT status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=? AND task_id=?')
+      .bind(runId, lease.taskId).first<{ status: string; resultFingerprint: string | null }>();
+    if (conflict?.status === 'running' && conflict.resultFingerprint && conflict.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
+    return error('任务没有可用的活动 Run 或租约已失效。', 409);
+  }
+  if (result[2].meta.changes !== 1) return error('任务没有可用的活动 Run 或租约已失效。', 409);
   return null;
 }
 
@@ -780,13 +801,38 @@ async function revalidateCurrentIssue(request: Request, env: Env, taskId: number
 
 async function submitResult(request: Request, env: Env, taskId: number, executionMode: ExecutionMode = 'normal'): Promise<Response> {
   const body = await jsonBody(request);
+  if (!body) return error('请求体无效。');
   const token = typeof body?.leaseToken === 'string' ? body.leaseToken : '';
   const runId = typeof body?.runId === 'string' && body.runId.length <= 120 ? body.runId : '';
   const effectiveRunId = runId || crypto.randomUUID();
+  const status = body.status;
+  if (status !== 'completed' && status !== 'partial' && status !== 'failed') return error('结果状态无效。');
+  const articles = Array.isArray(body.articles) ? body.articles : [];
+  if (articles.length > maxArticlesPerResult || articles.some((article) => !validArticle(article))) return error('采集文章结果无效。');
+  let resume: string | null;
+  let statistics: string;
+  try {
+    resume = body.resumeState === undefined ? null : boundedJson(body.resumeState, 32768, 'resumeState');
+    statistics = boundedJson(body.statistics ?? {}, 32768, 'statistics');
+  } catch (e) {
+    return error(e instanceof Error ? e.message : String(e));
+  }
+  const resultFingerprint = await sha256Hex(JSON.stringify({
+    status,
+    articles,
+    resumeState: resume,
+    // Statistics are observational and may be represented differently by a
+    // retrying client; they must not turn an otherwise identical Result into
+    // an idempotency conflict.
+    error: body.error ?? null,
+  }));
   if (runId) {
-    const existing = await env.DB.prepare('SELECT task_id AS taskId,status FROM collector_runs WHERE run_id=?').bind(effectiveRunId).first<{ taskId: number; status: string }>();
+    const existing = await env.DB.prepare('SELECT task_id AS taskId,status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=?').bind(effectiveRunId).first<ResultRunRow>();
     if (existing && existing.taskId !== taskId) return error('Run 标识与任务不匹配。', 409);
-    if (existing && ['completed', 'partial', 'failed'].includes(existing.status)) return ok({ ok: true, taskId, status: existing.status, replayed: true });
+    if (existing && ['completed', 'partial', 'failed', 'rejected'].includes(existing.status)) {
+      return (await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint)) ?? error('Result 终态不存在。', 409);
+    }
+    if (existing?.resultFingerprint && existing.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
     const active = await env.DB.prepare("SELECT run_id AS runId FROM collector_runs WHERE task_id=? AND status='running' AND updated_at>? AND run_id<>?").bind(taskId, collectorRunActiveSince(env), effectiveRunId).first<{ runId: string }>();
     if (active) return error('任务已有其他运行中的 Run。', 409);
     if (executionMode === 'fixture' && !existing) return error('Fixture 结果必须先建立有效的 Run。', 409);
@@ -794,17 +840,13 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     return error('Fixture 结果必须包含 runId。', 400);
   }
   const lease = token ? await findLease(env, taskId, token) : null;
-  if (!body || !lease || lease.cancelRequested || lease.executionMode !== executionMode) {
+  if (!lease || lease.cancelRequested || lease.executionMode !== executionMode) {
     if (runId) {
-      const replay = await env.DB.prepare("SELECT status FROM collector_runs WHERE run_id=? AND task_id=? AND status IN ('completed','partial','failed','rejected')").bind(effectiveRunId, taskId).first<{ status: string }>();
-      if (replay) return ok({ ok: true, taskId, status: replay.status, runId: effectiveRunId, replayed: true });
+      const replay = await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint);
+      if (replay) return replay;
     }
     return error('任务租约已失效、已取消或模式不匹配。', 409);
   }
-  const status = body.status;
-  if (status !== 'completed' && status !== 'partial' && status !== 'failed') return error('结果状态无效。');
-  const articles = Array.isArray(body.articles) ? body.articles : [];
-  if (articles.length > maxArticlesPerResult || articles.some((article) => !validArticle(article))) return error('采集文章结果无效。');
   const now = nowIso();
   try {
     const limits = taskLimits(lease.payload);
@@ -818,10 +860,11 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
       if ('response' in currentIssue) return currentIssue.response;
       for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
     }
-    const resume = body.resumeState === undefined ? null : boundedJson(body.resumeState, 32768, 'resumeState');
-    const statistics = boundedJson(body.statistics ?? {}, 32768, 'statistics');
-    const ensured = await ensureActiveCollectorRun(env, lease, effectiveRunId, now, statistics, resume);
-    if (ensured) return ensured;
+    const ensured = await ensureActiveCollectorRun(env, lease, effectiveRunId, now, statistics, resume, resultFingerprint);
+    if (ensured) {
+      const replay = await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint);
+      return replay ?? ensured;
+    }
     const retryableFailure = status === 'failed' && lease.retryCount + 1 < 5;
     const next = status === 'partial' ? new Date(Date.now() + 60_000).toISOString()
       : retryableFailure ? new Date(Date.now() + 60_000 * 2 ** lease.retryCount).toISOString() : null;
@@ -829,17 +872,17 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     const taskProgress = status === 'completed' ? 'result_committed' : status === 'partial' ? 'partial' : retryableFailure ? 'retry_wait' : 'failed';
     const finishedAt = status === 'completed' || (status === 'failed' && !retryableFailure) ? now : null;
     const message = status === 'completed' ? null : String(body.error ?? `collector reported ${status}`).slice(0, 1000);
-    const finalization = await env.DB.prepare(`UPDATE collector_runs SET status=?,statistics_json=?,resume_state_json=?,error=?,
+    const finalization = await env.DB.prepare(`UPDATE collector_runs SET result_fingerprint=COALESCE(result_fingerprint,?),status=?,statistics_json=?,resume_state_json=?,error=?,
         target_task_status=?,target_task_progress=?,target_next_run_at=?,target_retry_after=?,target_finished_at=?,target_last_error=?,target_retry_count_delta=?,updated_at=?
       WHERE run_id=? AND task_id=? AND status='running' AND EXISTS (
         SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
-      )`).bind(
-      status, statistics, status === 'completed' ? null : resume, message, taskStatus, taskProgress, next, next, finishedAt, message,
-      status === 'failed' ? 1 : 0, now, effectiveRunId, taskId, taskId, effectiveRunId, token, now,
+      ) AND (result_fingerprint IS NULL OR result_fingerprint=?)`).bind(
+      resultFingerprint, status, statistics, status === 'completed' ? null : resume, message, taskStatus, taskProgress, next, next, finishedAt, message,
+      status === 'failed' ? 1 : 0, now, effectiveRunId, taskId, taskId, effectiveRunId, token, now, resultFingerprint,
     ).run();
     if (finalization.meta.changes < 1) {
-      const replay = await env.DB.prepare("SELECT status FROM collector_runs WHERE run_id=? AND task_id=? AND status IN ('completed','partial','failed','rejected')").bind(effectiveRunId, taskId).first<{ status: string }>();
-      if (replay) return ok({ ok: true, taskId, status: replay.status, runId: effectiveRunId, replayed: true });
+      const replay = await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint);
+      if (replay) return replay;
       return error('任务终态无法原子提交，租约可能已失效。', 409);
     }
     return ok({ ok: true, taskId, status, runId: effectiveRunId });
