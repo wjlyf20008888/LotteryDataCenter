@@ -58,7 +58,8 @@ jobs:
         working-directory: cloudflare
       - run: npm run typecheck
         working-directory: cloudflare
-      - run: npm test
+      - name: Run Cloudflare tests in isolated Vitest processes
+        run: npm test
         working-directory: cloudflare
 
   collector:
