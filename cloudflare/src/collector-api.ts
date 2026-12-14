@@ -736,21 +736,28 @@ async function replayResultAfterConcurrentFinalization(env: Env, taskId: number,
   return null;
 }
 
-async function discardProvisionalCollectorRun(env: Env, lease: LeaseRow, runId: string, resultFingerprint: string): Promise<void> {
+async function discardProvisionalCollectorRun(env: Env, lease: LeaseRow, runId: string, attemptId: string, resultFingerprint: string): Promise<void> {
   const now = nowIso();
   await env.DB.batch([
+    env.DB.prepare(`DELETE FROM collector_run_attempts
+      WHERE run_id=? AND task_id=? AND attempt_id=? AND result_fingerprint=?`)
+      .bind(runId, lease.taskId, attemptId, resultFingerprint),
     env.DB.prepare(`DELETE FROM collector_runs
-      WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=? AND EXISTS (
+      WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?
+        AND NOT EXISTS (SELECT 1 FROM collector_run_attempts a WHERE a.run_id=? )
+        AND EXISTS (
         SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=?
           AND status='running' AND cancel_requested=0 AND lease_expires_at>?
-      )`).bind(runId, lease.taskId, resultFingerprint, lease.taskId, runId, lease.leaseToken, now),
+      )`).bind(runId, lease.taskId, resultFingerprint, runId, lease.taskId, runId, lease.leaseToken, now),
     env.DB.prepare(`UPDATE collection_tasks SET active_run_id=NULL,updated_at=?
-      WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?`)
-      .bind(now, lease.taskId, runId, lease.leaseToken, now),
+      WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+        AND NOT EXISTS (SELECT 1 FROM collector_run_attempts a WHERE a.run_id=?)
+        AND NOT EXISTS (SELECT 1 FROM collector_runs r WHERE r.run_id=? AND r.task_id=? AND r.status='running')`)
+      .bind(now, lease.taskId, runId, lease.leaseToken, now, runId, runId, lease.taskId),
   ]);
 }
 
-async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string, now: string, statistics: string, resumeState: string | null, resultFingerprint: string): Promise<Response | null> {
+async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string, attemptId: string, now: string, statistics: string, resumeState: string | null, resultFingerprint: string): Promise<Response | null> {
   const result = await env.DB.batch([
     env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,result_fingerprint,created_at,updated_at)
       SELECT ?,?,'running',?,?,?,?,? WHERE EXISTS (
@@ -765,6 +772,14 @@ async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string
         AND (active_run_id IS NULL OR active_run_id=?)
         AND EXISTS (SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?)`)
       .bind(runId, now, lease.taskId, lease.leaseToken, now, runId, runId, lease.taskId, resultFingerprint),
+    env.DB.prepare(`INSERT INTO collector_run_attempts(run_id,attempt_id,task_id,result_fingerprint,created_at,updated_at)
+      SELECT ?,?,?,?,?,? WHERE EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND status='running'
+          AND cancel_requested=0 AND lease_expires_at>? AND active_run_id=?
+      ) AND EXISTS (
+        SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?
+      ) ON CONFLICT(attempt_id) DO NOTHING`)
+      .bind(runId, attemptId, lease.taskId, resultFingerprint, now, now, lease.taskId, lease.leaseToken, now, runId, runId, lease.taskId, resultFingerprint),
   ]);
   if (result[1].meta.changes !== 1) {
     const conflict = await env.DB.prepare('SELECT status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=? AND task_id=?')
@@ -772,7 +787,7 @@ async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string
     if (conflict?.status === 'running' && conflict.resultFingerprint && conflict.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
     return error('任务没有可用的活动 Run 或租约已失效。', 409);
   }
-  if (result[2].meta.changes !== 1) return error('任务没有可用的活动 Run 或租约已失效。', 409);
+  if (result[2].meta.changes !== 1 || result[3].meta.changes !== 1) return error('任务没有可用的活动 Run 或租约已失效。', 409);
   return null;
 }
 
@@ -842,6 +857,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
   const token = typeof body?.leaseToken === 'string' ? body.leaseToken : '';
   const runId = typeof body?.runId === 'string' && body.runId.length <= 120 ? body.runId : '';
   const effectiveRunId = runId || crypto.randomUUID();
+  const attemptId = crypto.randomUUID();
   const status = body.status;
   if (status !== 'completed' && status !== 'partial' && status !== 'failed') return error('结果状态无效。');
   const articles = Array.isArray(body.articles) ? body.articles : [];
@@ -897,7 +913,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
       if (articles.length > articleCeiling) return error('采集结果超过允许的文章安全上限。', 422);
       if (imageCount > imageCeiling) return error('采集结果超过允许的图片安全上限。', 422);
     }
-    const ensured = await ensureActiveCollectorRun(env, lease, effectiveRunId, now, statistics, resume, resultFingerprint);
+    const ensured = await ensureActiveCollectorRun(env, lease, effectiveRunId, attemptId, now, statistics, resume, resultFingerprint);
     if (ensured) {
       const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
       return replay ?? ensured;
@@ -911,7 +927,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
           if (replay) return replay;
         }
         if (currentIssue.code !== 'current_issue_changed' && !hadActiveRunBeforeEnsure) {
-          await discardProvisionalCollectorRun(env, lease, effectiveRunId, resultFingerprint).catch(() => undefined);
+          await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
         }
         return currentIssue.response;
       }
@@ -954,7 +970,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
           if (replay) return replay;
         }
         if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
-          await discardProvisionalCollectorRun(env, lease, effectiveRunId, resultFingerprint).catch(() => undefined);
+          await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
         }
         return live.response;
       }
@@ -962,7 +978,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
       // Keep the original error when the diagnostic re-check itself fails.
     }
     if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
-      await discardProvisionalCollectorRun(env, lease, effectiveRunId, resultFingerprint).catch(() => undefined);
+      await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
     }
     return error(e instanceof Error ? e.message : String(e), 422);
   }
