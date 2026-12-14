@@ -110,14 +110,17 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
 
   function envAfterFirstBatch(callback: () => Promise<void>): Env {
     const base = env.DB;
-    let batches = 0;
+    let articleBatches = 0;
     const injected = new Proxy(base as object, {
       get(target, property, receiver) {
         if (property === 'batch') {
           return async (statements: D1PreparedStatement[]) => {
             const result = await base.batch(statements);
-            batches += 1;
-            if (batches === 1) await callback();
+            const sql = statements.map((statement) => String((statement as unknown as { statement?: string }).statement ?? '')).join('\n');
+            if (sql.includes('INSERT INTO collector_ingest_ledger')) {
+              articleBatches += 1;
+              if (articleBatches === 1) await callback();
+            }
             return result;
           };
         }

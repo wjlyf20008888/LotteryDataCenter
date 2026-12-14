@@ -724,6 +724,32 @@ async function replayResultIfTerminal(env: Env, taskId: number, runId: string, r
   return ok({ ok: true, taskId, status: replay.status, runId, replayed: true });
 }
 
+async function replayResultAfterConcurrentFinalization(env: Env, taskId: number, runId: string, resultFingerprint: string): Promise<Response | null> {
+  // D1 finalization and the competing request may be scheduled on adjacent
+  // isolates under load. Keep the idempotent replay contract stable without
+  // changing the conflict contract for a different fingerprint.
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const replay = await replayResultIfTerminal(env, taskId, runId, resultFingerprint);
+    if (replay) return replay;
+    if (attempt < 99) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
+async function discardProvisionalCollectorRun(env: Env, lease: LeaseRow, runId: string, resultFingerprint: string): Promise<void> {
+  const now = nowIso();
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM collector_runs
+      WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=? AND EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=?
+          AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+      )`).bind(runId, lease.taskId, resultFingerprint, lease.taskId, runId, lease.leaseToken, now),
+    env.DB.prepare(`UPDATE collection_tasks SET active_run_id=NULL,updated_at=?
+      WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?`)
+      .bind(now, lease.taskId, runId, lease.leaseToken, now),
+  ]);
+}
+
 async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string, now: string, statistics: string, resumeState: string | null, resultFingerprint: string): Promise<Response | null> {
   const result = await env.DB.batch([
     env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,result_fingerprint,created_at,updated_at)
@@ -750,30 +776,41 @@ async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string
   return null;
 }
 
-async function checkLiveCurrentIssue(env: Env, lease: LeaseRow, runId?: string): Promise<{ resolution: CurrentIssueBinding } | { response: Response }> {
+async function checkLiveCurrentIssue(env: Env, lease: LeaseRow, runId?: string): Promise<{ resolution: CurrentIssueBinding } | { response: Response; code: string }> {
   const payload = taskPayload(lease);
   if (payload.requireCurrentIssue !== true) return { resolution: { latestDrawIssue: 0, targetIssue: 0, openTime: '', latestDrawDate: '', resolvedAt: '', basis: 'latest-draw-today', source: 'not-required', issueEpoch: 0 } };
   const expectedIssue = Number(payload.currentIssue);
-  if (!Number.isSafeInteger(expectedIssue) || expectedIssue < 1 || expectedIssue > 9999) return { response: error('current_issue_unavailable', 409) };
-  if (lease.issueEpoch === null) return { response: error('issue_epoch_missing', 409) };
+  if (!Number.isSafeInteger(expectedIssue) || expectedIssue < 1 || expectedIssue > 9999) return { response: error('current_issue_unavailable', 409), code: 'current_issue_unavailable' };
+  if (lease.issueEpoch === null) return { response: error('issue_epoch_missing', 409), code: 'issue_epoch_missing' };
   const resolution = await resolveCurrentIssue(env);
-  if (!resolution) return { response: error('current_issue_unavailable', 503) };
+  if (!resolution) return { response: error('current_issue_unavailable', 503), code: 'current_issue_unavailable' };
   let binding: CurrentIssueBinding;
   try {
     binding = await persistCurrentIssueState(env, resolution);
   } catch {
-    return { response: error('current_issue_state_unavailable', 503) };
+    return { response: error('current_issue_state_unavailable', 503), code: 'current_issue_state_unavailable' };
   }
   if (binding.targetIssue !== expectedIssue) {
     await cancelStaleIssueTask(env, lease, runId, expectedIssue, binding.targetIssue, nowIso());
-    return { response: error('current_issue_changed', 409) };
+    return { response: error('current_issue_changed', 409), code: 'current_issue_changed' };
   }
   const bound = await env.DB.prepare(`UPDATE collection_tasks SET issue_epoch=?,updated_at=?
     WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
       AND (issue_epoch IS NULL OR issue_epoch=?)`).bind(binding.issueEpoch, nowIso(), lease.taskId, lease.leaseToken, nowIso(), binding.issueEpoch).run();
   if (bound.meta.changes !== 1) {
+    // D1 may report zero changed rows for an idempotent UPDATE whose guarded
+    // row already carries this epoch. Re-read the guard before treating it as
+    // a stale lease; otherwise legal concurrent identical Results can receive
+    // a false issue_epoch_binding_mismatch.
+    const alreadyBound = await env.DB.prepare(`SELECT issue_epoch AS issueEpoch FROM collection_tasks
+      WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>? AND issue_epoch=?`)
+      .bind(lease.taskId, lease.leaseToken, nowIso(), binding.issueEpoch).first<{ issueEpoch: number }>();
+    if (alreadyBound?.issueEpoch === binding.issueEpoch) {
+      lease.issueEpoch = binding.issueEpoch;
+      return { resolution: binding };
+    }
     await cancelStaleIssueTask(env, lease, runId, expectedIssue, binding.targetIssue, nowIso());
-    return { response: error('issue_epoch_binding_mismatch', 409) };
+    return { response: error('issue_epoch_binding_mismatch', 409), code: 'issue_epoch_binding_mismatch' };
   }
   lease.issueEpoch = binding.issueEpoch;
   return { resolution: binding };
@@ -826,12 +863,14 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     // an idempotency conflict.
     error: body.error ?? null,
   }));
+  let hadActiveRunBeforeEnsure = false;
   if (runId) {
     const existing = await env.DB.prepare('SELECT task_id AS taskId,status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=?').bind(effectiveRunId).first<ResultRunRow>();
     if (existing && existing.taskId !== taskId) return error('Run 标识与任务不匹配。', 409);
     if (existing && ['completed', 'partial', 'failed', 'rejected'].includes(existing.status)) {
       return (await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint)) ?? error('Result 终态不存在。', 409);
     }
+    hadActiveRunBeforeEnsure = existing?.status === 'running';
     if (existing?.resultFingerprint && existing.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
     const active = await env.DB.prepare("SELECT run_id AS runId FROM collector_runs WHERE task_id=? AND status='running' AND updated_at>? AND run_id<>?").bind(taskId, collectorRunActiveSince(env), effectiveRunId).first<{ runId: string }>();
     if (active) return error('任务已有其他运行中的 Run。', 409);
@@ -848,6 +887,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     return error('任务租约已失效、已取消或模式不匹配。', 409);
   }
   const now = nowIso();
+  let resultRunEnsured = false;
   try {
     const limits = taskLimits(lease.payload);
     if (status === 'completed' || status === 'partial') {
@@ -856,14 +896,28 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
       const imageCeiling = limits.imageLimit ?? limits.maxImages;
       if (articles.length > articleCeiling) return error('采集结果超过允许的文章安全上限。', 422);
       if (imageCount > imageCeiling) return error('采集结果超过允许的图片安全上限。', 422);
-      const currentIssue = await checkLiveCurrentIssue(env, lease, runId);
-      if ('response' in currentIssue) return currentIssue.response;
-      for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
     }
     const ensured = await ensureActiveCollectorRun(env, lease, effectiveRunId, now, statistics, resume, resultFingerprint);
     if (ensured) {
-      const replay = await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint);
+      const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
       return replay ?? ensured;
+    }
+    resultRunEnsured = true;
+    if (status === 'completed' || status === 'partial') {
+      const currentIssue = await checkLiveCurrentIssue(env, lease, runId);
+      if ('response' in currentIssue) {
+        if (currentIssue.code === 'issue_epoch_binding_mismatch') {
+          const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
+          if (replay) return replay;
+        }
+        if (currentIssue.code !== 'current_issue_changed' && !hadActiveRunBeforeEnsure) {
+          await discardProvisionalCollectorRun(env, lease, effectiveRunId, resultFingerprint).catch(() => undefined);
+        }
+        return currentIssue.response;
+      }
+    }
+    if (status === 'completed' || status === 'partial') {
+      for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
     }
     const retryableFailure = status === 'failed' && lease.retryCount + 1 < 5;
     const next = status === 'partial' ? new Date(Date.now() + 60_000).toISOString()
@@ -881,7 +935,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
       status === 'failed' ? 1 : 0, now, effectiveRunId, taskId, taskId, effectiveRunId, token, now, resultFingerprint,
     ).run();
     if (finalization.meta.changes < 1) {
-      const replay = await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint);
+      const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
       if (replay) return replay;
       return error('任务终态无法原子提交，租约可能已失效。', 409);
     }
@@ -894,9 +948,21 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     // failure for retry/idempotency diagnostics.
     try {
       const live = await checkLiveCurrentIssue(env, lease, runId || undefined);
-      if ('response' in live && [409, 503].includes(live.response.status)) return live.response;
+      if ('response' in live && [409, 503].includes(live.response.status)) {
+        if (live.code === 'issue_epoch_binding_mismatch') {
+          const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
+          if (replay) return replay;
+        }
+        if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
+          await discardProvisionalCollectorRun(env, lease, effectiveRunId, resultFingerprint).catch(() => undefined);
+        }
+        return live.response;
+      }
     } catch {
       // Keep the original error when the diagnostic re-check itself fails.
+    }
+    if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
+      await discardProvisionalCollectorRun(env, lease, effectiveRunId, resultFingerprint).catch(() => undefined);
     }
     return error(e instanceof Error ? e.message : String(e), 422);
   }
