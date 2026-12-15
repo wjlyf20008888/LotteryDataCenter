@@ -29,7 +29,9 @@ function withBarrier(base: D1Database, operation: 'article' | 'finalization', ga
       if (property === 'batch') {
         return async (statements: D1PreparedStatement[]) => {
           const sql = statements.map((statement) => String((statement as unknown as { statement?: string }).statement ?? '')).join('\n');
-          if (operation === 'article' && sql.includes('INSERT INTO collector_ingest_ledger')) {
+          const articleBatch = sql.includes('INSERT INTO collector_ingest_ledger');
+          const finalizationBatch = sql.includes('UPDATE collector_runs SET result_fingerprint=COALESCE');
+          if ((operation === 'article' && articleBatch) || (operation === 'finalization' && articleBatch && finalizationBatch)) {
             gate.release();
             await new Promise<void>((resolve) => {
               const original = gate.release;

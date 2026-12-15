@@ -12,6 +12,7 @@ const origin = 'https://batch2f32-concurrent-payload.example.test';
 const differentPayloadRounds = 100;
 const partialRounds = 25;
 const identicalPayloadRounds = 25;
+const fixtureDate = new Date().toISOString().slice(0, 10);
 
 type BarrierOperation = 'fingerprint-bind' | 'article-commit';
 type BarrierEvent = { phase: 'before' | 'after'; operation: BarrierOperation; statementCount: number };
@@ -37,6 +38,8 @@ function barrierEnv(env: Env): BarrierResult {
   let timedOut = false;
   let released = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let releaseAfterFingerprint!: () => void;
+  const fingerprintAfter = new Promise<void>((resolve) => { releaseAfterFingerprint = resolve; });
   const events: BarrierEvent[] = [];
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -53,6 +56,7 @@ function barrierEnv(env: Env): BarrierResult {
         return async (statements: D1PreparedStatement[]) => {
           const operation = classifyBatch(statements);
           if (!operation) return base.batch(statements);
+          if (operation === 'article-commit') await fingerprintAfter;
           events.push({ phase: 'before', operation, statementCount: statements.length });
           waiting += 1;
           if (waiting >= 2 && !released) {
@@ -65,6 +69,7 @@ function barrierEnv(env: Env): BarrierResult {
           else await Promise.resolve();
           const result = await base.batch(statements);
           events.push({ phase: 'after', operation, statementCount: statements.length });
+          if (operation === 'fingerprint-bind') releaseAfterFingerprint();
           return result;
         };
       }
@@ -101,7 +106,7 @@ describe('Batch2-F3.2 different Result payload concurrency', () => {
       columnKey: 'batch2f32-column', name: 'Batch2-F3.2 column', listUrl: `${origin}/list`,
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: '2026-12-14 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: `${fixtureDate} 21:36:00` }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const binding = await persistCurrentIssueState(env, {
       latestDrawIssue: 346, targetIssue: 346, openTime: '', latestDrawDate: '',
       resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2f32-test',
@@ -123,7 +128,7 @@ describe('Batch2-F3.2 different Result payload concurrency', () => {
 
   async function task(label: string): Promise<Record<string, string>> {
     await enqueueTask(env, {
-      key: `batch2f32-${label}-${crypto.randomUUID()}`, type: 'listing', date: '2026-12-14', sourceId, columnId, rulesVersion: 1, issueEpoch,
+      key: `batch2f32-${label}-${crypto.randomUUID()}`, type: 'listing', date: fixtureDate, sourceId, columnId, rulesVersion: 1, issueEpoch,
       category: 'batch2f32-column', payload: {
         listUrl: `${origin}/list`, articleLimitMode: 'auto', imageLimitMode: 'auto', maxPages: 10, maxRequests: 50,
         timeBudgetSeconds: 60, maxArticles: 10, maxImages: 20, currentIssue: 346, issueEpoch, requireCurrentIssue: true,

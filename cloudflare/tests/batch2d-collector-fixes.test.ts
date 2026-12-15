@@ -133,7 +133,7 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_images').first<number>('count')).toBe(0);
   });
 
-  it('retains a safely committed prefix when a later article fails and retries the remainder idempotently', async () => {
+  it('rolls back the whole Result when a later article fails and retries it idempotently', async () => {
     await addTask('retry-after-submit-error');
     const task = await claim('retry-runner');
     const first = await article('prefix');
@@ -143,12 +143,12 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
       leaseToken: task.leaseToken, runId: 'retry-run-1', status: 'completed', articles: [first, bad],
     }) });
     expect(failed.status).toBe(422);
-    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(0);
     const retry = await article('bad', undefined, '<p>body that will not match the supplied hash</p>');
     expect((await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({
       leaseToken: task.leaseToken, runId: 'retry-run-2', status: 'completed', articles: [retry],
     }) })).status).toBe(200);
-    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(2);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
     expect(await env.DB.prepare("SELECT status FROM collection_tasks WHERE id=?").bind(Number(task.taskId)).first<string>('status')).toBe('succeeded');
   });
 

@@ -10,6 +10,7 @@ import { sha256Hex, type Env } from '../src/domain';
 const token = 'batch2f31-idempotency-test-token';
 const origin = 'https://batch2f31-idempotency.example.test';
 const rounds = 100;
+const fixtureDate = new Date().toISOString().slice(0, 10);
 
 describe('Batch2-F3.1 Result idempotency stress', () => {
   let local: PlatformProxy<Env>;
@@ -32,7 +33,7 @@ describe('Batch2-F3.1 Result idempotency stress', () => {
       columnKey: 'batch2f31-column', name: 'Batch2-F3.1 column', listUrl: `${origin}/list`,
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: '2026-12-14 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: `${fixtureDate} 21:36:00` }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const binding = await persistCurrentIssueState(env, {
       latestDrawIssue: 346, targetIssue: 346, openTime: '', latestDrawDate: '',
       resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2f31-test',
@@ -55,7 +56,7 @@ describe('Batch2-F3.1 Result idempotency stress', () => {
   async function task(label: string): Promise<Record<string, string>> {
     const key = `batch2f31-${label}-${crypto.randomUUID()}`;
     await enqueueTask(env, {
-      key, type: 'listing', date: '2026-12-14', sourceId, columnId, rulesVersion: 1, issueEpoch,
+      key, type: 'listing', date: fixtureDate, sourceId, columnId, rulesVersion: 1, issueEpoch,
       category: 'batch2f31-column', payload: {
         listUrl: `${origin}/list`, articleLimitMode: 'auto', imageLimitMode: 'auto',
         maxPages: 10, maxRequests: 50, timeBudgetSeconds: 60, maxArticles: 10, maxImages: 10,

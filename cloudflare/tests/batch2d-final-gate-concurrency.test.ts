@@ -108,20 +108,19 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     return (await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')) ?? 0;
   }
 
-  function envAfterFirstBatch(callback: () => Promise<void>): Env {
+  function envBeforeAtomicBatch(callback: () => Promise<void>): Env {
     const base = env.DB;
     let articleBatches = 0;
     const injected = new Proxy(base as object, {
       get(target, property, receiver) {
         if (property === 'batch') {
           return async (statements: D1PreparedStatement[]) => {
-            const result = await base.batch(statements);
             const sql = statements.map((statement) => String((statement as unknown as { statement?: string }).statement ?? '')).join('\n');
             if (sql.includes('INSERT INTO collector_ingest_ledger')) {
               articleBatches += 1;
               if (articleBatches === 1) await callback();
             }
-            return result;
+            return base.batch(statements);
           };
         }
         const value = Reflect.get(target, property, receiver);
@@ -145,21 +144,18 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     expect(await articleCount()).toBe(0);
   });
 
-  it('reproduces the race when the issue changes after the first article commit', async () => {
+  it('rejects the whole atomic Result when the issue changes before its write batch', async () => {
     await addTask('race-before-second-article');
     const task = await claim('race-before-second-article-runner');
     const response = await request(`/api/collector/tasks/${task.taskId}/result`, {
       method: 'POST',
       body: JSON.stringify({ leaseToken: task.leaseToken, runId: 'race-before-second-article-run', status: 'completed', articles: [await article('race-one'), await article('race-two')] }),
-    }, envAfterFirstBatch(async () => { await advanceIssue(347); }));
-    // Desired invariant: no second old-issue write after the first commit observes the change.
+    }, envBeforeAtomicBatch(async () => { await advanceIssue(347); }));
+    // Article writes and Run finalization share one D1 batch, so no prefix may survive.
     expect(response.status).toBe(409);
-    // The first article crossed its own atomic boundary before the issue switch;
-    // it is valid historical data and must remain. Only the second old-issue
-    // article must be rejected after the epoch changed.
-    expect(await articleCount()).toBe(1);
+    expect(await articleCount()).toBe(0);
     expect(await env.DB.prepare('SELECT source_article_id FROM articles ORDER BY id').all<{ source_article_id: string }>()).toMatchObject({
-      results: [{ source_article_id: 'race-one' }],
+      results: [],
     });
   });
 
@@ -192,14 +188,14 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     expect(await articleCount()).toBe(0);
   });
 
-  it('keeps article writes idempotent when the collection_tasks update fails after ingest', async () => {
+  it('rolls back article writes when the collection_tasks update fails', async () => {
     await addTask('task-update-failure');
     const task = await claim('task-update-failure-runner');
     const value = { leaseToken: task.leaseToken, runId: 'task-update-failure-run', status: 'completed', articles: [await article('task-update-retry')] };
     await env.DB.prepare(`CREATE TRIGGER fail_task_update BEFORE UPDATE ON collection_tasks WHEN OLD.id=${Number(task.taskId)} AND NEW.status='succeeded' BEGIN SELECT RAISE(ABORT, 'injected task update failure'); END`).run();
     const failed = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify(value) });
     expect(failed.status).toBe(422);
-    expect(await articleCount()).toBe(1);
+    expect(await articleCount()).toBe(0);
     await env.DB.prepare('DROP TRIGGER fail_task_update').run();
     const retried = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify(value) });
     expect(retried.status).toBe(200);
@@ -207,7 +203,7 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     expect(await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(Number(task.taskId)).first<string>('status')).toBe('succeeded');
   });
 
-  it('exposes the collector_runs inconsistency when its update fails after task success', async () => {
+  it('rolls back article writes when the collector_runs finalization fails', async () => {
     await addTask('run-update-failure');
     const task = await claim('run-update-failure-runner');
     const runId = 'run-update-failure-run';
@@ -246,9 +242,9 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     const response = await request(`/api/collector/tasks/${task.taskId}/result`, {
       method: 'POST',
       body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', articles: [await article('lease-expiry-one')] }),
-    }, envAfterFirstBatch(async () => { await env.DB.prepare("UPDATE collection_tasks SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(Number(task.taskId)).run(); }));
+    }, envBeforeAtomicBatch(async () => { await env.DB.prepare("UPDATE collection_tasks SET lease_expires_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(Number(task.taskId)).run(); }));
     expect(response.status).toBe(409);
-    expect(await articleCount()).toBe(1);
+    expect(await articleCount()).toBe(0);
     const noImmediateClaim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'lease-recovery-first', maxTasks: 1 }) });
     expect((await noImmediateClaim.json() as { tasks: unknown[] }).tasks).toHaveLength(0);
     await env.DB.prepare("UPDATE collection_tasks SET next_run_at='2000-01-01T00:00:00.000Z' WHERE id=?").bind(Number(task.taskId)).run();
@@ -261,13 +257,13 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
   it('does not allow an old lease to continue after cancellation during article submission', async () => {
     await addTask('cancel-during-submit');
     const task = await claim('cancel-during-submit-runner');
-    const requestEnv = envAfterFirstBatch(async () => { await env.DB.prepare('UPDATE collection_tasks SET cancel_requested=1 WHERE id=?').bind(Number(task.taskId)).run(); });
+    const requestEnv = envBeforeAtomicBatch(async () => { await env.DB.prepare('UPDATE collection_tasks SET cancel_requested=1 WHERE id=?').bind(Number(task.taskId)).run(); });
     const response = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', articles: [await article('cancelled-one')] }) }, requestEnv);
     expect(response.status).toBe(409);
-    expect(await articleCount()).toBe(1);
+    expect(await articleCount()).toBe(0);
     const retry = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', articles: [await article('cancelled-two')] }) });
     expect(retry.status).toBe(409);
-    expect(await articleCount()).toBe(1);
+    expect(await articleCount()).toBe(0);
   });
 
   it('retries a partial Result safely when resumeState persistence fails', async () => {
@@ -280,7 +276,7 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     await env.DB.prepare(`CREATE TRIGGER fail_resume_update BEFORE UPDATE ON collection_tasks WHEN OLD.id=${Number(task.taskId)} AND NEW.status='queued' AND NEW.progress='partial' BEGIN SELECT RAISE(ABORT, 'injected resume state failure'); END`).run();
     const failed = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify(value) });
     expect(failed.status).toBe(422);
-    expect(await articleCount()).toBe(1);
+    expect(await articleCount()).toBe(0);
     await env.DB.prepare('DROP TRIGGER fail_resume_update').run();
     const retried = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify(value) });
     expect(retried.status).toBe(200);

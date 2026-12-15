@@ -618,7 +618,11 @@ function validArticle(article: unknown): article is CollectorArticleInput {
     && (!value.images || Array.isArray(value.images));
 }
 
-async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticleInput, now: string): Promise<void> {
+type PreparedArticleCommit = {
+  statements: D1PreparedStatement[];
+};
+
+async function prepareArticleCommit(env: Env, task: LeaseRow, article: CollectorArticleInput, now: string): Promise<PreparedArticleCommit | null> {
   const sourceUrl = new URL(article.sourceUrl);
   if (sourceUrl.origin !== new URL(task.baseUrl).origin || sourceUrl.username || sourceUrl.password || sourceUrl.hash) throw new Error('Article source URL is outside the configured source');
   if (task.executionMode === 'fixture' && (new URL(task.baseUrl).origin !== 'https://fixture.invalid' || !sourceUrl.pathname.startsWith('/fixtures/'))) throw new Error('Fixture article URL is outside the fixed fixture namespace');
@@ -648,7 +652,7 @@ async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticle
   if (article.ingestIdempotencyKey.toLowerCase() !== expectedIngestKey) throw new Error('Article idempotency key does not match the submitted content');
   const archiveDate = article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null;
   const ledgerExisting = await env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?').bind(article.ingestIdempotencyKey).first<{ status: string }>();
-  if (ledgerExisting?.status === 'committed') return;
+  if (ledgerExisting?.status === 'committed') return null;
 
   const guard = `EXISTS (SELECT 1 FROM collection_tasks t
     WHERE t.id=? AND t.lease_token=? AND t.lease_generation=? AND t.status='running'
@@ -681,11 +685,7 @@ async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticle
       SELECT 1 FROM sync_changes WHERE entity_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?) AND entity_type='article' AND operation='upsert' AND content_version=?
     )`).bind(task.sourceId, article.articleKey, archiveDate, JSON.stringify({ title: article.title }), now, article.contentHash, task.sourceId, article.articleKey, article.contentHash));
   statements.push(env.DB.prepare("UPDATE collector_ingest_ledger SET status='committed',response_json=json_object('articleId',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)),updated_at=? WHERE ingest_idempotency_key=?").bind(task.sourceId, article.articleKey, now, article.ingestIdempotencyKey));
-  const articleResultIndex = statements.length;
-  statements.push(env.DB.prepare('SELECT id FROM articles WHERE source_id=? AND source_article_id=?').bind(task.sourceId, article.articleKey));
-  const articleBatch = await env.DB.batch(statements);
-  const articleRow = articleBatch[articleResultIndex]?.results?.[0] as { id?: number } | undefined;
-  if (!articleRow?.id) throw new Error('Article index was not written');
+  return { statements };
 }
 
 function taskPayload(task: LeaseRow): Record<string, unknown> {
@@ -932,8 +932,12 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
         return currentIssue.response;
       }
     }
+    const articleWriteStatements: D1PreparedStatement[] = [];
     if (status === 'completed' || status === 'partial') {
-      for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
+      for (const article of articles as CollectorArticleInput[]) {
+        const prepared = await prepareArticleCommit(env, lease, article, now);
+        if (prepared) articleWriteStatements.push(...prepared.statements);
+      }
     }
     const retryableFailure = status === 'failed' && lease.retryCount + 1 < 5;
     const next = status === 'partial' ? new Date(Date.now() + 60_000).toISOString()
@@ -942,15 +946,18 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     const taskProgress = status === 'completed' ? 'result_committed' : status === 'partial' ? 'partial' : retryableFailure ? 'retry_wait' : 'failed';
     const finishedAt = status === 'completed' || (status === 'failed' && !retryableFailure) ? now : null;
     const message = status === 'completed' ? null : String(body.error ?? `collector reported ${status}`).slice(0, 1000);
-    const finalization = await env.DB.prepare(`UPDATE collector_runs SET result_fingerprint=COALESCE(result_fingerprint,?),status=?,statistics_json=?,resume_state_json=?,error=?,
+    const finalizationIndex = articleWriteStatements.length;
+    const finalization = env.DB.prepare(`UPDATE collector_runs SET result_fingerprint=COALESCE(result_fingerprint,?),status=?,statistics_json=?,resume_state_json=?,error=?,
         target_task_status=?,target_task_progress=?,target_next_run_at=?,target_retry_after=?,target_finished_at=?,target_last_error=?,target_retry_count_delta=?,updated_at=?
       WHERE run_id=? AND task_id=? AND status='running' AND EXISTS (
         SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
       ) AND (result_fingerprint IS NULL OR result_fingerprint=?)`).bind(
       resultFingerprint, status, statistics, status === 'completed' ? null : resume, message, taskStatus, taskProgress, next, next, finishedAt, message,
       status === 'failed' ? 1 : 0, now, effectiveRunId, taskId, taskId, effectiveRunId, token, now, resultFingerprint,
-    ).run();
-    if (finalization.meta.changes < 1) {
+    );
+    const batch = await env.DB.batch([...articleWriteStatements, finalization]);
+    const finalizationResult = batch[finalizationIndex];
+    if (finalizationResult?.meta.changes !== 1) {
       const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
       if (replay) return replay;
       return error('任务终态无法原子提交，租约可能已失效。', 409);
