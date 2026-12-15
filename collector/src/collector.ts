@@ -24,6 +24,13 @@ export interface ImageStorageResult {
   r2ObjectKey?: string;
 }
 
+export interface CollectorPageBoundary {
+  task: CollectorTask;
+  pageUrl: string;
+  nextPageUrl?: string;
+  pageNumber: number;
+}
+
 export interface CollectorOptions {
   urlPolicy?: UrlPolicy;
   store?: CollectorStore;
@@ -35,6 +42,8 @@ export interface CollectorOptions {
   defaultRetryBaseDelayMs?: number;
   defaultTaskConcurrency?: number;
   onImage?: (image: DownloadedImage, task: CollectorTask) => Promise<ImageStorageResult | undefined>;
+  /** Called after a page is processed and before the next page or result is accepted. */
+  onPageBoundary?: (boundary: CollectorPageBoundary) => Promise<void>;
 }
 
 interface TaskLocalStatistics {
@@ -172,6 +181,7 @@ export class Collector {
   private readonly defaultRetryBaseDelayMs: number;
   private readonly defaultTaskConcurrency: number;
   private readonly onImage?: CollectorOptions['onImage'];
+  private readonly onPageBoundary?: CollectorOptions['onPageBoundary'];
   private readonly inFlightImages = new Map<string, Promise<ImageMetadata>>();
 
   constructor(options: CollectorOptions = {}) {
@@ -185,6 +195,7 @@ export class Collector {
     this.defaultRetryBaseDelayMs = Math.max(10, options.defaultRetryBaseDelayMs ?? 250);
     this.defaultTaskConcurrency = clampInteger(options.defaultTaskConcurrency, 2, 4);
     this.onImage = options.onImage;
+    this.onPageBoundary = options.onPageBoundary;
   }
 
   async run(job: CollectorJob): Promise<CollectionRunResult> {
@@ -399,6 +410,9 @@ export class Collector {
           break;
         }
 
+        if (this.onPageBoundary) {
+          await this.onPageBoundary({ task, pageUrl, nextPageUrl: page.nextPageUrl, pageNumber: pageCount + 1 });
+        }
         pageCount += 1;
         if (!page.nextPageUrl) {
           break;

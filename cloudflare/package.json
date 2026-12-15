@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "node scripts/test-files-isolated.mjs",
     "dev": "wrangler dev",
     "dev:admin": "node scripts/admin-local.mjs dev",
     "deploy": "wrangler deploy"

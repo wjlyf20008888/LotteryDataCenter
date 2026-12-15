@@ -4,7 +4,7 @@ import { enqueueTask } from './collection-tasks';
 import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
 import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
-import { resolveCurrentIssue } from './current-issue';
+import { persistCurrentIssueState, resolveCurrentIssue } from './current-issue';
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
@@ -326,21 +326,22 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   const autoArticle = row.articleLimitMode === 'auto';
   const autoImage = row.imageLimitMode === 'auto';
   const issueResolution = await resolveCurrentIssue(env);
-  const resolvedIssue = issueResolution?.targetIssue
+  const issueBinding = issueResolution ? await persistCurrentIssueState(env, issueResolution) : undefined;
+  const resolvedIssue = issueBinding?.targetIssue
     ?? (env.WORKER_ENVIRONMENT === 'local' ? currentIssue ?? (row.currentIssue === null ? undefined : row.currentIssue) : undefined);
   if ((autoArticle || autoImage) && resolvedIssue === undefined) return bad('当前期无法确定，Auto 采集已安全停止。', 409);
   const effectiveMaxPages = autoArticle || autoImage ? Number(schedule.maxPages ?? 20) : (parsingRules.maxPages ?? 1);
   const now = nowIso();
   const key = `manual:${row.id}:${crypto.randomUUID()}`;
   const statement = enqueueTask(env, {
-    key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion,
+    key, type: 'listing', date: beijingDate(), sourceId: row.sourceId, columnId: row.id, category: row.columnKey, rulesVersion: row.rulesVersion, issueEpoch: issueBinding?.issueEpoch,
     payload: { columnId: row.id, listUrl: effectiveListUrl, ...(categoryId === undefined ? {} : { categoryId }), page: 1, maxPages: effectiveMaxPages, scheduleWindowKey: key,
       collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
       ...(autoArticle ? { articleLimitMode: 'auto' } : { articleLimit: articleLimit ?? row.articleLimit, articleLimitMode: 'fixed' }),
       ...(autoImage ? { imageLimitMode: 'auto' } : { imageLimit: imageLimit ?? row.imageLimit, imageLimitMode: 'fixed' }),
       maxRequests: Number(schedule.maxRequests ?? 120), timeBudgetSeconds: Number(schedule.timeBudgetSeconds ?? 180),
       maxImages: Number(schedule.maxImages ?? 32), maxArticles: Number(schedule.maxArticles ?? 100),
-      ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, requireCurrentIssue: true, currentIssueResolution: issueResolution }),
+      ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, issueEpoch: issueBinding?.issueEpoch, requireCurrentIssue: true, currentIssueResolution: issueBinding ?? issueResolution }),
       parsingRules: { ...parsingRules, maxPages: effectiveMaxPages }, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
   const inserted = await statement.run();
@@ -490,12 +491,20 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method !== 'POST') return methodNotAllowed('POST');
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method === 'POST') {
-      const existing = await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string }>();
+      const existing = await env.DB.prepare('SELECT status,active_run_id AS activeRunId FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string; activeRunId: string | null }>();
       if (!existing) return bad('任务不存在。', 404);
       if (!['queued', 'running'].includes(existing.status)) return bad('任务当前状态不允许取消。', 409);
       const now = nowIso();
+      if (existing.activeRunId) {
+        const runCancelled = await env.DB.prepare(`UPDATE collector_runs SET status='failed',error='Task cancelled',target_task_status='cancelled',
+          target_task_progress='cancelled',target_finished_at=?,target_last_error='Task cancelled',updated_at=?
+          WHERE run_id=? AND status='running' AND EXISTS (
+            SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND status='running' AND cancel_requested=0
+          )`).bind(now, now, existing.activeRunId, taskId, existing.activeRunId).run();
+        if (runCancelled.meta.changes === 1) return response({ ok: true });
+      }
       const result = await env.DB.prepare(`UPDATE collection_tasks SET cancel_requested=1,status='cancelled',progress='cancelled',
-        finished_at=?,next_run_at=NULL,retry_after=NULL,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,updated_at=?
+        finished_at=?,next_run_at=NULL,retry_after=NULL,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL,updated_at=?
         WHERE id=? AND status IN ('queued','running')`).bind(now, now, taskId).run();
       return result.meta.changes === 1 ? response({ ok: true }) : bad('任务状态已变化，请刷新后重试。', 409);
     }
@@ -505,7 +514,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
       if (!existing) return bad('任务不存在。', 404);
       if (!['failed', 'cancelled'].includes(existing.status)) return bad('任务当前状态不允许重试。', 409);
       const result = await env.DB.prepare(`UPDATE collection_tasks SET status='queued',progress='manual_retry',retry_after=NULL,next_run_at=?,last_error=NULL,
-        cancel_requested=0,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,updated_at=? WHERE id=? AND status IN ('failed','cancelled')`).bind(nowIso(), nowIso(), taskId).run();
+        cancel_requested=0,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,active_run_id=NULL,updated_at=? WHERE id=? AND status IN ('failed','cancelled')`).bind(nowIso(), nowIso(), taskId).run();
       if (result.meta.changes !== 1) return bad('任务状态已变化，请刷新后重试。', 409);
       // Only legacy tasks use the old Queue. Dynamic tasks remain durable queued
       // work for the GitHub collector and are never sent to that consumer.

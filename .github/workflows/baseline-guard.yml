@@ -1,0 +1,101 @@
+name: Baseline guard
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    name: Non-business baseline guards
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run static safety guard
+        run: node scripts/verify-baseline.mjs --mode=ci-merge
+      - name: Create non-sensitive build metadata
+        run: node scripts/create-build-metadata.mjs --out build/lottery-data-center-build-metadata.json
+        env:
+          DEPLOY_ENVIRONMENT: ci
+      - name: Upload build metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: lottery-data-center-build-metadata-${{ github.run_id }}
+          path: build/lottery-data-center-build-metadata.json
+          if-no-files-found: error
+      - name: Run non-business regression assertions
+        run: node --test tests/baseline-invariants.test.mjs
+
+  cloudflare:
+    name: Cloudflare typecheck and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out pinned Collector integration dependency
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository }}
+          ref: 9a0ae661f78248294e871b728c0814405c575779
+          path: github-collector
+          fetch-depth: 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.12.0
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            cloudflare/package-lock.json
+      - name: Install pinned Collector dependencies
+        run: npm ci
+      - run: npm ci
+        working-directory: cloudflare
+      - run: npm run typecheck
+        working-directory: cloudflare
+      - name: Run Cloudflare tests in isolated Vitest processes
+        run: npm test
+        working-directory: cloudflare
+
+  collector:
+    name: Collector typecheck and unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Resolve exactly one collector checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          candidates=()
+          if [[ -f package.json && -d collector/src ]]; then
+            candidates+=(.)
+          fi
+          if [[ -f github-collector/package.json && -d github-collector/collector/src ]]; then
+            candidates+=(github-collector)
+          fi
+          if [[ "${#candidates[@]}" -ne 1 ]]; then
+            echo "Expected exactly one collector layout; found: ${candidates[*]:-none}" >&2
+            exit 1
+          fi
+          echo "COLLECTOR_DIR=${candidates[0]}" >> "$GITHUB_ENV"
+          echo "COLLECTOR_SOURCE_DIR=${candidates[0]}/collector" >> "$GITHUB_ENV"
+      - run: npm --prefix "$COLLECTOR_DIR" ci
+      - run: npm --prefix "$COLLECTOR_DIR" run typecheck
+      - run: npm --prefix "$COLLECTOR_DIR" test
+
+# This workflow intentionally has no wrangler deploy, D1/R2 write, Secret update,
+# workflow dispatch, scheduled trigger, or real collection step.

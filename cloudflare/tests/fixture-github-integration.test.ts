@@ -6,12 +6,12 @@ import worker from '../src/index';
 import { createColumn, createSource } from '../src/collection-config';
 import { createSinglePreviewFixtureTask, FIXTURE_LIST_URL } from '../src/fixture-task-seed';
 import type { Env } from '../src/domain';
-import { FixtureCollectorClient } from '../../github-collector/collector/src/fixture-client.js';
-import { createFixtureFetch, loadFixture } from '../../github-collector/collector/src/fixture-catalog.js';
+import { FixtureCollectorClient } from '../../collector/src/fixture-client.js';
+import { createFixtureFetch, loadFixture } from '../../collector/src/fixture-catalog.js';
 
 const fixtureToken = 'local-fixture-integration-token';
 const previewOrigin = 'https://lottery-data-center-preview.liming12345688.workers.dev';
-const fixtureRoot = fileURLToPath(new URL('../../github-collector/collector/fixtures', import.meta.url));
+const fixtureRoot = fileURLToPath(new URL('../../collector/fixtures', import.meta.url));
 
 class TestFixedLengthStream extends TransformStream<Uint8Array, Uint8Array> {
   constructor(expectedLength: number) {

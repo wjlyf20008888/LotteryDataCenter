@@ -4,6 +4,7 @@ import { claimTask, recoverExpiredDynamicTasks, type ClaimedTask, type Execution
 import { nowIso, sha256Hex, type CollectorParsingRules, type CollectorResumeState, type Env } from './domain';
 import { dispatchStaleSeconds } from './github-dispatch';
 import { normalizeCollectorListUrl, normalizeCollectorRules } from './collection-config';
+import { persistCurrentIssueState, resolveCurrentIssue, type CurrentIssueBinding } from './current-issue';
 
 const maxJsonBytes = 2 * 1024 * 1024;
 const maxArticlesPerResult = 100;
@@ -66,6 +67,7 @@ interface ClaimRow {
   listUrl: string;
   rulesJson: string;
   rulesVersion: number;
+  issueEpoch: number | null;
   articleLimit: number;
   imageLimit: number;
   articleLimitMode: 'fixed' | 'auto';
@@ -89,6 +91,7 @@ interface LeaseRow {
   columnId: number | null;
   leaseToken: string;
   leaseGeneration: number;
+  issueEpoch: number | null;
   leaseExpiresAt: string;
   retryCount: number;
   cancelRequested: number;
@@ -189,7 +192,7 @@ function leaseSeconds(env: Env): number {
 
 async function findLease(env: Env, taskId: number, token: string, now = nowIso()): Promise<LeaseRow | null> {
   return env.DB.prepare(`SELECT t.id,t.id AS taskId,t.source_id AS sourceId,t.column_id AS columnId,t.lease_token AS leaseToken,t.lease_generation AS leaseGeneration,
-    t.lease_expires_at AS leaseExpiresAt,t.retry_count AS retryCount,t.cancel_requested AS cancelRequested,
+    t.issue_epoch AS issueEpoch,t.lease_expires_at AS leaseExpiresAt,t.retry_count AS retryCount,t.cancel_requested AS cancelRequested,
     t.execution_mode AS executionMode,t.fixture_id AS fixtureId,t.payload_json AS payload,s.source_key AS sourceKey,s.base_url AS baseUrl,c.column_key AS columnKey
     FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
     WHERE t.id=? AND t.lease_token=? AND t.status='running' AND t.lease_expires_at>? AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'`).bind(taskId, token, now).first<LeaseRow>();
@@ -254,7 +257,7 @@ async function claimableTask(env: Env, id: number, clock: Date, executionMode: E
   if (!task || task.columnId === null || task.sourceId === null) return null;
   const row = await env.DB.prepare(`SELECT t.id,t.task_key AS key,t.task_type AS type,t.archive_date AS date,t.source_id AS sourceId,
     t.column_id AS columnId,s.source_key AS sourceKey,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,
-    c.rules_version AS rulesVersion,c.article_limit AS articleLimit,c.image_limit AS imageLimit,
+    c.rules_version AS rulesVersion,t.issue_epoch AS issueEpoch,c.article_limit AS articleLimit,c.image_limit AS imageLimit,
     c.article_limit_mode AS articleLimitMode,c.image_limit_mode AS imageLimitMode,
     s.request_timeout_ms AS requestTimeoutMs,s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit,
     t.payload_json AS payload,t.resume_state_json AS resumeState,t.lease_token AS token,t.lease_expires_at AS leaseExpiresAt,t.lease_generation AS leaseGeneration,
@@ -273,6 +276,7 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     leaseToken: task.token,
     leaseExpiresAt: row.leaseExpiresAt,
     leaseGeneration: row.leaseGeneration,
+    issueEpoch: row.issueEpoch ?? undefined,
     sourceId: row.sourceKey,
     columnId: row.columnKey,
     listUrl: normalizeCollectorListUrl(row.columnKey, row.listUrl),
@@ -308,6 +312,7 @@ function fixtureTaskJson(task: ClaimedTask, row: ClaimRow): Record<string, unkno
     leaseToken: task.token,
     leaseExpiresAt: row.leaseExpiresAt,
     leaseGeneration: row.leaseGeneration,
+    issueEpoch: row.issueEpoch ?? undefined,
     sourceId: row.sourceKey,
     columnId: row.columnKey,
     concurrencyLimit: 1,
@@ -383,10 +388,11 @@ async function saveProgress(request: Request, env: Env, taskId: number, executio
       ON CONFLICT(run_id) DO UPDATE SET status='running',statistics_json=excluded.statistics_json,
       resume_state_json=excluded.resume_state_json,updated_at=excluded.updated_at`)
       .bind(runId, taskId, stats, resume, now, now, taskId, token, now, taskId, activeSince, runId),
-    env.DB.prepare(`UPDATE collection_tasks SET progress=?,resume_state_json=?,updated_at=?,lease_expires_at=?
+    env.DB.prepare(`UPDATE collection_tasks SET progress=?,resume_state_json=?,updated_at=?,lease_expires_at=?,active_run_id=?
       WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+        AND (active_run_id IS NULL OR active_run_id=?)
         AND EXISTS (SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running')`)
-      .bind(progress, resume, now, new Date(Date.now() + leaseSeconds(env) * 1000).toISOString(), taskId, token, now, runId, taskId),
+      .bind(progress, resume, now, new Date(Date.now() + leaseSeconds(env) * 1000).toISOString(), runId, taskId, token, now, runId, runId, taskId),
   ]);
   if (result[1].meta.changes !== 1) return error('任务租约已失效、已有其他运行中的 Run 或模式不匹配。', 409);
   const dispatchRunId = boundedString(body.dispatchRunId, 120) || runId;
@@ -612,15 +618,19 @@ function validArticle(article: unknown): article is CollectorArticleInput {
     && (!value.images || Array.isArray(value.images));
 }
 
-async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticleInput, now: string): Promise<void> {
+type PreparedArticleCommit = {
+  statements: D1PreparedStatement[];
+};
+
+async function prepareArticleCommit(env: Env, task: LeaseRow, article: CollectorArticleInput, now: string): Promise<PreparedArticleCommit | null> {
   const sourceUrl = new URL(article.sourceUrl);
   if (sourceUrl.origin !== new URL(task.baseUrl).origin || sourceUrl.username || sourceUrl.password || sourceUrl.hash) throw new Error('Article source URL is outside the configured source');
   if (task.executionMode === 'fixture' && (new URL(task.baseUrl).origin !== 'https://fixture.invalid' || !sourceUrl.pathname.startsWith('/fixtures/'))) throw new Error('Fixture article URL is outside the fixed fixture namespace');
   const images = article.images ?? [];
-  let taskPayload: Record<string, unknown> = {};
-  try { taskPayload = JSON.parse((await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks WHERE id=?').bind(task.taskId).first<{ payload: string }>())?.payload ?? '{}') as Record<string, unknown>; } catch { taskPayload = {}; }
-  const currentIssue = typeof taskPayload.currentIssue === 'number' ? taskPayload.currentIssue : undefined;
-  if (taskPayload.requireCurrentIssue === true && (currentIssue === undefined || article.issueNo !== currentIssue)) throw new Error('Article issue does not match the current issue gate');
+  const payload = taskPayload(task);
+  const requiresIssue = payload.requireCurrentIssue === true;
+  const currentIssue = typeof payload.currentIssue === 'number' ? payload.currentIssue : undefined;
+  if (requiresIssue && (currentIssue === undefined || article.issueNo !== currentIssue || task.issueEpoch === null)) throw new Error('Article issue is not bound to the current issue epoch');
   if (images.some((image) => image.storageStatus !== 'uploaded' || !image.r2ObjectKey || !supportedImages.has(image.contentType))) throw new Error('Article contains images that are not confirmed uploaded');
   const imageRows = images.length ? await env.DB.prepare(`SELECT id,sha256,object_key AS objectKey,content_type AS contentType,byte_size AS byteSize FROM images WHERE sha256 IN (${images.map(() => '?').join(',')}) AND is_deleted=0`).bind(...images.map((image) => image.sha256)).all<{ id: number; sha256: string; objectKey: string; contentType: string; byteSize: number }>() : { results: [] };
   const byHash = new Map((imageRows.results ?? []).map((row) => [row.sha256, row]));
@@ -642,83 +652,341 @@ async function commitArticle(env: Env, task: LeaseRow, article: CollectorArticle
   if (article.ingestIdempotencyKey.toLowerCase() !== expectedIngestKey) throw new Error('Article idempotency key does not match the submitted content');
   const archiveDate = article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null;
   const ledgerExisting = await env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?').bind(article.ingestIdempotencyKey).first<{ status: string }>();
-  if (ledgerExisting?.status === 'committed') return;
+  if (ledgerExisting?.status === 'committed') return null;
+
+  const guard = `EXISTS (SELECT 1 FROM collection_tasks t
+    WHERE t.id=? AND t.lease_token=? AND t.lease_generation=? AND t.status='running'
+      AND t.lease_expires_at>? AND t.cancel_requested=0
+      AND (?=0 OR (t.issue_epoch=? AND EXISTS (
+        SELECT 1 FROM collection_issue_state s WHERE s.lottery_id=? AND s.issue_no=?
+          AND s.issue_epoch=t.issue_epoch AND s.status='confirmed'
+      ))))`;
+  const guardArgs = [task.taskId, task.leaseToken, task.leaseGeneration, now, requiresIssue ? 1 : 0,
+    task.issueEpoch ?? 0, 'new_macau_mark_six', currentIssue ?? 0];
   const statements: D1PreparedStatement[] = [];
   if (archiveDate) statements.push(env.DB.prepare(`INSERT INTO archives(archive_date,lottery_id,expires_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(archive_date) DO NOTHING`).bind(archiveDate, 'new_macau_mark_six', `${archiveDate}T23:59:59+08:00`, now));
   statements.push(
     env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
-      SELECT ?,?,?,?,?,?,'received',?,? WHERE EXISTS
-      (SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND lease_generation=? AND status='running' AND lease_expires_at>? AND cancel_requested=0)
-      ON CONFLICT(ingest_idempotency_key) DO UPDATE SET updated_at=excluded.updated_at`).bind(article.ingestIdempotencyKey, task.taskId, task.sourceId, task.columnId, article.articleKey, article.contentHash, now, now, task.taskId, task.leaseToken, task.leaseGeneration, now),
+      SELECT ?,?,?,?,?,?,'received',?,? WHERE ${guard}
+      ON CONFLICT(ingest_idempotency_key) DO UPDATE SET status=CASE WHEN collector_ingest_ledger.status='committed' THEN 'committed' ELSE excluded.status END,updated_at=excluded.updated_at`)
+      .bind(article.ingestIdempotencyKey, task.taskId, task.sourceId, task.columnId, article.articleKey, article.contentHash, now, now, ...guardArgs),
     env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction,issue_no)
-      SELECT 'new_macau_mark_six',?,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE EXISTS
-      (SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND lease_generation=? AND status='running' AND lease_expires_at>? AND cancel_requested=0)
-      ON CONFLICT(source_id,source_article_id) DO UPDATE SET category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0 WHERE articles.content_hash<>excluded.content_hash`)
-      .bind(task.sourceId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, task.taskId, task.leaseToken, task.leaseGeneration, now),
-    env.DB.prepare('SELECT id FROM articles WHERE source_id=? AND source_article_id=?').bind(task.sourceId, article.articleKey),
+      SELECT 'new_macau_mark_six',?,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE ${guard}
+      ON CONFLICT(source_id,source_article_id) DO UPDATE SET category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
+        WHERE articles.issue_no IS NULL OR excluded.issue_no IS NULL OR articles.issue_no=excluded.issue_no`)
+      .bind(task.sourceId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, ...guardArgs),
+    env.DB.prepare('INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,changes()=1)'),
+    env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'),
+    env.DB.prepare('DELETE FROM article_images WHERE article_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)').bind(task.sourceId, article.articleKey),
   );
-  const result = await env.DB.batch(statements);
-  if (result[1].meta.changes !== 1) throw new Error('Task lease is no longer current');
-  const articleRow = result.at(-1)?.results?.[0] as { id?: number } | undefined;
-  if (!articleRow?.id) throw new Error('Article index was not written');
-  const linkStatements: D1PreparedStatement[] = [env.DB.prepare('DELETE FROM article_images WHERE article_id=?').bind(articleRow.id)];
-  for (let index = 0; index < images.length; index++) linkStatements.push(env.DB.prepare('INSERT INTO article_images(article_id,image_id,sort_order) VALUES(?,?,?)').bind(articleRow.id, byHash.get(images[index].sha256)!.id, index));
-  linkStatements.push(env.DB.prepare(`INSERT INTO sync_changes(entity_type,entity_id,archive_date,operation,payload_json,created_at,content_version)
-    SELECT 'article',?,?,'upsert',?,?,? WHERE NOT EXISTS (SELECT 1 FROM sync_changes WHERE entity_id=? AND entity_type='article' AND operation='upsert' AND content_version=?)`).bind(articleRow.id, archiveDate, JSON.stringify({ title: article.title }), now, article.contentHash, articleRow.id, article.contentHash));
-  linkStatements.push(env.DB.prepare("UPDATE collector_ingest_ledger SET status='committed',response_json=?,updated_at=? WHERE ingest_idempotency_key=?").bind(JSON.stringify({ articleId: articleRow.id }), now, article.ingestIdempotencyKey));
-  await env.DB.batch(linkStatements);
+  for (let index = 0; index < images.length; index++) statements.push(env.DB.prepare('INSERT INTO article_images(article_id,image_id,sort_order) VALUES((SELECT id FROM articles WHERE source_id=? AND source_article_id=?),?,?)').bind(task.sourceId, article.articleKey, byHash.get(images[index].sha256)!.id, index));
+  statements.push(env.DB.prepare(`INSERT INTO sync_changes(entity_type,entity_id,archive_date,operation,payload_json,created_at,content_version)
+    SELECT 'article',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?),?,'upsert',?,?,? WHERE NOT EXISTS (
+      SELECT 1 FROM sync_changes WHERE entity_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?) AND entity_type='article' AND operation='upsert' AND content_version=?
+    )`).bind(task.sourceId, article.articleKey, archiveDate, JSON.stringify({ title: article.title }), now, article.contentHash, task.sourceId, article.articleKey, article.contentHash));
+  statements.push(env.DB.prepare("UPDATE collector_ingest_ledger SET status='committed',response_json=json_object('articleId',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)),updated_at=? WHERE ingest_idempotency_key=?").bind(task.sourceId, article.articleKey, now, article.ingestIdempotencyKey));
+  return { statements };
+}
+
+function taskPayload(task: LeaseRow): Record<string, unknown> {
+  try {
+    const payload = JSON.parse(task.payload) as unknown;
+    return payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
+async function cancelStaleIssueTask(env: Env, lease: LeaseRow, runId: string | undefined, expectedIssue: number, actualIssue: number, now: string): Promise<void> {
+  const message = `current_issue_changed:${expectedIssue}->${actualIssue}`;
+  if (runId) {
+    const finalized = await env.DB.prepare(`UPDATE collector_runs SET status='failed',error=?,target_task_status='cancelled',target_task_progress='stale_issue',
+      target_finished_at=?,target_last_error=?,updated_at=?
+      WHERE run_id=? AND task_id=? AND status='running' AND EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+      )`).bind(message, now, message, now, runId, lease.taskId, lease.taskId, runId, lease.leaseToken, now).run();
+    if (finalized.meta.changes === 1) return;
+  }
+  await env.DB.prepare(`UPDATE collection_tasks SET status='cancelled',progress='stale_issue',cancel_requested=1,last_error=?,finished_at=?,updated_at=?,
+    lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,next_run_at=NULL,retry_after=NULL,resume_state_json=NULL,active_run_id=NULL
+    WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?`).bind(message, now, now, lease.taskId, lease.leaseToken, now).run();
+}
+
+type ResultRunRow = { taskId: number; status: string; resultFingerprint: string | null };
+
+async function replayResultIfTerminal(env: Env, taskId: number, runId: string, resultFingerprint: string): Promise<Response | null> {
+  const replay = await env.DB.prepare("SELECT status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=? AND task_id=? AND status IN ('completed','partial','failed','rejected')")
+    .bind(runId, taskId).first<{ status: string; resultFingerprint: string | null }>();
+  if (!replay) return null;
+  // Runs created before 0017 have no fingerprint. Preserve their historical
+  // replay behavior while enforcing the conflict contract for new Runs.
+  if (replay.resultFingerprint && replay.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
+  return ok({ ok: true, taskId, status: replay.status, runId, replayed: true });
+}
+
+async function replayResultAfterConcurrentFinalization(env: Env, taskId: number, runId: string, resultFingerprint: string): Promise<Response | null> {
+  // D1 finalization and the competing request may be scheduled on adjacent
+  // isolates under load. Keep the idempotent replay contract stable without
+  // changing the conflict contract for a different fingerprint.
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const replay = await replayResultIfTerminal(env, taskId, runId, resultFingerprint);
+    if (replay) return replay;
+    if (attempt < 99) await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  return null;
+}
+
+async function discardProvisionalCollectorRun(env: Env, lease: LeaseRow, runId: string, attemptId: string, resultFingerprint: string): Promise<void> {
+  const now = nowIso();
+  await env.DB.batch([
+    env.DB.prepare(`DELETE FROM collector_run_attempts
+      WHERE run_id=? AND task_id=? AND attempt_id=? AND result_fingerprint=?`)
+      .bind(runId, lease.taskId, attemptId, resultFingerprint),
+    env.DB.prepare(`DELETE FROM collector_runs
+      WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?
+        AND NOT EXISTS (SELECT 1 FROM collector_run_attempts a WHERE a.run_id=? )
+        AND EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=?
+          AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+      )`).bind(runId, lease.taskId, resultFingerprint, runId, lease.taskId, runId, lease.leaseToken, now),
+    env.DB.prepare(`UPDATE collection_tasks SET active_run_id=NULL,updated_at=?
+      WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+        AND NOT EXISTS (SELECT 1 FROM collector_run_attempts a WHERE a.run_id=?)
+        AND NOT EXISTS (SELECT 1 FROM collector_runs r WHERE r.run_id=? AND r.task_id=? AND r.status='running')`)
+      .bind(now, lease.taskId, runId, lease.leaseToken, now, runId, runId, lease.taskId),
+  ]);
+}
+
+async function ensureActiveCollectorRun(env: Env, lease: LeaseRow, runId: string, attemptId: string, now: string, statistics: string, resumeState: string | null, resultFingerprint: string): Promise<Response | null> {
+  const result = await env.DB.batch([
+    env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,result_fingerprint,created_at,updated_at)
+      SELECT ?,?,'running',?,?,?,?,? WHERE EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+          AND (active_run_id IS NULL OR active_run_id=?))
+      ON CONFLICT(run_id) DO NOTHING`).bind(runId, lease.taskId, statistics, resumeState, resultFingerprint, now, now, lease.taskId, lease.leaseToken, now, runId),
+    env.DB.prepare(`UPDATE collector_runs SET result_fingerprint=COALESCE(result_fingerprint,?)
+      WHERE run_id=? AND task_id=? AND status='running' AND (result_fingerprint IS NULL OR result_fingerprint=?)`)
+      .bind(resultFingerprint, runId, lease.taskId, resultFingerprint),
+    env.DB.prepare(`UPDATE collection_tasks SET active_run_id=?,updated_at=?
+      WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+        AND (active_run_id IS NULL OR active_run_id=?)
+        AND EXISTS (SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?)`)
+      .bind(runId, now, lease.taskId, lease.leaseToken, now, runId, runId, lease.taskId, resultFingerprint),
+    env.DB.prepare(`INSERT INTO collector_run_attempts(run_id,attempt_id,task_id,result_fingerprint,created_at,updated_at)
+      SELECT ?,?,?,?,?,? WHERE EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND lease_token=? AND status='running'
+          AND cancel_requested=0 AND lease_expires_at>? AND active_run_id=?
+      ) AND EXISTS (
+        SELECT 1 FROM collector_runs WHERE run_id=? AND task_id=? AND status='running' AND result_fingerprint=?
+      ) ON CONFLICT(attempt_id) DO NOTHING`)
+      .bind(runId, attemptId, lease.taskId, resultFingerprint, now, now, lease.taskId, lease.leaseToken, now, runId, runId, lease.taskId, resultFingerprint),
+  ]);
+  if (result[1].meta.changes !== 1) {
+    const conflict = await env.DB.prepare('SELECT status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=? AND task_id=?')
+      .bind(runId, lease.taskId).first<{ status: string; resultFingerprint: string | null }>();
+    if (conflict?.status === 'running' && conflict.resultFingerprint && conflict.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
+    return error('任务没有可用的活动 Run 或租约已失效。', 409);
+  }
+  if (result[2].meta.changes !== 1 || result[3].meta.changes !== 1) return error('任务没有可用的活动 Run 或租约已失效。', 409);
+  return null;
+}
+
+async function checkLiveCurrentIssue(env: Env, lease: LeaseRow, runId?: string): Promise<{ resolution: CurrentIssueBinding } | { response: Response; code: string }> {
+  const payload = taskPayload(lease);
+  if (payload.requireCurrentIssue !== true) return { resolution: { latestDrawIssue: 0, targetIssue: 0, openTime: '', latestDrawDate: '', resolvedAt: '', basis: 'latest-draw-today', source: 'not-required', issueEpoch: 0 } };
+  const expectedIssue = Number(payload.currentIssue);
+  if (!Number.isSafeInteger(expectedIssue) || expectedIssue < 1 || expectedIssue > 9999) return { response: error('current_issue_unavailable', 409), code: 'current_issue_unavailable' };
+  if (lease.issueEpoch === null) return { response: error('issue_epoch_missing', 409), code: 'issue_epoch_missing' };
+  const resolution = await resolveCurrentIssue(env);
+  if (!resolution) return { response: error('current_issue_unavailable', 503), code: 'current_issue_unavailable' };
+  let binding: CurrentIssueBinding;
+  try {
+    binding = await persistCurrentIssueState(env, resolution);
+  } catch {
+    return { response: error('current_issue_state_unavailable', 503), code: 'current_issue_state_unavailable' };
+  }
+  if (binding.targetIssue !== expectedIssue) {
+    await cancelStaleIssueTask(env, lease, runId, expectedIssue, binding.targetIssue, nowIso());
+    return { response: error('current_issue_changed', 409), code: 'current_issue_changed' };
+  }
+  const bound = await env.DB.prepare(`UPDATE collection_tasks SET issue_epoch=?,updated_at=?
+    WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+      AND (issue_epoch IS NULL OR issue_epoch=?)`).bind(binding.issueEpoch, nowIso(), lease.taskId, lease.leaseToken, nowIso(), binding.issueEpoch).run();
+  if (bound.meta.changes !== 1) {
+    // D1 may report zero changed rows for an idempotent UPDATE whose guarded
+    // row already carries this epoch. Re-read the guard before treating it as
+    // a stale lease; otherwise legal concurrent identical Results can receive
+    // a false issue_epoch_binding_mismatch.
+    const alreadyBound = await env.DB.prepare(`SELECT issue_epoch AS issueEpoch FROM collection_tasks
+      WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>? AND issue_epoch=?`)
+      .bind(lease.taskId, lease.leaseToken, nowIso(), binding.issueEpoch).first<{ issueEpoch: number }>();
+    if (alreadyBound?.issueEpoch === binding.issueEpoch) {
+      lease.issueEpoch = binding.issueEpoch;
+      return { resolution: binding };
+    }
+    await cancelStaleIssueTask(env, lease, runId, expectedIssue, binding.targetIssue, nowIso());
+    return { response: error('issue_epoch_binding_mismatch', 409), code: 'issue_epoch_binding_mismatch' };
+  }
+  lease.issueEpoch = binding.issueEpoch;
+  return { resolution: binding };
+}
+
+async function revalidateCurrentIssue(request: Request, env: Env, taskId: number, executionMode: ExecutionMode = 'normal'): Promise<Response> {
+  const body = await jsonBody(request);
+  const token = typeof body?.leaseToken === 'string' ? body.leaseToken : '';
+  const runId = typeof body?.runId === 'string' && body.runId.length <= 120 ? body.runId : undefined;
+  if (!body || !token) return error('leaseToken 缺失。');
+  const lease = await findLease(env, taskId, token);
+  if (!lease || lease.cancelRequested || lease.executionMode !== executionMode) return error('任务租约已失效或模式不匹配。', 409);
+  const payload = taskPayload(lease);
+  const expectedIssue = Number(payload.currentIssue);
+  const requestedIssue = Number(body.expectedIssue);
+  if (payload.requireCurrentIssue === true && (!Number.isSafeInteger(requestedIssue) || requestedIssue !== expectedIssue)) return error('current_issue_binding_mismatch', 409);
+  if (runId) {
+    const run = await env.DB.prepare('SELECT task_id AS taskId,status FROM collector_runs WHERE run_id=?').bind(runId).first<{ taskId: number; status: string }>();
+    if (!run || run.taskId !== taskId || run.status !== 'running') return error('Run 标识无效或已结束。', 409);
+  }
+  const result = await checkLiveCurrentIssue(env, lease, runId);
+  if ('response' in result) return result.response;
+  return ok({ ok: true, taskId, runId, currentIssue: Number.isSafeInteger(expectedIssue) ? expectedIssue : undefined, issueEpoch: result.resolution.issueEpoch, status: 'unchanged', checkedAt: result.resolution.resolvedAt });
 }
 
 async function submitResult(request: Request, env: Env, taskId: number, executionMode: ExecutionMode = 'normal'): Promise<Response> {
   const body = await jsonBody(request);
+  if (!body) return error('请求体无效。');
   const token = typeof body?.leaseToken === 'string' ? body.leaseToken : '';
   const runId = typeof body?.runId === 'string' && body.runId.length <= 120 ? body.runId : '';
+  const effectiveRunId = runId || crypto.randomUUID();
+  const attemptId = crypto.randomUUID();
+  const status = body.status;
+  if (status !== 'completed' && status !== 'partial' && status !== 'failed') return error('结果状态无效。');
+  const articles = Array.isArray(body.articles) ? body.articles : [];
+  if (articles.length > maxArticlesPerResult || articles.some((article) => !validArticle(article))) return error('采集文章结果无效。');
+  let resume: string | null;
+  let statistics: string;
+  try {
+    resume = body.resumeState === undefined ? null : boundedJson(body.resumeState, 32768, 'resumeState');
+    statistics = boundedJson(body.statistics ?? {}, 32768, 'statistics');
+  } catch (e) {
+    return error(e instanceof Error ? e.message : String(e));
+  }
+  const resultFingerprint = await sha256Hex(JSON.stringify({
+    status,
+    articles,
+    resumeState: resume,
+    // Statistics are observational and may be represented differently by a
+    // retrying client; they must not turn an otherwise identical Result into
+    // an idempotency conflict.
+    error: body.error ?? null,
+  }));
+  let hadActiveRunBeforeEnsure = false;
   if (runId) {
-    const existing = await env.DB.prepare('SELECT task_id AS taskId,status FROM collector_runs WHERE run_id=?').bind(runId).first<{ taskId: number; status: string }>();
+    const existing = await env.DB.prepare('SELECT task_id AS taskId,status,result_fingerprint AS resultFingerprint FROM collector_runs WHERE run_id=?').bind(effectiveRunId).first<ResultRunRow>();
     if (existing && existing.taskId !== taskId) return error('Run 标识与任务不匹配。', 409);
-    if (existing && ['completed', 'partial', 'failed'].includes(existing.status)) return ok({ ok: true, taskId, status: existing.status, replayed: true });
-    const active = await env.DB.prepare("SELECT run_id AS runId FROM collector_runs WHERE task_id=? AND status='running' AND updated_at>? AND run_id<>?").bind(taskId, collectorRunActiveSince(env), runId).first<{ runId: string }>();
+    if (existing && ['completed', 'partial', 'failed', 'rejected'].includes(existing.status)) {
+      return (await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint)) ?? error('Result 终态不存在。', 409);
+    }
+    hadActiveRunBeforeEnsure = existing?.status === 'running';
+    if (existing?.resultFingerprint && existing.resultFingerprint !== resultFingerprint) return error('Result 幂等键对应的内容发生冲突。', 409);
+    const active = await env.DB.prepare("SELECT run_id AS runId FROM collector_runs WHERE task_id=? AND status='running' AND updated_at>? AND run_id<>?").bind(taskId, collectorRunActiveSince(env), effectiveRunId).first<{ runId: string }>();
     if (active) return error('任务已有其他运行中的 Run。', 409);
     if (executionMode === 'fixture' && !existing) return error('Fixture 结果必须先建立有效的 Run。', 409);
   } else if (executionMode === 'fixture') {
     return error('Fixture 结果必须包含 runId。', 400);
   }
   const lease = token ? await findLease(env, taskId, token) : null;
-  if (!body || !lease || lease.cancelRequested || lease.executionMode !== executionMode) return error('任务租约已失效、已取消或模式不匹配。', 409);
-  const status = body.status;
-  if (status !== 'completed' && status !== 'partial' && status !== 'failed') return error('结果状态无效。');
-  const articles = Array.isArray(body.articles) ? body.articles : [];
-  if (articles.length > maxArticlesPerResult || articles.some((article) => !validArticle(article))) return error('采集文章结果无效。');
+  if (!lease || lease.cancelRequested || lease.executionMode !== executionMode) {
+    if (runId) {
+      const replay = await replayResultIfTerminal(env, taskId, effectiveRunId, resultFingerprint);
+      if (replay) return replay;
+    }
+    return error('任务租约已失效、已取消或模式不匹配。', 409);
+  }
   const now = nowIso();
+  let resultRunEnsured = false;
   try {
     const limits = taskLimits(lease.payload);
-    if (status === 'completed') {
+    if (status === 'completed' || status === 'partial') {
       const imageCount = (articles as CollectorArticleInput[]).reduce((sum, article) => sum + (article.images?.length ?? 0), 0);
       const articleCeiling = limits.articleLimit ?? limits.maxArticles;
       const imageCeiling = limits.imageLimit ?? limits.maxImages;
       if (articles.length > articleCeiling) return error('采集结果超过允许的文章安全上限。', 422);
       if (imageCount > imageCeiling) return error('采集结果超过允许的图片安全上限。', 422);
-      for (const article of articles as CollectorArticleInput[]) await commitArticle(env, lease, article, now);
     }
-    const resume = body.resumeState === undefined ? null : boundedJson(body.resumeState, 32768, 'resumeState');
-    const statistics = boundedJson(body.statistics ?? {}, 32768, 'statistics');
+    const ensured = await ensureActiveCollectorRun(env, lease, effectiveRunId, attemptId, now, statistics, resume, resultFingerprint);
+    if (ensured) {
+      const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
+      return replay ?? ensured;
+    }
+    resultRunEnsured = true;
+    if (status === 'completed' || status === 'partial') {
+      const currentIssue = await checkLiveCurrentIssue(env, lease, runId);
+      if ('response' in currentIssue) {
+        if (currentIssue.code === 'issue_epoch_binding_mismatch') {
+          const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
+          if (replay) return replay;
+        }
+        if (currentIssue.code !== 'current_issue_changed' && !hadActiveRunBeforeEnsure) {
+          await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
+        }
+        return currentIssue.response;
+      }
+    }
+    const articleWriteStatements: D1PreparedStatement[] = [];
+    if (status === 'completed' || status === 'partial') {
+      for (const article of articles as CollectorArticleInput[]) {
+        const prepared = await prepareArticleCommit(env, lease, article, now);
+        if (prepared) articleWriteStatements.push(...prepared.statements);
+      }
+    }
     const retryableFailure = status === 'failed' && lease.retryCount + 1 < 5;
     const next = status === 'partial' ? new Date(Date.now() + 60_000).toISOString()
       : retryableFailure ? new Date(Date.now() + 60_000 * 2 ** lease.retryCount).toISOString() : null;
     const taskStatus = status === 'completed' ? 'succeeded' : status === 'partial' || retryableFailure ? 'queued' : 'failed';
     const taskProgress = status === 'completed' ? 'result_committed' : status === 'partial' ? 'partial' : retryableFailure ? 'retry_wait' : 'failed';
     const finishedAt = status === 'completed' || (status === 'failed' && !retryableFailure) ? now : null;
-    const update = await env.DB.prepare(`UPDATE collection_tasks SET status=?,progress=?,retry_count=retry_count+?,resume_state_json=?,next_run_at=?,retry_after=?,last_error=?,
-      finished_at=?,updated_at=?,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL
-      WHERE id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?`).bind(
-      taskStatus, taskProgress, status === 'failed' ? 1 : 0, resume, next, next, status === 'completed' ? null : String(body.error ?? `collector reported ${status}`).slice(0, 1000),
-      finishedAt, now, taskId, token, now).run();
-    if (update.meta.changes !== 1) return error('任务租约已失效。', 409);
-    await env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,error,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET status=excluded.status,statistics_json=excluded.statistics_json,resume_state_json=excluded.resume_state_json,error=excluded.error,updated_at=excluded.updated_at`)
-      .bind(typeof body.runId === 'string' ? body.runId : crypto.randomUUID(), taskId, status, statistics, resume, status === 'completed' ? null : String(body.error ?? `collector reported ${status}`).slice(0, 1000), now, now).run();
-    return ok({ ok: true, taskId, status });
+    const message = status === 'completed' ? null : String(body.error ?? `collector reported ${status}`).slice(0, 1000);
+    const finalizationIndex = articleWriteStatements.length;
+    const finalization = env.DB.prepare(`UPDATE collector_runs SET result_fingerprint=COALESCE(result_fingerprint,?),status=?,statistics_json=?,resume_state_json=?,error=?,
+        target_task_status=?,target_task_progress=?,target_next_run_at=?,target_retry_after=?,target_finished_at=?,target_last_error=?,target_retry_count_delta=?,updated_at=?
+      WHERE run_id=? AND task_id=? AND status='running' AND EXISTS (
+        SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND cancel_requested=0 AND lease_expires_at>?
+      ) AND (result_fingerprint IS NULL OR result_fingerprint=?)`).bind(
+      resultFingerprint, status, statistics, status === 'completed' ? null : resume, message, taskStatus, taskProgress, next, next, finishedAt, message,
+      status === 'failed' ? 1 : 0, now, effectiveRunId, taskId, taskId, effectiveRunId, token, now, resultFingerprint,
+    );
+    const batch = await env.DB.batch([...articleWriteStatements, finalization]);
+    const finalizationResult = batch[finalizationIndex];
+    if (finalizationResult?.meta.changes !== 1) {
+      const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
+      if (replay) return replay;
+      return error('任务终态无法原子提交，租约可能已失效。', 409);
+    }
+    return ok({ ok: true, taskId, status, runId: effectiveRunId });
   } catch (e) {
+    // A guarded article batch can fail after the control-plane epoch changes.
+    // Re-read the D1 authority before returning a generic validation error so
+    // the old task is cancelled and the caller receives the safe conflict or
+    // fail-closed response. If the epoch is unchanged, preserve the original
+    // failure for retry/idempotency diagnostics.
+    try {
+      const live = await checkLiveCurrentIssue(env, lease, runId || undefined);
+      if ('response' in live && [409, 503].includes(live.response.status)) {
+        if (live.code === 'issue_epoch_binding_mismatch') {
+          const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
+          if (replay) return replay;
+        }
+        if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
+          await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
+        }
+        return live.response;
+      }
+    } catch {
+      // Keep the original error when the diagnostic re-check itself fails.
+    }
+    if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
+      await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
+    }
     return error(e instanceof Error ? e.message : String(e), 422);
   }
 }
@@ -732,6 +1000,7 @@ async function handleFixtureCollectorApi(request: Request, env: Env, url: URL): 
   if (url.pathname === '/api/collector/fixture/tasks/claim' && request.method === 'POST') return claimTasks(request, env, 'fixture');
   const progressId = taskIdFromPath(url.pathname, '/api/collector/fixture/tasks');
   if (progressId !== null && url.pathname.endsWith('/progress') && request.method === 'POST') return saveProgress(request, env, progressId, 'fixture');
+  if (progressId !== null && url.pathname.endsWith('/current-issue') && request.method === 'POST') return revalidateCurrentIssue(request, env, progressId, 'fixture');
   if (progressId !== null && url.pathname.endsWith('/result') && request.method === 'POST') return submitResult(request, env, progressId, 'fixture');
   const grantTaskId = taskIdFromPath(url.pathname, '/api/collector/fixture/tasks');
   if (grantTaskId !== null && url.pathname.endsWith('/image-grants') && request.method === 'POST') return issueImageGrants(request, env, grantTaskId, 'fixture');
@@ -752,6 +1021,7 @@ export async function handleCollectorApi(request: Request, env: Env, url: URL): 
   if (url.pathname === '/api/collector/tasks/claim' && request.method === 'POST') return claimTasks(request, env);
   const progressId = taskIdFromPath(url.pathname, '/api/collector/tasks');
   if (progressId !== null && url.pathname.endsWith('/progress') && request.method === 'POST') return saveProgress(request, env, progressId);
+  if (progressId !== null && url.pathname.endsWith('/current-issue') && request.method === 'POST') return revalidateCurrentIssue(request, env, progressId);
   if (progressId !== null && url.pathname.endsWith('/result') && request.method === 'POST') return submitResult(request, env, progressId);
   const grantTaskId = taskIdFromPath(url.pathname, '/api/collector/tasks');
   if (grantTaskId !== null && url.pathname.endsWith('/image-grants') && request.method === 'POST') return issueImageGrants(request, env, grantTaskId);

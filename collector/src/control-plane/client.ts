@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { Collector, type CollectorOptions, type ImageStorageResult } from '../collector.js';
+import { Collector, type CollectorOptions, type CollectorPageBoundary, type ImageStorageResult } from '../collector.js';
 import { parseCollectorJob } from '../task.js';
 import type { DownloadedImage } from '../images/image-downloader.js';
 import { InMemoryCollectorStore } from '../storage/memory-store.js';
@@ -341,6 +341,10 @@ export class CloudflareCollectorClient {
       ...this.collectorOptions,
       store: new InMemoryCollectorStore(task.knownArticles ?? []),
       onImage: (image) => this.uploadImage(task, image, runId),
+      onPageBoundary: async (boundary: CollectorPageBoundary) => {
+        await this.collectorOptions.onPageBoundary?.(boundary);
+        await this.revalidateCurrentIssue(task, runId);
+      },
     });
     let result: CollectionRunResult;
     try {
@@ -362,6 +366,20 @@ export class CloudflareCollectorClient {
       await this.submitFailure(task, runId, message);
       return { taskId: task.taskId, status: 'failed', runId, error: message };
     }
+    const staleIssue = taskResult.failures.some((failure) => failure.message.includes('current_issue_changed'));
+    if (taskResult.status !== 'failed') {
+      try {
+        await this.revalidateCurrentIssue(task, runId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.includes('current_issue_changed')) {
+          return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error: message };
+        }
+        await this.submitFailure(task, runId, message).catch(() => undefined);
+        return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error: message };
+      }
+    }
+    if (staleIssue) return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error: 'current_issue_changed' };
     await this.progress(task, runId, taskResult.status, taskResult.resumeState, taskStatistics(taskResult));
     await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/result`, {
       method: 'POST',
@@ -376,6 +394,14 @@ export class CloudflareCollectorClient {
       }),
     });
     return { taskId: task.taskId, status: taskResult.status, runId, result: taskResult };
+  }
+
+  private async revalidateCurrentIssue(task: LeasedCollectorTask, runId: string): Promise<void> {
+    if (task.requireCurrentIssue !== true || task.currentIssue === undefined) return;
+    await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/current-issue`, {
+      method: 'POST',
+      body: JSON.stringify({ leaseToken: task.leaseToken, runId, expectedIssue: task.currentIssue }),
+    });
   }
 
   private async submitFailure(task: LeasedCollectorTask, runId: string, message: string): Promise<void> {
