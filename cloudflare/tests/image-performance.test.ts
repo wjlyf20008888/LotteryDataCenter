@@ -10,8 +10,6 @@ type Timing = { cpuMs: number; wallMs: number; waitMs: number };
 type Measurement = Timing & { d1Calls?: number };
 
 const imageOrigin = 'https://source.invalid';
-const capturedImagePath = 'D:/LotteryDataCenter/cloudflare/.wrangler/collector-cpu-review-20261204/image-338.jpg';
-
 function imageFixture(size: number, seed: number): Uint8Array {
   const bytes = new Uint8Array(size);
   for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 17 + seed) & 0xff;
@@ -134,9 +132,9 @@ describe('local image phase performance baseline', () => {
   });
 
   it('reports phase CPU, wall-clock and non-CPU wait baselines', async () => {
-    const captured = new Uint8Array(await readFile(capturedImagePath));
+    const captured = imageFixture(78 * 1024, 338);
     const sizes: Array<[string, Uint8Array]> = [
-      ['78KB-real-capture', captured],
+      ['78KB-deterministic-jpeg-fixture', captured],
       ['256KB', imageFixture(256 * 1024, 11)],
       ['1MiB', imageFixture(1024 * 1024, 23)],
       ['2MiB', imageFixture(2 * 1024 * 1024, 47)],
