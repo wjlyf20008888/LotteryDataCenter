@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeDocumentWritelnScript, hasHydratedSectionBoundary, parseListPage } from '../src/parsing/html-parser.js';
+import { decodeDocumentWritelnScript, hasHydratedSectionBoundary, parseArticlePage, parseListPage } from '../src/parsing/html-parser.js';
 import { filterCurrentLotteryContent } from '../src/parsing/content-filter.js';
 import { JINNIU_BASE_URL, JINNIU_COMMENT_PROFILE, JINNIU_ORDINARY_COLUMNS, JINNIU_EXCLUDED_COLUMNS } from '../src/parsing/jinniu-rules.js';
 import { advanceJinniuCommentCursor, parseJinniuCommentPage } from '../src/comments/jinniu-comments.js';
@@ -64,6 +64,18 @@ test('static content blocks produce separate articles and never promote the home
   assert.equal(parsed.articleUrls.length, 0);
   assert.equal(parsed.inlineArticles?.length, 2);
   assert.equal(parsed.inlineArticles?.[0]?.article.title, '349期红字');
+});
+
+test('Jinniu detail content without an article heading gets a current-issue title', () => {
+  const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
+  const parsed = parseArticlePage(
+    '<div class="dz_content"><table><tr><td><strong>350期18码</strong>：13.37.49</td></tr></table></div>',
+    JINNIU_BASE_URL,
+    rules,
+  );
+  assert.equal(parsed.title, '350期资料');
+  assert.match(parsed.body, /350期18码/);
+  assert.equal(parsed.issueNo, 350);
 });
 
 test('current issue filter extracts only the requested issue and rejects placeholders', () => {
