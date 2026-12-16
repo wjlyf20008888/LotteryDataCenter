@@ -1,7 +1,13 @@
 import { createHash } from 'node:crypto';
 import { readResponseText, HttpClient, HttpStatusError, TimeBudgetExceededError, type RequestEvent } from './http/client.js';
 import { ImageDownloader, ImageDownloadError, type DownloadedImage } from './images/image-downloader.js';
-import { parseArticlePage, parseListPage } from './parsing/html-parser.js';
+import {
+  decodeDocumentWritelnScript,
+  extractExternalScriptUrls,
+  hasHydratedSectionBoundary,
+  parseArticlePage,
+  parseListPage,
+} from './parsing/html-parser.js';
 import { filterCurrentLotteryContent } from './parsing/content-filter.js';
 import { evaluateIssue } from './current-issue.js';
 import { UrlPolicy } from './security/url-policy.js';
@@ -346,7 +352,17 @@ export class Collector {
           break;
         }
 
-        const page = parseListPage(listHtml, pageUrl, task.parsingRules);
+        const hydratedListHtml = await this.hydrateDynamicListHtml(
+          listHtml,
+          pageUrl,
+          client,
+          task,
+          context,
+          local,
+          maxRetries,
+          retryBaseDelayMs,
+        );
+        const page = parseListPage(hydratedListHtml, pageUrl, task.parsingRules);
         local.candidateCount += page.articleUrls.length + (page.inlineArticles?.length ?? 0);
         const pageResults: Array<PageItemResult | undefined> = new Array(page.articleUrls.length);
         let nextIndex = cursor.articleIndex;
@@ -560,6 +576,43 @@ export class Collector {
     }
   }
 
+  /**
+   * Some source homepages return only a script shell. Decode only the source's
+   * explicit static document.writeln(base64) payloads; never execute remote JS.
+   * Stop once the requested section and the following section boundary exist,
+   * so an ordinary page does not spend its whole request budget on scripts.
+   */
+  private async hydrateDynamicListHtml(
+    html: string,
+    pageUrl: string,
+    client: HttpClient,
+    task: CollectorTask,
+    context: TaskContext,
+    local: TaskLocalStatistics,
+    maxRetries: number,
+    retryBaseDelayMs: number,
+  ): Promise<string> {
+    const selector = task.parsingRules.listScopeSelector;
+    if (!selector || hasHydratedSectionBoundary(html, selector)) return html;
+    const scriptUrls = extractExternalScriptUrls(html, pageUrl);
+    if (scriptUrls.length < 10) return html;
+
+    let hydrated = html;
+    for (const scriptUrl of scriptUrls) {
+      if (!context.isAvailable()) break;
+      try {
+        const script = await this.fetchText(client, scriptUrl, task, context, local, maxRetries, retryBaseDelayMs);
+        const decoded = decodeDocumentWritelnScript(script.text);
+        if (decoded) hydrated += `\n${decoded}`;
+        if (hasHydratedSectionBoundary(hydrated, selector)) break;
+      } catch (error) {
+        if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) break;
+        // A single third-party asset is not allowed to hide other static source chunks.
+      }
+    }
+    return hydrated;
+  }
+
   private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot, parsedOverride?: ParsedArticle): Promise<ArticleRecord | undefined> {
     let finalArticleUrl = articleUrl;
     let parsed: ParsedArticle;
@@ -734,3 +787,4 @@ export class Collector {
     }
   }
 }
+
