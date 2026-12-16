@@ -22,6 +22,87 @@ function resolveUrl(raw: string, baseUrl: string): string {
 }
 
 /**
+ * 金牛版首页是服务端输出的脚本壳：正文通过外部脚本里的
+ * document.writeln(utf8to16(strdecode("base64"))) 拼回 DOM。Collector
+ * 不执行远程 JavaScript，只提取这个明确的静态编码载荷，避免执行不可信脚本。
+ */
+export function extractExternalScriptUrls(html: string, baseUrl: string): string[] {
+  const $ = load(html);
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  $('script[src]').each((_, element) => {
+    const raw = $(element).attr('src');
+    if (!raw) return;
+    const url = resolveUrl(raw, baseUrl);
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
+    }
+  });
+  return urls;
+}
+
+export function decodeDocumentWritelnScript(script: string): string {
+  if (!/document\.writeln\s*\(/iu.test(script)) return '';
+  const decoded: string[] = [];
+  const pattern = /strdecode\(\s*["']([A-Za-z0-9+/=]+)["']\s*\)/gu;
+  for (const match of script.matchAll(pattern)) {
+    try {
+      decoded.push(Buffer.from(match[1], 'base64').toString('utf8'));
+    } catch {
+      // Ignore malformed third-party payloads; other static chunks may remain usable.
+    }
+  }
+  return decoded.join('\n');
+}
+
+function sectionId(selector: string | undefined): string | undefined {
+  const match = selector?.match(/^#([A-Za-z0-9_-]+)$/u);
+  return match?.[1];
+}
+
+export function hasHydratedSectionBoundary(html: string, selector: string | undefined): boolean {
+  const id = sectionId(selector);
+  if (!id) return false;
+  const start = new RegExp(`(?:id|name)\\s*=\\s*["']${id}["']`, 'iu').exec(html);
+  if (!start || start.index === undefined) return false;
+  const rest = html.slice(start.index + start[0].length);
+  return /(?:id|name)\s*=\s*["']top_[A-Za-z0-9_-]+["']/iu.test(rest);
+}
+
+function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: ParsingRules, index: number): { sourceUrl: string; article: ParsedArticle } | undefined {
+  const block$ = load(elementHtml);
+  const expectedHost = rules.siteHost?.toLowerCase().replace(/\.$/u, '');
+  block$('script,style,noscript').remove();
+  block$('a[href]').each((_, element) => {
+    const raw = block$(element).attr('href');
+    try {
+      const host = new URL(raw ?? '', baseUrl).hostname.toLowerCase().replace(/\.$/u, '');
+      if (expectedHost && host !== expectedHost) block$(element).remove();
+    } catch {
+      block$(element).remove();
+    }
+  });
+  const title = normalizeText(block$('h1,h2,h3,h4,h5,caption,.title,.article-title,.post-title').first().text());
+  const body = normalizeText(block$.root().text());
+  if (!title || !body) return undefined;
+  const blockHtml = block$.html() ?? elementHtml;
+  const imageCandidates = parseArticleImageCandidates(blockHtml, baseUrl, 'img');
+  const imageUrls = imageCandidates.map((candidate) => candidate.url);
+  const sourceUrl = `${baseUrl.replace(/#.*$/u, '')}#inline-block-${index + 1}`;
+  return {
+    sourceUrl,
+    article: {
+      title,
+      body,
+      imageUrls,
+      imageCandidates,
+      issueNo: resolveIssue(`${title}\n${body}`),
+    },
+  };
+}
+
+/**
  * Some Jinniu pages render navigation anchors as empty `top_*` elements and
  * place the actual section content after the anchor, up to the next anchor.
  * Keep the persisted selector contract (`#top_10`, etc.) but materialize that
@@ -62,17 +143,16 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
   if (rules.parserMode === 'forum' && rules.forumPageMode === 'single'
     && $(rules.articleLinkSelector).length === 0) return { articleUrls: [baseUrl] };
   const inlineArticles: Array<{ sourceUrl: string; article: ParsedArticle }> = [];
-  if (rules.staticBlockSelector) {
+  const staticBlockSelector = rules.staticBlockSelector
+    ?? (section$ && section$('.dz_content').length > 0 ? '.dz_content' : undefined);
+  if (staticBlockSelector) {
     const scope = section$
-      ? section$(rules.staticBlockSelector)
-      : rules.listScopeSelector ? $(rules.listScopeSelector).find(rules.staticBlockSelector) : $(rules.staticBlockSelector);
+      ? section$(staticBlockSelector)
+      : rules.listScopeSelector ? $(rules.listScopeSelector).find(staticBlockSelector) : $(staticBlockSelector);
     scope.each((index, element) => {
-      const blockHtml = $.html(element);
       try {
-        const article = parseArticlePage(blockHtml, baseUrl, { ...rules, staticBlockSelector: undefined });
-        const rawHref = $(element).find('a[href]').first().attr('href');
-        const sourceUrl = rawHref ? resolveUrl(rawHref, baseUrl) : `${baseUrl}#static-block-${index + 1}`;
-        if (sourceUrl) inlineArticles.push({ sourceUrl, article });
+        const parsed = parseInlineArticleBlock($.html(element), baseUrl, rules, index);
+        if (parsed) inlineArticles.push(parsed);
       } catch {
         // A malformed/empty block is skipped; the enclosing homepage is never
         // promoted to a synthetic article.
