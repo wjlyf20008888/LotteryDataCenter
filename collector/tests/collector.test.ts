@@ -389,6 +389,7 @@ test('hydrates a detail script shell before parsing its static article body', as
     assert.equal(result.status, 'completed');
     assert.equal(result.results[0].articles.length, 2);
     assert.equal(result.results[0].articles[0].title, '350期挂牌解析');
+    assert.deepEqual(result.statistics.detectedIssueCounts, { '350': 2 });
     assert.equal(payloadRequests, 1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

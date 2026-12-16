@@ -79,14 +79,14 @@ function errorHttpStatus(error: unknown): number | null {
   return error instanceof GitHubApiError && error.status !== undefined ? error.status : null;
 }
 
-async function callWorkflowDispatch(config: GitHubAppConfig, token: string, taskIds: number[], fetchImpl: typeof fetch): Promise<Response> {
+async function callWorkflowDispatch(config: GitHubAppConfig, token: string, taskIds: number[], dispatchKey: string, fetchImpl: typeof fetch): Promise<Response> {
   const endpoint = `${config.apiUrl}/repos/${config.owner}/${config.repo}/actions/workflows/${encodeURIComponent(config.workflow)}/dispatches`;
   const startedAt = Date.now();
   try {
     const response = await fetchImpl(endpoint, {
       method: 'POST',
       headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'x-github-api-version': '2022-11-28', 'user-agent': githubUserAgent },
-      body: JSON.stringify({ ref: config.ref, inputs: { dispatchKey: `collector:${taskIds.join('-')}`, maxTasks: String(taskIds.length) } }),
+      body: JSON.stringify({ ref: config.ref, inputs: { dispatchKey, maxTasks: String(taskIds.length) } }),
     });
     if (!response.ok) throw await responseError(response, 'GitHub workflow dispatch', 'workflow_dispatch', startedAt);
     return response;
@@ -103,6 +103,24 @@ function parseTaskIds(raw: string): number[] {
   } catch {
     return [];
   }
+}
+
+function sameTaskIds(left: number[], right: number[]): boolean {
+  return JSON.stringify([...new Set(left)].sort((a, b) => a - b)) === JSON.stringify([...new Set(right)].sort((a, b) => a - b));
+}
+
+function attemptNumber(dispatchKey: string): number {
+  const match = dispatchKey.match(/:attempt-(\d+)$/);
+  return match ? Number(match[1]) : 1;
+}
+
+async function dispatchHistory(env: Env, baseKey: string, taskIds: number[]): Promise<DispatchRow[]> {
+  const rows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,dispatch_state AS dispatchState,
+      next_attempt_at AS nextAttemptAt,accepted_at AS acceptedAt,runner_started_at AS runnerStartedAt,
+      last_heartbeat_at AS lastHeartbeatAt,task_ids_json AS taskIdsJson,created_at AS createdAt
+    FROM collector_dispatches WHERE dispatch_key=? OR dispatch_key LIKE ? ORDER BY updated_at DESC`)
+    .bind(baseKey, `${baseKey}:attempt-%`).all<DispatchRow>();
+  return (rows.results ?? []).filter((row) => sameTaskIds(parseTaskIds(row.taskIdsJson), taskIds));
 }
 
 async function markDispatchTimedOut(env: Env, row: DispatchRow, now: string, reason: string): Promise<void> {
@@ -168,25 +186,19 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
       ${taskFilter} ORDER BY t.id LIMIT 8`).bind(...taskBinds).all<DispatchTaskRow>();
   const taskIds = (rows.results ?? []).map((row) => row.id);
   if (!taskIds.length) return { status: 'no_tasks' };
-  const dispatchKey = `collector:${taskIds.join('-')}`;
-  const existing = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,dispatch_state AS dispatchState,
-      next_attempt_at AS nextAttemptAt,accepted_at AS acceptedAt,runner_started_at AS runnerStartedAt,
-      last_heartbeat_at AS lastHeartbeatAt,task_ids_json AS taskIdsJson,created_at AS createdAt
-    FROM collector_dispatches WHERE dispatch_key=?`).bind(dispatchKey).first<DispatchRow>();
-  if (existing?.status === 'accepted') {
-    if (existing.runnerStatus !== 'completed') return { status: 'duplicate', dispatchKey, taskIds };
+  const baseDispatchKey = `collector:${taskIds.join('-')}`;
+  const history = await dispatchHistory(env, baseDispatchKey, taskIds);
+  const active = history.find((row) => ['requested', 'accepted'].includes(row.status));
+  if (active) {
+    if (active.runnerStatus !== 'completed') return { status: 'duplicate', dispatchKey: active.dispatchKey, taskIds };
     const completedQueued = await env.DB.prepare(`SELECT COUNT(*) AS count FROM collection_tasks
       WHERE id IN (${taskIds.map(() => '?').join(',')}) AND status='queued'`).bind(...taskIds).first<number>('count');
-    if (Number(completedQueued ?? 0) === 0) return { status: 'duplicate', dispatchKey, taskIds };
-    await env.DB.prepare(`UPDATE collector_dispatches SET status='failed',runner_status='failed',next_attempt_at=?,last_error=?,updated_at=?
-      WHERE dispatch_key=? AND status='accepted' AND runner_status='completed'`).bind(now, 'Runner completed with queued tasks remaining', now, dispatchKey).run();
+    if (Number(completedQueued ?? 0) === 0) return { status: 'duplicate', dispatchKey: active.dispatchKey, taskIds };
   }
-  if (existing?.status === 'requested' && existing.nextAttemptAt && existing.nextAttemptAt > now) {
-    return { status: 'duplicate', dispatchKey, taskIds, error: 'dispatch_in_flight' };
-  }
-  if (existing?.status === 'failed' && existing.nextAttemptAt && existing.nextAttemptAt > now) {
-    return { status: 'failed', dispatchKey, taskIds, error: 'retry_backoff' };
-  }
+  const backoff = history.find((row) => row.status === 'failed' && row.nextAttemptAt && row.nextAttemptAt > now);
+  if (backoff) return { status: 'failed', dispatchKey: backoff.dispatchKey, taskIds, error: 'retry_backoff' };
+  const nextAttempt = history.length ? Math.max(...history.map((row) => attemptNumber(row.dispatchKey))) + 1 : 0;
+  const dispatchKey = nextAttempt === 0 ? baseDispatchKey : `${baseDispatchKey}:attempt-${nextAttempt}`;
 
   const requestLeaseUntil = new Date(clock.getTime() + dispatchStartupSeconds(env) * 1000).toISOString();
   const created = await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at,dispatch_state,dispatch_requested_at,dispatching_at)
@@ -215,7 +227,7 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
 
   let workflowError: unknown = null;
   try {
-    await callWorkflowDispatch(config, token, taskIds, fetchImpl);
+    await callWorkflowDispatch(config, token, taskIds, dispatchKey, fetchImpl);
   } catch (error) {
     workflowError = error;
     // A 401 means the cached installation token may have been revoked. Refresh
@@ -224,7 +236,7 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
       try {
         invalidateGitHubInstallationToken();
         token = await getGitHubInstallationToken(env, fetchImpl, clock.getTime());
-        await callWorkflowDispatch(config, token, taskIds, fetchImpl);
+        await callWorkflowDispatch(config, token, taskIds, dispatchKey, fetchImpl);
         workflowError = null;
       } catch (refreshError) {
         workflowError = refreshError;
