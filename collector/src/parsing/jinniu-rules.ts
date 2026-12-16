@@ -30,7 +30,7 @@ export interface JinniuColumnProfile {
 const currentLotteryRules = (section: string): ParsingRules => ({
   articleLinkSelector: 'a[href*="/topic/"]',
   titleSelector: '.big-tit h1,h1,.article-title,.post-title',
-  bodySelector: '.big-con,.article-content,.post-content,article,main',
+  bodySelector: '.big-con,.article-content,.post-content,.dz_content,article,main',
   dateSelector: '.publish-time,.post-time,.article-time,.date,.time,time',
   imageSelector: '.big-con img,.article-content img,.post-content img,article img',
   imageMode: 'article',

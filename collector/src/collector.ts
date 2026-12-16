@@ -4,6 +4,7 @@ import { ImageDownloader, ImageDownloadError, type DownloadedImage } from './ima
 import {
   decodeDocumentWritelnScript,
   extractExternalScriptUrls,
+  hasHydratedArticleBody,
   hasHydratedSectionBoundary,
   parseArticlePage,
   parseListPage,
@@ -75,6 +76,14 @@ interface TaskLocalStatistics {
   failedCount: number;
   retryCount: number;
   wallTimeMs: number;
+}
+
+function isStaticLibraryUrl(rawUrl: string): boolean {
+  try {
+    return /\/static\/label\//iu.test(new URL(rawUrl).pathname);
+  } catch {
+    return false;
+  }
 }
 
 type PageItemResult = { kind: 'success' | 'skipped' | 'failed' | 'pending'; index: number };
@@ -594,7 +603,7 @@ export class Collector {
   ): Promise<string> {
     const selector = task.parsingRules.listScopeSelector;
     if (!selector || hasHydratedSectionBoundary(html, selector)) return html;
-    const scriptUrls = extractExternalScriptUrls(html, pageUrl);
+    const scriptUrls = extractExternalScriptUrls(html, pageUrl).filter((url) => !isStaticLibraryUrl(url));
     if (scriptUrls.length < 10) return html;
 
     let hydrated = html;
@@ -613,6 +622,37 @@ export class Collector {
     return hydrated;
   }
 
+  private async hydrateDynamicArticleHtml(
+    html: string,
+    pageUrl: string,
+    client: HttpClient,
+    task: CollectorTask,
+    context: TaskContext,
+    local: TaskLocalStatistics,
+    maxRetries: number,
+    retryBaseDelayMs: number,
+  ): Promise<string> {
+    const bodySelector = task.parsingRules.bodySelector;
+    if (hasHydratedArticleBody(html, bodySelector)) return html;
+    const scriptUrls = extractExternalScriptUrls(html, pageUrl).filter((url) => !isStaticLibraryUrl(url));
+    let hydrated = html;
+    for (const scriptUrl of scriptUrls) {
+      if (!context.isAvailable()) break;
+      try {
+        const script = await this.fetchText(client, scriptUrl, task, context, local, maxRetries, retryBaseDelayMs);
+        const decoded = decodeDocumentWritelnScript(script.text);
+        if (decoded) hydrated += `\n${decoded}`;
+        if (hasHydratedArticleBody(hydrated, bodySelector)) break;
+      } catch (error) {
+        if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) break;
+        // A non-content asset must not prevent later static content chunks from
+        // being inspected; the article parser reports a real missing-body error
+        // if no usable payload exists.
+      }
+    }
+    return hydrated;
+  }
+
   private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot, parsedOverride?: ParsedArticle): Promise<ArticleRecord | undefined> {
     let finalArticleUrl = articleUrl;
     let parsed: ParsedArticle;
@@ -622,7 +662,16 @@ export class Collector {
       let html: string;
       try {
         const fetched = await this.fetchText(client, articleUrl, task, context, local, maxRetries, retryBaseDelayMs);
-        html = fetched.text;
+        html = await this.hydrateDynamicArticleHtml(
+          fetched.text,
+          fetched.finalUrl,
+          client,
+          task,
+          context,
+          local,
+          maxRetries,
+          retryBaseDelayMs,
+        );
         finalArticleUrl = fetched.finalUrl;
       } catch (error) {
         if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {

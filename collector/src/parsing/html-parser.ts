@@ -70,6 +70,17 @@ export function hasHydratedSectionBoundary(html: string, selector: string | unde
   return /(?:id|name)\s*=\s*["']top_[A-Za-z0-9_-]+["']/iu.test(rest);
 }
 
+/**
+ * Detail pages from the same source use the same static script-shell pattern
+ * as the homepage, but do not contain the article DOM until their external
+ * document.writeln payloads have been decoded. This never executes remote JS.
+ */
+export function hasHydratedArticleBody(html: string, selector: string | undefined): boolean {
+  if (!selector) return false;
+  const $ = load(html);
+  return $(selector).toArray().some((element) => normalizeText($(element).text()).length > 0);
+}
+
 function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: ParsingRules, index: number): { sourceUrl: string; article: ParsedArticle } | undefined {
   const block$ = load(elementHtml);
   const expectedHost = rules.siteHost?.toLowerCase().replace(/\.$/u, '');
@@ -200,8 +211,17 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
 export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
   if (rules.parserMode === 'forum') return parseForumPostPage(html, baseUrl, rules);
   const $ = load(html);
-  const title = extractArticleTitle($, rules.titleSelector);
-  const body = normalizeText($(rules.bodySelector).first().text());
+  const bodyElement = $(rules.bodySelector).first();
+  const body = normalizeText(bodyElement.text());
+  let title = extractArticleTitle($, rules.titleSelector);
+  // Some static script-shell pages expose useful current-issue content in a
+  // body block but only have a generic site title. Keep the article record
+  // attributable without inventing a lottery result: derive a compact title
+  // from the detected issue only for current-lottery rules.
+  if (!title && body && rules.contentPolicy === 'current-lottery') {
+    const issueNo = resolveIssue(body);
+    if (issueNo !== undefined) title = `${issueNo}期资料`;
+  }
   if (!title) {
     throw new Error(`Article title not found with selector: ${rules.titleSelector}`);
   }
@@ -231,6 +251,7 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
     : rules.imageMode === 'carousel'
       ? parseCarouselImageCandidates(html, baseUrl)
       : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
-  const issueText = rules.issueSelector ? normalizeText($(rules.issueSelector).first().text()) : `${title}\n${body}`;
+  const selectedIssueText = rules.issueSelector ? normalizeText($(rules.issueSelector).first().text()) : '';
+  const issueText = selectedIssueText || `${title}\n${body}`;
   return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo };
 }

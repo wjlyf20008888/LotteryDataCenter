@@ -346,6 +346,55 @@ test('collects multiple sites and columns with independent selectors, relative U
   }
 });
 
+test('hydrates a detail script shell before parsing its static article body', async () => {
+  const articleFragment = '<h1 class="title">350期挂牌解析</h1><div class="content">350期有效挂牌资料 特码 12</div>';
+  const encoded = Buffer.from(articleFragment, 'utf8').toString('base64');
+  let payloadRequests = 0;
+  const server = createServer((req, res) => {
+    const path = new URL(req.url ?? '/', `http://${req.headers.host}`).pathname;
+    if (path === '/site-a/list') {
+      send(res, 200, '<a class="a-link" href="/site-a/detail">350期挂牌解析</a>', 'text/html');
+      return;
+    }
+    if (path === '/site-a/detail') {
+      send(res, 200, '<script src="/site-a/article-payload.js"></script>', 'text/html');
+      return;
+    }
+    if (path === '/site-a/article-payload.js') {
+      payloadRequests += 1;
+      send(res, 200, `document.writeln(utf8to16(strdecode("${encoded}")));`, 'application/javascript');
+      return;
+    }
+    send(res, 404, 'not found', 'text/plain');
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== 'string');
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+    const parsedTask = parseCollectorJob({ tasks: [task(baseUrl, {
+      currentIssue: 350,
+      requireCurrentIssue: true,
+      parsingRules: {
+        articleLinkSelector: 'a.a-link',
+        titleSelector: 'h1.title',
+        bodySelector: '.content',
+        contentPolicy: 'current-lottery',
+      },
+    })] }).tasks[0];
+    const result = await new Collector({ urlPolicy: testPolicy(), store: new InMemoryCollectorStore() }).run({ tasks: [parsedTask] });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.results[0].articles.length, 1);
+    assert.equal(result.results[0].articles[0].title, '350期挂牌解析');
+    assert.equal(payloadRequests, 1);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 test('honors a task articleLimit without scheduling the remaining listing links', async () => {
   const mock = await startMockServer();
   try {
