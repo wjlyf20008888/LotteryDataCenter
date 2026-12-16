@@ -404,7 +404,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       const backoffSeconds = nextCommentBackoffSeconds(0);
       const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000).toISOString();
       await env.DB.batch([
-        env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(imageLastError ?? 'comment image upload failed', backoffSeconds, nextRunAt, nowIso, sourceId, columnId),
+        env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(nextCursor), imageLastError ?? 'comment image upload failed', backoffSeconds, nextRunAt, nowIso, sourceId, columnId),
         env.DB.prepare(`UPDATE comment_sync_runs SET status='partial',pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error=?,finished_at=? WHERE run_id=?`).bind(page - 1, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, imageLastError ?? 'comment image upload failed', nowIso, runId),
       ]);
       return { status: 'partial', runId, pagesScanned: page - 1, discovered, inserted, updated, visibleTotal, error: imageLastError ?? 'comment image upload failed' };
@@ -421,10 +421,18 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       ? Number((error as { retryAfterSeconds: number }).retryAfterSeconds) : undefined;
     const backoffSeconds = nextCommentBackoffSeconds(Number(previous?.backoffSeconds ?? 0), requestedBackoff);
     const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000).toISOString();
+    const recoveryCursor: CommentCursor = {
+      schemaVersion: 1,
+      pageUrl: list.toString(),
+      lastCommentKey: lastKey ?? cursor.lastCommentKey,
+      newestPostedAt: newestPostedAt ?? cursor.newestPostedAt,
+      updatedAt: nowIso,
+    };
+    const resumable = message === 'comment_sync_time_budget_exceeded';
     await env.DB.batch([
-      env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(message.slice(0, 500), backoffSeconds, nextRunAt, nowIso, sourceId, columnId),
-      env.DB.prepare(`UPDATE comment_sync_runs SET status='failed',pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,last_error=?,finished_at=? WHERE run_id=?`).bind(page - 1, discovered, inserted, updated, message.slice(0, 500), nowIso, runId),
+      env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(recoveryCursor), message.slice(0, 500), backoffSeconds, nextRunAt, nowIso, sourceId, columnId),
+      env.DB.prepare(`UPDATE comment_sync_runs SET status=?,pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error=?,finished_at=? WHERE run_id=?`).bind(resumable ? 'partial' : 'failed', page - 1, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, message.slice(0, 500), nowIso, runId),
     ]);
-    return { status: 'failed', runId, pagesScanned: page - 1, discovered, inserted, updated, error: message };
+    return { status: resumable ? 'partial' : 'failed', runId, pagesScanned: page - 1, discovered, inserted, updated, error: message };
   }
 }

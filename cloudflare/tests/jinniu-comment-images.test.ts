@@ -48,6 +48,7 @@ describe('Jinniu comment image publication', () => {
 
   afterEach(async () => {
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     await local?.dispose();
   });
 
@@ -93,6 +94,7 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM comment_images').first<number>('count')).toBe(0);
     expect(await env.DB.prepare('SELECT status FROM comment_sync_state').first<string>('status')).toBe('backoff');
     expect(await env.DB.prepare('SELECT image_failed_count FROM comment_sync_runs').first<number>('image_failed_count')).toBe(1);
+    expect(JSON.parse((await env.DB.prepare('SELECT cursor_json AS cursor FROM comment_sync_state').first<{ cursor: string }>())!.cursor).lastCommentKey).toBe('native:9001');
   });
 
   it('recovers a stale running sync before claiming a new run', async () => {
@@ -116,4 +118,5 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare('SELECT status,cursor_json AS cursor FROM comment_sync_state').first()).toMatchObject({ status: 'idle' });
     expect(JSON.parse((await env.DB.prepare('SELECT cursor_json AS cursor FROM comment_sync_state').first<{ cursor: string }>())!.cursor).lastCommentKey).toBe('native:9001');
   });
+
 });
