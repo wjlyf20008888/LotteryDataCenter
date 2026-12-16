@@ -7,7 +7,7 @@ import worker from '../src/index';
 import { articleCenterNav } from '../src/admin-view';
 
 const origin = 'https://article-admin.test';
-const password = 'article-admin-test-password';
+const password = 'test-article-admin-password';
 const pepper = '09'.repeat(32);
 
 describe('admin article center', () => {
