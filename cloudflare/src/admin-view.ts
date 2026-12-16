@@ -5,6 +5,7 @@ import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting } from './collection-control';
 import type { CommentListQuery } from './comment-admin';
+import { adminLabel, collectionTaskStatusLabels, commentCategoryLabels, commentFilterStateLabels, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
@@ -142,8 +143,10 @@ export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): 
 export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string): string {
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/comments?offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
   const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/comments?offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
-  const cards = result.items.length ? result.items.map((item) => `<article class="comment-card"><header><strong>${escapeHtml(item.author)}</strong><span class="muted">${escapeHtml(formatBeijingDateTime(String(item.postedAt ?? '')))}</span><span class="dispatch-badge">${escapeHtml(String(item.category ?? 'unknown'))}</span></header><p>${escapeHtml(item.bodyText)}</p><footer><span class="muted">${escapeHtml(String(item.sourceName ?? ''))} / ${escapeHtml(String(item.columnName ?? ''))} · ${item.issueNo ?? '期号未知'} · ${escapeHtml(String(item.filterState ?? ''))}</span><a href="${escapeHtml(String(item.sourceUrl ?? '#'))}" rel="noreferrer noopener">原文</a></footer></article>`).join('') : '<p class="muted">暂无评论记录；请先创建绑定多说评论入口的来源栏目。</p>';
-  return `<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${['current-lottery','historical','conversation','advertisement','unknown'].map((value) => `<option value="${value}"${query.category === value ? ' selected' : ''}>${value}</option>`).join('')}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${['accepted','pending','blocked'].map((value) => `<option value="${value}"${query.filterState === value ? ' selected' : ''}>${value}</option>`).join('')}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">同步接口只在 COMMENT_SYNC_ENABLED=true 且来源栏目已绑定 /pinglun.html 时工作；默认不创建 GitHub Actions 任务。</p><form class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>来源 ID<input name="sourceId" type="number" min="1" required></label><label>栏目 ID<input name="columnId" type="number" min="1" required></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit">执行一次增量同步</button></form></section><section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于绑定的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>来源 ID<input name="sourceId" type="number" min="1" required></label><label>栏目 ID<input name="columnId" type="number" min="1" required></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit">保存筛选规则</button></form></section>`;
+  const cards = result.items.length ? result.items.map((item) => `<article class="comment-card"><header><strong>${escapeHtml(item.author)}</strong><span class="muted">${escapeHtml(formatBeijingDateTime(String(item.postedAt ?? '')))}</span><span class="dispatch-badge">${escapeHtml(adminLabel(commentCategoryLabels, item.category))}</span></header><p>${escapeHtml(item.bodyText)}</p><footer><span class="muted">${escapeHtml(String(item.sourceName ?? ''))} / ${escapeHtml(String(item.columnName ?? ''))} · ${item.issueNo ?? '期号未知'} · ${escapeHtml(adminLabel(commentFilterStateLabels, item.filterState))}</span><a href="${escapeHtml(String(item.sourceUrl ?? '#'))}" rel="noreferrer noopener">原文</a></footer></article>`).join('') : '<p class="muted">暂无评论记录；请先创建绑定多说评论入口的来源栏目。</p>';
+  const categoryOptions = Object.entries(commentCategoryLabels).map(([value, label]) => `<option value="${value}"${query.category === value ? ' selected' : ''}>${label}</option>`).join('');
+  const filterStateOptions = Object.entries(commentFilterStateLabels).map(([value, label]) => `<option value="${value}"${query.filterState === value ? ' selected' : ''}>${label}</option>`).join('');
+  return `<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">同步接口只在 COMMENT_SYNC_ENABLED=true 且来源栏目已绑定 /pinglun.html 时工作；默认不创建 GitHub Actions 任务。</p><form class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>来源 ID<input name="sourceId" type="number" min="1" required></label><label>栏目 ID<input name="columnId" type="number" min="1" required></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit">执行一次增量同步</button></form></section><section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于绑定的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>来源 ID<input name="sourceId" type="number" min="1" required></label><label>栏目 ID<input name="columnId" type="number" min="1" required></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit">保存筛选规则</button></form></section>`;
 }
 
 function adminDate(value: string | null | undefined): string {
@@ -295,7 +298,7 @@ function selected(value: string, expected: string): string { return value === ex
 
 function licenseOptions(value: string): string {
   return ['approved', 'pending_review', 'rejected', 'suspended', 'expired']
-    .map((status) => `<option value="${status}"${selected(value, status)}>${status}</option>`).join('');
+    .map((status) => `<option value="${status}"${selected(value, status)}>${adminLabel(sourceLicenseLabels, status)}</option>`).join('');
 }
 
 function sourceEditForm(source: SourceOverview, csrf: string): string {
@@ -404,11 +407,7 @@ export function sourcesContent(sources: SourceOverview[], csrf: string): string 
 
 export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string, taskDeleteNotice?: string): string {
   if (!rows.length) return '<section class="panel"><p>暂无采集任务。</p></section>';
-  const label: Record<string, string> = {
-    queued: '排队中', dispatching: '正在分发', dispatched: '已分发，等待执行', claimed: '已领取', running: '采集中',
-    partial: '部分完成', retry_wait: '等待重试', paused: '已暂停', succeeded: '已完成', no_update: '无新增内容',
-    failed: '采集失败', cancelled: '已取消',
-  };
+  const label = collectionTaskStatusLabels;
   const deletable = new Set(['queued', 'failed', 'cancelled', 'no_update', 'retry_wait', 'partial']);
   const body = rows.map((row) => {
     const status = String(row.status ?? '');
@@ -457,7 +456,7 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
   const durations = (dispatch.durations ?? {}) as Record<string, unknown>;
   const duration = (value: unknown): string => Number.isFinite(Number(value)) ? `${Math.round(Number(value) / 1000)} 秒` : '等待中';
   return `<section class="panel dispatch-detail"><h2>分发详情</h2><dl>
-    <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(task.status)}</dd>
+    <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(adminLabel(collectionTaskStatusLabels, task.status))}</dd>
     <dt>来源/栏目</dt><dd>${escapeHtml(task.sourceKey)} / ${escapeHtml(task.columnKey)}</dd>
     <dt>Dispatch Key</dt><dd><code>${escapeHtml(dispatch.dispatchKey)}</code></dd>
     <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
