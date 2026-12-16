@@ -787,4 +787,3 @@ export class Collector {
     }
   }
 }
-
