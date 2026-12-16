@@ -89,7 +89,13 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
   const blockHtml = block$.html() ?? elementHtml;
   const imageCandidates = parseArticleImageCandidates(blockHtml, baseUrl, 'img');
   const imageUrls = imageCandidates.map((candidate) => candidate.url);
-  const sourceUrl = `${baseUrl.replace(/#.*$/u, '')}#inline-block-${index + 1}`;
+  // Fragments are intentionally rejected by the Worker source-url policy: they
+  // are client-side locations, not a stable same-origin resource identity.
+  // Keep each inline block distinct with a query parameter instead.
+  const source = new URL(baseUrl);
+  source.hash = '';
+  source.searchParams.set('__lcd_inline_block', String(index + 1));
+  const sourceUrl = source.href;
   return {
     sourceUrl,
     article: {

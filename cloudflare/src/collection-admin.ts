@@ -3,6 +3,7 @@ import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverv
 import { enqueueTask } from './collection-tasks';
 import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
 import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
+import { collectorRunStatusLabels } from './admin-labels';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
 import { persistCurrentIssueState, resolveCurrentIssue } from './current-issue';
 
@@ -109,6 +110,23 @@ function collectionOutcome(taskStatus: unknown, progress: unknown, dispatchState
   return { code: dispatchState, label: dispatchStateLabels[dispatchState] };
 }
 
+function dispatchDisplayLabel(row: DispatchDetailRow, state: DispatchState): string {
+  if (state === 'failed' && row.githubStatus === 'completed' && row.runnerStatus && row.runnerStatus !== 'not_started') {
+    return '采集执行失败';
+  }
+  return dispatchStateLabels[state];
+}
+
+function parseStatistics(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as unknown;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
 async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, unknown> | null> {
   const task = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.status,t.progress,t.last_error AS lastError,
       t.created_at AS createdAt,t.updated_at AS updatedAt,s.source_key AS sourceKey,c.column_key AS columnKey
@@ -126,13 +144,20 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
     FROM collector_dispatches ORDER BY created_at DESC LIMIT 100`).all<DispatchDetailRow>();
   const row = (rows.results ?? []).find((candidate) => parseTaskIds(candidate.taskIdsJson).includes(taskId));
   if (!row) return { task, dispatch: null };
+  const run = await env.DB.prepare(`SELECT status,statistics_json AS statisticsJson,resume_state_json AS resumeState,error
+    FROM collector_runs WHERE task_id=? ORDER BY created_at DESC LIMIT 1`).bind(taskId).first<{ status: string; statisticsJson: string; resumeState: string | null; error: string | null }>();
   const state = asDispatchState(row.dispatchState);
   const outcome = collectionOutcome(task.status, task.progress, state);
   const dispatch = {
     ...row,
     taskIds: parseTaskIds(row.taskIdsJson),
     dispatchState: state,
-    dispatchLabel: dispatchStateLabels[state],
+    dispatchLabel: dispatchDisplayLabel(row, state),
+    collectorStatus: run?.status ?? null,
+    collectorStatusLabel: run ? (collectorRunStatusLabels[run.status] ?? run.status) : null,
+    runStatistics: parseStatistics(run?.statisticsJson),
+    runResumeState: run?.resumeState ?? null,
+    runError: run?.error ?? null,
     collectionOutcome: outcome.code,
     collectionOutcomeLabel: outcome.label,
     actionsRunId: row.externalRunId,
@@ -472,7 +497,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     if (path === '/api/admin/tasks' && request.method === 'GET') {
       const limit = Math.max(1, Math.min(100, Number(new URL(request.url).searchParams.get('limit') ?? '50') || 50));
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
-        t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
+        t.retry_after AS retryAfter,t.next_run_at AS nextRunAt,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
         s.source_key AS sourceKey,c.column_key AS columnKey FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
         ORDER BY t.id DESC LIMIT ?`).bind(limit).all();
       return response({ items: rows.results ?? [] });
@@ -516,7 +541,8 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method !== 'POST') return methodNotAllowed('POST');
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method === 'POST') {
-      const existing = await env.DB.prepare('SELECT status,active_run_id AS activeRunId FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string; activeRunId: string | null }>();
+      const existing = await env.DB.prepare(`SELECT t.status,t.active_run_id AS activeRunId,r.status AS runStatus
+        FROM collection_tasks t LEFT JOIN collector_runs r ON r.run_id=t.active_run_id WHERE t.id=?`).bind(taskId).first<{ status: string; activeRunId: string | null; runStatus: string | null }>();
       if (!existing) return bad('任务不存在。', 404);
       if (!['queued', 'running'].includes(existing.status)) return bad('任务当前状态不允许取消。', 409);
       const now = nowIso();
@@ -527,6 +553,11 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
             SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND status='running' AND cancel_requested=0
           )`).bind(now, now, existing.activeRunId, taskId, existing.activeRunId).run();
         if (runCancelled.meta.changes === 1) return response({ ok: true });
+        // Do not clear the task lease while the active Run is still running:
+        // that would leave an orphan collector_runs row which can never pass
+        // the 0016 finalization guard. The caller can retry cancellation after
+        // the concurrent finalization has settled.
+        if (existing.runStatus === 'running') return bad('任务正在提交结果，请稍后重试取消。', 409);
       }
       const result = await env.DB.prepare(`UPDATE collection_tasks SET cancel_requested=1,status='cancelled',progress='cancelled',
         finished_at=?,next_run_at=NULL,retry_after=NULL,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL,updated_at=?

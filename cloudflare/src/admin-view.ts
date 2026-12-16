@@ -5,7 +5,7 @@ import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting } from './collection-control';
 import type { CommentListQuery } from './comment-admin';
-import { adminLabel, collectionTaskStatusLabels, commentCategoryLabels, commentFilterStateLabels, sourceLicenseLabels } from './admin-labels';
+import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
@@ -411,13 +411,13 @@ export function collectionContent(rows: Array<Record<string, unknown>>, csrf: st
   const deletable = new Set(['queued', 'failed', 'cancelled', 'no_update', 'retry_wait', 'partial']);
   const body = rows.map((row) => {
     const status = String(row.status ?? '');
-    const resume = row.resumeState ? `续采：${escapeHtml(String(row.resumeState).slice(0, 160))}` : '';
+    const resume = resumeProgressLabel(row.resumeState, row.nextRunAt);
     const id = escapeHtml(row.id);
     const dispatch = status === 'queued' && row.columnKey ? `<form class="dispatch-form" action="/admin/tasks/${id}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
     const deleteCheckbox = `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}" title="安全删除会按策略跳过不可删除任务；彻底删除会删除任务控制记录">`;
     const deleteButton = deletable.has(status) ? `<form class="inline-form" action="/admin/tasks/${id}/delete" method="post" onsubmit="return confirm('确认删除任务 ${id}？仅删除任务记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="submit">删除</button></form>` : '';
     const forceDeleteButton = `<form class="inline-form" action="/admin/tasks/${id}/force-delete" method="post" onsubmit="return confirm('确认彻底删除任务 ${id}？只删除任务、执行记录、Ledger 和分发控制记录，不删除文章、图片或 R2 对象；正在执行的任务仍会被保护。');">${csrfField(csrf)}<button class="danger" type="submit">彻底删除</button></form>`;
-    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}${forceDeleteButton}</td></tr>`;
+    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(collectionTaskTypeLabels[String(row.taskType ?? '')] ?? row.taskType ?? '—')}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(collectionProgressLabels[String(row.progress ?? '')] ?? row.progress ?? '—')}<br><small>${escapeHtml(resume)}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}${forceDeleteButton}</td></tr>`;
   }).join('');
   const notice = taskDeleteNotice ? `<p class="notice success" role="status">${escapeHtml(taskDeleteNotice)}</p>` : '';
   return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p>${notice}<div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认按所选方式处理任务？安全删除会跳过有执行证据的任务；彻底删除只清理任务控制记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="button" id="select-all-tasks">选择所有任务</button> <button class="secondary" type="submit" name="deleteMode" value="safe">安全删除选中任务</button> <button class="danger" type="submit" name="deleteMode" value="force">彻底删除选中任务</button></form><p class="muted">安全删除遵守保护策略；彻底删除跳过历史证据检查，但仍保护正在执行、有效租约和活动分发的任务。两种方式都不会删除文章、图片或 R2 对象。</p></section>
@@ -455,15 +455,21 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
   ];
   const durations = (dispatch.durations ?? {}) as Record<string, unknown>;
   const duration = (value: unknown): string => Number.isFinite(Number(value)) ? `${Math.round(Number(value) / 1000)} 秒` : '等待中';
+  const statistics = (dispatch.runStatistics ?? {}) as Record<string, unknown>;
+  const metric = (key: string): string => statistics[key] === undefined ? '—' : String(statistics[key]);
+  const failureSamples = Array.isArray(statistics.failureSamples) ? statistics.failureSamples as Array<Record<string, unknown>> : [];
+  const failureDetails = failureSamples.length ? `<details><summary>失败样本（${failureSamples.length}）</summary><ul>${failureSamples.map((item) => `<li>${escapeHtml(item.stage)} · ${escapeHtml(item.url ?? '—')} · ${escapeHtml(item.message ?? '—')}</li>`).join('')}</ul></details>` : '';
   return `<section class="panel dispatch-detail"><h2>分发详情</h2><dl>
     <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(adminLabel(collectionTaskStatusLabels, task.status))}</dd>
     <dt>来源/栏目</dt><dd>${escapeHtml(task.sourceKey)} / ${escapeHtml(task.columnKey)}</dd>
     <dt>Dispatch Key</dt><dd><code>${escapeHtml(dispatch.dispatchKey)}</code></dd>
     <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
+    <dt>Collector 状态</dt><dd>${escapeHtml(dispatch.collectorStatusLabel ?? '未领取')}</dd>
     <dt>最终采集结果</dt><dd>${escapeHtml(dispatch.collectionOutcomeLabel ?? '未确定')}</dd>
     <dt>GitHub Run</dt><dd>${dispatch.githubRunUrl ? `<a href="${escapeHtml(dispatch.githubRunUrl)}" target="_blank" rel="noreferrer">${escapeHtml(dispatch.actionsRunId ?? '等待中')}</a>` : escapeHtml(dispatch.actionsRunId ?? '等待中')}</dd>
     ${times.map(([name, value]) => `<dt>${name}</dt><dd>${waiting(value)} <small>北京时间</small></dd>`).join('')}
-    <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
+    <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? dispatch.runError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
+    <dt>采集统计</dt><dd>候选 ${escapeHtml(metric('candidateCount'))}；解析成功 ${escapeHtml(metric('articleCount'))}；失败 ${escapeHtml(metric('failedCount'))}；图片 ${escapeHtml(metric('imageCount'))}；请求 ${escapeHtml(metric('requestCount'))}；耗时 ${escapeHtml(metric('wallTimeMs'))} ms${failureDetails}</dd>
     <dt>分发耗时</dt><dd>${duration(durations.dispatchMs)}</dd><dt>排队耗时</dt><dd>${duration(durations.queueMs)}</dd><dt>采集耗时</dt><dd>${duration(durations.collectionMs)}</dd><dt>总耗时</dt><dd>${duration(durations.totalMs)}</dd>
   </dl><a class="secondary button-link" href="/admin/collection">返回采集任务</a></section>`;
 }

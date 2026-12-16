@@ -53,6 +53,8 @@ test('hydrated Jinniu static blocks discover current and historical articles wit
   assert.equal(parsed.inlineArticles?.[0]?.article.issueNo, 350);
   assert.match(parsed.inlineArticles?.[0]?.article.body ?? '', /350期/);
   assert.doesNotMatch(parsed.inlineArticles?.[0]?.article.body ?? '', /投注广告/);
+  assert.equal(new URL(parsed.inlineArticles?.[0]?.sourceUrl ?? '').hash, '');
+  assert.equal(new URL(parsed.inlineArticles?.[0]?.sourceUrl ?? '').searchParams.get('__lcd_inline_block'), '1');
   assert.equal(parsed.inlineArticles?.[1]?.article.issueNo, 349);
 });
 
