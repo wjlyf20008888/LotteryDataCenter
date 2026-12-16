@@ -13,7 +13,7 @@ export interface ArticleListQuery {
 
 export interface ArticleFilterOptions {
   sources: Array<{ id: number; name: string; sourceKey: string }>;
-  columns: Array<{ id: number; name: string; sourceId: number }>;
+  columns: Array<{ id: number; name: string; sourceId: number; sourceName: string; columnKey: string }>;
 }
 
 export interface AdminArticleListItem {
@@ -158,11 +158,11 @@ export function parseArticleListQuery(search: URLSearchParams): ArticleListQuery
 export async function listArticleFilterOptions(env: Env): Promise<ArticleFilterOptions> {
   const [sources, columns] = await env.DB.batch([
     env.DB.prepare('SELECT id,name,source_key AS sourceKey FROM sources ORDER BY name,id'),
-    env.DB.prepare('SELECT id,name,source_id AS sourceId FROM source_columns ORDER BY source_id,name,id'),
+    env.DB.prepare('SELECT c.id,c.name,c.source_id AS sourceId,c.column_key AS columnKey,s.name AS sourceName FROM source_columns c JOIN sources s ON s.id=c.source_id ORDER BY c.source_id,c.name,c.id'),
   ]);
   return {
     sources: (sources.results as Array<Record<string, unknown>> ?? []).map((row) => ({ id: Number(row.id), name: String(row.name), sourceKey: String(row.sourceKey) })),
-    columns: (columns.results as Array<Record<string, unknown>> ?? []).map((row) => ({ id: Number(row.id), name: String(row.name), sourceId: Number(row.sourceId) })),
+    columns: (columns.results as Array<Record<string, unknown>> ?? []).map((row) => ({ id: Number(row.id), name: String(row.name), sourceId: Number(row.sourceId), sourceName: String(row.sourceName), columnKey: String(row.columnKey) })),
   };
 }
 

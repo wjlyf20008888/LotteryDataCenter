@@ -71,6 +71,7 @@ export async function cleanupExpiredArchives(env: Env, today = beijingDate(), ba
   const orphaned = await env.DB.prepare(
     `SELECT i.id, i.object_key as objectKey FROM images i WHERE i.is_deleted=0
      AND NOT EXISTS (SELECT 1 FROM article_images ai JOIN articles a ON a.id=ai.article_id WHERE ai.image_id=i.id AND a.is_deleted=0)
+     AND NOT EXISTS (SELECT 1 FROM comment_images ci JOIN collection_comments cc ON cc.id=ci.comment_id WHERE ci.image_id=i.id)
      AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)
      ORDER BY i.id LIMIT ?`,
   ).bind(batchSize).all<{ id: number; objectKey: string }>();

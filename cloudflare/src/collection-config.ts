@@ -58,6 +58,10 @@ export interface SourceInput {
 
 interface UrlValidationOptions {
   allowLocalTestEndpoints?: boolean;
+  /** Explicitly configured public HTTPS ports; empty by default preserves 443-only registration. */
+  allowPublicHttpsPorts?: readonly number[];
+  /** Exact hostnames paired with the non-default port allowlist. */
+  allowPublicHttpsHosts?: readonly string[];
 }
 
 export type LicenseStatus = 'approved' | 'pending_review' | 'rejected' | 'suspended' | 'expired';
@@ -158,10 +162,24 @@ function isLoopbackHostname(hostname: string): boolean {
 function url(value: unknown, field: string, options: UrlValidationOptions = {}): string {
   const parsed = new URL(text(value, field, 2048));
   const localTestEndpoint = options.allowLocalTestEndpoints === true && parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+  const nonDefaultHttpsPort = parsed.protocol === 'https:' && parsed.port && parsed.port !== '443';
+  const explicitPublicPort = nonDefaultHttpsPort
+    && options.allowPublicHttpsPorts?.includes(Number(parsed.port))
+    && options.allowPublicHttpsHosts?.some((host) => host.toLowerCase() === parsed.hostname.toLowerCase());
   if ((!localTestEndpoint && parsed.protocol !== 'https:') || parsed.username || parsed.password || parsed.hash
-    || (!localTestEndpoint && parsed.port && parsed.port !== '443')
+    || (!localTestEndpoint && nonDefaultHttpsPort && !explicitPublicPort)
     || (!localTestEndpoint && isUnsafeRegistrationHostname(parsed.hostname))) throw new Error(`${field} must be a public HTTPS URL`);
   return parsed.toString();
+}
+
+function configuredPublicHttpsPorts(env: Env): readonly number[] {
+  return (env.SOURCE_ALLOWED_HTTPS_PORTS ?? '').split(',').map((value) => Number(value.trim())).filter((value) => Number.isInteger(value) && value >= 1 && value <= 65535);
+}
+
+function configuredPublicHttpsHosts(env: Env): readonly string[] {
+  return (env.SOURCE_ALLOWED_HTTPS_HOSTS ?? '').split(',')
+    .map((value) => value.trim().toLowerCase())
+    .filter((value) => /^[a-z0-9.-]+$/.test(value));
 }
 
 function positiveInt(value: unknown, field: string, fallback: number, max: number): number {
@@ -190,8 +208,12 @@ export function validateParsingRules(value: unknown): CollectorParsingRules {
     titleSelector: required('titleSelector'),
     bodySelector: required('bodySelector'),
   };
-  for (const key of ['articleLinkAttribute', 'dateSelector', 'imageSelector', 'imageAttribute', 'nextPageSelector', 'nextPageAttribute'] as const) {
+  for (const key of ['articleLinkAttribute', 'dateSelector', 'imageSelector', 'imageAttribute', 'nextPageSelector', 'nextPageAttribute', 'siteHost', 'listScopeSelector', 'staticBlockSelector'] as const) {
     if (rules[key] !== undefined) result[key] = text(rules[key], `parsingRules.${key}`, 500);
+  }
+  if (rules.contentPolicy !== undefined) {
+    if (rules.contentPolicy !== 'none' && rules.contentPolicy !== 'current-lottery') throw new Error('parsingRules.contentPolicy is invalid');
+    result.contentPolicy = rules.contentPolicy;
   }
   for (const key of ['imageSelectors', 'imageAttributes'] as const) {
     if (rules[key] !== undefined) {
@@ -344,7 +366,7 @@ export async function listSourceOverviews(env: Env): Promise<SourceOverview[]> {
 }
 
 export async function createSource(env: Env, input: SourceInput): Promise<number> {
-  const value = validateSourceInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const value = validateSourceInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local', allowPublicHttpsPorts: configuredPublicHttpsPorts(env), allowPublicHttpsHosts: configuredPublicHttpsHosts(env) });
   const now = nowIso();
   const row = await env.DB.prepare(`INSERT INTO sources(source_key,name,base_url,homepage_url,lottery_id,license_status,access_status,is_enabled,
     request_timeout_ms,concurrency_limit,retry_limit,rules_version,created_at,updated_at)
@@ -357,7 +379,7 @@ export async function createSource(env: Env, input: SourceInput): Promise<number
 }
 
 export async function updateSource(env: Env, id: number, input: SourceInput): Promise<void> {
-  const value = validateSourceInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const value = validateSourceInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local', allowPublicHttpsPorts: configuredPublicHttpsPorts(env), allowPublicHttpsHosts: configuredPublicHttpsHosts(env) });
   const existing = await env.DB.prepare('SELECT license_status AS licenseStatus, access_status AS accessStatus FROM sources WHERE id=?').bind(id).first<{ licenseStatus: string; accessStatus: string }>();
   if (!existing) throw new Error('source not found');
   const result = await env.DB.prepare(`UPDATE sources SET source_key=?,name=?,base_url=?,homepage_url=?,lottery_id=?,license_status=?,access_status=?,is_enabled=?,request_timeout_ms=?,
@@ -375,7 +397,7 @@ export async function setSourceEnabled(env: Env, id: number, enabled: boolean): 
 }
 
 export async function createColumn(env: Env, sourceId: number, input: ColumnInput): Promise<number> {
-  const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local', allowPublicHttpsPorts: configuredPublicHttpsPorts(env), allowPublicHttpsHosts: configuredPublicHttpsHosts(env) });
   const source = await env.DB.prepare('SELECT id FROM sources WHERE id=?').bind(sourceId).first<{ id: number }>();
   if (!source) throw new Error('source not found');
   const now = nowIso();
@@ -387,7 +409,7 @@ export async function createColumn(env: Env, sourceId: number, input: ColumnInpu
 }
 
 export async function updateColumn(env: Env, id: number, input: ColumnInput): Promise<void> {
-  const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local' });
+  const value = validateColumnInput(input, { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local', allowPublicHttpsPorts: configuredPublicHttpsPorts(env), allowPublicHttpsHosts: configuredPublicHttpsHosts(env) });
   const result = await env.DB.prepare(`UPDATE source_columns SET column_key=?,name=?,list_url=?,rules_json=?,schedule_json=?,article_limit=?,image_limit=?,article_limit_mode=?,image_limit_mode=?,auto_schedule_enabled=?,is_enabled=?,rules_version=rules_version+1,updated_at=? WHERE id=?`)
     .bind(value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson, value.articleLimit, value.imageLimit, value.articleLimitMode, value.imageLimitMode, value.autoScheduleEnabled, value.isEnabled, nowIso(), id).run();
   if (result.meta.changes !== 1) throw new Error('column not found');

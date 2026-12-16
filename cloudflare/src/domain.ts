@@ -7,6 +7,12 @@ export interface Env {
   IMAGES_BUCKET: R2Bucket;
   SOURCE_BASE_URL: string;
   SOURCE_KEY: string;
+  /** Comma-separated explicit public HTTPS ports for source registration; unset means 443 only. */
+  SOURCE_ALLOWED_HTTPS_PORTS?: string;
+  /** Comma-separated exact hostnames allowed to use non-default HTTPS ports. */
+  SOURCE_ALLOWED_HTTPS_HOSTS?: string;
+  COMMENT_SYNC_ENABLED?: string;
+  COMMENT_SYNC_MAX_PAGES?: string;
   SCHEDULED_JOBS_ENABLED?: string;
   ADMIN_TOKEN?: string;
   ADMIN_PASSWORD_PEPPER?: string;
@@ -91,6 +97,10 @@ export interface CollectorParsingRules {
   parserMode?: 'article' | 'forum';
   forumPageMode?: 'single' | 'linked';
   issueSelector?: string;
+  siteHost?: string;
+  listScopeSelector?: string;
+  staticBlockSelector?: string;
+  contentPolicy?: 'none' | 'current-lottery';
   nextPageSelector?: string;
   nextPageAttribute?: string;
   maxPages?: number;

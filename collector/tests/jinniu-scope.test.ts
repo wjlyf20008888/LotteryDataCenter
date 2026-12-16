@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { parseListPage } from '../src/parsing/html-parser.js';
+import { filterCurrentLotteryContent } from '../src/parsing/content-filter.js';
+import { JINNIU_BASE_URL, JINNIU_COMMENT_PROFILE, JINNIU_ORDINARY_COLUMNS, JINNIU_EXCLUDED_COLUMNS } from '../src/parsing/jinniu-rules.js';
+import { advanceJinniuCommentCursor, parseJinniuCommentPage } from '../src/comments/jinniu-comments.js';
+
+test('Jinniu scope contains exactly 12 ordinary candidates and seven explicit exclusions', () => {
+  assert.equal(JINNIU_ORDINARY_COLUMNS.length, 12);
+  assert.equal(JINNIU_ORDINARY_COLUMNS.filter((item) => item.candidateMode === 'direct').length, 7);
+  assert.equal(JINNIU_ORDINARY_COLUMNS.filter((item) => item.candidateMode === 'filtered').length, 5);
+  assert.equal(JINNIU_EXCLUDED_COLUMNS.length, 7);
+  for (const column of JINNIU_ORDINARY_COLUMNS) {
+    assert.equal(column.listUrl, JINNIU_BASE_URL);
+    assert.equal(column.parsingRules.contentPolicy, 'current-lottery');
+    assert.equal(column.parsingRules.siteHost, 'wuujou.8onmt-kne3l-yqdoqc.cyou');
+    assert.equal(column.safety.articleLimitMode, 'auto');
+    assert.equal(column.safety.imageLimitMode, 'auto');
+  }
+});
+
+test('homepage section scope does not discover links from another section', () => {
+  const html = `<section id="top_10"><a href="/topic/160693.html">挂牌</a></section><section id="top_11"><a href="/topic/216309.html">金牛</a></section>`;
+  const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
+  assert.deepEqual(parseListPage(html, JINNIU_BASE_URL, rules).articleUrls, [`${JINNIU_BASE_URL}topic/160693.html`]);
+});
+
+test('static content blocks produce separate articles and never promote the homepage itself', () => {
+  const rules = { ...JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '红字解析')!.parsingRules };
+  const parsed = parseListPage(`<section id="top_4"><li class="topic-item"><h1>349期红字</h1><div class="article-content">349期有效正文 特码 12</div></li><li class="topic-item"><h1>348期旧资料</h1><div class="article-content">348期历史内容</div></li></section><section id="top_11"><li class="topic-item"><h1>349期其他栏目</h1><div class="article-content">不应采集</div></li></section>`, JINNIU_BASE_URL, rules);
+  assert.equal(parsed.articleUrls.length, 0);
+  assert.equal(parsed.inlineArticles?.length, 2);
+  assert.equal(parsed.inlineArticles?.[0]?.article.title, '349期红字');
+});
+
+test('current issue filter extracts only the requested issue and rejects placeholders', () => {
+  const accepted = filterCurrentLotteryContent({
+    title: '349期挂牌解析',
+    body: '349期\n本期特码 12，生肖牛\n348期历史结果 08',
+    sourceUrl: `${JINNIU_BASE_URL}topic/1.html`,
+    finalUrl: `${JINNIU_BASE_URL}topic/1.html`,
+    siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
+    currentIssue: 349,
+    detectedIssue: 349,
+    policy: 'current-lottery',
+  });
+  assert.equal(accepted.accepted, true);
+  assert.match(accepted.body, /349期/);
+  assert.doesNotMatch(accepted.body, /348期/);
+
+  const placeholder = filterCurrentLotteryContent({
+    title: '349期正版玄机',
+    body: '349期\n？00',
+    sourceUrl: `${JINNIU_BASE_URL}topic/2.html`,
+    finalUrl: `${JINNIU_BASE_URL}topic/2.html`,
+    siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
+    currentIssue: 349,
+    detectedIssue: 349,
+    policy: 'current-lottery',
+  });
+  assert.equal(placeholder.accepted, false);
+  assert.equal(placeholder.reason, 'placeholder-only');
+});
+
+test('current issue filter rejects an external final detail page but permits external CDN images later', () => {
+  const result = filterCurrentLotteryContent({
+    title: '349期资料',
+    body: '349期 特码 12 生肖牛',
+    sourceUrl: `${JINNIU_BASE_URL}topic/3.html`,
+    finalUrl: 'https://external.example/details/3',
+    siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
+    currentIssue: 349,
+    detectedIssue: 349,
+    policy: 'current-lottery',
+  });
+  assert.equal(result.accepted, false);
+  assert.equal(result.reason, 'external-detail');
+});
+
+test('comment parser keeps rendered .ecomment data and ignores outer-page promotions', () => {
+  const html = `<div id="lgyPl_v2_id"><span id="lgyPl_v2_comment_total">39642</span>
+    <a href="https://ad.example/">推广</a>
+    <div class="ecomment"><span class="ecommentauthor">关注者</span><span class="ecommenttime">17分钟前</span><div class="ecommentcontent">349期 特码 12，值得继续观察。</div></div>
+    <div class="ecomment"><span class="ecommentauthor">广告号</span><span class="ecommenttime">16分钟前</span><div class="ecommentcontent">点击投注 https://ad.example</div></div>
+    <a href="/pinglun.html?page=2">2</a></div>`;
+  const parsed = parseJinniuCommentPage(html, `${JINNIU_BASE_URL}pinglun.html?page=1`, JINNIU_COMMENT_PROFILE, { currentIssue: 349 });
+  assert.equal(parsed.visibleTotal, 39642);
+  assert.equal(parsed.comments.length, 1);
+  assert.equal(parsed.comments[0].author, '关注者');
+  assert.equal(parsed.comments[0].category, 'current-lottery');
+  assert.equal(parsed.nextPageUrl, `${JINNIU_BASE_URL}pinglun.html?page=2`);
+  const cursor = advanceJinniuCommentCursor(parsed, `${JINNIU_BASE_URL}pinglun.html?page=1`, '2026-12-15T12:00:00.000Z');
+  assert.equal(cursor.pageUrl, `${JINNIU_BASE_URL}pinglun.html?page=2`);
+  assert.equal(cursor.schemaVersion, 1);
+});
+
+test('comment filters support nickname, watchlist, blocklist and keyword selection', () => {
+  const html = `<div id="lgyPl_v2_id"><div class="ecomment"><span class="ecommentauthor">名单用户</span><span class="ecommenttime">现在</span><div class="ecommentcontent">关注 349期 特码 12</div></div><div class="ecomment"><span class="ecommentauthor">屏蔽用户</span><span class="ecommenttime">现在</span><div class="ecommentcontent">349期 特码 13</div></div></div>`;
+  const parsed = parseJinniuCommentPage(html, `${JINNIU_BASE_URL}pinglun.html`, JINNIU_COMMENT_PROFILE, { currentIssue: 349, watchlist: ['名单用户'], blocklist: ['屏蔽用户'], includeKeywords: ['关注'] });
+  assert.equal(parsed.comments.length, 1);
+  assert.equal(parsed.comments[0].author, '名单用户');
+});
