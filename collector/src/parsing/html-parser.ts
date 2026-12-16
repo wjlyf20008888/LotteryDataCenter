@@ -214,11 +214,12 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
   const bodyElement = $(rules.bodySelector).first();
   const body = normalizeText(bodyElement.text());
   let title = extractArticleTitle($, rules.titleSelector);
-  // Some static script-shell pages expose useful current-issue content in a
-  // body block but only have a generic site title. Keep the article record
-  // attributable without inventing a lottery result: derive a compact title
-  // from the detected issue only for current-lottery rules.
-  if (!title && body && rules.contentPolicy === 'current-lottery') {
+  // Some static script-shell pages expose useful issue content in a body block
+  // but have no article title node (their document title is only the site
+  // brand). Keep the record attributable without inventing content: derive a
+  // compact title only when the same body already contains a concrete issue
+  // number. The normal issue/content/site filters still run after parsing.
+  if (!title && body) {
     const issueNo = resolveIssue(body);
     if (issueNo !== undefined) title = `${issueNo}期资料`;
   }
