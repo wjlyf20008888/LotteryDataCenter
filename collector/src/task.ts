@@ -85,10 +85,19 @@ function parseRules(value: unknown): ParsingRules {
     parserMode: rules.parserMode === undefined ? undefined : parseParserMode(rules.parserMode),
     forumPageMode: rules.forumPageMode === undefined ? undefined : parseForumPageMode(rules.forumPageMode),
     issueSelector: rules.issueSelector === undefined ? undefined : requiredString(rules.issueSelector, 'parsingRules.issueSelector'),
+    siteHost: rules.siteHost === undefined ? undefined : requiredString(rules.siteHost, 'parsingRules.siteHost').toLowerCase(),
+    listScopeSelector: rules.listScopeSelector === undefined ? undefined : requiredString(rules.listScopeSelector, 'parsingRules.listScopeSelector'),
+    staticBlockSelector: rules.staticBlockSelector === undefined ? undefined : requiredString(rules.staticBlockSelector, 'parsingRules.staticBlockSelector'),
+    contentPolicy: rules.contentPolicy === undefined ? undefined : parseContentPolicy(rules.contentPolicy),
     nextPageSelector: rules.nextPageSelector === undefined ? undefined : requiredString(rules.nextPageSelector, 'parsingRules.nextPageSelector'),
     nextPageAttribute: rules.nextPageAttribute === undefined ? undefined : requiredString(rules.nextPageAttribute, 'parsingRules.nextPageAttribute'),
     maxPages,
   };
+}
+
+function parseContentPolicy(value: unknown): ParsingRules['contentPolicy'] {
+  if (value !== 'none' && value !== 'current-lottery') throw new Error('parsingRules.contentPolicy is invalid');
+  return value;
 }
 
 function parseStringArray(value: unknown, field: string): string[] {

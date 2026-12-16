@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readResponseText, HttpClient, HttpStatusError, TimeBudgetExceededError, type RequestEvent } from './http/client.js';
 import { ImageDownloader, ImageDownloadError, type DownloadedImage } from './images/image-downloader.js';
 import { parseArticlePage, parseListPage } from './parsing/html-parser.js';
+import { filterCurrentLotteryContent } from './parsing/content-filter.js';
 import { evaluateIssue } from './current-issue.js';
 import { UrlPolicy } from './security/url-policy.js';
 import { parseIncrementalCursor, serializeIncrementalCursor } from './task.js';
@@ -17,6 +18,7 @@ import type {
   ResumeReason,
   RunStatistics,
   TaskRunResult,
+  ParsedArticle,
 } from './types.js';
 
 export interface ImageStorageResult {
@@ -51,6 +53,15 @@ interface TaskLocalStatistics {
   requestWallMs: number;
   articleCount: number;
   skippedArticleCount: number;
+  candidateCount: number;
+  issueMismatchCount: number;
+  unknownIssueCount: number;
+  externalDetailCount: number;
+  contentFilterCount: number;
+  noSubstantiveCount: number;
+  advertisementCount: number;
+  otherFilterCount: number;
+  duplicateArticleCount: number;
   imageCount: number;
   reusedImageCount: number;
   skippedImageCount: number;
@@ -120,6 +131,15 @@ function emptyTaskStats(): TaskLocalStatistics {
     requestWallMs: 0,
     articleCount: 0,
     skippedArticleCount: 0,
+    candidateCount: 0,
+    issueMismatchCount: 0,
+    unknownIssueCount: 0,
+    externalDetailCount: 0,
+    contentFilterCount: 0,
+    noSubstantiveCount: 0,
+    advertisementCount: 0,
+    otherFilterCount: 0,
+    duplicateArticleCount: 0,
     imageCount: 0,
     reusedImageCount: 0,
     skippedImageCount: 0,
@@ -213,6 +233,15 @@ export class Collector {
       requestWallMs: results.reduce((sum, result) => sum + result.statistics.requestWallMs, 0),
       articleCount: results.reduce((sum, result) => sum + result.statistics.articleCount, 0),
       skippedArticleCount: results.reduce((sum, result) => sum + result.statistics.skippedArticleCount, 0),
+      candidateCount: results.reduce((sum, result) => sum + result.statistics.candidateCount, 0),
+      issueMismatchCount: results.reduce((sum, result) => sum + result.statistics.issueMismatchCount, 0),
+      unknownIssueCount: results.reduce((sum, result) => sum + result.statistics.unknownIssueCount, 0),
+      externalDetailCount: results.reduce((sum, result) => sum + result.statistics.externalDetailCount, 0),
+      contentFilterCount: results.reduce((sum, result) => sum + result.statistics.contentFilterCount, 0),
+      noSubstantiveCount: results.reduce((sum, result) => sum + result.statistics.noSubstantiveCount, 0),
+      advertisementCount: results.reduce((sum, result) => sum + result.statistics.advertisementCount, 0),
+      otherFilterCount: results.reduce((sum, result) => sum + result.statistics.otherFilterCount, 0),
+      duplicateArticleCount: results.reduce((sum, result) => sum + result.statistics.duplicateArticleCount, 0),
       imageCount: results.reduce((sum, result) => sum + result.statistics.imageCount, 0),
       reusedImageCount: results.reduce((sum, result) => sum + result.statistics.reusedImageCount, 0),
       skippedImageCount: results.reduce((sum, result) => sum + result.statistics.skippedImageCount, 0),
@@ -304,7 +333,7 @@ export class Collector {
         context.ensureAvailable();
         let listHtml: string;
         try {
-          listHtml = await this.fetchText(client, pageUrl, task, context, local, maxRetries, retryBaseDelayMs);
+          listHtml = (await this.fetchText(client, pageUrl, task, context, local, maxRetries, retryBaseDelayMs)).text;
         } catch (error) {
           if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
             status = 'partial';
@@ -318,6 +347,7 @@ export class Collector {
         }
 
         const page = parseListPage(listHtml, pageUrl, task.parsingRules);
+        local.candidateCount += page.articleUrls.length + (page.inlineArticles?.length ?? 0);
         const pageResults: Array<PageItemResult | undefined> = new Array(page.articleUrls.length);
         let nextIndex = cursor.articleIndex;
         let stopScheduling = false;
@@ -354,8 +384,32 @@ export class Collector {
           }
         };
 
-        const processedArticleCount = articles.length + local.skippedArticleCount;
+        let processedArticleCount = articles.length + local.skippedArticleCount;
         const processingLimit = articleLimit ?? maxArticles;
+        if (page.inlineArticles?.length) {
+          for (const inline of page.inlineArticles) {
+            if (processingLimit !== undefined && articles.length + local.skippedArticleCount >= processingLimit) break;
+            try {
+              const article = await this.processArticle(task, inline.sourceUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, undefined, inline.article);
+              if (!article) local.skippedArticleCount += 1;
+              else {
+                articles.push(article);
+                local.articleCount += 1;
+              }
+              processedArticleCount += 1;
+            } catch (error) {
+              if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
+                status = 'partial';
+                rememberResume({ pageUrl, articleIndex: page.articleUrls.length }, 'time-budget');
+                break;
+              }
+              const stageError = error instanceof StageError ? error : new StageError('article', inline.sourceUrl, error instanceof Error ? error.message : String(error), true);
+              addFailure(stageError.stage, stageError.targetUrl, stageError, stageError.retryable);
+              status = 'partial';
+              rememberResume({ pageUrl, articleIndex: page.articleUrls.length }, 'article-failure');
+            }
+          }
+        }
         if (processingLimit !== undefined && processedArticleCount >= processingLimit) {
           if (autoMode && articleLimit === undefined) {
             const hasMoreCandidates = nextIndex < page.articleUrls.length || Boolean(page.nextPageUrl);
@@ -475,7 +529,7 @@ export class Collector {
     return result;
   }
 
-  private async fetchText(client: HttpClient, url: string, task: CollectorTask, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<string> {
+  private async fetchText(client: HttpClient, url: string, task: CollectorTask, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number): Promise<{ text: string; finalUrl: string }> {
     context.ensureAvailable();
     if (task.maxRequests !== undefined && local.requestCount >= task.maxRequests) {
       throw new SafetyLimitExceededError('max-requests');
@@ -494,7 +548,7 @@ export class Collector {
           await managed.response.body?.cancel().catch(() => undefined);
           throw new HttpStatusError(managed.response.status, managed.finalUrl);
         }
-        return await readResponseText(managed.response, this.maxHtmlBytes, managed.finalUrl);
+        return { text: await readResponseText(managed.response, this.maxHtmlBytes, managed.finalUrl), finalUrl: managed.finalUrl };
       } finally {
         managed.release();
       }
@@ -506,23 +560,29 @@ export class Collector {
     }
   }
 
-  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot): Promise<ArticleRecord | undefined> {
-    let html: string;
-    try {
-      html = await this.fetchText(client, articleUrl, task, context, local, maxRetries, retryBaseDelayMs);
-    } catch (error) {
-      if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
-        throw error;
+  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot, parsedOverride?: ParsedArticle): Promise<ArticleRecord | undefined> {
+    let finalArticleUrl = articleUrl;
+    let parsed: ParsedArticle;
+    if (parsedOverride) {
+      parsed = parsedOverride;
+    } else {
+      let html: string;
+      try {
+        const fetched = await this.fetchText(client, articleUrl, task, context, local, maxRetries, retryBaseDelayMs);
+        html = fetched.text;
+        finalArticleUrl = fetched.finalUrl;
+      } catch (error) {
+        if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
+          throw error;
+        }
+        const summary = summarizeError(error);
+        throw new StageError('article', articleUrl, summary.message, summary.retryable);
       }
-      const summary = summarizeError(error);
-      throw new StageError('article', articleUrl, summary.message, summary.retryable);
-    }
-
-    let parsed;
-    try {
-      parsed = parseArticlePage(html, articleUrl, task.parsingRules);
-    } catch (error) {
-      throw new StageError('article', articleUrl, error instanceof Error ? error.message : String(error), false);
+      try {
+        parsed = parseArticlePage(html, articleUrl, task.parsingRules);
+      } catch (error) {
+        throw new StageError('article', articleUrl, error instanceof Error ? error.message : String(error), false);
+      }
     }
 
     const issueDecision = evaluateIssue({
@@ -533,8 +593,31 @@ export class Collector {
     if (!issueDecision.accepted) {
       // A stale or unclassifiable candidate is a safe skip, not a task-wide
       // failure. Continue scanning the remaining pages for valid current data.
+      if (issueDecision.reason === 'issue-mismatch') local.issueMismatchCount += 1;
+      else local.unknownIssueCount += 1;
       return undefined;
     }
+
+    const contentDecision = filterCurrentLotteryContent({
+      title: parsed.title,
+      body: parsed.body,
+      sourceUrl: articleUrl,
+      finalUrl: finalArticleUrl,
+      siteHost: task.parsingRules.siteHost,
+      currentIssue: task.currentIssue,
+      detectedIssue: parsed.issueNo,
+      policy: task.parsingRules.contentPolicy,
+    });
+    if (!contentDecision.accepted) {
+      local.contentFilterCount += 1;
+      if (contentDecision.reason === 'external-detail') local.externalDetailCount += 1;
+      else if (contentDecision.reason === 'advertisement-only') local.advertisementCount += 1;
+      else if (contentDecision.reason === 'empty-body' || contentDecision.reason === 'placeholder-only'
+        || contentDecision.reason === 'no-lottery-signal' || contentDecision.reason === 'current-issue-block-missing') local.noSubstantiveCount += 1;
+      else local.otherFilterCount += 1;
+      return undefined;
+    }
+    parsed = { ...parsed, body: contentDecision.body };
 
     const images: ImageMetadata[] = [];
     const candidates: Array<{ url: string; issueNo?: number; kind: 'article' | 'gallery' | 'carousel' }> = parsed.imageCandidates?.length
@@ -552,6 +635,7 @@ export class Collector {
     if (known && known.title === parsed.title && known.body === parsed.body && known.publishedAt === parsed.publishedAt
       && known.images.length === validatedCandidates.length
       && validatedCandidates.every((candidate, index) => known.images[index]?.sourceUrl === candidate.url)) {
+      local.duplicateArticleCount += 1;
       return undefined;
     }
     const imageCandidates = imageBudget
@@ -599,7 +683,7 @@ export class Collector {
       body: parsed.body,
       publishedAt: parsed.publishedAt,
       issueNo: parsed.issueNo,
-      sourceUrl: articleUrl,
+      sourceUrl: task.parsingRules.contentPolicy === 'current-lottery' ? finalArticleUrl : articleUrl,
       images,
       contentHash: createHash('sha256').update(JSON.stringify({
         title: parsed.title,

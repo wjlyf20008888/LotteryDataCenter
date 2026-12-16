@@ -1,5 +1,5 @@
 import { readFile, readdir } from 'node:fs/promises';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import worker from '../src/index';
 import { createColumn, createSource } from '../src/collection-config';
@@ -9,6 +9,23 @@ import { sha256Hex, type Env } from '../src/domain';
 
 const token = 'batch2i4-atomic-consistency-test-token';
 const origin = 'https://batch2i4-atomic-consistency.example.test';
+
+function sameDayOpenTime(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(new Date());
+  const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  const settled = new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day) - 1));
+  const settledParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(settled);
+  const settledValues = Object.fromEntries(settledParts.map((part) => [part.type, part.value]));
+  return `${settledValues.year}-${settledValues.month}-${settledValues.day} 21:36:00`;
+}
+
+function sameDayIssuePayload(): string {
+  return JSON.stringify({ expect: '345', openTime: sameDayOpenTime() });
+}
 
 describe('Batch2-I4 atomic Result writes and finalization', () => {
   let local: PlatformProxy<Env>;
@@ -26,14 +43,14 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
       await local.env.DB.batch(unstable_splitSqlQuery(sql).map((statement) => local.env.DB.prepare(statement)));
     }
     env = { ...local.env, COLLECTOR_API_TOKEN: token, WORKER_ENVIRONMENT: 'preview', CURRENT_ISSUE_API_URL: `${origin}/issue` };
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: '2026-12-15 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(sameDayIssuePayload(), { status: 200, headers: { 'content-type': 'application/json' } }));
     sourceId = await createSource(env, { sourceKey: 'batch2i4-source', name: 'Batch2-I4 source', baseUrl: origin, homepageUrl: origin, lotteryId: 'new_macau_mark_six' });
     columnId = await createColumn(env, sourceId, {
       columnKey: 'batch2i4-column', name: 'Batch2-I4 column', listUrl: `${origin}/list`,
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
     const binding = await persistCurrentIssueState(env, {
-      latestDrawIssue: 346, targetIssue: 346, openTime: '2026-12-15 21:36:00', latestDrawDate: '',
+      latestDrawIssue: 345, targetIssue: 346, openTime: sameDayOpenTime(), latestDrawDate: '',
       resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2i4-test',
     });
     issueEpoch = binding.issueEpoch;
@@ -43,6 +60,20 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
     vi.useRealTimers();
     vi.stubGlobal('fetch', originalFetch);
     await local?.dispose();
+  });
+
+  afterEach(async () => {
+    // The trigger-rejection case intentionally advances the mocked control
+    // plane clock. Restore both the fetch response and the D1 binding before
+    // the next test; restoring only global Date/fetch leaves the same issue
+    // with a new epoch and makes the following valid Result look stale.
+    vi.useRealTimers();
+    vi.stubGlobal('fetch', async () => new Response(sameDayIssuePayload(), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const binding = await persistCurrentIssueState(env, {
+      latestDrawIssue: 345, targetIssue: 346, openTime: sameDayOpenTime(), latestDrawDate: '',
+      resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2i4-test',
+    });
+    issueEpoch = binding.issueEpoch;
   });
 
   async function request(path: string, init: RequestInit = {}, requestEnv: Env = env): Promise<Response> {
@@ -95,7 +126,7 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
   it('rolls back article, ledger and image-link writes when the finalization guard rejects', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-14T04:30:00.000Z'));
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: '2026-12-14 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '345', openTime: '2026-12-13 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const task = await createTask('trigger-reject');
     const runId = 'batch2i4-trigger-reject-run';
     const payload = await article('batch2i4-trigger-reject-article', new Date().toISOString());
@@ -108,8 +139,6 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
     expect(response.status).toBe(422);
     expect(body).toContain('task_run_finalization_guard');
     expect(final).toMatchObject({ articles: 0, ledger: 0, imageLinks: 0, task: { status: 'running', progress: 'running', activeRunId: null }, run: null });
-    vi.useRealTimers();
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: '2026-12-15 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
   }, 120_000);
 
   it('submits article writes and Run finalization in one D1 batch', async () => {

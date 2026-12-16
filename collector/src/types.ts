@@ -14,6 +14,14 @@ export interface ParsingRules {
   parserMode?: 'article' | 'forum';
   forumPageMode?: 'single' | 'linked';
   issueSelector?: string;
+  /** Restrict article detail responses to the source site host. */
+  siteHost?: string;
+  /** Limit list discovery to a source-specific section of a shared homepage. */
+  listScopeSelector?: string;
+  /** Parse independent blocks embedded in a list page; never treats the page as one article. */
+  staticBlockSelector?: string;
+  /** Deterministic source policy; unknown values are rejected by task parsing. */
+  contentPolicy?: 'none' | 'current-lottery';
   nextPageSelector?: string;
   nextPageAttribute?: string;
   maxPages?: number;
@@ -104,6 +112,15 @@ export interface RunStatistics {
   requestWallMs: number;
   articleCount: number;
   skippedArticleCount: number;
+  candidateCount: number;
+  issueMismatchCount: number;
+  unknownIssueCount: number;
+  externalDetailCount: number;
+  contentFilterCount: number;
+  noSubstantiveCount: number;
+  advertisementCount: number;
+  otherFilterCount: number;
+  duplicateArticleCount: number;
   imageCount: number;
   reusedImageCount: number;
   skippedImageCount: number;
@@ -127,7 +144,7 @@ export interface TaskRunResult {
   incrementalCursor?: string;
   resumeState?: ResumeState;
   failures: RunFailure[];
-  statistics: Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'>;
+  statistics: Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'candidateCount' | 'issueMismatchCount' | 'unknownIssueCount' | 'externalDetailCount' | 'contentFilterCount' | 'noSubstantiveCount' | 'advertisementCount' | 'otherFilterCount' | 'duplicateArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'>;
 }
 
 export interface CollectionRunResult {
@@ -140,6 +157,7 @@ export interface CollectionRunResult {
 export interface ListPage {
   articleUrls: string[];
   nextPageUrl?: string;
+  inlineArticles?: Array<{ sourceUrl: string; article: ParsedArticle }>;
 }
 
 export interface ParsedArticle {

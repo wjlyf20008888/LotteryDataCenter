@@ -9,6 +9,7 @@ import { sha256Hex, type Env } from '../src/domain';
 
 const token = 'batch2f2-atomic-test-token';
 const origin = 'https://batch2f2.example.test';
+const settledDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
 describe('Batch2-F2 D1 atomic issue and Run consistency', () => {
   let local: PlatformProxy<Env>;
@@ -32,7 +33,7 @@ describe('Batch2-F2 D1 atomic issue and Run consistency', () => {
       columnKey: 'batch2f2-column', name: 'Batch2-F2 column', listUrl: `${origin}/list`,
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: String(currentIssue), openTime: `${new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' })} 21:36:00` }), { status: 200 }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: String(currentIssue - 1), openTime: `${settledDay} 12:00:00` }), { status: 200 }));
   });
 
   afterEach(async () => {

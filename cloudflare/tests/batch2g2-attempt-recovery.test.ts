@@ -11,6 +11,7 @@ const collectorToken = 'batch2g2-attempt-recovery-test-token';
 const sourceOrigin = 'https://batch2g2-attempt-recovery.example.test';
 const currentIssue = 346;
 const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
 type IssueMode = 'stable' | 'unavailable';
 
@@ -49,7 +50,7 @@ describe('Batch2-G2 residual collector attempt recovery', () => {
     });
     vi.stubGlobal('fetch', async () => {
       if (issueMode === 'unavailable') return new Response('{}', { status: 503 });
-      return new Response(JSON.stringify({ expect: String(currentIssue), openTime: `${today} 21:36:00` }), {
+      return new Response(JSON.stringify({ expect: String(currentIssue - 1), openTime: `${settledDay} 12:00:00` }), {
         status: 200,
         headers: { 'content-type': 'application/json' },
       });
