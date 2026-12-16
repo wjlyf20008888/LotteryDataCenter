@@ -461,6 +461,7 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
     <dt>来源/栏目</dt><dd>${escapeHtml(task.sourceKey)} / ${escapeHtml(task.columnKey)}</dd>
     <dt>Dispatch Key</dt><dd><code>${escapeHtml(dispatch.dispatchKey)}</code></dd>
     <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
+    <dt>最终采集结果</dt><dd>${escapeHtml(dispatch.collectionOutcomeLabel ?? '未确定')}</dd>
     <dt>GitHub Run</dt><dd>${dispatch.githubRunUrl ? `<a href="${escapeHtml(dispatch.githubRunUrl)}" target="_blank" rel="noreferrer">${escapeHtml(dispatch.actionsRunId ?? '等待中')}</a>` : escapeHtml(dispatch.actionsRunId ?? '等待中')}</dd>
     ${times.map(([name, value]) => `<dt>${name}</dt><dd>${waiting(value)} <small>北京时间</small></dd>`).join('')}
     <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
@@ -482,7 +483,8 @@ export function adminScript(): Response {
     if (!cell || !runCell) return;
     if (!d) { cell.innerHTML = '<span class="dispatch-badge dispatch-pending">等待分发</span><br><small>—</small>'; runCell.textContent = '等待中'; return; }
     const state = labels[d.dispatchState] ? d.dispatchState : 'pending';
-    cell.innerHTML = '<span class="dispatch-badge dispatch-' + escape(state) + '">' + escape(labels[state]) + '</span><br><small>' + escape(d.dispatchKey) + '</small>';
+    const outcome = d.collectionOutcomeLabel ? '<br><small>最终：' + escape(d.collectionOutcomeLabel) + '</small>' : '';
+    cell.innerHTML = '<span class="dispatch-badge dispatch-' + escape(state) + '">' + escape(labels[state]) + '</span>' + outcome + '<br><small>' + escape(d.dispatchKey) + '</small>';
     runCell.innerHTML = d.actionsRunId ? (d.githubRunUrl ? '<a href="' + escape(d.githubRunUrl) + '" target="_blank" rel="noreferrer">' + escape(d.actionsRunId) + '</a>' : escape(d.actionsRunId)) : '等待中';
     const error = row.children[7];
     if (error) error.textContent = d.lastError || '—';

@@ -21,8 +21,40 @@ function resolveUrl(raw: string, baseUrl: string): string {
   }
 }
 
+/**
+ * Some Jinniu pages render navigation anchors as empty `top_*` elements and
+ * place the actual section content after the anchor, up to the next anchor.
+ * Keep the persisted selector contract (`#top_10`, etc.) but materialize that
+ * sibling range for the parser instead of treating the empty anchor as the
+ * section itself.
+ */
+function resolveSectionDocument($: CheerioAPI, selector: string | undefined): CheerioAPI | undefined {
+  if (!selector) return undefined;
+  const selected = $(selector);
+  if (selected.length !== 1) return undefined;
+  const node = selected.get(0);
+  if (!node) return undefined;
+  const id = $(node).attr('id');
+  if (!id || !/^top_[a-z0-9_-]+$/i.test(id)) return undefined;
+  if ($(node).children().length > 0) return undefined;
+  const parent = node.parent as { children?: unknown[] } | null;
+  const siblings = parent?.children ?? [];
+  const start = siblings.indexOf(node);
+  if (start < 0) return undefined;
+  let end = start + 1;
+  while (end < siblings.length) {
+    const sibling = siblings[end] as { type?: string; name?: string; attribs?: Record<string, string> } | undefined;
+    const siblingId = sibling?.type === 'tag' ? sibling.attribs?.id : undefined;
+    if (siblingId && /^top_[a-z0-9_-]+$/i.test(siblingId)) break;
+    end += 1;
+  }
+  const html = siblings.slice(start + 1, end).map((sibling) => $.html(sibling as never)).join('');
+  return load(`<div data-source-section="${id}">${html}</div>`);
+}
+
 export function parseListPage(html: string, baseUrl: string, rules: ParsingRules): ListPage {
   const $ = load(html);
+  const section$ = resolveSectionDocument($, rules.listScopeSelector);
   // Forum child pages are themselves the article. Forum index pages, such as
   // 993345.com's homepage, contain links to many child pages and must be
   // expanded before the child-page parser is applied. This keeps the existing
@@ -31,7 +63,9 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
     && $(rules.articleLinkSelector).length === 0) return { articleUrls: [baseUrl] };
   const inlineArticles: Array<{ sourceUrl: string; article: ParsedArticle }> = [];
   if (rules.staticBlockSelector) {
-    const scope = rules.listScopeSelector ? $(rules.listScopeSelector).find(rules.staticBlockSelector) : $(rules.staticBlockSelector);
+    const scope = section$
+      ? section$(rules.staticBlockSelector)
+      : rules.listScopeSelector ? $(rules.listScopeSelector).find(rules.staticBlockSelector) : $(rules.staticBlockSelector);
     scope.each((index, element) => {
       const blockHtml = $.html(element);
       try {
@@ -47,7 +81,9 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
   }
   const articleUrls: string[] = [];
   const seen = new Set<string>();
-  const links = rules.listScopeSelector
+  const links = section$
+    ? section$(rules.articleLinkSelector)
+    : rules.listScopeSelector
     ? $(rules.listScopeSelector).find(rules.articleLinkSelector)
     : $(rules.articleLinkSelector);
   links.each((_, element) => {

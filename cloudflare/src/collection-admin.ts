@@ -94,6 +94,21 @@ function asDispatchState(value: string | null | undefined): DispatchState {
   return value && value in dispatchStateLabels ? value as DispatchState : 'pending';
 }
 
+function collectionOutcome(taskStatus: unknown, progress: unknown, dispatchState: DispatchState): { code: string; label: string } {
+  const status = String(taskStatus ?? '');
+  const taskProgress = String(progress ?? '');
+  if (status === 'succeeded') {
+    return dispatchState === 'timeout'
+      ? { code: 'succeeded_after_dispatch_timeout', label: '采集成功（分发请求曾超时）' }
+      : { code: 'succeeded', label: '采集成功' };
+  }
+  if (taskProgress === 'partial') return { code: 'partial', label: '采集部分完成，等待续采' };
+  if (status === 'failed') return { code: 'failed', label: '采集失败' };
+  if (status === 'cancelled') return { code: 'cancelled', label: '采集已取消' };
+  if (status === 'running') return { code: 'running', label: '采集执行中' };
+  return { code: dispatchState, label: dispatchStateLabels[dispatchState] };
+}
+
 async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, unknown> | null> {
   const task = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.status,t.progress,t.last_error AS lastError,
       t.created_at AS createdAt,t.updated_at AS updatedAt,s.source_key AS sourceKey,c.column_key AS columnKey
@@ -112,11 +127,14 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
   const row = (rows.results ?? []).find((candidate) => parseTaskIds(candidate.taskIdsJson).includes(taskId));
   if (!row) return { task, dispatch: null };
   const state = asDispatchState(row.dispatchState);
+  const outcome = collectionOutcome(task.status, task.progress, state);
   const dispatch = {
     ...row,
     taskIds: parseTaskIds(row.taskIdsJson),
     dispatchState: state,
     dispatchLabel: dispatchStateLabels[state],
+    collectionOutcome: outcome.code,
+    collectionOutcomeLabel: outcome.label,
     actionsRunId: row.externalRunId,
     durations: {
       dispatchMs: durationMs(row.dispatchRequestedAt ?? row.createdAt, row.githubAcceptedAt ?? undefined),

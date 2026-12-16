@@ -112,6 +112,15 @@ export interface RunStatistics {
   requestWallMs: number;
   articleCount: number;
   skippedArticleCount: number;
+  candidateCount: number;
+  issueMismatchCount: number;
+  unknownIssueCount: number;
+  externalDetailCount: number;
+  contentFilterCount: number;
+  noSubstantiveCount: number;
+  advertisementCount: number;
+  otherFilterCount: number;
+  duplicateArticleCount: number;
   imageCount: number;
   reusedImageCount: number;
   skippedImageCount: number;
@@ -135,7 +144,7 @@ export interface TaskRunResult {
   incrementalCursor?: string;
   resumeState?: ResumeState;
   failures: RunFailure[];
-  statistics: Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'>;
+  statistics: Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'candidateCount' | 'issueMismatchCount' | 'unknownIssueCount' | 'externalDetailCount' | 'contentFilterCount' | 'noSubstantiveCount' | 'advertisementCount' | 'otherFilterCount' | 'duplicateArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'>;
 }
 
 export interface CollectionRunResult {

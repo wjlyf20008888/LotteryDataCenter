@@ -315,6 +315,16 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
   const nowIso = now.toISOString();
   await env.DB.prepare(`INSERT INTO comment_sync_state(source_id,column_id,updated_at) VALUES(?,?,?) ON CONFLICT(source_id,column_id) DO NOTHING`).bind(sourceId, columnId, nowIso).run();
   const stale = new Date(now.getTime() - 10 * 60_000).toISOString();
+  // A Worker can be terminated between two D1 writes, so the normal catch
+  // block is not sufficient to release the old running marker. Recover only
+  // rows that are older than the existing stale window; a live invocation is
+  // never cleared by this path.
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE comment_sync_runs SET status='failed',last_error='stale_run_recovered',finished_at=?
+      WHERE source_id=? AND column_id=? AND status='running' AND started_at<?`).bind(nowIso, sourceId, columnId, stale),
+    env.DB.prepare(`UPDATE comment_sync_state SET status='idle',last_error='stale_run_recovered',backoff_seconds=0,next_run_at=NULL,updated_at=?
+      WHERE source_id=? AND column_id=? AND status='running' AND updated_at<?`).bind(nowIso, sourceId, columnId, stale),
+  ]);
   const runId = crypto.randomUUID();
   const claimed = await env.DB.prepare(`UPDATE comment_sync_state SET status='running',updated_at=?,last_error=NULL WHERE source_id=? AND column_id=? AND (status!='running' OR updated_at<?)`).bind(nowIso, sourceId, columnId, stale).run();
   if (claimed.meta.changes !== 1) return { status: 'busy', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0 };
@@ -326,11 +336,21 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
   const maxPages = Math.max(1, Math.min(10, options.maxPages ?? 3));
   let inserted = 0; let updated = 0; let discovered = 0; let imageDiscovered = 0; let imageUploaded = 0; let imageFailed = 0; let imageLastError: string | undefined;
   let visibleTotal: number | undefined; let lastKey: string | undefined; let newestPostedAt: string | undefined; let page = 1;
+  const deadline = Date.now() + 25_000;
+  const ensureWithinBudget = (): void => {
+    if (Date.now() > deadline) throw new Error('comment_sync_time_budget_exceeded');
+  };
+  const heartbeat = async (): Promise<void> => {
+    ensureWithinBudget();
+    const result = await env.DB.prepare(`UPDATE comment_sync_state SET updated_at=? WHERE source_id=? AND column_id=? AND status='running'`).bind(new Date().toISOString(), sourceId, columnId).run();
+    if (result.meta.changes !== 1) throw new Error('comment_sync_lease_lost');
+  };
   try {
     const { server } = await discoverCommentServer(list.toString());
     let lastId: string | undefined;
     let lastTop: number | undefined;
     for (; page <= maxPages; page += 1) {
+      await heartbeat();
       const url = new URL(`${server}record.html`);
       url.searchParams.set('callback', 'codexCommentResponse');
       url.searchParams.set('orderby', 'plid');
@@ -346,6 +366,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       visibleTotal = parsed.visibleTotal ?? visibleTotal;
       if (!parsed.comments.length) break;
       for (const draft of parsed.comments) {
+        ensureWithinBudget();
         const key = draft.sourceCommentId ? `native:${draft.sourceCommentId}` : `fingerprint:${await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`)}`;
         const decision = filterComment(draft, rules);
         const contentHash = await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`);
@@ -375,6 +396,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       const tail = parsed.comments[parsed.comments.length - 1];
       lastId = tail.sourceCommentId;
       lastTop = tail.likeCount;
+      await heartbeat();
       if (!parsed.nextPage) break;
     }
     const nextCursor: CommentCursor = { schemaVersion: 1, pageUrl: list.toString(), lastCommentKey: lastKey ?? cursor.lastCommentKey, newestPostedAt: newestPostedAt ?? cursor.newestPostedAt, updatedAt: nowIso };

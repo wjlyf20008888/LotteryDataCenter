@@ -53,6 +53,15 @@ interface TaskLocalStatistics {
   requestWallMs: number;
   articleCount: number;
   skippedArticleCount: number;
+  candidateCount: number;
+  issueMismatchCount: number;
+  unknownIssueCount: number;
+  externalDetailCount: number;
+  contentFilterCount: number;
+  noSubstantiveCount: number;
+  advertisementCount: number;
+  otherFilterCount: number;
+  duplicateArticleCount: number;
   imageCount: number;
   reusedImageCount: number;
   skippedImageCount: number;
@@ -122,6 +131,15 @@ function emptyTaskStats(): TaskLocalStatistics {
     requestWallMs: 0,
     articleCount: 0,
     skippedArticleCount: 0,
+    candidateCount: 0,
+    issueMismatchCount: 0,
+    unknownIssueCount: 0,
+    externalDetailCount: 0,
+    contentFilterCount: 0,
+    noSubstantiveCount: 0,
+    advertisementCount: 0,
+    otherFilterCount: 0,
+    duplicateArticleCount: 0,
     imageCount: 0,
     reusedImageCount: 0,
     skippedImageCount: 0,
@@ -215,6 +233,15 @@ export class Collector {
       requestWallMs: results.reduce((sum, result) => sum + result.statistics.requestWallMs, 0),
       articleCount: results.reduce((sum, result) => sum + result.statistics.articleCount, 0),
       skippedArticleCount: results.reduce((sum, result) => sum + result.statistics.skippedArticleCount, 0),
+      candidateCount: results.reduce((sum, result) => sum + result.statistics.candidateCount, 0),
+      issueMismatchCount: results.reduce((sum, result) => sum + result.statistics.issueMismatchCount, 0),
+      unknownIssueCount: results.reduce((sum, result) => sum + result.statistics.unknownIssueCount, 0),
+      externalDetailCount: results.reduce((sum, result) => sum + result.statistics.externalDetailCount, 0),
+      contentFilterCount: results.reduce((sum, result) => sum + result.statistics.contentFilterCount, 0),
+      noSubstantiveCount: results.reduce((sum, result) => sum + result.statistics.noSubstantiveCount, 0),
+      advertisementCount: results.reduce((sum, result) => sum + result.statistics.advertisementCount, 0),
+      otherFilterCount: results.reduce((sum, result) => sum + result.statistics.otherFilterCount, 0),
+      duplicateArticleCount: results.reduce((sum, result) => sum + result.statistics.duplicateArticleCount, 0),
       imageCount: results.reduce((sum, result) => sum + result.statistics.imageCount, 0),
       reusedImageCount: results.reduce((sum, result) => sum + result.statistics.reusedImageCount, 0),
       skippedImageCount: results.reduce((sum, result) => sum + result.statistics.skippedImageCount, 0),
@@ -320,6 +347,7 @@ export class Collector {
         }
 
         const page = parseListPage(listHtml, pageUrl, task.parsingRules);
+        local.candidateCount += page.articleUrls.length + (page.inlineArticles?.length ?? 0);
         const pageResults: Array<PageItemResult | undefined> = new Array(page.articleUrls.length);
         let nextIndex = cursor.articleIndex;
         let stopScheduling = false;
@@ -565,6 +593,8 @@ export class Collector {
     if (!issueDecision.accepted) {
       // A stale or unclassifiable candidate is a safe skip, not a task-wide
       // failure. Continue scanning the remaining pages for valid current data.
+      if (issueDecision.reason === 'issue-mismatch') local.issueMismatchCount += 1;
+      else local.unknownIssueCount += 1;
       return undefined;
     }
 
@@ -578,7 +608,15 @@ export class Collector {
       detectedIssue: parsed.issueNo,
       policy: task.parsingRules.contentPolicy,
     });
-    if (!contentDecision.accepted) return undefined;
+    if (!contentDecision.accepted) {
+      local.contentFilterCount += 1;
+      if (contentDecision.reason === 'external-detail') local.externalDetailCount += 1;
+      else if (contentDecision.reason === 'advertisement-only') local.advertisementCount += 1;
+      else if (contentDecision.reason === 'empty-body' || contentDecision.reason === 'placeholder-only'
+        || contentDecision.reason === 'no-lottery-signal' || contentDecision.reason === 'current-issue-block-missing') local.noSubstantiveCount += 1;
+      else local.otherFilterCount += 1;
+      return undefined;
+    }
     parsed = { ...parsed, body: contentDecision.body };
 
     const images: ImageMetadata[] = [];
@@ -597,6 +635,7 @@ export class Collector {
     if (known && known.title === parsed.title && known.body === parsed.body && known.publishedAt === parsed.publishedAt
       && known.images.length === validatedCandidates.length
       && validatedCandidates.every((candidate, index) => known.images[index]?.sourceUrl === candidate.url)) {
+      local.duplicateArticleCount += 1;
       return undefined;
     }
     const imageCandidates = imageBudget

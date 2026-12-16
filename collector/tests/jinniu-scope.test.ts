@@ -25,6 +25,12 @@ test('homepage section scope does not discover links from another section', () =
   assert.deepEqual(parseListPage(html, JINNIU_BASE_URL, rules).articleUrls, [`${JINNIU_BASE_URL}topic/160693.html`]);
 });
 
+test('empty homepage anchors scope the sibling section until the next anchor', () => {
+  const html = `<div id="top_10"></div><table class="dz_title"><tr><td>挂牌解析</td></tr></table><div class="dz_content"><a href="/topic/350.html">350期挂牌</a></div><div id="top_11"></div><a href="/topic/other.html">其他栏目</a>`;
+  const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
+  assert.deepEqual(parseListPage(html, JINNIU_BASE_URL, rules).articleUrls, [`${JINNIU_BASE_URL}topic/350.html`]);
+});
+
 test('static content blocks produce separate articles and never promote the homepage itself', () => {
   const rules = { ...JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '红字解析')!.parsingRules };
   const parsed = parseListPage(`<section id="top_4"><li class="topic-item"><h1>349期红字</h1><div class="article-content">349期有效正文 特码 12</div></li><li class="topic-item"><h1>348期旧资料</h1><div class="article-content">348期历史内容</div></li></section><section id="top_11"><li class="topic-item"><h1>349期其他栏目</h1><div class="article-content">不应采集</div></li></section>`, JINNIU_BASE_URL, rules);

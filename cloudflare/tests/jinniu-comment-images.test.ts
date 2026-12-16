@@ -94,4 +94,26 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare('SELECT status FROM comment_sync_state').first<string>('status')).toBe('backoff');
     expect(await env.DB.prepare('SELECT image_failed_count FROM comment_sync_runs').first<number>('image_failed_count')).toBe(1);
   });
+
+  it('recovers a stale running sync before claiming a new run', async () => {
+    const old = '2026-12-16T05:00:00.000Z';
+    const now = new Date('2026-12-16T06:00:00.000Z');
+    await env.DB.prepare(`INSERT INTO comment_sync_state(source_id,column_id,status,updated_at) VALUES(?,?,?,?)
+      ON CONFLICT(source_id,column_id) DO UPDATE SET status='running',updated_at=?`)
+      .bind(sourceId, columnId, 'running', old, old).run();
+    await env.DB.prepare(`INSERT INTO comment_sync_runs(run_id,source_id,column_id,status,started_at) VALUES(?,?,?,?,?)`)
+      .bind('stale-comment-run', sourceId, columnId, 'running', old).run();
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayload(), { status: 200 }))
+      .mockResolvedValueOnce(imageResponse());
+
+    const result = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, now });
+    expect(result.status).toBe('completed');
+    expect(await env.DB.prepare(`SELECT status,last_error FROM comment_sync_runs WHERE run_id='stale-comment-run'`).first()).toMatchObject({ status: 'failed', last_error: 'stale_run_recovered' });
+    expect(await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_sync_runs WHERE status='completed'`).first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT status,cursor_json AS cursor FROM comment_sync_state').first()).toMatchObject({ status: 'idle' });
+    expect(JSON.parse((await env.DB.prepare('SELECT cursor_json AS cursor FROM comment_sync_state').first<{ cursor: string }>())!.cursor).lastCommentKey).toBe('native:9001');
+  });
 });

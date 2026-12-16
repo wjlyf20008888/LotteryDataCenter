@@ -15,11 +15,16 @@ function sameDayOpenTime(): string {
     timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
   }).formatToParts(new Date());
   const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${values.year}-${values.month}-${values.day} 21:36:00`;
+  const settled = new Date(Date.UTC(Number(values.year), Number(values.month) - 1, Number(values.day) - 1));
+  const settledParts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(settled);
+  const settledValues = Object.fromEntries(settledParts.map((part) => [part.type, part.value]));
+  return `${settledValues.year}-${settledValues.month}-${settledValues.day} 21:36:00`;
 }
 
 function sameDayIssuePayload(): string {
-  return JSON.stringify({ expect: '346', openTime: sameDayOpenTime() });
+  return JSON.stringify({ expect: '345', openTime: sameDayOpenTime() });
 }
 
 describe('Batch2-I4 atomic Result writes and finalization', () => {
@@ -45,7 +50,7 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
     const binding = await persistCurrentIssueState(env, {
-      latestDrawIssue: 346, targetIssue: 346, openTime: sameDayOpenTime(), latestDrawDate: '',
+      latestDrawIssue: 345, targetIssue: 346, openTime: sameDayOpenTime(), latestDrawDate: '',
       resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2i4-test',
     });
     issueEpoch = binding.issueEpoch;
@@ -65,7 +70,7 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
     vi.useRealTimers();
     vi.stubGlobal('fetch', async () => new Response(sameDayIssuePayload(), { status: 200, headers: { 'content-type': 'application/json' } }));
     const binding = await persistCurrentIssueState(env, {
-      latestDrawIssue: 346, targetIssue: 346, openTime: sameDayOpenTime(), latestDrawDate: '',
+      latestDrawIssue: 345, targetIssue: 346, openTime: sameDayOpenTime(), latestDrawDate: '',
       resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2i4-test',
     });
     issueEpoch = binding.issueEpoch;
@@ -121,7 +126,7 @@ describe('Batch2-I4 atomic Result writes and finalization', () => {
   it('rolls back article, ledger and image-link writes when the finalization guard rejects', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-12-14T04:30:00.000Z'));
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: '2026-12-14 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '345', openTime: '2026-12-13 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const task = await createTask('trigger-reject');
     const runId = 'batch2i4-trigger-reject-run';
     const payload = await article('batch2i4-trigger-reject-article', new Date().toISOString());
