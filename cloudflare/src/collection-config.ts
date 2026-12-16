@@ -101,6 +101,12 @@ export type LimitMode = 'fixed' | 'auto';
 
 const autoForumColumns = new Set(['gold-color', 'white-sister-color', 'image-code', 'mystery-gallery', 'four-looks', 'featured-posts', 'expert-posts']);
 const forumColumns = new Set(['featured-posts', 'expert-posts']);
+const jinniuSections: Readonly<Record<string, string>> = {
+  '挂牌解析': '#top_10', '金牛秘报': '#top_11', '高手资料': '#top_12', '平码专区': '#top_13',
+  '长沙淼哥': '#top_1', '大神公式': '#top_15', '东南漫画': '#top_2', '幽默视频': '#top_18',
+  '看图找特': '#top_5', '红字解析': '#top_4', '传真三肖': '#top_14', '无错杀料': '#top_21',
+};
+const jinniuHost = 'wuujou.8onmt-kne3l-yqdoqc.cyou';
 
 // The stored forum landing pages are individual child pages. The live site
 // publishes the current featured/expert post links on its homepage, so route
@@ -115,6 +121,22 @@ export function normalizeCollectorListUrl(columnKey: string, listUrl: string): s
 
 /** Keep the two 993345 forum columns safe when an older D1 rule snapshot is incomplete. */
 export function normalizeCollectorRules(columnKey: string, value: CollectorParsingRules): CollectorParsingRules {
+  const jinniuSection = jinniuSections[columnKey];
+  if (jinniuSection) {
+    return {
+      ...value,
+      articleLinkSelector: 'a[href*="/topic/"]',
+      titleSelector: value.titleSelector || '.big-tit h1,h1,.article-title,.post-title',
+      bodySelector: value.bodySelector || '.big-con,.article-content,.post-content,article,main',
+      dateSelector: value.dateSelector || '.publish-time,.post-time,.article-time,.date,.time,time',
+      imageSelector: value.imageSelector || '.big-con img,.article-content img,.post-content img,article img',
+      imageMode: 'article', parserMode: 'article',
+      issueSelector: value.issueSelector || '.big-tit h1,h1,.article-title,.post-title',
+      listScopeSelector: jinniuSection, siteHost: jinniuHost, contentPolicy: 'current-lottery', maxPages: value.maxPages ?? 20,
+      ...(columnKey === '红字解析' || columnKey === '传真三肖'
+        ? { staticBlockSelector: value.staticBlockSelector || '.topic-item,.list-item,li[data-issue],li' } : {}),
+    };
+  }
   if (!forumColumns.has(columnKey)) return value;
   const articleLinkSelector = columnKey === 'featured-posts'
     ? 'a[href*="/bbs.aspx"]'
