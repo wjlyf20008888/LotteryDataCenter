@@ -100,6 +100,32 @@ function pageUrl(base: string, page: number): string {
   return url.toString();
 }
 
+function sourceRequestHeaders(requestUrl: string): HeadersInit {
+  const origin = new URL(requestUrl).origin;
+  return {
+    accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+    'accept-language': 'zh-CN,zh;q=0.9,en;q=0.8',
+    referer: `${origin}/`,
+    'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36',
+  };
+}
+
+const COMMENT_REQUEST_TIMEOUT_MS = 10_000;
+
+async function fetchCommentSource(requestUrl: string, init: RequestInit = {}): Promise<{ response: Response; text: string }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), COMMENT_REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetch(requestUrl, { ...init, signal: controller.signal });
+    return { response, text: await response.text() };
+  } catch (error) {
+    if (controller.signal.aborted) throw errorWithRetryAfter('comment_request_timeout', 60);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function parseHtml(html: string, sourceUrl: string, profile: JinniuCommentProfile, currentIssue?: number): Promise<{ comments: CommentDraft[]; visibleTotal?: number }> {
   const comments: CommentDraft[] = [];
   let active: CommentDraft | undefined;
@@ -182,18 +208,18 @@ export function parseJinniuRecordJsonp(payload: string, sourceUrl: string, curre
 }
 
 async function discoverCommentServer(pageUrl: string): Promise<{ server: string; pageHtml: string }> {
-  const pageResponse = await fetch(pageUrl, { redirect: 'manual' });
-  if (!pageResponse.ok) throw new Error(`comment_page_${pageResponse.status}`);
-  const pageHtml = await pageResponse.text();
-  const encoded = pageHtml.match(/configUrls\s*:\s*decodeURIComponent\(atob\(["']([^"']+)["']\)\)/i)?.[1];
+  const pageResult = await fetchCommentSource(pageUrl, { redirect: 'manual', headers: sourceRequestHeaders(pageUrl) });
+  if (!pageResult.response.ok) throw new Error(`comment_page_${pageResult.response.status}`);
+  const pageHtml = pageResult.text;
+  const encoded = pageHtml.match(/["']?configUrls["']?\s*:\s*decodeURIComponent\(atob\(["']([^"']+)["']\)\)/i)?.[1];
   if (!encoded) throw new Error('comment_server_config_missing');
   const candidates = decodeURIComponent(atob(encoded)).split(',').map((value) => value.trim()).filter(Boolean);
   for (const candidate of candidates) {
     if (!/^https:\/\//i.test(candidate)) continue;
     const server = candidate.endsWith('/') ? `${candidate}com/` : `${candidate}/com/`;
     try {
-      const probe = await fetch(server, { redirect: 'manual' });
-      if (probe.ok) return { server, pageHtml };
+      const probe = await fetchCommentSource(server, { redirect: 'manual', headers: sourceRequestHeaders(pageUrl) });
+      if (probe.response.ok) return { server, pageHtml };
     } catch { /* try the next server listed by the source page */ }
   }
   throw new Error('comment_server_unavailable');
@@ -314,9 +340,9 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       url.searchParams.set('key_word', '');
       url.searchParams.set('key_msg_word', '');
       if (page > 1) { url.searchParams.set('page', String(page)); if (lastId) url.searchParams.set('lastid', lastId); if (lastTop !== undefined) url.searchParams.set('last_top', String(lastTop)); }
-      const response = await fetch(url.toString(), { redirect: 'manual' });
-      if (!response.ok) throw errorWithRetryAfter(`comment_record_${response.status}`, retryAfterSeconds(response.headers.get('retry-after'), now));
-      const parsed = parseJinniuRecordJsonp(await response.text(), url.toString(), options.currentIssue);
+      const result = await fetchCommentSource(url.toString(), { redirect: 'manual', headers: sourceRequestHeaders(list.toString()) });
+      if (!result.response.ok) throw errorWithRetryAfter(`comment_record_${result.response.status}`, retryAfterSeconds(result.response.headers.get('retry-after'), now));
+      const parsed = parseJinniuRecordJsonp(result.text, url.toString(), options.currentIssue);
       visibleTotal = parsed.visibleTotal ?? visibleTotal;
       if (!parsed.comments.length) break;
       for (const draft of parsed.comments) {

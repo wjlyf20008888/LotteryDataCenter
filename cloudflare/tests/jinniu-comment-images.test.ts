@@ -11,7 +11,7 @@ const imageBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01, 0xff, 0xd
 
 function pageHtml(): string {
   const encoded = btoa('https://comments.example/');
-  return `<script>configUrls: decodeURIComponent(atob("${encoded}"))</script>`;
+  return `<script>"configUrls": decodeURIComponent(atob("${encoded}"))</script>`;
 }
 
 function recordPayload(): string {
