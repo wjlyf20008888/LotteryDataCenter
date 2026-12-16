@@ -353,10 +353,10 @@ test('hydrates a detail script shell before parsing its static article body', as
   const server = createServer((req, res) => {
     const path = new URL(req.url ?? '/', `http://${req.headers.host}`).pathname;
     if (path === '/site-a/list') {
-      send(res, 200, '<a class="a-link" href="/site-a/detail">350期挂牌解析</a>', 'text/html');
+      send(res, 200, '<a class="a-link" href="/site-a/detail">350期挂牌解析</a><a class="a-link" href="/site-a/detail-2">350期挂牌解析二</a>', 'text/html');
       return;
     }
-    if (path === '/site-a/detail') {
+    if (path === '/site-a/detail' || path === '/site-a/detail-2') {
       send(res, 200, '<script src="/site-a/article-payload.js"></script>', 'text/html');
       return;
     }
@@ -387,7 +387,7 @@ test('hydrates a detail script shell before parsing its static article body', as
     })] }).tasks[0];
     const result = await new Collector({ urlPolicy: testPolicy(), store: new InMemoryCollectorStore() }).run({ tasks: [parsedTask] });
     assert.equal(result.status, 'completed');
-    assert.equal(result.results[0].articles.length, 1);
+    assert.equal(result.results[0].articles.length, 2);
     assert.equal(result.results[0].articles[0].title, '350期挂牌解析');
     assert.equal(payloadRequests, 1);
   } finally {

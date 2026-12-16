@@ -285,6 +285,10 @@ export class Collector {
     const failures: RunFailure[] = [];
     const articles: ArticleRecord[] = [];
     const context = new TaskContext(task.timeBudgetSeconds ?? 90);
+    // A source may reuse the same static document.writeln payload scripts on
+    // every detail page. Cache only decoded static payloads for this run so
+    // repeated article hydration cannot consume the request safety budget.
+    const dynamicScriptCache = new Map<string, Promise<string>>();
     const client = new HttpClient({
       urlPolicy: this.urlPolicy,
       fetchImpl: this.fetchImpl,
@@ -370,6 +374,7 @@ export class Collector {
           local,
           maxRetries,
           retryBaseDelayMs,
+          dynamicScriptCache,
         );
         const page = parseListPage(hydratedListHtml, pageUrl, task.parsingRules);
         local.candidateCount += page.articleUrls.length + (page.inlineArticles?.length ?? 0);
@@ -388,7 +393,7 @@ export class Collector {
               ? forumArticleIdentity(task, canonicalUrl, task.currentIssue)
               : canonicalUrl;
             const known = await this.store.getArticle(knownKey);
-            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, known);
+            const article = await this.processArticle(task, canonicalUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, known, undefined, dynamicScriptCache);
             if (!article) {
               local.skippedArticleCount += 1;
               pageResults[index] = { kind: 'skipped', index };
@@ -415,7 +420,7 @@ export class Collector {
           for (const inline of page.inlineArticles) {
             if (processingLimit !== undefined && articles.length + local.skippedArticleCount >= processingLimit) break;
             try {
-              const article = await this.processArticle(task, inline.sourceUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, undefined, inline.article);
+              const article = await this.processArticle(task, inline.sourceUrl, client, imageDownloader, context, local, maxRetries, retryBaseDelayMs, imageBudget, undefined, inline.article, dynamicScriptCache);
               if (!article) local.skippedArticleCount += 1;
               else {
                 articles.push(article);
@@ -600,6 +605,7 @@ export class Collector {
     local: TaskLocalStatistics,
     maxRetries: number,
     retryBaseDelayMs: number,
+    dynamicScriptCache: Map<string, Promise<string>>,
   ): Promise<string> {
     const selector = task.parsingRules.listScopeSelector;
     if (!selector || hasHydratedSectionBoundary(html, selector)) return html;
@@ -610,8 +616,7 @@ export class Collector {
     for (const scriptUrl of scriptUrls) {
       if (!context.isAvailable()) break;
       try {
-        const script = await this.fetchText(client, scriptUrl, task, context, local, maxRetries, retryBaseDelayMs);
-        const decoded = decodeDocumentWritelnScript(script.text);
+        const decoded = await this.getDynamicScriptPayload(scriptUrl, client, task, context, local, maxRetries, retryBaseDelayMs, dynamicScriptCache);
         if (decoded) hydrated += `\n${decoded}`;
         if (hasHydratedSectionBoundary(hydrated, selector)) break;
       } catch (error) {
@@ -631,6 +636,7 @@ export class Collector {
     local: TaskLocalStatistics,
     maxRetries: number,
     retryBaseDelayMs: number,
+    dynamicScriptCache: Map<string, Promise<string>>,
   ): Promise<string> {
     const bodySelector = task.parsingRules.bodySelector;
     if (hasHydratedArticleBody(html, bodySelector)) return html;
@@ -639,8 +645,7 @@ export class Collector {
     for (const scriptUrl of scriptUrls) {
       if (!context.isAvailable()) break;
       try {
-        const script = await this.fetchText(client, scriptUrl, task, context, local, maxRetries, retryBaseDelayMs);
-        const decoded = decodeDocumentWritelnScript(script.text);
+        const decoded = await this.getDynamicScriptPayload(scriptUrl, client, task, context, local, maxRetries, retryBaseDelayMs, dynamicScriptCache);
         if (decoded) hydrated += `\n${decoded}`;
         if (hasHydratedArticleBody(hydrated, bodySelector)) break;
       } catch (error) {
@@ -653,7 +658,33 @@ export class Collector {
     return hydrated;
   }
 
-  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot, parsedOverride?: ParsedArticle): Promise<ArticleRecord | undefined> {
+  private async getDynamicScriptPayload(
+    scriptUrl: string,
+    client: HttpClient,
+    task: CollectorTask,
+    context: TaskContext,
+    local: TaskLocalStatistics,
+    maxRetries: number,
+    retryBaseDelayMs: number,
+    dynamicScriptCache: Map<string, Promise<string>>,
+  ): Promise<string> {
+    let pending = dynamicScriptCache.get(scriptUrl);
+    if (!pending) {
+      pending = this.fetchText(client, scriptUrl, task, context, local, maxRetries, retryBaseDelayMs)
+        .then((script) => decodeDocumentWritelnScript(script.text));
+      dynamicScriptCache.set(scriptUrl, pending);
+    }
+    try {
+      return await pending;
+    } catch (error) {
+      // A transient payload failure must not poison future attempts in this
+      // run; successful in-flight requests remain deduplicated.
+      if (dynamicScriptCache.get(scriptUrl) === pending) dynamicScriptCache.delete(scriptUrl);
+      throw error;
+    }
+  }
+
+  private async processArticle(task: CollectorTask, articleUrl: string, client: HttpClient, imageDownloader: ImageDownloader, context: TaskContext, local: TaskLocalStatistics, maxRetries: number, retryBaseDelayMs: number, imageBudget?: { remaining: number }, known?: import('./types.js').KnownArticleSnapshot, parsedOverride?: ParsedArticle, dynamicScriptCache?: Map<string, Promise<string>>): Promise<ArticleRecord | undefined> {
     let finalArticleUrl = articleUrl;
     let parsed: ParsedArticle;
     if (parsedOverride) {
@@ -671,6 +702,7 @@ export class Collector {
           local,
           maxRetries,
           retryBaseDelayMs,
+          dynamicScriptCache ?? new Map<string, Promise<string>>(),
         );
         finalArticleUrl = fetched.finalUrl;
       } catch (error) {
