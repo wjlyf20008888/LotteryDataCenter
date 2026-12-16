@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseListPage } from '../src/parsing/html-parser.js';
+import { decodeDocumentWritelnScript, hasHydratedSectionBoundary, parseListPage } from '../src/parsing/html-parser.js';
 import { filterCurrentLotteryContent } from '../src/parsing/content-filter.js';
 import { JINNIU_BASE_URL, JINNIU_COMMENT_PROFILE, JINNIU_ORDINARY_COLUMNS, JINNIU_EXCLUDED_COLUMNS } from '../src/parsing/jinniu-rules.js';
 import { advanceJinniuCommentCursor, parseJinniuCommentPage } from '../src/comments/jinniu-comments.js';
@@ -29,6 +29,31 @@ test('empty homepage anchors scope the sibling section until the next anchor', (
   const html = `<div id="top_10"></div><table class="dz_title"><tr><td>挂牌解析</td></tr></table><div class="dz_content"><a href="/topic/350.html">350期挂牌</a></div><div id="top_11"></div><a href="/topic/other.html">其他栏目</a>`;
   const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
   assert.deepEqual(parseListPage(html, JINNIU_BASE_URL, rules).articleUrls, [`${JINNIU_BASE_URL}topic/350.html`]);
+});
+
+test('decodes only the source static document.writeln payload and detects the hydrated section', () => {
+  const fragment = `<div id="top_10"></div><div class="dz_content"><h3>350期挂牌《托诸空言》</h3><p>350期有效挂牌资料</p></div><div id="top_11"></div>`;
+  const encoded = Buffer.from(fragment, 'utf8').toString('base64');
+  const decoded = decodeDocumentWritelnScript(`document.writeln(utf8to16(strdecode("${encoded}")));`);
+  assert.match(decoded, /350期挂牌/);
+  assert.equal(hasHydratedSectionBoundary(decoded, '#top_10'), true);
+  assert.equal(decodeDocumentWritelnScript('window.eval("document.writeln(strdecode(\"not-static\"))")'), '');
+});
+
+test('hydrated Jinniu static blocks discover current and historical articles without collecting external ads', () => {
+  const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
+  const html = `<div id="top_10"></div>
+    <div class="dz_title"><h3>挂牌解析</h3></div>
+    <div class="dz_content"><h3>350期挂牌《托诸空言》</h3><p>350期 本期挂牌资料 特码 12 生肖牛</p><a href="https://ad.example/bet">投注广告</a></div>
+    <div class="dz_content"><h3>349期挂牌旧资料</h3><p>349期历史内容 特码 08</p></div>
+    <div id="top_11"></div>`;
+  const parsed = parseListPage(html, JINNIU_BASE_URL, rules);
+  assert.equal(parsed.articleUrls.length, 0);
+  assert.equal(parsed.inlineArticles?.length, 2);
+  assert.equal(parsed.inlineArticles?.[0]?.article.issueNo, 350);
+  assert.match(parsed.inlineArticles?.[0]?.article.body ?? '', /350期/);
+  assert.doesNotMatch(parsed.inlineArticles?.[0]?.article.body ?? '', /投注广告/);
+  assert.equal(parsed.inlineArticles?.[1]?.article.issueNo, 349);
 });
 
 test('static content blocks produce separate articles and never promote the homepage itself', () => {
