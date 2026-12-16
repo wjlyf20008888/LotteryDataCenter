@@ -319,9 +319,16 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   const listUrl = new URL(effectiveListUrl);
   const forumColumn = row.columnKey === 'featured-posts' || row.columnKey === 'expert-posts';
   const parsedCategoryId = Number(listUrl.searchParams.get('id'));
-  if (!forumColumn && (!Number.isSafeInteger(parsedCategoryId) || parsedCategoryId < 1)) return bad('列表地址缺少有效栏目编号。');
-  const categoryId = Number.isSafeInteger(parsedCategoryId) && parsedCategoryId > 0 ? parsedCategoryId : undefined;
   const parsingRules = normalizeCollectorRules(row.columnKey, JSON.parse(row.rulesJson) as CollectorParsingRules);
+  // Some approved sources publish all section links on a single, host-scoped
+  // home page. Their section selector is the category boundary; requiring a
+  // legacy `?id=` here rejects an otherwise valid manual run before a task is
+  // even created. Keep the old category-id guard for every other source.
+  const hostScopedHomePage = parsingRules.siteHost === 'wuujou.8onmt-kne3l-yqdoqc.cyou'
+    && typeof parsingRules.listScopeSelector === 'string'
+    && parsingRules.listScopeSelector.trim().length > 0;
+  if (!forumColumn && !hostScopedHomePage && (!Number.isSafeInteger(parsedCategoryId) || parsedCategoryId < 1)) return bad('列表地址缺少有效栏目编号。');
+  const categoryId = Number.isSafeInteger(parsedCategoryId) && parsedCategoryId > 0 ? parsedCategoryId : undefined;
   const schedule = JSON.parse(row.scheduleJson) as Record<string, unknown>;
   const autoArticle = row.articleLimitMode === 'auto';
   const autoImage = row.imageLimitMode === 'auto';
