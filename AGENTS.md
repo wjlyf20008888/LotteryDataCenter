@@ -56,3 +56,24 @@
 - 文章、图片、图集和 R2 对象的删除必须经过明确授权和安全校验。
 - 任何不确定的来源期号都必须标记为未确认，不得默认当前期或历史期。
 
+## 唯一正式运行环境
+
+- 当前项目只维护一套正式采集后台：Worker `lottery-data-center-preview`，后台 `https://lottery-data-center-preview.liming12345688.workers.dev/admin`，D1 `d648ac78-5e57-44b8-9e08-d275d9a58104`，R2 `lottery-data-image-cpu-preview`。
+- Preview 是正式运行环境的历史名称，不得据此另建或切换到 Production。Production 不得作为开发、部署、采集或验收目标。
+- 未经明确授权，不得清空、重建、迁移或覆盖 Preview 的现有数据、规则、任务和运行记录；不得重复执行七栏目初始化 SQL。
+- 七个正式栏目及已验证成功的 URL、入口、选择器和论坛子页发现逻辑属于受保护业务规则，修改前必须有具体证据和针对性回归测试。
+
+## 采集接口统一契约
+
+- 前端、Worker、Collector、GitHub Actions 和 D1 必须使用同一份字段定义、状态定义和校验逻辑；优先复用共享类型与校验函数，不在模块内复制互相独立的默认值。
+- `articleLimit`/`imageLimit` 是业务数量提示；`articleLimitMode`/`imageLimitMode=auto` 表示动态发现当前期新增内容，不能把固定数量当作完成条件。
+- `maxPages`、`maxRequests`、`maxArticles`、`maxImages`、`timeBudgetSeconds` 只作为扫描安全上限；触发上限必须返回 `partial` 并保存 `resumeState`，不能返回 `completed` 或 `no_update`。
+- `completed` 只表示完整扫描并完成提交；`partial` 表示有有效进度但仍需续采；`no_update` 只表示已完成必要检查且确无新增；`failed`、`timeout`、`disabled`、`accepted` 必须按接口契约区分，不能用展示文字替代状态转换。
+- 当前期以 Worker/D1 已生效的控制面状态为提交权威；任务绑定 `issue_epoch` 时，发现、下载、图片确认和入库前均不得绕过期号与 epoch 校验。北京时间日期转换必须使用统一 helper，不能直接截取 UTC 时间字符串。
+- `rules_json`、`schedule_json`、`rules_version` 进入任务载荷时必须与 D1 配置和 Collector 实际解析规则一致；发现部署 bundle 与当前源码或协议不一致时，标记为部署漂移并停止宣称链路可用。
+
+## 运行前部署一致性
+
+- 检查后台、Worker、Collector 和 GitHub Actions 实际指向的环境及版本；现场 Worker Version、Deployment ID、Commit SHA 和构建产物无法对应时，不得启用调度或真实采集。
+- 任何“后台显示正常但 Worker/Collector 使用另一套规则”的情况优先按协议不一致处理，先修复或重新部署经过验证的唯一版本，再恢复采集；不得通过修改数据库规则掩盖部署漂移。
+
