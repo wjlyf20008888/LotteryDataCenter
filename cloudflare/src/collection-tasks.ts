@@ -122,6 +122,49 @@ export async function failTask(env: Env, task: ClaimedTask, error: unknown, cloc
 /** Recover only GitHub-owned dynamic tasks. Legacy Queue recovery remains in dispatchDueTasks. */
 export async function recoverExpiredDynamicTasks(env: Env, clock: Date, executionMode: ExecutionMode = 'normal'): Promise<void> {
   const now = clock.toISOString();
+  const stale = await env.DB.prepare(`SELECT id,active_run_id AS activeRunId,retry_count AS retryCount,cancel_requested AS cancelRequested,payload_json AS payload
+    FROM collection_tasks
+    WHERE status='running' AND lease_expires_at<=? AND column_id IS NOT NULL AND execution_mode=? AND active_run_id IS NOT NULL`)
+    .bind(now, executionMode).all<{ id: number; activeRunId: string; retryCount: number; cancelRequested: number; payload: string }>();
+  if (stale.results?.length) {
+    const statements: D1PreparedStatement[] = [];
+    for (const row of stale.results) {
+      let maxRetries = maxFailures;
+      try {
+        const payload = JSON.parse(row.payload) as { maxRetries?: unknown };
+        if (Number.isSafeInteger(payload.maxRetries) && Number(payload.maxRetries) >= 0 && Number(payload.maxRetries) <= 10) maxRetries = Number(payload.maxRetries);
+      } catch {
+        // Keep the fail-closed default for malformed historical payloads.
+      }
+      const cancelled = row.cancelRequested === 1;
+      const terminal = !cancelled && row.retryCount + 1 >= maxRetries;
+      const next = cancelled || terminal ? null : new Date(clock.getTime() + 60_000 * 2 ** Math.min(row.retryCount, 4)).toISOString();
+      const targetStatus = cancelled ? 'cancelled' : terminal ? 'failed' : 'queued';
+      const targetProgress = cancelled ? 'cancelled' : terminal ? 'failed' : 'lease_expired_retry';
+      const message = cancelled ? 'Task cancelled during stale-run recovery' : 'Task lease expired; stale Collector Run recovered';
+      const recoveryToken = crypto.randomUUID();
+      const recoveryLease = new Date(clock.getTime() + leaseMs).toISOString();
+
+      // Temporarily rebind the expired task to a private recovery lease. This
+      // lets the 0016 finalization trigger close the old Run atomically instead
+      // of clearing the task first and leaving collector_runs stuck at running.
+      statements.push(env.DB.prepare(`UPDATE collection_tasks SET lease_token=?,lease_expires_at=?,updated_at=?
+        WHERE id=? AND status='running' AND lease_expires_at<=? AND active_run_id=?`)
+        .bind(recoveryToken, recoveryLease, now, row.id, now, row.activeRunId));
+      statements.push(env.DB.prepare(`UPDATE collector_runs SET status='failed',error=?,target_task_status=?,target_task_progress=?,target_next_run_at=?,target_retry_after=?,target_finished_at=?,target_last_error=?,target_retry_count_delta=?,updated_at=?
+        WHERE run_id=? AND task_id=? AND status='running' AND EXISTS (
+          SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND lease_expires_at>?
+        )`)
+        .bind(message, targetStatus, targetProgress, next, next, cancelled || terminal ? now : null, message, cancelled ? 0 : 1, now,
+          row.activeRunId, row.id, row.id, row.activeRunId, recoveryToken, now));
+      // If the old Run disappeared between the read and the batch, release the
+      // recovery lease with the same guarded state transition.
+      statements.push(env.DB.prepare(`UPDATE collection_tasks SET status=?,progress=?,retry_count=retry_count+?,next_run_at=?,retry_after=?,last_error=?,updated_at=?,finished_at=?,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL
+        WHERE id=? AND status='running' AND lease_token=? AND active_run_id=?`)
+        .bind(targetStatus, targetProgress, cancelled ? 0 : 1, next, next, message, now, cancelled || terminal ? now : null, row.id, recoveryToken, row.activeRunId));
+    }
+    await env.DB.batch(statements);
+  }
   await env.DB.prepare(`
     UPDATE collection_tasks SET
       status=CASE WHEN cancel_requested=1 THEN 'cancelled' WHEN retry_count+1>=MIN(MAX(COALESCE(CAST(json_extract(payload_json,'$.maxRetries') AS INTEGER),?1),0),10) THEN 'failed' ELSE 'queued' END,

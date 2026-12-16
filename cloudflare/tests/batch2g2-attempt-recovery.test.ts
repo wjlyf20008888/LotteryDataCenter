@@ -151,19 +151,21 @@ describe('Batch2-G2 residual collector attempt recovery', () => {
     expect(replacement!.taskId).toBe(original!.taskId);
 
     const replayOnOldRun = await submit(original!, oldRunId, oldArticle);
-    expect(replayOnOldRun.status).toBe(409);
+    // A byte-identical replay of a terminal old Run is a safe idempotent 200;
+    // it must not regain write authority or create a second article.
+    expect(replayOnOldRun.status).toBe(200);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(0);
 
     await new Promise<void>((resolve) => setTimeout(resolve, 1_100));
     const newArticle = await article('g2g2-new-article');
     const newResponse = await submit(replacement!, 'g2g2-new-run', newArticle);
     expect(newResponse.status, await newResponse.clone().text()).toBe(200);
-    expect(await env.DB.prepare('SELECT status FROM collector_runs WHERE run_id=?').bind(oldRunId).first()).toEqual({ status: 'running' });
+    expect(await env.DB.prepare('SELECT status FROM collector_runs WHERE run_id=?').bind(oldRunId).first()).toEqual({ status: 'failed' });
     expect(await env.DB.prepare('SELECT status FROM collector_runs WHERE run_id=?').bind('g2g2-new-run').first()).toEqual({ status: 'completed' });
     expect(await env.DB.prepare('SELECT status,progress,active_run_id AS activeRunId FROM collection_tasks WHERE id=?').bind(Number(original!.taskId)).first()).toEqual({ status: 'succeeded', progress: 'result_committed', activeRunId: null });
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_ingest_ledger WHERE status=\'committed\'').first<number>('count')).toBe(1);
-    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_run_attempts WHERE run_id=?').bind(oldRunId).first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_run_attempts WHERE run_id=?').bind(oldRunId).first<number>('count')).toBe(0);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_run_attempts WHERE run_id=?').bind('g2g2-new-run').first<number>('count')).toBe(0);
   }, 120_000);
 

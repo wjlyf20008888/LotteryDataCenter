@@ -133,6 +133,7 @@ export interface RunStatistics {
   failedTaskCount: number;
   wallTimeMs: number;
   cpuTimeMs?: number;
+  failureSamples?: Array<Pick<RunFailure, 'stage' | 'url' | 'message' | 'retryable'>>;
 }
 
 export interface TaskRunResult {
