@@ -402,7 +402,7 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   // Dynamic tasks are owned by the GitHub collector. They must stay out of the
   // legacy Cloudflare Queue consumer; the collector claims durable queued work.
   const dispatch = await isControlEffective(env, 'github_dispatch')
-    ? await dispatchDueCollectorBatch(env, new Date())
+    ? await dispatchDueCollectorBatch(env, new Date(), fetch, task.id)
     : null;
   return response({
     ok: true,
