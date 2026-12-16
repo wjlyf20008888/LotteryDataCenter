@@ -11,6 +11,7 @@ const token = 'batch2g1-run-cleanup-test-token';
 const origin = 'https://batch2g1-run-cleanup.example.test';
 const currentIssue = 346;
 const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
 type Barrier = {
   reached: Promise<void>;
@@ -104,7 +105,7 @@ describe('Batch2-G1 provisional Run cleanup ownership', () => {
         if (aIssueWait) await aIssueWait;
         return new Response(JSON.stringify({}), { status: 200 });
       }
-      return new Response(JSON.stringify({ expect: String(currentIssue), openTime: `${today} 21:36:00` }), { status: 200 });
+      return new Response(JSON.stringify({ expect: String(currentIssue - 1), openTime: `${settledDay} 12:00:00` }), { status: 200 });
     });
   }, 60_000);
 

@@ -7,7 +7,7 @@ import worker from '../src/index';
 import { articleCenterNav } from '../src/admin-view';
 
 const origin = 'https://article-admin.test';
-const password = 'article-admin-test-password';
+const password = 'test-article-admin-password';
 const pepper = '09'.repeat(32);
 
 describe('admin article center', () => {
@@ -77,18 +77,28 @@ describe('admin article center', () => {
     expect(html).not.toContain('此入口的详情与业务操作将在后续阶段提供');
   });
 
-  it('filters by channel and renders clickable seven-channel navigation', async () => {
+  it('filters by channel and renders the live dynamic column navigation', async () => {
     const filtered = await request('/api/admin/articles?channel=xinsui-48');
     expect(filtered.status).toBe(200);
     expect(await filtered.json()).toMatchObject({ total: 1, items: [expect.objectContaining({ id: 2 })] });
-    const nav = articleCenterNav('all', 'gold-color');
-    expect(nav).toContain('href="/admin/articles?view=all&channel=gold-color"');
+    const nav = articleCenterNav('all', '1', [
+      { id: 1, name: '金牌彩图', sourceId: 1, sourceName: '测试来源', columnKey: 'gold-color' },
+      { id: 2, name: '玄机图库', sourceId: 1, sourceName: '测试来源', columnKey: 'mystery-gallery' },
+      { id: 3, name: '四不像图', sourceId: 1, sourceName: '测试来源', columnKey: 'four-looks' },
+      { id: 4, name: '精华帖子', sourceId: 1, sourceName: '测试来源', columnKey: 'featured-posts' },
+      { id: 5, name: '高手精帖', sourceId: 1, sourceName: '测试来源', columnKey: 'expert-posts' },
+    ]);
+    expect(nav).toContain('href="/admin/articles?view=all&columnId=1"');
     expect(nav).toContain('aria-current="page"');
     expect(nav).not.toContain('十二码中特图');
     expect(nav).toContain('玄机图库');
     expect(nav).toContain('四不像图');
     expect(nav).toContain('精华帖子');
     expect(nav).toContain('高手精帖');
+  });
+
+  it('does not render historical channel links when the live column list is empty', () => {
+    expect(articleCenterNav('all')).not.toContain('玄机图库');
   });
 
   it('supports article detail, pagination and image associations without writing D1', async () => {
@@ -130,3 +140,4 @@ describe('admin article center', () => {
     expect(await response.json()).toMatchObject({ total: 1, items: [expect.objectContaining({ id: 2 })] });
   });
 });
+

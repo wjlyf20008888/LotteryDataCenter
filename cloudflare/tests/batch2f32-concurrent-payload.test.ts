@@ -12,7 +12,7 @@ const origin = 'https://batch2f32-concurrent-payload.example.test';
 const differentPayloadRounds = 100;
 const partialRounds = 25;
 const identicalPayloadRounds = 25;
-const fixtureDate = new Date().toISOString().slice(0, 10);
+const fixtureDate = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
 type BarrierOperation = 'fingerprint-bind' | 'article-commit';
 type BarrierEvent = { phase: 'before' | 'after'; operation: BarrierOperation; statementCount: number };
@@ -106,7 +106,7 @@ describe('Batch2-F3.2 different Result payload concurrency', () => {
       columnKey: 'batch2f32-column', name: 'Batch2-F3.2 column', listUrl: `${origin}/list`,
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '346', openTime: `${fixtureDate} 21:36:00` }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: '345', openTime: `${fixtureDate} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const binding = await persistCurrentIssueState(env, {
       latestDrawIssue: 346, targetIssue: 346, openTime: '', latestDrawDate: '',
       resolvedAt: new Date().toISOString(), basis: 'latest-draw-today', source: 'batch2f32-test',

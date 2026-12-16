@@ -16,6 +16,7 @@ import { UrlPolicy as CollectorUrlPolicy } from '../../collector/src/security/ur
 
 const collectorToken = 'batch2c-test-token';
 const beijingToday = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledBeijingDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 const clock = new Date(`${beijingToday}T08:00:00+08:00`);
 const sharedBytes = Buffer.from('batch2c-shared-image-bytes');
 const normalBytes = Buffer.from('batch2c-normal-image-bytes');
@@ -37,7 +38,7 @@ async function startSite(mode: SiteMode): Promise<SiteFixture> {
     const url = new URL(request.url ?? '/', `http://${request.headers.host}`);
     if (url.pathname === '/current.json') {
       state.currentIssueReads += 1;
-      send(response, 200, JSON.stringify({ expect: String(state.currentIssue).padStart(4, '0'), openTime: `${beijingToday} 12:00:00` }), 'application/json');
+      send(response, 200, JSON.stringify({ expect: String(state.currentIssue - 1).padStart(4, '0'), openTime: `${settledBeijingDay} 12:00:00` }), 'application/json');
       return;
     }
     if (mode === 'images') {

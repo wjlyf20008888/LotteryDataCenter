@@ -17,6 +17,7 @@ import { NINE_NINE_THREE_THREE_FOUR_FIVE_CHANNELS } from '../../collector/src/pa
 
 const testPrivateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 const beijingToday = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledBeijingDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 const clock = new Date(`${beijingToday}T08:00:00+08:00`);
 const sourceBase = 'https://993345.com';
 const collectorToken = 'batch2b-collector-token';
@@ -38,7 +39,7 @@ function currentIssueFetch(): typeof fetch {
   return vi.fn(async (input: RequestInfo | URL) => {
     if (String(input).includes('macaumarksix')) {
       const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-      return new Response(JSON.stringify({ expect: '0346', openTime: `${today} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ expect: '0345', openTime: `${settledBeijingDay} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     throw new Error(`unexpected worker fetch: ${String(input)}`);
   }) as unknown as typeof fetch;
