@@ -173,4 +173,25 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(2);
   });
 
+  it('recognizes the persisted boundary after the batch limit instead of staying partial forever', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9302, 9301, 9300], 3), { status: 200 }));
+
+    const first = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 2 });
+    expect(first.status).toBe('partial');
+    expect(JSON.parse((await env.DB.prepare('SELECT cursor_json AS cursor FROM comment_sync_state').first<{ cursor: string }>())!.cursor).lastCommentKey).toBe('native:9301');
+
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9301], 1), { status: 200 }));
+
+    const second = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 2 });
+    expect(second.status).toBe('completed');
+    expect(second.error).toBeUndefined();
+    expect(await env.DB.prepare('SELECT status FROM comment_sync_state').first<string>('status')).toBe('idle');
+  });
+
 });
