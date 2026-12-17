@@ -105,17 +105,17 @@ export async function publishStagedArticle(
       .bind(article.archiveDate, LOTTERY_ID, `${article.archiveDate}T23:59:59+08:00`, now, ...owner));
   }
   statements.push(
-    env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,issue_no,source_article_id,title,body_html,body_text,
+    env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,category_id,archive_date,issue_no,source_article_id,title,body_html,body_text,
       source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction)
-      SELECT ?,?,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,?,?,?
+      SELECT ?,?,(SELECT column_id FROM collection_tasks WHERE id=?),(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,?,?,?
       WHERE ${publishing} AND ${changed}
       ON CONFLICT(source_id,source_article_id) DO UPDATE SET
-        lottery_id=excluded.lottery_id,category_id=excluded.category_id,archive_date=excluded.archive_date,
+        lottery_id=excluded.lottery_id,source_column_id=excluded.source_column_id,category_id=excluded.category_id,archive_date=excluded.archive_date,
         issue_no=excluded.issue_no,title=excluded.title,body_html=excluded.body_html,body_text=excluded.body_text,
         source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,
         content_hash=excluded.content_hash,review_status=excluded.review_status,is_prediction=excluded.is_prediction
       WHERE articles.content_hash<>excluded.content_hash`)
-      .bind(article.lotteryId ?? null, stage.sourceId, article.categorySlug, article.archiveDate ?? null,
+      .bind(article.lotteryId ?? null, stage.sourceId, stageId, article.categorySlug, article.archiveDate ?? null,
         article.issueNo ?? null, article.sourceArticleId, article.title, article.bodyHtml, article.bodyText,
         article.sourceUrl, article.publishedDate ?? null, now, now, version, article.reviewStatus,
         article.isPrediction ? 1 : 0, ...owner, ...edited),

@@ -99,6 +99,23 @@ test('Jinniu topic detail pages use title and topic-content instead of legacy se
   assert.deepEqual(parsed.imageUrls, [`${JINNIU_BASE_URL}images/current.jpg`]);
 });
 
+test('Jinniu detail issue detection falls back to parent context when legacy selectors are absent', () => {
+  const rules = {
+    ...JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '看图找特')!.parsingRules,
+    titleSelector: '.legacy-title',
+    bodySelector: '.legacy-body,.topic-content',
+    issueSelector: '.legacy-issue',
+  };
+  const parsed = parseArticlePage(
+    `<div class="page-title">看图找特栏目</div>
+     <article><div class="topic-content"><p>351期看图找特</p><p>本期有效正文 特码 12 生肖牛</p></div></article>`,
+    `${JINNIU_BASE_URL}topic/351.html`,
+    rules,
+  );
+  assert.equal(parsed.issueNo, 351);
+  assert.match(parsed.body, /351期看图找特/);
+});
+
 test('current issue filter extracts only the requested issue and rejects placeholders', () => {
   const accepted = filterCurrentLotteryContent({
     title: '349期挂牌解析',
