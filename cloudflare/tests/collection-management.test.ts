@@ -346,6 +346,19 @@ describe('dynamic collection management and collector contract', () => {
     expect(progressRow?.progress).toBe('article:0');
   });
 
+  it('allows a partial task to be manually resumed without discarding its cursor', async () => {
+    await enqueueTask(env, {
+      key: 'manual-partial-resume', type: 'listing', date: '2026-12-16', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list.aspx?id=1` },
+    }, new Date().toISOString()).run();
+    const task = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='manual-partial-resume'").first<{ id: number }>();
+    const resumeState = JSON.stringify({ schemaVersion: 1, pageUrl: `${origin}/list?page=2`, articleIndex: 3, attempt: 1 });
+    await env.DB.prepare("UPDATE collection_tasks SET status='partial',progress='partial',resume_state_json=?,last_error='temporary source failure' WHERE id=?").bind(resumeState, task!.id).run();
+    const response = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/tasks/${task!.id}/retry`, { method: 'POST' }), env, `/api/admin/tasks/${task!.id}/retry`);
+    expect(response?.status).toBe(200);
+    expect(await env.DB.prepare('SELECT status,progress,resume_state_json AS resumeState FROM collection_tasks WHERE id=?').bind(task!.id).first()).toMatchObject({ status: 'queued', progress: 'manual_retry', resumeState });
+  });
+
   it('keeps dynamic tasks out of the legacy Cloudflare Queue dispatch path', async () => {
     const sent: number[] = [];
     env.COLLECTION_QUEUE = { sendBatch: async (messages: Array<{ body: { taskId: number } }>) => sent.push(...messages.map((message) => message.body.taskId)) } as unknown as Queue<{ taskId: number }>;

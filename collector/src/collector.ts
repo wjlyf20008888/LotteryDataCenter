@@ -61,6 +61,7 @@ interface TaskLocalStatistics {
   articleCount: number;
   skippedArticleCount: number;
   candidateCount: number;
+  detectedIssueCounts: Record<string, number>;
   issueMismatchCount: number;
   unknownIssueCount: number;
   externalDetailCount: number;
@@ -147,6 +148,7 @@ function emptyTaskStats(): TaskLocalStatistics {
     articleCount: 0,
     skippedArticleCount: 0,
     candidateCount: 0,
+    detectedIssueCounts: {},
     issueMismatchCount: 0,
     unknownIssueCount: 0,
     externalDetailCount: 0,
@@ -163,6 +165,16 @@ function emptyTaskStats(): TaskLocalStatistics {
     retryCount: 0,
     wallTimeMs: 0,
   };
+}
+
+function mergeIssueCounts(counts: Array<Record<string, number> | undefined>): Record<string, number> {
+  const merged: Record<string, number> = {};
+  for (const entry of counts) {
+    for (const [issue, count] of Object.entries(entry ?? {})) {
+      if (Number.isFinite(count) && count > 0) merged[issue] = (merged[issue] ?? 0) + count;
+    }
+  }
+  return merged;
 }
 
 function summarizeError(error: unknown): { message: string; retryable: boolean } {
@@ -249,6 +261,7 @@ export class Collector {
       articleCount: results.reduce((sum, result) => sum + result.statistics.articleCount, 0),
       skippedArticleCount: results.reduce((sum, result) => sum + result.statistics.skippedArticleCount, 0),
       candidateCount: results.reduce((sum, result) => sum + result.statistics.candidateCount, 0),
+      detectedIssueCounts: mergeIssueCounts(results.map((result) => result.statistics.detectedIssueCounts)),
       issueMismatchCount: results.reduce((sum, result) => sum + result.statistics.issueMismatchCount, 0),
       unknownIssueCount: results.reduce((sum, result) => sum + result.statistics.unknownIssueCount, 0),
       externalDetailCount: results.reduce((sum, result) => sum + result.statistics.externalDetailCount, 0),
@@ -724,6 +737,8 @@ export class Collector {
       detectedIssue: parsed.issueNo,
       requireCurrentIssue: task.requireCurrentIssue,
     });
+    const detectedIssueKey = parsed.issueNo === undefined ? 'unknown' : String(parsed.issueNo);
+    local.detectedIssueCounts[detectedIssueKey] = (local.detectedIssueCounts[detectedIssueKey] ?? 0) + 1;
     if (!issueDecision.accepted) {
       // A stale or unclassifiable candidate is a safe skip, not a task-wide
       // failure. Continue scanning the remaining pages for valid current data.

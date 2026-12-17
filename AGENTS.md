@@ -38,6 +38,7 @@
 
 - 默认禁止自动部署、真实采集、Production 修改和真实 D1/R2 写入。
 - 未经明确授权不得修改 Cron、Secrets、D1/R2 或 GitHub Actions 环境变量。
+- 凭据探测、Git/Cloudflare/GitHub 诊断只能输出“存在/缺失、类型、权限范围和脱敏指纹”；禁止打印完整 Token、Secret、私钥、Authorization 头或包含它们的异常对象。检查脚本必须显式转换为布尔值后再输出，不能直接输出正则匹配结果或环境变量值。
 - 部署前必须明确 Git Commit、构建产物标识、Worker Version、目标环境和回滚点。
 - 不允许用可变 `main` 名称替代不可变 Commit SHA 作为发布证据。
 - 只有在版本关联、测试和环境隔离均有证据时才能进入发布流程。

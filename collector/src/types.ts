@@ -113,6 +113,7 @@ export interface RunStatistics {
   articleCount: number;
   skippedArticleCount: number;
   candidateCount: number;
+  detectedIssueCounts: Record<string, number>;
   issueMismatchCount: number;
   unknownIssueCount: number;
   externalDetailCount: number;
@@ -145,7 +146,7 @@ export interface TaskRunResult {
   incrementalCursor?: string;
   resumeState?: ResumeState;
   failures: RunFailure[];
-  statistics: Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'candidateCount' | 'issueMismatchCount' | 'unknownIssueCount' | 'externalDetailCount' | 'contentFilterCount' | 'noSubstantiveCount' | 'advertisementCount' | 'otherFilterCount' | 'duplicateArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'>;
+  statistics: Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'candidateCount' | 'detectedIssueCounts' | 'issueMismatchCount' | 'unknownIssueCount' | 'externalDetailCount' | 'contentFilterCount' | 'noSubstantiveCount' | 'advertisementCount' | 'otherFilterCount' | 'duplicateArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'>;
 }
 
 export interface CollectionRunResult {

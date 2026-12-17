@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import worker from '../src/index';
 import { createColumn, createSource } from '../src/collection-config';
@@ -103,8 +103,8 @@ async function createEnv(site: SiteFixture, local: PlatformProxy<Env>): Promise<
 
 describe('Batch2-C regression suite after Batch2-D fixes', () => {
   let local: PlatformProxy<Env>; let site: SiteFixture | undefined;
-  beforeEach(async () => { local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false }); await migrate(local); }, 30_000);
-  afterEach(async () => { const activeSite = site; site = undefined; if (activeSite) await new Promise<void>((resolve, reject) => activeSite.server.close((error) => error ? reject(error) : resolve())); await local?.dispose(); });
+  beforeEach(async () => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(clock); local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false }); await migrate(local); }, 30_000);
+  afterEach(async () => { const activeSite = site; site = undefined; if (activeSite) await new Promise<void>((resolve, reject) => activeSite.server.close((error) => error ? reject(error) : resolve())); vi.useRealTimers(); await local?.dispose(); });
 
   it('uploads real bytes for ordinary and forum columns, hashes/deduplicates them, and replays Result idempotently', async () => {
     site = await startSite('images'); const { env, sourceId } = await createEnv(site, local);
