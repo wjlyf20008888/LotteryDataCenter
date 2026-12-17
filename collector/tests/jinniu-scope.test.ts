@@ -78,6 +78,27 @@ test('Jinniu detail content without an article heading gets a current-issue titl
   assert.equal(parsed.issueNo, 350);
 });
 
+test('Jinniu topic detail pages use title and topic-content instead of legacy selectors', () => {
+  const rules = {
+    ...JINNIU_ORDINARY_COLUMNS[0].parsingRules,
+    titleSelector: '.big-tit h1,h1,.article-title,.post-title',
+    bodySelector: '.big-con,.article-content,.post-content,.dz_content,article,main',
+    issueSelector: '.big-tit h1,h1,.article-title,.post-title',
+    imageSelector: '.big-con img,.article-content img,.post-content img,article img',
+  };
+  const parsed = parseArticlePage(
+    `<div class="topbar"><div class="title">查看帖子</div></div>
+     <div class="title"><p><span class="badge">高手帖</span>351期<span class="title">【琴棋书画】中中中</span></p></div>
+     <div class="topic-content"><p>346期历史记录</p><p>351期当前正文 特码 12 生肖牛</p><img src="/images/current.jpg"></div>`,
+    `${JINNIU_BASE_URL}topic/453620.html`,
+    rules,
+  );
+  assert.equal(parsed.title, '高手帖351期【琴棋书画】中中中');
+  assert.equal(parsed.issueNo, 351);
+  assert.match(parsed.body, /351期当前正文/);
+  assert.deepEqual(parsed.imageUrls, [`${JINNIU_BASE_URL}images/current.jpg`]);
+});
+
 test('current issue filter extracts only the requested issue and rejects placeholders', () => {
   const accepted = filterCurrentLotteryContent({
     title: '349期挂牌解析',
