@@ -322,8 +322,9 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
       id: number; status: string; leaseToken: string | null; leaseExpiresAt: string | null;
     }>();
   const byId = new Map((rows.results ?? []).map((row) => [row.id, row]));
-  const dispatchRows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,task_ids_json AS taskIdsJson
-    FROM collector_dispatches`).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string }>();
+  const dispatchRows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,task_ids_json AS taskIdsJson,
+      next_attempt_at AS nextAttemptAt,created_at AS createdAt
+    FROM collector_dispatches`).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string; nextAttemptAt: string | null; createdAt: string }>();
   const dispatches = dispatchRows.results ?? [];
   const eligible: number[] = [];
   for (const taskId of taskIds) {
@@ -332,6 +333,10 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
     const liveLease = Boolean(row.leaseToken && (!row.leaseExpiresAt || row.leaseExpiresAt > now));
     const liveDispatch = dispatches.some((dispatch) => {
       if (!['requested', 'accepted'].includes(dispatch.status) || !['not_started', 'started', 'partial'].includes(dispatch.runnerStatus)) return false;
+      // A request that never started and passed its retry/start deadline is a
+      // stale control-plane record, not a live Collector. It may be removed
+      // together with the explicitly selected task.
+      if (dispatch.runnerStatus === 'not_started' && (dispatch.nextAttemptAt ?? dispatch.createdAt) <= now) return false;
       return parseTaskIds(dispatch.taskIdsJson).includes(taskId);
     });
     if (row.status === 'running' || liveLease || liveDispatch) {

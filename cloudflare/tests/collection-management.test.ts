@@ -509,6 +509,20 @@ describe('dynamic collection management and collector contract', () => {
     expect(forced?.status).toBe(200);
     expect(await forced?.json()).toMatchObject({ deleted: [forceTask!.id], skipped: [] });
     expect(await env.DB.prepare('SELECT id FROM collection_tasks WHERE id=?').bind(forceTask!.id).first()).toBeNull();
+
+    await enqueueTask(env, {
+      key: 'stale-dispatch-force-delete-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const staleTask = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind('stale-dispatch-force-delete-task').first<{ id: number }>();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at,runner_status,dispatch_state)
+      VALUES(?,?,?,?,?,?,?,?,?)`).bind('collector:stale-dispatch-force-delete-task', 'requested', JSON.stringify([staleTask!.id]), 1, '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', 'not_started', 'dispatching').run();
+    const staleForced = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/tasks/force-delete', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ taskIds: [staleTask!.id] }),
+    }), env, '/api/admin/tasks/force-delete');
+    expect(staleForced?.status).toBe(200);
+    expect(await staleForced?.json()).toMatchObject({ deleted: [staleTask!.id], skipped: [] });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_dispatches WHERE dispatch_key=?').bind('collector:stale-dispatch-force-delete-task').first<number>('count')).toBe(0);
   });
 
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {
