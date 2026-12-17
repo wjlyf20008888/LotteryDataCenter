@@ -336,6 +336,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
   const maxPages = Math.max(1, Math.min(10, options.maxPages ?? 3));
   let inserted = 0; let updated = 0; let discovered = 0; let imageDiscovered = 0; let imageUploaded = 0; let imageFailed = 0; let imageLastError: string | undefined;
   let visibleTotal: number | undefined; let lastKey: string | undefined; let newestPostedAt: string | undefined; let page = 1;
+  let scanComplete = false;
   const deadline = Date.now() + 25_000;
   const ensureWithinBudget = (): void => {
     if (Date.now() > deadline) throw new Error('comment_sync_time_budget_exceeded');
@@ -364,7 +365,8 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       if (!result.response.ok) throw errorWithRetryAfter(`comment_record_${result.response.status}`, retryAfterSeconds(result.response.headers.get('retry-after'), now));
       const parsed = parseJinniuRecordJsonp(result.text, url.toString(), options.currentIssue);
       visibleTotal = parsed.visibleTotal ?? visibleTotal;
-      if (!parsed.comments.length) break;
+      if (!parsed.comments.length) { scanComplete = true; break; }
+      let reachedCursor = false;
       for (const draft of parsed.comments) {
         ensureWithinBudget();
         const key = draft.sourceCommentId ? `native:${draft.sourceCommentId}` : `fingerprint:${await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`)}`;
@@ -379,6 +381,10 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
           const parent = await env.DB.prepare('SELECT id FROM collection_comments WHERE source_id=? AND column_id=? AND source_comment_id=?').bind(sourceId, columnId, draft.replyToSourceCommentId).first<{ id: number }>();
           if (parent) await env.DB.prepare('UPDATE collection_comments SET reply_to_id=? WHERE id=?').bind(parent.id, comment.id).run();
         }
+        // Advance the text/reply cursor immediately after the D1 comment
+        // upsert. Image storage is independently retryable and must not make
+        // a successfully persisted comment disappear from the cursor.
+        discovered += 1; lastKey = key; newestPostedAt = draft.postedAt;
         if (comment && decision.state !== 'blocked') for (const [sortOrder, imageUrl] of draft.imageUrls.entries()) {
           if (!isCommentAttachmentUrl(imageUrl, env)) continue;
           imageDiscovered += 1;
@@ -391,15 +397,27 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
             imageLastError = error instanceof Error ? error.message : String(error);
           }
         }
-        discovered += 1; lastKey = key; newestPostedAt = draft.postedAt;
+        if (cursor.lastCommentKey && key === cursor.lastCommentKey) {
+          reachedCursor = true;
+          break;
+        }
       }
+      if (reachedCursor) { scanComplete = true; break; }
       const tail = parsed.comments[parsed.comments.length - 1];
       lastId = tail.sourceCommentId;
       lastTop = tail.likeCount;
       await heartbeat();
-      if (!parsed.nextPage) break;
+      if (!parsed.nextPage) { scanComplete = true; break; }
     }
     const nextCursor: CommentCursor = { schemaVersion: 1, pageUrl: list.toString(), lastCommentKey: lastKey ?? cursor.lastCommentKey, newestPostedAt: newestPostedAt ?? cursor.newestPostedAt, updatedAt: nowIso };
+    if (!scanComplete) {
+      const nextRunAt = new Date(now.getTime() + nextCommentBackoffSeconds(0) * 1000).toISOString();
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error='comment_page_budget_exceeded',backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(nextCursor), nextCommentBackoffSeconds(0), nextRunAt, nowIso, sourceId, columnId),
+        env.DB.prepare(`UPDATE comment_sync_runs SET status='partial',pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error='comment_page_budget_exceeded',finished_at=? WHERE run_id=?`).bind(page - 1, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, nowIso, runId),
+      ]);
+      return { status: 'partial', runId, pagesScanned: page - 1, discovered, inserted, updated, visibleTotal, error: 'comment_page_budget_exceeded' };
+    }
     if (imageFailed > 0) {
       const backoffSeconds = nextCommentBackoffSeconds(0);
       const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000).toISOString();
