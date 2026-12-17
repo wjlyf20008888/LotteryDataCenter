@@ -13,9 +13,12 @@ const JINNIU_DETAIL_BODY_FALLBACK = '.topic-content';
 const JINNIU_DETAIL_IMAGE_FALLBACK = '.topic-content img';
 
 function detailSelector(selector: string, siteHost: string | undefined, fallback: string): string {
-  return siteHost?.toLowerCase().replace(/\.$/u, '') === JINNIU_HOST
-    ? selector ? `${selector},${fallback}` : fallback
-    : selector;
+  if (siteHost?.toLowerCase().replace(/\.$/u, '') !== JINNIU_HOST) return selector;
+  const selectors = `${selector},${fallback}`
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return [...new Set(selectors)].join(',');
 }
 
 function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {
