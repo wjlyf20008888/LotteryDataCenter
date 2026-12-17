@@ -187,6 +187,11 @@ function summarizeError(error: unknown): { message: string; retryable: boolean }
   return { message: error instanceof Error ? error.message : String(error), retryable: true };
 }
 
+function isNonSubstantiveArticleParseError(error: StageError): boolean {
+  return error.stage === 'article'
+    && /Article (?:title|body) not found with selector:/u.test(error.message);
+}
+
 /**
  * Forum listing pages such as bbs.aspx?id=001 are rolling issue tables, not
  * immutable article URLs. Keep the source URL unchanged for fetching and
@@ -422,6 +427,13 @@ export class Collector {
               return;
             }
             const stageError = error instanceof StageError ? error : new StageError('article', articleUrl, error instanceof Error ? error.message : String(error), true);
+            if (isNonSubstantiveArticleParseError(stageError)) {
+              local.skippedArticleCount += 1;
+              local.contentFilterCount += 1;
+              local.noSubstantiveCount += 1;
+              pageResults[index] = { kind: 'skipped', index };
+              return;
+            }
             addFailure(stageError.stage, stageError.targetUrl, stageError, stageError.retryable);
             pageResults[index] = { kind: 'failed', index };
           }
@@ -447,6 +459,13 @@ export class Collector {
                 break;
               }
               const stageError = error instanceof StageError ? error : new StageError('article', inline.sourceUrl, error instanceof Error ? error.message : String(error), true);
+              if (isNonSubstantiveArticleParseError(stageError)) {
+                local.skippedArticleCount += 1;
+                local.contentFilterCount += 1;
+                local.noSubstantiveCount += 1;
+                processedArticleCount += 1;
+                continue;
+              }
               addFailure(stageError.stage, stageError.targetUrl, stageError, stageError.retryable);
               status = 'partial';
               rememberResume({ pageUrl, articleIndex: page.articleUrls.length }, 'article-failure');

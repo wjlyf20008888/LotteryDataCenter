@@ -118,6 +118,19 @@ async function startMockServer(): Promise<MockServer> {
       return;
     }
 
+    if (path === '/malformed/list') {
+      send(res, 200, '<a class="detail" href="/malformed/empty">empty</a><a class="detail" href="/malformed/good">good</a>', 'text/html');
+      return;
+    }
+    if (path === '/malformed/empty') {
+      send(res, 200, '<html><body><div class="advertisement">推广内容</div></body></html>', 'text/html');
+      return;
+    }
+    if (path === '/malformed/good') {
+      send(res, 200, articleHtml('valid', 'valid body'), 'text/html');
+      return;
+    }
+
     if (path === '/slow/list') {
       send(res, 200, '<a class="detail" href="/slow/one">one</a><a class="detail" href="/slow/two">two</a>', 'text/html');
       return;
@@ -585,6 +598,27 @@ test('retries temporary HTTP failures and isolates a failed article', async () =
     assert.equal(failureResult.results[0].resumeState?.schemaVersion, 1);
     assert.equal(failureResult.results[0].resumeState?.reason, 'article-failure');
     assert.equal(failureResult.results[0].resumeState?.attempt, 0);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('classifies detail pages without title or body as filtered content and continues scanning', async () => {
+  const mock = await startMockServer();
+  try {
+    const collector = new Collector({ urlPolicy: testPolicy() });
+    const malformedTask = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+      listUrl: `${mock.baseUrl}/malformed/list`, taskId: 'malformed-content',
+      parsingRules: { articleLinkSelector: 'a.detail', titleSelector: 'h1.title', bodySelector: '.content' },
+    })] }).tasks[0];
+    const result = await collector.run({ tasks: [malformedTask] });
+    assert.equal(result.status, 'completed');
+    assert.equal(result.statistics.articleCount, 1);
+    assert.equal(result.statistics.skippedArticleCount, 1);
+    assert.equal(result.statistics.failedCount, 0);
+    assert.equal(result.statistics.contentFilterCount, 1);
+    assert.equal(result.statistics.noSubstantiveCount, 1);
+    assert.equal(result.failures.length, 0);
   } finally {
     await mock.close();
   }
