@@ -10,6 +10,7 @@ import { sha256Hex, type Env } from '../src/domain';
 const collectorToken = 'batch2d-final-gate-test-token';
 const sourceOrigin = 'https://batch2d-final-gate.example.test';
 const beijingToday = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledBeijingDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
 describe('Batch2-D final gate concurrency and fault injection', () => {
   let local: PlatformProxy<Env>;
@@ -38,7 +39,7 @@ describe('Batch2-D final gate concurrency and fault injection', () => {
     vi.stubGlobal('fetch', async () => {
       if (issueMode === 'timeout') throw new Error('injected issue API timeout');
       if (issueMode === 'unknown') return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
-      return new Response(JSON.stringify({ expect: String(currentIssue), openTime: `${beijingToday} 21:36:00` }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ expect: String(currentIssue - 1), openTime: `${settledBeijingDay} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } });
     });
   }, 30_000);
 

@@ -17,6 +17,7 @@ import { NINE_NINE_THREE_THREE_FOUR_FIVE_CHANNELS } from '../../collector/src/pa
 
 const testPrivateKey = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
 const beijingToday = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledBeijingDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 const clock = new Date(`${beijingToday}T08:00:00+08:00`);
 const sourceBase = 'https://993345.com';
 const collectorToken = 'batch2b-collector-token';
@@ -38,7 +39,7 @@ function currentIssueFetch(): typeof fetch {
   return vi.fn(async (input: RequestInfo | URL) => {
     if (String(input).includes('macaumarksix')) {
       const today = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
-      return new Response(JSON.stringify({ expect: '0346', openTime: `${today} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } });
+      return new Response(JSON.stringify({ expect: '0345', openTime: `${settledBeijingDay} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } });
     }
     throw new Error(`unexpected worker fetch: ${String(input)}`);
   }) as unknown as typeof fetch;
@@ -89,6 +90,8 @@ describe('Batch2-B Worker and Collector contract', () => {
   let sourceId: number;
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(clock);
     local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false });
     await migrate(local);
     env = { ...local.env, WORKER_ENVIRONMENT: 'preview', DYNAMIC_SCHEDULER_ENABLED: 'true', GITHUB_ACTIONS_DISPATCH_ENABLED: 'true', COLLECTOR_API_TOKEN: collectorToken,
@@ -98,7 +101,7 @@ describe('Batch2-B Worker and Collector contract', () => {
     sourceId = await createSource(env, { sourceKey: 'batch2b-source', name: 'Batch2-B fixture source', baseUrl: sourceBase, homepageUrl: sourceBase });
   }, 30_000);
 
-  afterEach(async () => { vi.unstubAllGlobals(); await local?.dispose(); });
+  afterEach(async () => { vi.unstubAllGlobals(); vi.useRealTimers(); await local?.dispose(); });
 
   it('builds seven real Worker Auto tasks, claims them, runs Collector fixtures, and commits results', async () => {
     vi.stubGlobal('fetch', currentIssueFetch());

@@ -232,8 +232,11 @@ function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-function taskStatistics(result: TaskRunResult): Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'> {
-  return result.statistics;
+function taskStatistics(result: TaskRunResult): Pick<RunStatistics, 'requestCount' | 'requestWallMs' | 'articleCount' | 'skippedArticleCount' | 'imageCount' | 'reusedImageCount' | 'skippedImageCount' | 'downloadBytes' | 'failedCount' | 'retryCount' | 'wallTimeMs'> & Pick<RunStatistics, 'failureSamples'> {
+  return {
+    ...result.statistics,
+    failureSamples: result.failures.slice(0, 20).map(({ stage, url, message, retryable }) => ({ stage, url, message, retryable })),
+  };
 }
 
 function asLeasedTask(value: unknown): LeasedCollectorTask {
@@ -379,20 +382,34 @@ export class CloudflareCollectorClient {
         return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error: message };
       }
     }
-    if (staleIssue) return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error: 'current_issue_changed' };
-    await this.progress(task, runId, taskResult.status, taskResult.resumeState, taskStatistics(taskResult));
-    await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/result`, {
-      method: 'POST',
-      body: JSON.stringify({
-        leaseToken: task.leaseToken,
-        runId,
-        status: taskResult.status,
-        articles: taskResult.articles,
-        resumeState: taskResult.resumeState,
-        statistics: result.statistics,
-        error: taskResult.failures[0]?.message,
-      }),
-    });
+    if (staleIssue) {
+      const error = 'current_issue_changed';
+      await this.submitFailure(task, runId, error).catch(() => undefined);
+      return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error };
+    }
+    const statistics = taskStatistics(taskResult);
+    try {
+      await this.progress(task, runId, taskResult.status, taskResult.resumeState, statistics);
+      await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/result`, {
+        method: 'POST',
+        body: JSON.stringify({
+          leaseToken: task.leaseToken,
+          runId,
+          status: taskResult.status,
+          articles: taskResult.articles,
+          resumeState: taskResult.resumeState,
+          statistics,
+          error: taskResult.failures[0]?.message,
+        }),
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // A result rejection must have an explicit terminal/retryable server-side
+      // outcome. Otherwise the Actions run ends while the D1 Task/Run stays
+      // running forever. The same runId preserves the Worker idempotency guard.
+        await this.submitFailure(task, runId, `Result submission failed: ${message}`, statistics, taskResult.resumeState).catch(() => undefined);
+      return { taskId: task.taskId, status: 'failed', runId, result: taskResult, error: message };
+    }
     return { taskId: task.taskId, status: taskResult.status, runId, result: taskResult };
   }
 
@@ -404,10 +421,10 @@ export class CloudflareCollectorClient {
     });
   }
 
-  private async submitFailure(task: LeasedCollectorTask, runId: string, message: string): Promise<void> {
+  private async submitFailure(task: LeasedCollectorTask, runId: string, message: string, statistics?: unknown, resumeState?: ResumeState): Promise<void> {
     await this.request(`/api/collector/tasks/${encodeURIComponent(task.taskId)}/result`, {
       method: 'POST',
-      body: JSON.stringify({ leaseToken: task.leaseToken, runId, status: 'failed', articles: [], error: message }),
+      body: JSON.stringify({ leaseToken: task.leaseToken, runId, status: 'failed', articles: [], resumeState, statistics, error: message }),
     });
   }
 

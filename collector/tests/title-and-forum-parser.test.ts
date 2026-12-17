@@ -24,6 +24,16 @@ test('title fallback handles missing preferred node, whitespace and multiple h1 
   assert.throws(() => parseArticlePage('<div class="big-con">正文</div>', 'https://993345.com/article.aspx?id=3', rules), /title/);
 });
 
+test('derives a safe issue title when a script-hydrated article has no title node', () => {
+  const parsed = parseArticlePage(
+    '<title>金牛版-唯一官网</title><div class="big-con">350期挂牌资料：正文内容</div>',
+    'https://wuujou.8onmt-kne3l-yqdoqc.cyou:17466/topic/160628.html',
+    { ...rules, bodySelector: '.big-con', contentPolicy: 'current-lottery' },
+  );
+  assert.equal(parsed.title, '350期资料');
+  assert.equal(parsed.issueNo, 350);
+});
+
 test('normalizes a published timestamp as UTC while parsing the source local time as Beijing time', () => {
   const parsed = parseArticlePage(
     '<div class="big-tit"><h1>341期：日期测试</h1></div><time class="date">2026年12月07日 08:02</time><div class="big-con">正文</div>',

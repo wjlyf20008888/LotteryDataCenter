@@ -39,7 +39,7 @@ describe('Batch2-F3 pre-merge D1 safety gate', () => {
       columnKey: 'batch2f3-column', name: 'Batch2-F3 column', listUrl: `${origin}/list`,
       parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
     });
-    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: String(currentIssue), openTime: '2026-12-14 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    vi.stubGlobal('fetch', async () => new Response(JSON.stringify({ expect: String(currentIssue - 1), openTime: '2026-12-14 21:36:00' }), { status: 200, headers: { 'content-type': 'application/json' } }));
   });
 
   afterEach(async () => {

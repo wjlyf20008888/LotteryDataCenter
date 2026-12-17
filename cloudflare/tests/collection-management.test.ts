@@ -346,6 +346,19 @@ describe('dynamic collection management and collector contract', () => {
     expect(progressRow?.progress).toBe('article:0');
   });
 
+  it('allows a partial task to be manually resumed without discarding its cursor', async () => {
+    await enqueueTask(env, {
+      key: 'manual-partial-resume', type: 'listing', date: '2026-12-16', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list.aspx?id=1` },
+    }, new Date().toISOString()).run();
+    const task = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='manual-partial-resume'").first<{ id: number }>();
+    const resumeState = JSON.stringify({ schemaVersion: 1, pageUrl: `${origin}/list?page=2`, articleIndex: 3, attempt: 1 });
+    await env.DB.prepare("UPDATE collection_tasks SET status='partial',progress='partial',resume_state_json=?,last_error='temporary source failure' WHERE id=?").bind(resumeState, task!.id).run();
+    const response = await handleCollectionAdminApi(new Request(`https://worker.example.test/api/admin/tasks/${task!.id}/retry`, { method: 'POST' }), env, `/api/admin/tasks/${task!.id}/retry`);
+    expect(response?.status).toBe(200);
+    expect(await env.DB.prepare('SELECT status,progress,resume_state_json AS resumeState FROM collection_tasks WHERE id=?').bind(task!.id).first()).toMatchObject({ status: 'queued', progress: 'manual_retry', resumeState });
+  });
+
   it('keeps dynamic tasks out of the legacy Cloudflare Queue dispatch path', async () => {
     const sent: number[] = [];
     env.COLLECTION_QUEUE = { sendBatch: async (messages: Array<{ body: { taskId: number } }>) => sent.push(...messages.map((message) => message.body.taskId)) } as unknown as Queue<{ taskId: number }>;
@@ -432,6 +445,35 @@ describe('dynamic collection management and collector contract', () => {
     const task = (await claim.json() as { tasks: Array<Record<string, unknown>> }).tasks[0];
     const progress = await request(`/api/collector/tasks/${task.taskId}/progress`, { method: 'POST', body: JSON.stringify({ leaseToken: 'wrong-token', progress: 'bad' }), headers: { 'content-type': 'application/json' } });
     expect(progress.status).toBe(409);
+  });
+
+  it('binds a dispatch-keyed claim to its task ids and never steals an older queued task', async () => {
+    await enqueueTask(env, {
+      key: 'older-queued-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/older`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    await enqueueTask(env, {
+      key: 'explicit-target-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/target`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const taskRows = await env.DB.prepare(`SELECT id,task_key AS taskKey FROM collection_tasks WHERE task_key IN ('older-queued-task','explicit-target-task') ORDER BY id`).all<{ id: number; taskKey: string }>();
+    const older = taskRows.results?.find((row) => row.taskKey === 'older-queued-task');
+    const target = taskRows.results?.find((row) => row.taskKey === 'explicit-target-task');
+    expect(older && target).toBeTruthy();
+    const dispatchKey = `collector:${target!.id}`;
+    const now = new Date('2026-12-05T00:00:00.000Z').toISOString();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+      VALUES(?,'accepted',?,1,?,?,?)`).bind(dispatchKey, JSON.stringify([target!.id]), now, now, now).run();
+    expect((await request('/api/collector/runs/queued', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-explicit-target', runnerId: 'runner-explicit-target' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect((await request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-explicit-target', runnerId: 'runner-explicit-target' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'runner-explicit-target', dispatchKey, maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
+    expect(claim.status).toBe(200);
+    expect((await claim.json() as { tasks: Array<{ taskId: string }> }).tasks.map((task) => Number(task.taskId))).toEqual([target!.id]);
+    expect(await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(older!.id).first<string>('status')).toBe('queued');
+    expect(await env.DB.prepare('SELECT status FROM collection_tasks WHERE id=?').bind(target!.id).first<string>('status')).toBe('running');
+    const unknown = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'runner-unknown', dispatchKey: 'collector:does-not-exist', maxTasks: 1 }), headers: { 'content-type': 'application/json' } });
+    expect(unknown.status).toBe(409);
+    expect((await unknown.json() as { tasks?: unknown[] }).tasks).toBeUndefined();
   });
 
   it('deletes only unclaimed task records and reports the D1/GitHub queue split', async () => {

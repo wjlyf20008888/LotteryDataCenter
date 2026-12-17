@@ -9,6 +9,7 @@ import { persistCurrentIssueState } from '../src/current-issue';
 
 const token = 'batch2d-collector-test-token';
 const sourceOrigin = 'https://batch2d.example.test';
+const settledDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 
 describe('Batch2-D partial ingest and live issue revalidation', () => {
   let local: PlatformProxy<Env>;
@@ -34,7 +35,7 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
     });
     const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai' }).format(new Date());
     vi.stubGlobal('fetch', async () => issueAvailable
-      ? new Response(JSON.stringify({ expect: String(currentIssue), openTime: `${today} 21:36:00` }), { status: 200, headers: { 'content-type': 'application/json' } })
+      ? new Response(JSON.stringify({ expect: String(currentIssue - 1), openTime: `${settledDay} 12:00:00` }), { status: 200, headers: { 'content-type': 'application/json' } })
       : new Response('temporary issue feed failure', { status: 503 }));
   }, 30_000);
 

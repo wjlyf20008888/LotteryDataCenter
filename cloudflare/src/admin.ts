@@ -12,9 +12,10 @@ import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleFi
 import { listAdminImages, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
+import { listAdminComments, parseCommentListQuery, triggerCommentSync, updateCommentRules } from './comment-admin';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
-  lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
+  commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -246,6 +247,29 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/comments/sync') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const result = await triggerCommentSync(env, { sourceId: Number(form.get('sourceId')), columnId: Number(form.get('columnId')), currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined });
+    return redirect(`/admin/comments?sync=${result.ok ? 'completed' : 'failed'}`);
+  }
+  if (path === '/admin/comments/filters') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const lines = (name: string) => (form.get(name) ?? '').split(/\r?\n/).map((value) => value.trim()).filter(Boolean).slice(0, 100);
+    const result = await updateCommentRules(env, {
+      sourceId: Number(form.get('sourceId')),
+      columnId: Number(form.get('columnId')),
+      rules: { includeKeywords: lines('includeKeywords'), excludeKeywords: lines('excludeKeywords'), includeRegex: lines('includeRegex'), excludeRegex: lines('excludeRegex'), watchlist: lines('watchlist'), blocklist: lines('blocklist') },
+    });
+    return redirect(`/admin/comments?filters=${result.ok ? 'saved' : 'failed'}`);
+  }
   if (path === '/admin/lifecycle/date-cleanup') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -325,10 +349,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       content = collectionContent(rows.results ?? [], csrf, taskDeleteNotice);
       break;
     }
+    case '/admin/comments': content = commentAdminContent(await listAdminComments(env, parseCommentListQuery(url.searchParams)), parseCommentListQuery(url.searchParams), csrf); break;
     case '/admin/articles': {
       const view = url.searchParams.get('view');
+      const articleFilters = await listArticleFilterOptions(env);
       if (view === 'gallery') {
-        content = imageGalleryContent(await listAdminImages(env, parseImageListQuery(url.searchParams)), parseImageListQuery(url.searchParams));
+        content = imageGalleryContent(await listAdminImages(env, parseImageListQuery(url.searchParams)), parseImageListQuery(url.searchParams), articleFilters.columns);
       } else if (view === 'overview') {
         const today = beijingDayUtcRange(beijingDate());
         const stats = await env.DB.prepare(`SELECT
@@ -345,10 +371,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         content = articleOverviewContent({
           currentIssue: stats?.currentIssue == null ? null : Number(stats.currentIssue), activeChannels: Number(stats?.activeChannels ?? 0), articles: Number(stats?.articles ?? 0), images: Number(stats?.images ?? 0),
           todayArticles: Number(stats?.todayArticles ?? 0), todayImages: Number(stats?.todayImages ?? 0), uploadedImages: Number(stats?.uploadedImages ?? 0), failedImages: Number(stats?.failedImages ?? 0), pending: Number(stats?.pending ?? 0), duplicates: Number(stats?.duplicates ?? 0),
-        });
+        }, articleFilters.columns);
       } else {
         const query = parseArticleListQuery(url.searchParams);
-        content = articleListContent(await listAdminArticles(env, query), query, await listArticleFilterOptions(env));
+        content = articleListContent(await listAdminArticles(env, query), query, articleFilters);
       }
       break;
     }
@@ -382,6 +408,22 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
   if (path === '/api/admin/images') {
     if (request.method !== 'GET') return methodNotAllowed('GET');
     return jsonResponse(await listAdminImages(env, parseImageListQuery(new URL(request.url).searchParams)));
+  }
+  if (path === '/api/admin/comments') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    return jsonResponse(await listAdminComments(env, parseCommentListQuery(new URL(request.url).searchParams)));
+  }
+  if (path === '/api/admin/comment-filters') {
+    if (request.method !== 'POST' && request.method !== 'PATCH') return methodNotAllowed('POST, PATCH');
+    const input = await smallBody(request, 'application/json');
+    if (!input) return errorResponse('请求 JSON 无效。');
+    try { return await updateCommentRules(env, JSON.parse(input) as Record<string, unknown>); } catch { return errorResponse('请求 JSON 无效。'); }
+  }
+  if (path === '/api/admin/comment-sync') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    if (!input) return errorResponse('请求 JSON 无效。');
+    try { return await triggerCommentSync(env, JSON.parse(input) as Record<string, unknown>); } catch { return errorResponse('请求 JSON 无效。'); }
   }
   const imageContent = path.match(/^\/api\/admin\/images\/(\d+)\/content$/);
   if (imageContent) {

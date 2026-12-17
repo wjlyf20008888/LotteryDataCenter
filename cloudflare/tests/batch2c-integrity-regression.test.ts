@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { once } from 'node:events';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import worker from '../src/index';
 import { createColumn, createSource } from '../src/collection-config';
@@ -16,6 +16,7 @@ import { UrlPolicy as CollectorUrlPolicy } from '../../collector/src/security/ur
 
 const collectorToken = 'batch2c-test-token';
 const beijingToday = new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
+const settledBeijingDay = new Date(Date.now() - 86_400_000).toLocaleDateString('sv-SE', { timeZone: 'Asia/Shanghai' });
 const clock = new Date(`${beijingToday}T08:00:00+08:00`);
 const sharedBytes = Buffer.from('batch2c-shared-image-bytes');
 const normalBytes = Buffer.from('batch2c-normal-image-bytes');
@@ -37,7 +38,7 @@ async function startSite(mode: SiteMode): Promise<SiteFixture> {
     const url = new URL(request.url ?? '/', `http://${request.headers.host}`);
     if (url.pathname === '/current.json') {
       state.currentIssueReads += 1;
-      send(response, 200, JSON.stringify({ expect: String(state.currentIssue).padStart(4, '0'), openTime: `${beijingToday} 12:00:00` }), 'application/json');
+      send(response, 200, JSON.stringify({ expect: String(state.currentIssue - 1).padStart(4, '0'), openTime: `${settledBeijingDay} 12:00:00` }), 'application/json');
       return;
     }
     if (mode === 'images') {
@@ -102,8 +103,8 @@ async function createEnv(site: SiteFixture, local: PlatformProxy<Env>): Promise<
 
 describe('Batch2-C regression suite after Batch2-D fixes', () => {
   let local: PlatformProxy<Env>; let site: SiteFixture | undefined;
-  beforeEach(async () => { local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false }); await migrate(local); }, 30_000);
-  afterEach(async () => { const activeSite = site; site = undefined; if (activeSite) await new Promise<void>((resolve, reject) => activeSite.server.close((error) => error ? reject(error) : resolve())); await local?.dispose(); });
+  beforeEach(async () => { vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(clock); local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false }); await migrate(local); }, 30_000);
+  afterEach(async () => { const activeSite = site; site = undefined; if (activeSite) await new Promise<void>((resolve, reject) => activeSite.server.close((error) => error ? reject(error) : resolve())); vi.useRealTimers(); await local?.dispose(); });
 
   it('uploads real bytes for ordinary and forum columns, hashes/deduplicates them, and replays Result idempotently', async () => {
     site = await startSite('images'); const { env, sourceId } = await createEnv(site, local);

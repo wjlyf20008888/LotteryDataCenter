@@ -5,6 +5,7 @@ import { runScheduled } from './scheduler';
 import { runCollectionQueue } from './collector';
 import { handleCollectorApi } from './collector-api';
 import { isControlEffective } from './collection-control';
+import { runJinniuCommentScheduler } from './comment-scheduler';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -123,8 +124,9 @@ export default {
   },
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
-    if (env.SCHEDULED_JOBS_ENABLED !== 'true' || !(await isControlEffective(env, 'auto_scheduler'))) return;
-    await runScheduled(env, new Date(controller.scheduledTime));
+    const now = new Date(controller.scheduledTime);
+    if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);
+    if (env.COMMENT_SYNC_ENABLED === 'true') await runJinniuCommentScheduler(env, now);
   },
 
   async queue(batch: MessageBatch<{ taskId: number }>, env: Env): Promise<void> {

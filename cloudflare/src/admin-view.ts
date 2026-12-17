@@ -4,15 +4,18 @@ import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting } from './collection-control';
+import type { CommentListQuery } from './comment-admin';
+import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
   { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
-  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及七个采集分栏目。' },
+  { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及当前来源下的采集分栏目。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
   { path: '/admin/schedule', title: '采集调度', group: '采集管理', description: '统一控制自动调度、GitHub 分发和 Preview Collector 执行授权。' },
   { path: '/admin/collection', title: '采集任务', group: '采集管理', description: '任务队列、调度记录和失败重试入口。' },
+  { path: '/admin/comments', title: '评论管理', group: '采集管理', description: '多说评论的增量资料、筛选规则和运行状态。' },
   { path: '/admin/lifecycle', title: '资料清理', group: '系统管理', description: '检查超过 14 天的云端归档并执行自然到期清理。' },
   { path: '/admin/sync', title: '同步与用量', group: '系统管理', description: '增量同步、存储用量和监控入口。' },
   { path: '/admin/settings', title: '系统设置', group: '系统管理', description: '查看登录账号和会话状态。' },
@@ -137,6 +140,15 @@ export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): 
   return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;
 }
 
+export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string): string {
+  const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/comments?offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
+  const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/comments?offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
+  const cards = result.items.length ? result.items.map((item) => `<article class="comment-card"><header><strong>${escapeHtml(item.author)}</strong><span class="muted">${escapeHtml(formatBeijingDateTime(String(item.postedAt ?? '')))}</span><span class="dispatch-badge">${escapeHtml(adminLabel(commentCategoryLabels, item.category))}</span></header><p>${escapeHtml(item.bodyText)}</p><footer><span class="muted">${escapeHtml(String(item.sourceName ?? ''))} / ${escapeHtml(String(item.columnName ?? ''))} · ${item.issueNo ?? '期号未知'} · ${escapeHtml(adminLabel(commentFilterStateLabels, item.filterState))}</span><a href="${escapeHtml(String(item.sourceUrl ?? '#'))}" rel="noreferrer noopener">原文</a></footer></article>`).join('') : '<p class="muted">暂无评论记录；请先创建绑定多说评论入口的来源栏目。</p>';
+  const categoryOptions = Object.entries(commentCategoryLabels).map(([value, label]) => `<option value="${value}"${query.category === value ? ' selected' : ''}>${label}</option>`).join('');
+  const filterStateOptions = Object.entries(commentFilterStateLabels).map(([value, label]) => `<option value="${value}"${query.filterState === value ? ' selected' : ''}>${label}</option>`).join('');
+  return `<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">同步接口只在 COMMENT_SYNC_ENABLED=true 且来源栏目已绑定 /pinglun.html 时工作；默认不创建 GitHub Actions 任务。</p><form class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>来源 ID<input name="sourceId" type="number" min="1" required></label><label>栏目 ID<input name="columnId" type="number" min="1" required></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit">执行一次增量同步</button></form></section><section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于绑定的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>来源 ID<input name="sourceId" type="number" min="1" required></label><label>栏目 ID<input name="columnId" type="number" min="1" required></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit">保存筛选规则</button></form></section>`;
+}
+
 function adminDate(value: string | null | undefined): string {
   return formatBeijingDateTime(value);
 }
@@ -203,7 +215,7 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
       <td>${article.hasImages ? `有（${article.imageCount}）` : '无'}</td>
       <td><a href="/admin/articles/${article.id}">查看详情</a></td>
     </tr>`).join('') : '<tr><td colspan="9">没有符合条件的文章。</td></tr>';
-  return `${articleCenterNav('all', query.channel)}
+  return `${articleCenterNav('all', query.columnId === undefined ? query.channel : String(query.columnId), options.columns)}
   <section class="panel">
       <form class="config-form article-filters" method="get" action="/admin/articles">
         ${query.channel ? `<input type="hidden" name="channel" value="${escapeHtml(query.channel)}">` : ''}
@@ -226,34 +238,35 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
   </section>`;
 }
 
-export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all', activeChannel?: string): string {
+export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all', activeChannel?: string, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = []): string {
   const links = [
     ['overview', '资料总览', '/admin/articles?view=overview'],
     ['all', '全部资料', '/admin/articles'],
     ['gallery', '图片图库', '/admin/articles?view=gallery'],
   ] as const;
-  const channels = [
-    ['金牌彩图', 'gold-color'], ['白姐彩图', 'white-sister-color'], ['看图解码', 'image-code'],
-    ['玄机图库', 'mystery-gallery'], ['四不像图', 'four-looks'], ['精华帖子', 'featured-posts'], ['高手精帖', 'expert-posts'],
-  ];
-  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}<span class="nav-divider">采集分栏目</span>${channels.map(([label, key]) => `<a${activeChannel === key ? ' aria-current="page"' : ''} href="/admin/articles?view=all&channel=${encodeURIComponent(key)}">${label}</a>`).join('')}</nav>`;
+  const channelLinks = channels.map((column) => {
+    const label = `${column.sourceName} / ${column.name}`;
+    const href = `/admin/articles?view=all&columnId=${column.id}`;
+    return `<a${activeChannel === String(column.id) || activeChannel === column.columnKey ? ' aria-current="page"' : ''} href="${href}">${escapeHtml(label)}</a>`;
+  }).join('');
+  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}${channels.length ? '<span class="nav-divider">采集分栏目</span>' : ''}${channelLinks}</nav>`;
 }
 
-export function articleOverviewContent(stats: { currentIssue: number | null; activeChannels: number; articles: number; images: number; todayArticles: number; todayImages: number; uploadedImages: number; failedImages: number; pending: number; duplicates: number }): string {
-  return `${articleCenterNav('overview')}<div class="metrics">${[
+export function articleOverviewContent(stats: { currentIssue: number | null; activeChannels: number; articles: number; images: number; todayArticles: number; todayImages: number; uploadedImages: number; failedImages: number; pending: number; duplicates: number }, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = []): string {
+  return `${articleCenterNav('overview', undefined, channels)}<div class="metrics">${[
     ['当前采集期数', stats.currentIssue ?? '待识别'], ['有效栏目', stats.activeChannels], ['当期文章', stats.articles], ['当期图片', stats.images],
     ['今日新增文章', stats.todayArticles], ['今日新增图片', stats.todayImages], ['上传成功', stats.uploadedImages], ['上传失败', stats.failedImages],
     ['待处理', stats.pending], ['重复数据', stats.duplicates],
   ].map(([label, value]) => `<div class="panel metric"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><section class="panel"><p class="muted">统计来自当前 Worker 绑定的 D1 articles、images、article_images、image_uploads 和 source_columns。</p></section>`;
 }
 
-export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery): string {
+export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = []): string {
   const pages = Math.max(1, Math.ceil(result.total / result.limit));
   const currentPage = Math.floor(result.offset / result.limit) + 1;
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/articles?view=gallery&offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
   const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/articles?view=gallery&offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
   const rows = result.items.length ? result.items.map((image) => `<tr><td>${image.id}</td><td><a href="${escapeHtml(image.url)}"><img class="gallery-thumb" src="${escapeHtml(image.url)}" alt="图片 ${image.id}" loading="lazy"></a></td><td>${escapeHtml(image.articleTitle ?? '独立图库图片')}</td><td>${escapeHtml(image.sourceName ?? '—')}</td><td>${escapeHtml(image.columnName ?? '—')}</td><td>${image.issueNo ?? '待识别'}</td><td>${escapeHtml(image.contentType)}</td><td>${image.byteSize}</td><td>${image.articleCount}</td><td><code>${escapeHtml(image.sha256.slice(0, 16))}…</code></td></tr>`).join('') : '<tr><td colspan="10">没有图片。</td></tr>';
-  return `${articleCenterNav('gallery')}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery"><div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
+  return `${articleCenterNav('gallery', undefined, channels)}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery"><div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
 }
 
 export function articleDetailContent(article: AdminArticleDetail): string {
@@ -285,7 +298,7 @@ function selected(value: string, expected: string): string { return value === ex
 
 function licenseOptions(value: string): string {
   return ['approved', 'pending_review', 'rejected', 'suspended', 'expired']
-    .map((status) => `<option value="${status}"${selected(value, status)}>${status}</option>`).join('');
+    .map((status) => `<option value="${status}"${selected(value, status)}>${adminLabel(sourceLicenseLabels, status)}</option>`).join('');
 }
 
 function sourceEditForm(source: SourceOverview, csrf: string): string {
@@ -394,21 +407,17 @@ export function sourcesContent(sources: SourceOverview[], csrf: string): string 
 
 export function collectionContent(rows: Array<Record<string, unknown>>, csrf: string, taskDeleteNotice?: string): string {
   if (!rows.length) return '<section class="panel"><p>暂无采集任务。</p></section>';
-  const label: Record<string, string> = {
-    queued: '排队中', dispatching: '正在分发', dispatched: '已分发，等待执行', claimed: '已领取', running: '采集中',
-    partial: '部分完成', retry_wait: '等待重试', paused: '已暂停', succeeded: '已完成', no_update: '无新增内容',
-    failed: '采集失败', cancelled: '已取消',
-  };
+  const label = collectionTaskStatusLabels;
   const deletable = new Set(['queued', 'failed', 'cancelled', 'no_update', 'retry_wait', 'partial']);
   const body = rows.map((row) => {
     const status = String(row.status ?? '');
-    const resume = row.resumeState ? `续采：${escapeHtml(String(row.resumeState).slice(0, 160))}` : '';
+    const resume = resumeProgressLabel(row.resumeState, row.nextRunAt);
     const id = escapeHtml(row.id);
     const dispatch = status === 'queued' && row.columnKey ? `<form class="dispatch-form" action="/admin/tasks/${id}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
     const deleteCheckbox = `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}" title="安全删除会按策略跳过不可删除任务；彻底删除会删除任务控制记录">`;
     const deleteButton = deletable.has(status) ? `<form class="inline-form" action="/admin/tasks/${id}/delete" method="post" onsubmit="return confirm('确认删除任务 ${id}？仅删除任务记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="submit">删除</button></form>` : '';
     const forceDeleteButton = `<form class="inline-form" action="/admin/tasks/${id}/force-delete" method="post" onsubmit="return confirm('确认彻底删除任务 ${id}？只删除任务、执行记录、Ledger 和分发控制记录，不删除文章、图片或 R2 对象；正在执行的任务仍会被保护。');">${csrfField(csrf)}<button class="danger" type="submit">彻底删除</button></form>`;
-    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(row.taskType)}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(row.progress ?? '—')}<br><small>${resume}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}${forceDeleteButton}</td></tr>`;
+    return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(collectionTaskTypeLabels[String(row.taskType ?? '')] ?? row.taskType ?? '—')}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(collectionProgressLabels[String(row.progress ?? '')] ?? row.progress ?? '—')}<br><small>${escapeHtml(resume)}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}${forceDeleteButton}</td></tr>`;
   }).join('');
   const notice = taskDeleteNotice ? `<p class="notice success" role="status">${escapeHtml(taskDeleteNotice)}</p>` : '';
   return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p>${notice}<div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认按所选方式处理任务？安全删除会跳过有执行证据的任务；彻底删除只清理任务控制记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="button" id="select-all-tasks">选择所有任务</button> <button class="secondary" type="submit" name="deleteMode" value="safe">安全删除选中任务</button> <button class="danger" type="submit" name="deleteMode" value="force">彻底删除选中任务</button></form><p class="muted">安全删除遵守保护策略；彻底删除跳过历史证据检查，但仍保护正在执行、有效租约和活动分发的任务。两种方式都不会删除文章、图片或 R2 对象。</p></section>
@@ -446,14 +455,24 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
   ];
   const durations = (dispatch.durations ?? {}) as Record<string, unknown>;
   const duration = (value: unknown): string => Number.isFinite(Number(value)) ? `${Math.round(Number(value) / 1000)} 秒` : '等待中';
+  const statistics = (dispatch.runStatistics ?? {}) as Record<string, unknown>;
+  const metric = (key: string): string => statistics[key] === undefined ? '—' : String(statistics[key]);
+  const detectedIssueCounts = statistics.detectedIssueCounts && typeof statistics.detectedIssueCounts === 'object' && !Array.isArray(statistics.detectedIssueCounts)
+    ? Object.entries(statistics.detectedIssueCounts as Record<string, unknown>).map(([issue, count]) => `${issue}:${count}`).join('、') : '—';
+  const failureSamples = Array.isArray(statistics.failureSamples) ? statistics.failureSamples as Array<Record<string, unknown>> : [];
+  const failureDetails = failureSamples.length ? `<details><summary>失败样本（${failureSamples.length}）</summary><ul>${failureSamples.map((item) => `<li>${escapeHtml(item.stage)} · ${escapeHtml(item.url ?? '—')} · ${escapeHtml(item.message ?? '—')}</li>`).join('')}</ul></details>` : '';
   return `<section class="panel dispatch-detail"><h2>分发详情</h2><dl>
-    <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(task.status)}</dd>
+    <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(adminLabel(collectionTaskStatusLabels, task.status))}</dd>
     <dt>来源/栏目</dt><dd>${escapeHtml(task.sourceKey)} / ${escapeHtml(task.columnKey)}</dd>
     <dt>Dispatch Key</dt><dd><code>${escapeHtml(dispatch.dispatchKey)}</code></dd>
     <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
+    <dt>Collector 状态</dt><dd>${escapeHtml(dispatch.collectorStatusLabel ?? '未领取')}</dd>
+    <dt>最终采集结果</dt><dd>${escapeHtml(dispatch.collectionOutcomeLabel ?? '未确定')}</dd>
+    <dt>来源期号诊断</dt><dd>${escapeHtml(dispatch.sourceUpdateStatus ?? '—')}</dd>
     <dt>GitHub Run</dt><dd>${dispatch.githubRunUrl ? `<a href="${escapeHtml(dispatch.githubRunUrl)}" target="_blank" rel="noreferrer">${escapeHtml(dispatch.actionsRunId ?? '等待中')}</a>` : escapeHtml(dispatch.actionsRunId ?? '等待中')}</dd>
     ${times.map(([name, value]) => `<dt>${name}</dt><dd>${waiting(value)} <small>北京时间</small></dd>`).join('')}
-    <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
+    <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? dispatch.runError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
+    <dt>采集统计</dt><dd>候选 ${escapeHtml(metric('candidateCount'))}；识别期号 ${escapeHtml(detectedIssueCounts)}；解析成功 ${escapeHtml(metric('articleCount'))}；失败 ${escapeHtml(metric('failedCount'))}；图片 ${escapeHtml(metric('imageCount'))}；请求 ${escapeHtml(metric('requestCount'))}；耗时 ${escapeHtml(metric('wallTimeMs'))} ms${failureDetails}</dd>
     <dt>分发耗时</dt><dd>${duration(durations.dispatchMs)}</dd><dt>排队耗时</dt><dd>${duration(durations.queueMs)}</dd><dt>采集耗时</dt><dd>${duration(durations.collectionMs)}</dd><dt>总耗时</dt><dd>${duration(durations.totalMs)}</dd>
   </dl><a class="secondary button-link" href="/admin/collection">返回采集任务</a></section>`;
 }
@@ -472,7 +491,8 @@ export function adminScript(): Response {
     if (!cell || !runCell) return;
     if (!d) { cell.innerHTML = '<span class="dispatch-badge dispatch-pending">等待分发</span><br><small>—</small>'; runCell.textContent = '等待中'; return; }
     const state = labels[d.dispatchState] ? d.dispatchState : 'pending';
-    cell.innerHTML = '<span class="dispatch-badge dispatch-' + escape(state) + '">' + escape(labels[state]) + '</span><br><small>' + escape(d.dispatchKey) + '</small>';
+    const outcome = d.collectionOutcomeLabel ? '<br><small>最终：' + escape(d.collectionOutcomeLabel) + '</small>' : '';
+    cell.innerHTML = '<span class="dispatch-badge dispatch-' + escape(state) + '">' + escape(labels[state]) + '</span>' + outcome + '<br><small>' + escape(d.dispatchKey) + '</small>';
     runCell.innerHTML = d.actionsRunId ? (d.githubRunUrl ? '<a href="' + escape(d.githubRunUrl) + '" target="_blank" rel="noreferrer">' + escape(d.actionsRunId) + '</a>' : escape(d.actionsRunId)) : '等待中';
     const error = row.children[7];
     if (error) error.textContent = d.lastError || '—';
@@ -605,7 +625,7 @@ export function adminStylesheet(): Response {
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #ad6c19; }
     .dot[data-enabled="true"] { background: #218455; }
     .secondary { background: #fff; color: var(--primary); }
-    .content { max-width: 1230px; padding: clamp(1rem, 3vw, 2.2rem); }
+    .content { width: 100%; max-width: none; min-width: 0; padding: clamp(1rem, 3vw, 2.2rem); }
     .intro { margin: .45rem 0 1.35rem; }
     .article-center-nav { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 1rem; padding: .7rem; background: #eef5f4; border-radius: .55rem; }
     .article-center-nav a { padding: .3rem .55rem; border-radius: .35rem; text-decoration: none; }
@@ -613,7 +633,12 @@ export function adminStylesheet(): Response {
     .article-center-nav .nav-divider { color: var(--muted); padding: .3rem .2rem; font-weight: 650; }
     .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .9rem; margin-bottom: 1rem; }
     .dashboard-empty { margin: 0 0 1rem; }
-    .panel { background: white; border: 1px solid var(--line); border-radius: .65rem; padding: 1.1rem; }
+    .panel { background: white; border: 1px solid var(--line); border-radius: .65rem; padding: 1.1rem; min-width: 0; }
+    .comment-list { display: grid; gap: .7rem; margin-top: 1rem; min-width: 0; }
+    .comment-card { background: #fff; border: 1px solid var(--line); border-radius: .65rem; padding: .85rem 1rem; min-width: 0; }
+    .comment-card header, .comment-card footer { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; }
+    .comment-card p { margin: .5rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .comment-card footer { justify-content: space-between; font-size: .86rem; }
     .metric { display: grid; gap: .35rem; color: inherit; text-decoration: none; }
     .metric strong { font-size: 1.85rem; color: var(--primary); }
     .metric:hover { border-color: #62a69a; }
@@ -644,9 +669,9 @@ export function adminStylesheet(): Response {
     .queue-reconciliation { margin: .75rem 0; padding: .65rem .8rem; border: 1px solid #cbd7e2; border-radius: .45rem; background: #f6f9fb; line-height: 1.6; }
     .queue-reconciliation.queue-warning { border-color: #e5bb62; background: #fff8e8; }
     small { color: var(--muted); white-space: normal; }
-    .table-wrap { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; white-space: nowrap; }
-    th, td { border-bottom: 1px solid var(--line); text-align: left; padding: .55rem .7rem; }
+    .table-wrap { overflow-x: visible; }
+    table { border-collapse: collapse; width: 100%; table-layout: fixed; }
+    th, td { border-bottom: 1px solid var(--line); text-align: left; padding: .55rem .7rem; overflow-wrap: anywhere; word-break: break-word; }
     .button-link { display: inline-block; border: 1px solid var(--primary); border-radius: .45rem; padding: .45rem .75rem; text-decoration: none; }
     .list-summary { margin-bottom: .65rem; color: var(--muted); }
     .pagination { margin-top: .85rem; }

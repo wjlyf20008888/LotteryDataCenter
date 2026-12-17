@@ -3,6 +3,7 @@ import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverv
 import { enqueueTask } from './collection-tasks';
 import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
 import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
+import { collectorRunStatusLabels } from './admin-labels';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
 import { persistCurrentIssueState, resolveCurrentIssue } from './current-issue';
 
@@ -94,9 +95,63 @@ function asDispatchState(value: string | null | undefined): DispatchState {
   return value && value in dispatchStateLabels ? value as DispatchState : 'pending';
 }
 
+function collectionOutcome(taskStatus: unknown, progress: unknown, dispatchState: DispatchState): { code: string; label: string } {
+  const status = String(taskStatus ?? '');
+  const taskProgress = String(progress ?? '');
+  if (status === 'succeeded') {
+    return dispatchState === 'timeout'
+      ? { code: 'succeeded_after_dispatch_timeout', label: '采集成功（分发请求曾超时）' }
+      : { code: 'succeeded', label: '采集成功' };
+  }
+  if (taskProgress === 'partial') return { code: 'partial', label: '采集部分完成，等待续采' };
+  if (status === 'failed') return { code: 'failed', label: '采集失败' };
+  if (status === 'cancelled') return { code: 'cancelled', label: '采集已取消' };
+  if (status === 'running') return { code: 'running', label: '采集执行中' };
+  return { code: dispatchState, label: dispatchStateLabels[dispatchState] };
+}
+
+function dispatchDisplayLabel(row: DispatchDetailRow, state: DispatchState): string {
+  if (state === 'failed' && row.githubStatus === 'completed' && row.runnerStatus && row.runnerStatus !== 'not_started') {
+    return '采集执行失败';
+  }
+  return dispatchStateLabels[state];
+}
+
+function parseStatistics(raw: string | null | undefined): Record<string, unknown> | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as unknown;
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+  } catch {
+    return null;
+  }
+}
+
+function sourceUpdateDiagnostic(task: Record<string, unknown>, statistics: Record<string, unknown> | null): string | null {
+  if (!statistics) return null;
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(String(task.payload ?? '{}')) as unknown;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+  const targetIssue = Number(payload.currentIssue);
+  const candidateCount = Number(statistics.candidateCount ?? 0);
+  const articleCount = Number(statistics.articleCount ?? 0);
+  const failedCount = Number(statistics.failedCount ?? 0);
+  const issueMismatchCount = Number(statistics.issueMismatchCount ?? 0);
+  const unknownIssueCount = Number(statistics.unknownIssueCount ?? 0);
+  if (!Number.isSafeInteger(targetIssue) || targetIssue <= 0 || candidateCount <= 0 || articleCount !== 0
+    || failedCount !== 0 || issueMismatchCount !== candidateCount || unknownIssueCount !== 0) return null;
+  const detected = statistics.detectedIssueCounts;
+  if (!detected || typeof detected !== 'object' || Array.isArray(detected) || Object.keys(detected as object).length === 0) return null;
+  return `等待来源更新${targetIssue}期资料`;
+}
+
 async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, unknown> | null> {
   const task = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.status,t.progress,t.last_error AS lastError,
-      t.created_at AS createdAt,t.updated_at AS updatedAt,s.source_key AS sourceKey,c.column_key AS columnKey
+      t.created_at AS createdAt,t.updated_at AS updatedAt,t.payload_json AS payload,s.source_key AS sourceKey,c.column_key AS columnKey
     FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
     WHERE t.id=?`).bind(taskId).first<Record<string, unknown>>();
   if (!task) return null;
@@ -111,12 +166,25 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
     FROM collector_dispatches ORDER BY created_at DESC LIMIT 100`).all<DispatchDetailRow>();
   const row = (rows.results ?? []).find((candidate) => parseTaskIds(candidate.taskIdsJson).includes(taskId));
   if (!row) return { task, dispatch: null };
+  const run = await env.DB.prepare(`SELECT status,statistics_json AS statisticsJson,resume_state_json AS resumeState,error
+    FROM collector_runs WHERE task_id=? ORDER BY created_at DESC LIMIT 1`).bind(taskId).first<{ status: string; statisticsJson: string; resumeState: string | null; error: string | null }>();
   const state = asDispatchState(row.dispatchState);
+  const outcome = collectionOutcome(task.status, task.progress, state);
+  const runStatistics = parseStatistics(run?.statisticsJson);
+  const sourceUpdateStatus = sourceUpdateDiagnostic(task, runStatistics);
   const dispatch = {
     ...row,
     taskIds: parseTaskIds(row.taskIdsJson),
     dispatchState: state,
-    dispatchLabel: dispatchStateLabels[state],
+    dispatchLabel: dispatchDisplayLabel(row, state),
+    collectorStatus: run?.status ?? null,
+    collectorStatusLabel: run ? (collectorRunStatusLabels[run.status] ?? run.status) : null,
+    runStatistics,
+    runResumeState: run?.resumeState ?? null,
+    runError: run?.error ?? null,
+    collectionOutcome: sourceUpdateStatus ? 'source_waiting_update' : outcome.code,
+    collectionOutcomeLabel: sourceUpdateStatus ?? outcome.label,
+    sourceUpdateStatus,
     actionsRunId: row.externalRunId,
     durations: {
       dispatchMs: durationMs(row.dispatchRequestedAt ?? row.createdAt, row.githubAcceptedAt ?? undefined),
@@ -319,9 +387,16 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   const listUrl = new URL(effectiveListUrl);
   const forumColumn = row.columnKey === 'featured-posts' || row.columnKey === 'expert-posts';
   const parsedCategoryId = Number(listUrl.searchParams.get('id'));
-  if (!forumColumn && (!Number.isSafeInteger(parsedCategoryId) || parsedCategoryId < 1)) return bad('列表地址缺少有效栏目编号。');
-  const categoryId = Number.isSafeInteger(parsedCategoryId) && parsedCategoryId > 0 ? parsedCategoryId : undefined;
   const parsingRules = normalizeCollectorRules(row.columnKey, JSON.parse(row.rulesJson) as CollectorParsingRules);
+  // Some approved sources publish all section links on a single, host-scoped
+  // home page. Their section selector is the category boundary; requiring a
+  // legacy `?id=` here rejects an otherwise valid manual run before a task is
+  // even created. Keep the old category-id guard for every other source.
+  const hostScopedHomePage = parsingRules.siteHost === 'wuujou.8onmt-kne3l-yqdoqc.cyou'
+    && typeof parsingRules.listScopeSelector === 'string'
+    && parsingRules.listScopeSelector.trim().length > 0;
+  if (!forumColumn && !hostScopedHomePage && (!Number.isSafeInteger(parsedCategoryId) || parsedCategoryId < 1)) return bad('列表地址缺少有效栏目编号。');
+  const categoryId = Number.isSafeInteger(parsedCategoryId) && parsedCategoryId > 0 ? parsedCategoryId : undefined;
   const schedule = JSON.parse(row.scheduleJson) as Record<string, unknown>;
   const autoArticle = row.articleLimitMode === 'auto';
   const autoImage = row.imageLimitMode === 'auto';
@@ -352,7 +427,7 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
   // Dynamic tasks are owned by the GitHub collector. They must stay out of the
   // legacy Cloudflare Queue consumer; the collector claims durable queued work.
   const dispatch = await isControlEffective(env, 'github_dispatch')
-    ? await dispatchDueCollectorBatch(env, new Date())
+    ? await dispatchDueCollectorBatch(env, new Date(), fetch, task.id)
     : null;
   return response({
     ok: true,
@@ -447,7 +522,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     if (path === '/api/admin/tasks' && request.method === 'GET') {
       const limit = Math.max(1, Math.min(100, Number(new URL(request.url).searchParams.get('limit') ?? '50') || 50));
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
-        t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
+        t.retry_after AS retryAfter,t.next_run_at AS nextRunAt,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
         s.source_key AS sourceKey,c.column_key AS columnKey FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
         ORDER BY t.id DESC LIMIT ?`).bind(limit).all();
       return response({ items: rows.results ?? [] });
@@ -491,7 +566,8 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method !== 'POST') return methodNotAllowed('POST');
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/cancel` && request.method === 'POST') {
-      const existing = await env.DB.prepare('SELECT status,active_run_id AS activeRunId FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string; activeRunId: string | null }>();
+      const existing = await env.DB.prepare(`SELECT t.status,t.active_run_id AS activeRunId,r.status AS runStatus
+        FROM collection_tasks t LEFT JOIN collector_runs r ON r.run_id=t.active_run_id WHERE t.id=?`).bind(taskId).first<{ status: string; activeRunId: string | null; runStatus: string | null }>();
       if (!existing) return bad('任务不存在。', 404);
       if (!['queued', 'running'].includes(existing.status)) return bad('任务当前状态不允许取消。', 409);
       const now = nowIso();
@@ -502,6 +578,11 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
             SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND status='running' AND cancel_requested=0
           )`).bind(now, now, existing.activeRunId, taskId, existing.activeRunId).run();
         if (runCancelled.meta.changes === 1) return response({ ok: true });
+        // Do not clear the task lease while the active Run is still running:
+        // that would leave an orphan collector_runs row which can never pass
+        // the 0016 finalization guard. The caller can retry cancellation after
+        // the concurrent finalization has settled.
+        if (existing.runStatus === 'running') return bad('任务正在提交结果，请稍后重试取消。', 409);
       }
       const result = await env.DB.prepare(`UPDATE collection_tasks SET cancel_requested=1,status='cancelled',progress='cancelled',
         finished_at=?,next_run_at=NULL,retry_after=NULL,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL,updated_at=?
@@ -512,9 +593,9 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/retry` && request.method === 'POST') {
       const existing = await env.DB.prepare('SELECT status,column_id AS columnId FROM collection_tasks WHERE id=?').bind(taskId).first<{ status: string; columnId: number | null }>();
       if (!existing) return bad('任务不存在。', 404);
-      if (!['failed', 'cancelled'].includes(existing.status)) return bad('任务当前状态不允许重试。', 409);
+      if (!['failed', 'cancelled', 'partial', 'retry_wait'].includes(existing.status)) return bad('任务当前状态不允许重试。', 409);
       const result = await env.DB.prepare(`UPDATE collection_tasks SET status='queued',progress='manual_retry',retry_after=NULL,next_run_at=?,last_error=NULL,
-        cancel_requested=0,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,active_run_id=NULL,updated_at=? WHERE id=? AND status IN ('failed','cancelled')`).bind(nowIso(), nowIso(), taskId).run();
+        cancel_requested=0,lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,active_run_id=NULL,updated_at=? WHERE id=? AND status IN ('failed','cancelled','partial','retry_wait')`).bind(nowIso(), nowIso(), taskId).run();
       if (result.meta.changes !== 1) return bad('任务状态已变化，请刷新后重试。', 409);
       // Only legacy tasks use the old Queue. Dynamic tasks remain durable queued
       // work for the GitHub collector and are never sent to that consumer.

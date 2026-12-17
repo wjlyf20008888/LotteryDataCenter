@@ -38,6 +38,7 @@
 
 - 默认禁止自动部署、真实采集、Production 修改和真实 D1/R2 写入。
 - 未经明确授权不得修改 Cron、Secrets、D1/R2 或 GitHub Actions 环境变量。
+- 凭据探测、Git/Cloudflare/GitHub 诊断只能输出“存在/缺失、类型、权限范围和脱敏指纹”；禁止打印完整 Token、Secret、私钥、Authorization 头或包含它们的异常对象。检查脚本必须显式转换为布尔值后再输出，不能直接输出正则匹配结果或环境变量值。
 - 部署前必须明确 Git Commit、构建产物标识、Worker Version、目标环境和回滚点。
 - 不允许用可变 `main` 名称替代不可变 Commit SHA 作为发布证据。
 - 只有在版本关联、测试和环境隔离均有证据时才能进入发布流程。
@@ -55,4 +56,42 @@
 - 文章必须能追踪到来源、栏目、期号和归档日期；幂等键和 Ledger 不得被绕过。
 - 文章、图片、图集和 R2 对象的删除必须经过明确授权和安全校验。
 - 任何不确定的来源期号都必须标记为未确认，不得默认当前期或历史期。
+
+## 唯一正式运行环境
+
+- 当前项目只维护一套正式采集后台：Worker `lottery-data-center-preview`，后台 `https://lottery-data-center-preview.liming12345688.workers.dev/admin`，D1 `d648ac78-5e57-44b8-9e08-d275d9a58104`，R2 `lottery-data-image-cpu-preview`。
+- Preview 是正式运行环境的历史名称，不得据此另建或切换到 Production。Production 不得作为开发、部署、采集或验收目标。
+- 未经明确授权，不得清空、重建、迁移或覆盖 Preview 的现有数据、规则、任务和运行记录；不得重复执行七栏目初始化 SQL。
+- 七个正式栏目及已验证成功的 URL、入口、选择器和论坛子页发现逻辑属于受保护业务规则，修改前必须有具体证据和针对性回归测试。
+
+## 采集接口统一契约
+
+- 前端、Worker、Collector、GitHub Actions 和 D1 必须使用同一份字段定义、状态定义和校验逻辑；优先复用共享类型与校验函数，不在模块内复制互相独立的默认值。
+- `articleLimit`/`imageLimit` 是业务数量提示；`articleLimitMode`/`imageLimitMode=auto` 表示动态发现当前期新增内容，不能把固定数量当作完成条件。
+- `maxPages`、`maxRequests`、`maxArticles`、`maxImages`、`timeBudgetSeconds` 只作为扫描安全上限；触发上限必须返回 `partial` 并保存 `resumeState`，不能返回 `completed` 或 `no_update`。
+- `completed` 只表示完整扫描并完成提交；`partial` 表示有有效进度但仍需续采；`no_update` 只表示已完成必要检查且确无新增；`failed`、`timeout`、`disabled`、`accepted` 必须按接口契约区分，不能用展示文字替代状态转换。
+- 当前期以 Worker/D1 已生效的控制面状态为提交权威；任务绑定 `issue_epoch` 时，发现、下载、图片确认和入库前均不得绕过期号与 epoch 校验。北京时间日期转换必须使用统一 helper，不能直接截取 UTC 时间字符串。
+- `rules_json`、`schedule_json`、`rules_version` 进入任务载荷时必须与 D1 配置和 Collector 实际解析规则一致；发现部署 bundle 与当前源码或协议不一致时，标记为部署漂移并停止宣称链路可用。
+
+## 运行前部署一致性
+
+- 检查后台、Worker、Collector 和 GitHub Actions 实际指向的环境及版本；现场 Worker Version、Deployment ID、Commit SHA 和构建产物无法对应时，不得启用调度或真实采集。
+- 任何“后台显示正常但 Worker/Collector 使用另一套规则”的情况优先按协议不一致处理，先修复或重新部署经过验证的唯一版本，再恢复采集；不得通过修改数据库规则掩盖部署漂移。
+
+## 来源、栏目与评论契约
+
+- 来源是采集栏目的父级实体；每个普通栏目或评论栏目必须绑定有效 `source_id`，禁止产生孤儿栏目。
+- 删除来源必须在现有安全删除门禁下同步处理所属栏目、规则、游标、评论、任务和运行记录；不能只隐藏导航。
+- 后台采集导航必须从当前 D1 的来源/栏目关系动态生成，禁止把历史七栏目或金牛版 13 个栏目硬编码为业务入口。
+- 前端、Worker、Collector 和 D1 对 `articleLimitMode`、`imageLimitMode`、Auto 安全上限、`partial/resume`、当前期和 `issue_epoch` 使用同一契约；Auto 达到安全上限只能进入 `partial`，不能伪装成 `completed` 或 `no_update`。
+- 评论高频同步属于来源下的独立栏目，必须使用 Worker 内部调度、增量游标、幂等键和退避；禁止通过高频创建 GitHub Actions 任务轮询。
+- 评论优先使用来源接口提供的原生评论 ID；没有原生 ID 才使用指纹。只有 D1 写入成功后才推进游标，编辑正文、作者和点赞数应更新原记录。
+- `SOURCE_ALLOWED_HTTPS_PORTS` 只能与精确的 `SOURCE_ALLOWED_HTTPS_HOSTS` 配对使用；不得因为允许一个端口而放开所有公网主机。
+
+## 后台界面语言
+
+- 面向用户的分类、状态、筛选选项、操作按钮和统计标题统一使用简体中文；数据库、API 和 Collector 内部枚举保持英文契约不变。
+- 中文显示必须通过统一映射模块实现，禁止在各页面重复定义相同状态映射；原始错误代码和技术日志可在详情中保留。
+
+- 新来源接入前先完成详情归属、当前期过滤、外站跳转和内容价值验证；不能把首页或整页静态内容保存为一篇文章。
 

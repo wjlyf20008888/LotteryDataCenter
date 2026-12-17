@@ -13,6 +13,17 @@ const supportedImages = new Set(['image/jpeg', 'image/png', 'image/gif', 'image/
 const fixtureAllowlist = new Set(['sample-page-v1']);
 const defaultCollectorRunStaleSeconds = 900;
 
+function parseDispatchTaskIds(raw: string): number[] {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? [...new Set(parsed.filter((id): id is number => Number.isSafeInteger(id) && id > 0))]
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 type ImageUploadFailureCode =
   | 'IMAGE_STREAM_CONSTRUCT_FAILED'
   | 'IMAGE_STREAM_LENGTH_MISMATCH'
@@ -331,12 +342,21 @@ async function claimTasks(request: Request, env: Env, executionMode: ExecutionMo
   const limit = int(body.maxTasks, 1, 8);
   const now = nowIso();
   await recoverExpiredDynamicTasks(env, new Date(now), executionMode);
+  let dispatchTaskIds: number[] | undefined;
+  if (dispatchKey) {
+    const dispatch = await env.DB.prepare('SELECT task_ids_json AS taskIdsJson FROM collector_dispatches WHERE dispatch_key=? AND execution_mode=?')
+      .bind(dispatchKey, executionMode).first<{ taskIdsJson: string }>();
+    if (!dispatch) return error('分发任务不存在，拒绝领取其他队列任务。', 409);
+    dispatchTaskIds = parseDispatchTaskIds(dispatch.taskIdsJson);
+    if (!dispatchTaskIds.length) return error('分发任务未绑定有效任务。', 409);
+  }
+  const dispatchFilter = dispatchTaskIds ? ` AND t.id IN (${dispatchTaskIds.map(() => '?').join(',')})` : '';
   const candidates = await env.DB.prepare(`SELECT t.id FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
     WHERE t.column_id IS NOT NULL AND t.status='queued' AND t.cancel_requested=0 AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'
     AND t.execution_mode=? AND (? = 'normal' OR (t.fixture_id IN (${[...fixtureAllowlist].map(() => '?').join(',')})
       AND s.base_url='https://fixture.invalid/' AND c.list_url LIKE 'https://fixture.invalid/fixtures/%'))
-    AND (t.next_run_at IS NULL OR t.next_run_at<=?) ORDER BY t.id LIMIT ?`)
-    .bind(executionMode, executionMode, ...[...fixtureAllowlist], now, limit * 2).all<{ id: number }>();
+    ${dispatchFilter} AND (t.next_run_at IS NULL OR t.next_run_at<=?) ORDER BY t.id LIMIT ?`)
+    .bind(executionMode, executionMode, ...[...fixtureAllowlist], ...(dispatchTaskIds ?? []), now, limit * 2).all<{ id: number }>();
   const claimed: Record<string, unknown>[] = [];
   for (const candidate of candidates.results ?? []) {
     if (claimed.length >= limit) break;

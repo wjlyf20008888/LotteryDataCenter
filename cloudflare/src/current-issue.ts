@@ -61,20 +61,23 @@ export async function resolveCurrentIssue(
     if (!record || typeof record !== 'object') return undefined;
     const latestDrawIssue = issueFromExpect((record as { expect?: unknown }).expect);
     const openedAt = parseOpenTime((record as { openTime?: unknown }).openTime);
-    if (latestDrawIssue === undefined || !openedAt) return undefined;
+    if (latestDrawIssue === undefined || !openedAt || openedAt.getTime() > clock.getTime()) return undefined;
     const latestDrawDate = beijingDate(openedAt);
     const today = beijingDate(clock);
     if (latestDrawDate > today) return undefined;
     const dayDelta = Math.round((Date.parse(`${today}T00:00:00Z`) - Date.parse(`${latestDrawDate}T00:00:00Z`)) / 86_400_000);
     if (dayDelta > 2) return undefined;
-    const sameDay = latestDrawDate === today;
     return {
       latestDrawIssue,
-      targetIssue: sameDay ? latestDrawIssue : latestDrawIssue + 1,
+      // The feed reports the latest completed draw. Collection targets the
+      // next issue both before and after today's draw; switching to the
+      // just-drawn issue on the same Beijing date caused all pre-draw material
+      // for the next issue to be rejected.
+      targetIssue: latestDrawIssue + 1,
       openTime: openedAt.toISOString(),
       latestDrawDate,
       resolvedAt: clock.toISOString(),
-      basis: sameDay ? 'latest-draw-today' : 'next-scheduled-after-latest-draw',
+      basis: 'next-scheduled-after-latest-draw',
       source: endpoint,
     };
   } catch {
