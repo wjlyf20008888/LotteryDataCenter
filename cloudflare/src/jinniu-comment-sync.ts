@@ -303,7 +303,7 @@ async function loadRules(env: Env, sourceId: number, columnId: number): Promise<
   try { const parsed = JSON.parse(row.rulesJson) as unknown; return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {}; } catch { return {}; }
 }
 
-export async function syncJinniuComments(env: Env, sourceId: number, columnId: number, options: { currentIssue?: number; maxPages?: number; now?: Date } = {}): Promise<CommentSyncResult> {
+export async function syncJinniuComments(env: Env, sourceId: number, columnId: number, options: { currentIssue?: number; maxPages?: number; maxComments?: number; now?: Date } = {}): Promise<CommentSyncResult> {
   if (env.COMMENT_SYNC_ENABLED !== 'true') return { status: 'disabled', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0 };
   const source = await env.DB.prepare('SELECT base_url AS baseUrl FROM sources WHERE id=? AND is_enabled=1').bind(sourceId).first<{ baseUrl: string }>();
   const column = await env.DB.prepare('SELECT list_url AS listUrl FROM source_columns WHERE id=? AND source_id=? AND is_enabled=1').bind(columnId, sourceId).first<{ listUrl: string }>();
@@ -334,8 +334,14 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
   let cursor: CommentCursor = { schemaVersion: 1, pageUrl: list.toString(), updatedAt: nowIso };
   try { if (cursorRow?.cursorJson) cursor = { ...cursor, ...(JSON.parse(cursorRow.cursorJson) as Partial<CommentCursor>) }; } catch { /* reset only malformed cursor */ }
   const maxPages = Math.max(1, Math.min(10, options.maxPages ?? 3));
+  // D1 writes, reply linking and optional image publication are deliberately
+  // bounded per invocation.  A small batch finishes before the Worker wall
+  // clock, while the persisted cursor lets the next invocation overlap from
+  // the newest boundary without importing the full historical comment set.
+  const maxComments = Math.max(1, Math.min(50, options.maxComments ?? 12));
   let inserted = 0; let updated = 0; let discovered = 0; let imageDiscovered = 0; let imageUploaded = 0; let imageFailed = 0; let imageLastError: string | undefined;
   let visibleTotal: number | undefined; let lastKey: string | undefined; let newestPostedAt: string | undefined; let page = 1;
+  let scanComplete = false;
   const deadline = Date.now() + 25_000;
   const ensureWithinBudget = (): void => {
     if (Date.now() > deadline) throw new Error('comment_sync_time_budget_exceeded');
@@ -364,9 +370,11 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       if (!result.response.ok) throw errorWithRetryAfter(`comment_record_${result.response.status}`, retryAfterSeconds(result.response.headers.get('retry-after'), now));
       const parsed = parseJinniuRecordJsonp(result.text, url.toString(), options.currentIssue);
       visibleTotal = parsed.visibleTotal ?? visibleTotal;
-      if (!parsed.comments.length) break;
+      if (!parsed.comments.length) { scanComplete = true; break; }
+      let reachedCursor = false;
       for (const draft of parsed.comments) {
         ensureWithinBudget();
+        if (discovered >= maxComments) throw new Error('comment_batch_budget_exceeded');
         const key = draft.sourceCommentId ? `native:${draft.sourceCommentId}` : `fingerprint:${await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`)}`;
         const decision = filterComment(draft, rules);
         const contentHash = await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`);
@@ -379,6 +387,10 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
           const parent = await env.DB.prepare('SELECT id FROM collection_comments WHERE source_id=? AND column_id=? AND source_comment_id=?').bind(sourceId, columnId, draft.replyToSourceCommentId).first<{ id: number }>();
           if (parent) await env.DB.prepare('UPDATE collection_comments SET reply_to_id=? WHERE id=?').bind(parent.id, comment.id).run();
         }
+        // Advance the text/reply cursor immediately after the D1 comment
+        // upsert. Image storage is independently retryable and must not make
+        // a successfully persisted comment disappear from the cursor.
+        discovered += 1; lastKey = key; newestPostedAt = draft.postedAt;
         if (comment && decision.state !== 'blocked') for (const [sortOrder, imageUrl] of draft.imageUrls.entries()) {
           if (!isCommentAttachmentUrl(imageUrl, env)) continue;
           imageDiscovered += 1;
@@ -391,15 +403,27 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
             imageLastError = error instanceof Error ? error.message : String(error);
           }
         }
-        discovered += 1; lastKey = key; newestPostedAt = draft.postedAt;
+        if (cursor.lastCommentKey && key === cursor.lastCommentKey) {
+          reachedCursor = true;
+          break;
+        }
       }
+      if (reachedCursor) { scanComplete = true; break; }
       const tail = parsed.comments[parsed.comments.length - 1];
       lastId = tail.sourceCommentId;
       lastTop = tail.likeCount;
       await heartbeat();
-      if (!parsed.nextPage) break;
+      if (!parsed.nextPage) { scanComplete = true; break; }
     }
     const nextCursor: CommentCursor = { schemaVersion: 1, pageUrl: list.toString(), lastCommentKey: lastKey ?? cursor.lastCommentKey, newestPostedAt: newestPostedAt ?? cursor.newestPostedAt, updatedAt: nowIso };
+    if (!scanComplete) {
+      const nextRunAt = new Date(now.getTime() + nextCommentBackoffSeconds(0) * 1000).toISOString();
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error='comment_page_budget_exceeded',backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(nextCursor), nextCommentBackoffSeconds(0), nextRunAt, nowIso, sourceId, columnId),
+        env.DB.prepare(`UPDATE comment_sync_runs SET status='partial',pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error='comment_page_budget_exceeded',finished_at=? WHERE run_id=?`).bind(page - 1, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, nowIso, runId),
+      ]);
+      return { status: 'partial', runId, pagesScanned: page - 1, discovered, inserted, updated, visibleTotal, error: 'comment_page_budget_exceeded' };
+    }
     if (imageFailed > 0) {
       const backoffSeconds = nextCommentBackoffSeconds(0);
       const nextRunAt = new Date(now.getTime() + backoffSeconds * 1000).toISOString();
@@ -428,7 +452,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       newestPostedAt: newestPostedAt ?? cursor.newestPostedAt,
       updatedAt: nowIso,
     };
-    const resumable = message === 'comment_sync_time_budget_exceeded';
+    const resumable = message === 'comment_sync_time_budget_exceeded' || message === 'comment_batch_budget_exceeded';
     await env.DB.batch([
       env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(recoveryCursor), message.slice(0, 500), backoffSeconds, nextRunAt, nowIso, sourceId, columnId),
       env.DB.prepare(`UPDATE comment_sync_runs SET status=?,pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error=?,finished_at=? WHERE run_id=?`).bind(resumable ? 'partial' : 'failed', page - 1, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, message.slice(0, 500), nowIso, runId),
