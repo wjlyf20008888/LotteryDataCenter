@@ -42,9 +42,18 @@ function runGitAt(cwd, ...args) {
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
   } catch (error) {
-    const stderr = error?.stderr ? String(error.stderr).trim() : '';
+    const stderr = error?.stderr ? redactSensitiveText(String(error.stderr).trim()) : '';
     throw new Error('git ' + args.join(' ') + ' failed in ' + cwd + (stderr ? ': ' + stderr : ''));
   }
+}
+
+function redactSensitiveText(value) {
+  return String(value)
+    .replace(/Bearer\s+\S+/giu, 'Bearer [REDACTED]')
+    .replace(/https?:\/\/[^\s/@]+:[^\s/@]+@/giu, 'https://[REDACTED]@')
+    .replace(/-----BEGIN [^-]+-----[\s\S]*?-----END [^-]+-----/gu, '[REDACTED KEY]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}\b/gu, '[REDACTED TOKEN]')
+    .replace(/((?:token|secret|password|private[_ -]?key)\s*[:=]\s*)([^\s,;]+)/giu, '$1[REDACTED]');
 }
 
 function runGit(...args) {
@@ -314,6 +323,15 @@ const secretPatterns = [
   /(?:AWS_SECRET_ACCESS_KEY|CF_API_TOKEN|CLOUDFLARE_API_TOKEN|GITHUB_APP_PRIVATE_KEY|COLLECTOR_INGEST_TOKEN|COLLECTOR_INGEST_SECRET)\s*[:=]\s*['"\u0060]([^'"\u0060\r\n]{8,})['"\u0060]/i,
   /(?:api[_-]?key|access[_-]?token|refresh[_-]?token|private[_-]?key|client[_-]?secret|password|secret)\s*[:=]\s*(['"\u0060])([^'"\u0060\r\n]{16,})\1/i,
 ];
+function containsSensitiveMaterial(text) {
+  for (const pattern of secretPatterns) {
+    const match = text.match(pattern);
+    if (!match) continue;
+    const candidate = match[2] || match[1] || '';
+    if (!candidate || !placeholder.test(candidate)) return true;
+  }
+  return false;
+}
 for (const path of textScanPaths) {
   const bytes = readFileSync(path);
   if (bytes.includes(0)) {
@@ -321,13 +339,8 @@ for (const path of textScanPaths) {
     continue;
   }
   const text = bytes.toString('utf8');
-  for (const pattern of secretPatterns) {
-    const match = text.match(pattern);
-    if (!match) continue;
-    const candidate = match[2] || match[1];
-    if (candidate && placeholder.test(candidate)) continue;
+  if (containsSensitiveMaterial(text)) {
     addError('Possible secret material in changed file: ' + relative(root, path));
-    break;
   }
 }
 
