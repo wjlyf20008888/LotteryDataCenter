@@ -5,6 +5,17 @@ import { resolveIssue } from '../current-issue.js';
 import { parseForumPostPage } from './forum-parser.js';
 import { extractArticleTitle, normalizeText } from './title-parser.js';
 import { parsePublishedAt } from './published-date.js';
+import { JINNIU_HOST } from './jinniu-rules.js';
+
+const JINNIU_DETAIL_TITLE_FALLBACK = '.title:not(.topbar .title)';
+const JINNIU_DETAIL_BODY_FALLBACK = '.topic-content';
+const JINNIU_DETAIL_IMAGE_FALLBACK = '.topic-content img';
+
+function detailSelector(selector: string, siteHost: string | undefined, fallback: string): string {
+  return siteHost?.toLowerCase().replace(/\.$/u, '') === JINNIU_HOST
+    ? selector ? `${selector},${fallback}` : fallback
+    : selector;
+}
 
 function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {
   const value = attribute ? $(element as never).attr(attribute) : $(element as never).attr('href');
@@ -114,25 +125,33 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
 export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
   if (rules.parserMode === 'forum') return parseForumPostPage(html, baseUrl, rules);
   const $ = load(html);
-  const title = extractArticleTitle($, rules.titleSelector);
-  const body = normalizeText($(rules.bodySelector).first().text());
+  const bodySelector = detailSelector(rules.bodySelector, rules.siteHost, JINNIU_DETAIL_BODY_FALLBACK);
+  const titleSelector = detailSelector(rules.titleSelector, rules.siteHost, JINNIU_DETAIL_TITLE_FALLBACK);
+  const issueSelector = rules.issueSelector
+    ? detailSelector(rules.issueSelector, rules.siteHost, JINNIU_DETAIL_TITLE_FALLBACK)
+    : undefined;
+  const imageSelector = detailSelector(
+    rules.imageSelector || rules.imageSelectors?.join(',') || '',
+    rules.siteHost,
+    JINNIU_DETAIL_IMAGE_FALLBACK,
+  );
+  const title = extractArticleTitle($, titleSelector);
+  const body = normalizeText($(bodySelector).first().text());
   if (!title) {
-    throw new Error(`Article title not found with selector: ${rules.titleSelector}`);
+    throw new Error(`Article title not found with selector: ${titleSelector}`);
   }
   if (!body) {
-    throw new Error(`Article body not found with selector: ${rules.bodySelector}`);
+    throw new Error(`Article body not found with selector: ${bodySelector}`);
   }
 
   const publishedAt = rules.dateSelector ? parsePublishedAt(normalizeText($(rules.dateSelector).first().text())) : undefined;
   const imageUrls: string[] = [];
   const seen = new Set<string>();
-  const selector = rules.imageSelector || rules.imageSelectors?.join(',');
+  const selector = imageSelector || undefined;
   if (selector) {
     $(selector).each((_, element) => {
       const raw = $(element).attr(rules.imageAttribute ?? 'src')?.trim();
-      if (!raw) {
-        return;
-      }
+      if (!raw) return;
       const url = resolveUrl(raw, baseUrl);
       if (url && !seen.has(url)) {
         seen.add(url);
@@ -145,6 +164,6 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
     : rules.imageMode === 'carousel'
       ? parseCarouselImageCandidates(html, baseUrl)
       : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
-  const issueText = rules.issueSelector ? normalizeText($(rules.issueSelector).first().text()) : `${title}\n${body}`;
+  const issueText = issueSelector ? normalizeText($(issueSelector).first().text()) : `${title}\n${body}`;
   return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo };
 }
