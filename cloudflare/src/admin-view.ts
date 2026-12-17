@@ -457,6 +457,8 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
   const duration = (value: unknown): string => Number.isFinite(Number(value)) ? `${Math.round(Number(value) / 1000)} 秒` : '等待中';
   const statistics = (dispatch.runStatistics ?? {}) as Record<string, unknown>;
   const metric = (key: string): string => statistics[key] === undefined ? '—' : String(statistics[key]);
+  const detectedIssueCounts = statistics.detectedIssueCounts && typeof statistics.detectedIssueCounts === 'object' && !Array.isArray(statistics.detectedIssueCounts)
+    ? Object.entries(statistics.detectedIssueCounts as Record<string, unknown>).map(([issue, count]) => `${issue}:${count}`).join('、') : '—';
   const failureSamples = Array.isArray(statistics.failureSamples) ? statistics.failureSamples as Array<Record<string, unknown>> : [];
   const failureDetails = failureSamples.length ? `<details><summary>失败样本（${failureSamples.length}）</summary><ul>${failureSamples.map((item) => `<li>${escapeHtml(item.stage)} · ${escapeHtml(item.url ?? '—')} · ${escapeHtml(item.message ?? '—')}</li>`).join('')}</ul></details>` : '';
   return `<section class="panel dispatch-detail"><h2>分发详情</h2><dl>
@@ -466,10 +468,11 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
     <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
     <dt>Collector 状态</dt><dd>${escapeHtml(dispatch.collectorStatusLabel ?? '未领取')}</dd>
     <dt>最终采集结果</dt><dd>${escapeHtml(dispatch.collectionOutcomeLabel ?? '未确定')}</dd>
+    <dt>来源期号诊断</dt><dd>${escapeHtml(dispatch.sourceUpdateStatus ?? '—')}</dd>
     <dt>GitHub Run</dt><dd>${dispatch.githubRunUrl ? `<a href="${escapeHtml(dispatch.githubRunUrl)}" target="_blank" rel="noreferrer">${escapeHtml(dispatch.actionsRunId ?? '等待中')}</a>` : escapeHtml(dispatch.actionsRunId ?? '等待中')}</dd>
     ${times.map(([name, value]) => `<dt>${name}</dt><dd>${waiting(value)} <small>北京时间</small></dd>`).join('')}
     <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? dispatch.runError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
-    <dt>采集统计</dt><dd>候选 ${escapeHtml(metric('candidateCount'))}；解析成功 ${escapeHtml(metric('articleCount'))}；失败 ${escapeHtml(metric('failedCount'))}；图片 ${escapeHtml(metric('imageCount'))}；请求 ${escapeHtml(metric('requestCount'))}；耗时 ${escapeHtml(metric('wallTimeMs'))} ms${failureDetails}</dd>
+    <dt>采集统计</dt><dd>候选 ${escapeHtml(metric('candidateCount'))}；识别期号 ${escapeHtml(detectedIssueCounts)}；解析成功 ${escapeHtml(metric('articleCount'))}；失败 ${escapeHtml(metric('failedCount'))}；图片 ${escapeHtml(metric('imageCount'))}；请求 ${escapeHtml(metric('requestCount'))}；耗时 ${escapeHtml(metric('wallTimeMs'))} ms${failureDetails}</dd>
     <dt>分发耗时</dt><dd>${duration(durations.dispatchMs)}</dd><dt>排队耗时</dt><dd>${duration(durations.queueMs)}</dd><dt>采集耗时</dt><dd>${duration(durations.collectionMs)}</dd><dt>总耗时</dt><dd>${duration(durations.totalMs)}</dd>
   </dl><a class="secondary button-link" href="/admin/collection">返回采集任务</a></section>`;
 }

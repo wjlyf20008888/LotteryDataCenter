@@ -90,6 +90,8 @@ describe('Batch2-B Worker and Collector contract', () => {
   let sourceId: number;
 
   beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(clock);
     local = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false });
     await migrate(local);
     env = { ...local.env, WORKER_ENVIRONMENT: 'preview', DYNAMIC_SCHEDULER_ENABLED: 'true', GITHUB_ACTIONS_DISPATCH_ENABLED: 'true', COLLECTOR_API_TOKEN: collectorToken,
@@ -99,7 +101,7 @@ describe('Batch2-B Worker and Collector contract', () => {
     sourceId = await createSource(env, { sourceKey: 'batch2b-source', name: 'Batch2-B fixture source', baseUrl: sourceBase, homepageUrl: sourceBase });
   }, 30_000);
 
-  afterEach(async () => { vi.unstubAllGlobals(); await local?.dispose(); });
+  afterEach(async () => { vi.unstubAllGlobals(); vi.useRealTimers(); await local?.dispose(); });
 
   it('builds seven real Worker Auto tasks, claims them, runs Collector fixtures, and commits results', async () => {
     vi.stubGlobal('fetch', currentIssueFetch());

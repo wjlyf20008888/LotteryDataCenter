@@ -178,6 +178,11 @@ describe('GitHub Actions dispatch boundary', () => {
     expect(retry.status).toBe('accepted');
     expect(fetchImpl).toHaveBeenCalledTimes(3);
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collector_dispatches WHERE status='accepted'").first<number>('count')).toBe(1);
+    const dispatchRows = await env.DB.prepare('SELECT dispatch_key AS dispatchKey,status FROM collector_dispatches ORDER BY created_at').all<{ dispatchKey: string; status: string }>();
+    expect(dispatchRows.results).toEqual([
+      { dispatchKey: expect.stringMatching(/^collector:\d+$/), status: 'failed' },
+      { dispatchKey: expect.stringMatching(/^collector:\d+:attempt-2$/), status: 'accepted' },
+    ]);
   });
 
   it('reopens an accepted dispatch when no runner starts within the long startup window', async () => {
