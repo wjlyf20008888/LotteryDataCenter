@@ -22,6 +22,19 @@ function recordPayload(): string {
   return `callback(${JSON.stringify(payload)})`;
 }
 
+function recordPayloadFor(ids: number[], pageTotal: number): string {
+  const payload = {
+    total: 4,
+    page: 1,
+    page_total: pageTotal,
+    data: ids.map((id, index) => ({
+      id, username: `用户${id}`, time: Math.floor(Date.now() / 1000) - index,
+      top: 1, content: `346期 评论${id}`, images: '[]', reference_data: [],
+    })),
+  };
+  return `callback(${JSON.stringify(payload)})`;
+}
+
 describe('Jinniu comment image publication', () => {
   let local: PlatformProxy<Env>;
   let env: Env;
@@ -117,6 +130,47 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_sync_runs WHERE status='completed'`).first<number>('count')).toBe(1);
     expect(await env.DB.prepare('SELECT status,cursor_json AS cursor FROM comment_sync_state').first()).toMatchObject({ status: 'idle' });
     expect(JSON.parse((await env.DB.prepare('SELECT cursor_json AS cursor FROM comment_sync_state').first<{ cursor: string }>())!.cursor).lastCommentKey).toBe('native:9001');
+  });
+
+  it('uses the persisted comment boundary instead of rescanning older pages', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9101, 9100], 2), { status: 200 }));
+    const first = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1 });
+    expect(first.status).toBe('partial');
+    const firstCursor = await env.DB.prepare('SELECT cursor_json AS cursor FROM comment_sync_state').first<{ cursor: string }>();
+    expect(JSON.parse(firstCursor!.cursor).lastCommentKey).toBe('native:9100');
+
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9102, 9100], 2), { status: 200 }));
+    const second = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 3 });
+    expect(second.status).toBe('completed');
+    expect(fetchMock).toHaveBeenCalledTimes(6);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(3);
+  });
+
+  it('stops at a small resumable batch before the wall-clock budget', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9201, 9200], 2), { status: 200 }));
+
+    const first = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 1 });
+    expect(first.status).toBe('partial');
+    expect(first.error).toBe('comment_batch_budget_exceeded');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT status FROM comment_sync_state').first<string>('status')).toBe('backoff');
+
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9202, 9201], 2), { status: 200 }));
+    const second = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 2 });
+    expect(second.status).toBe('completed');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(2);
   });
 
 });

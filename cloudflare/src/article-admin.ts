@@ -81,9 +81,9 @@ const listProjection = `
 `;
 
 function committedColumnIdSql(): string {
-  return `(SELECT l.column_id FROM collector_ingest_ledger l
+  return `COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l
     WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed'
-    ORDER BY l.updated_at DESC LIMIT 1)`;
+    ORDER BY l.updated_at DESC LIMIT 1))`;
 }
 
 function fromSql(): string {

@@ -1,4 +1,5 @@
-import { load, type CheerioAPI } from 'cheerio';
+import { load, type Cheerio, type CheerioAPI } from 'cheerio';
+import type { AnyNode } from 'domhandler';
 import type { ListPage, ParsedArticle, ParsingRules } from '../types.js';
 import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './image-parsers.js';
 import { resolveIssue } from '../current-issue.js';
@@ -161,6 +162,24 @@ function resolveSectionDocument($: CheerioAPI, selector: string | undefined): Ch
   return load(`<div data-source-section="${id}">${html}</div>`);
 }
 
+function issueContext($: CheerioAPI, bodyElement: Cheerio<AnyNode>, titleSelector: string, body: string): string {
+  const context: string[] = [body];
+  const title = normalizeText($(titleSelector).first().text());
+  if (title) context.push(title);
+  const node = bodyElement.get(0);
+  if (node) {
+    let parent = $(node).parent();
+    for (let depth = 0; depth < 3 && parent.length; depth += 1) {
+      const text = normalizeText(parent.text());
+      if (text) context.push(text);
+      parent = parent.parent();
+    }
+  }
+  const documentTitle = normalizeText($('title').first().text());
+  if (documentTitle) context.push(documentTitle);
+  return context.join('\n');
+}
+
 export function parseListPage(html: string, baseUrl: string, rules: ParsingRules): ListPage {
   const $ = load(html);
   const section$ = resolveSectionDocument($, rules.listScopeSelector);
@@ -274,6 +293,6 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
       ? parseCarouselImageCandidates(html, baseUrl)
       : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
   const selectedIssueText = issueSelector ? normalizeText($(issueSelector).first().text()) : '';
-  const issueText = selectedIssueText || `${title}\n${body}`;
+  const issueText = selectedIssueText || issueContext($, bodyElement, titleSelector, body);
   return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo };
 }
