@@ -152,4 +152,25 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(3);
   });
 
+  it('stops at a small resumable batch before the wall-clock budget', async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9201, 9200], 2), { status: 200 }));
+
+    const first = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 1 });
+    expect(first.status).toBe('partial');
+    expect(first.error).toBe('comment_batch_budget_exceeded');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT status FROM comment_sync_state').first<string>('status')).toBe('backoff');
+
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9202, 9201], 2), { status: 200 }));
+    const second = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 2 });
+    expect(second.status).toBe('completed');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(2);
+  });
+
 });
