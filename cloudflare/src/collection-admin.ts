@@ -305,46 +305,29 @@ export async function deleteCollectionTasks(env: Env, rawTaskIds: number[]): Pro
   return { deleted, skipped };
 }
 
-/**
- * Destructive control-plane cleanup. This removes task execution/control
- * records, but never removes articles, images or R2 objects. A live lease or
- * an active dispatch is still protected so an administrator cannot interrupt
- * a collector that is currently running.
- */
+/** Permanently removes the selected task and every task-control record. */
 export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[]): Promise<TaskDeleteResult> {
   const taskIds = [...new Set(rawTaskIds.filter((id) => Number.isSafeInteger(id) && id > 0))];
   if (!taskIds.length) throw new Error('至少选择一个采集任务。');
   const now = nowIso();
   const deleted: number[] = [];
   const skipped: Array<{ id: number; reason: string }> = [];
-  const rows = await env.DB.prepare(`SELECT id,status,lease_token AS leaseToken,lease_expires_at AS leaseExpiresAt
+  const rows = await env.DB.prepare(`SELECT id,task_key AS taskKey,column_id AS columnId,status,lease_token AS leaseToken,lease_expires_at AS leaseExpiresAt
     FROM collection_tasks WHERE id IN (${taskIds.map(() => '?').join(',')})`).bind(...taskIds).all<{
-      id: number; status: string; leaseToken: string | null; leaseExpiresAt: string | null;
+      id: number; taskKey: string; columnId: number | null; status: string; leaseToken: string | null; leaseExpiresAt: string | null;
     }>();
   const byId = new Map((rows.results ?? []).map((row) => [row.id, row]));
   const dispatchRows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,task_ids_json AS taskIdsJson,
       next_attempt_at AS nextAttemptAt,created_at AS createdAt
     FROM collector_dispatches`).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string; nextAttemptAt: string | null; createdAt: string }>();
   const dispatches = dispatchRows.results ?? [];
-  const eligible: number[] = [];
-  for (const taskId of taskIds) {
-    const row = byId.get(taskId);
-    if (!row) { skipped.push({ id: taskId, reason: '任务不存在' }); continue; }
-    const liveLease = Boolean(row.leaseToken && (!row.leaseExpiresAt || row.leaseExpiresAt > now));
-    const liveDispatch = dispatches.some((dispatch) => {
-      if (!['requested', 'accepted'].includes(dispatch.status) || !['not_started', 'started', 'partial'].includes(dispatch.runnerStatus)) return false;
-      // A request that never started and passed its retry/start deadline is a
-      // stale control-plane record, not a live Collector. It may be removed
-      // together with the explicitly selected task.
-      if (dispatch.runnerStatus === 'not_started' && (dispatch.nextAttemptAt ?? dispatch.createdAt) <= now) return false;
-      return parseTaskIds(dispatch.taskIdsJson).includes(taskId);
-    });
-    if (row.status === 'running' || liveLease || liveDispatch) {
-      skipped.push({ id: taskId, reason: '任务仍在执行、租约有效或存在活动分发，拒绝彻底删除' });
-      continue;
+  const eligible = taskIds.filter((taskId) => {
+    if (!byId.has(taskId)) {
+      skipped.push({ id: taskId, reason: '任务不存在' });
+      return false;
     }
-    eligible.push(taskId);
-  }
+    return true;
+  });
   if (!eligible.length) return { deleted, skipped };
   const eligibleSet = new Set(eligible);
   const statements: D1PreparedStatement[] = [];
@@ -360,14 +343,23 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
     }
   }
   for (const taskId of eligible) {
+    const task = byId.get(taskId)!;
     statements.push(env.DB.prepare('DELETE FROM collection_stage_images WHERE stage_id IN (SELECT task_id FROM collection_article_stage WHERE task_id=?)').bind(taskId));
     statements.push(env.DB.prepare('DELETE FROM collection_article_stage WHERE task_id=?').bind(taskId));
     statements.push(env.DB.prepare('DELETE FROM collector_ingest_ledger WHERE task_id=?').bind(taskId));
     statements.push(env.DB.prepare('DELETE FROM image_upload_grants WHERE task_id=?').bind(taskId));
     statements.push(env.DB.prepare('DELETE FROM collector_runs WHERE task_id=?').bind(taskId));
+    statements.push(env.DB.prepare('DELETE FROM collection_schedule_runs WHERE window_key=? AND (? IS NULL OR column_id=?)')
+      .bind(task.taskKey, task.columnId, task.columnId));
     statements.push(env.DB.prepare('DELETE FROM collection_tasks WHERE id=?').bind(taskId));
   }
-  await env.DB.batch(statements);
+  // D1 limits a single batch to a bounded number of statements. Keep bulk
+  // physical deletion usable for the administrator's "select all" action;
+  // each chunk remains atomic and the operation is retry-safe because every
+  // statement targets the explicitly selected task IDs.
+  for (let offset = 0; offset < statements.length; offset += 90) {
+    await env.DB.batch(statements.slice(offset, offset + 90));
+  }
   deleted.push(...eligible);
   return { deleted, skipped };
 }

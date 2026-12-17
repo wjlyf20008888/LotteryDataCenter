@@ -10,6 +10,7 @@ import { handleCollectionAdminApi } from '../src/collection-admin';
 import { adminScript, collectionContent, lifecycleContent, sourcesContent } from '../src/admin-view';
 import { claimTask, enqueueTask } from '../src/collection-tasks';
 import { sha256Hex, type Env } from '../src/domain';
+import { cleanupArchiveDate } from '../src/lifecycle';
 
 const origin = 'https://collector.example.test';
 const token = 'local-collector-test-token';
@@ -220,7 +221,7 @@ describe('dynamic collection management and collector contract', () => {
     expect(collectionHtml).toContain('task-delete-form');
     expect(collectionHtml).toContain('/admin/tasks/2/delete');
     expect(collectionHtml).toContain('选择所有任务');
-    expect(collectionHtml).toContain('彻底删除选中任务');
+    expect(collectionHtml).toContain('物理删除选中任务');
     expect(collectionHtml).toContain('/admin/tasks/2/force-delete');
     const lifecycleHtml = lifecycleContent(false, 'csrf-token', '2026-12-12');
     expect(lifecycleHtml).toContain('/admin/lifecycle/date-cleanup');
@@ -523,6 +524,57 @@ describe('dynamic collection management and collector contract', () => {
     expect(staleForced?.status).toBe(200);
     expect(await staleForced?.json()).toMatchObject({ deleted: [staleTask!.id], skipped: [] });
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_dispatches WHERE dispatch_key=?').bind('collector:stale-dispatch-force-delete-task').first<number>('count')).toBe(0);
+
+    await enqueueTask(env, {
+      key: 'physical-delete-active-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const activeTask = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind('physical-delete-active-task').first<{ id: number }>();
+    const runNow = '2026-12-05T00:00:00.000Z';
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE collection_tasks SET status='running',progress='partial',lease_token='active-lease',lease_expires_at='2099-01-01T00:00:00.000Z',active_run_id='active-run' WHERE id=?`).bind(activeTask!.id),
+      env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,created_at,updated_at) VALUES(?,?, 'running','{}',?,?)`).bind('active-run', activeTask!.id, runNow, runNow),
+      env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`).bind('active-ledger', activeTask!.id, sourceId, columnId, 'active-article', 'a'.repeat(64), 'received', runNow, runNow),
+      env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at,runner_status,dispatch_state) VALUES(?,?,?,?,?,?,?,?,?)`).bind('collector:physical-delete-active-task', 'accepted', JSON.stringify([activeTask!.id]), 1, null, runNow, runNow, 'started', 'running'),
+      env.DB.prepare(`INSERT INTO collection_schedule_runs(window_key,column_id,checked_at,task_count,status) VALUES(?,?,?,1,'queued')`).bind('physical-delete-active-task', columnId, runNow),
+    ]);
+    const activeForced = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/tasks/force-delete', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ taskIds: [activeTask!.id] }),
+    }), env, '/api/admin/tasks/force-delete');
+    expect(activeForced?.status).toBe(200);
+    expect(await activeForced?.json()).toMatchObject({ deleted: [activeTask!.id], skipped: [] });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE id=?').bind(activeTask!.id).first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_runs WHERE task_id=?').bind(activeTask!.id).first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_ingest_ledger WHERE task_id=?').bind(activeTask!.id).first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE window_key=?').bind('physical-delete-active-task').first<number>('count')).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collector_dispatches WHERE dispatch_key='collector:physical-delete-active-task'").first<number>('count')).toBe(0);
+  });
+
+  it('physically deletes date-scoped legacy articles and their unshared image objects', async () => {
+    const now = '2026-12-17T01:00:00.000Z';
+    const article = await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).bind(
+      'new_macau_mark_six', sourceId, null, null, 350, 'purge-target', '待清理资料', '<p>正文</p>', '正文', `${origin}/purge-target`, now, now, 'b'.repeat(64), 'pending_review', 1, 0, columnId,
+    ).first<{ id: number }>();
+    const beijingBoundaryArticle = await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).bind(
+      'new_macau_mark_six', sourceId, null, null, 350, 'purge-target-beijing-boundary', '北京时间当天资料', '<p>正文</p>', '正文', `${origin}/purge-target-beijing-boundary`, '2026-12-16T16:30:00.000Z', now, 'c'.repeat(64), 'pending_review', 1, 0, columnId,
+    ).first<{ id: number }>();
+    const objectKey = 'images/physical-purge-target.png';
+    const sha = await sha256Hex(png.buffer as ArrayBuffer);
+    await env.DB.prepare(`INSERT INTO images(sha256,object_key,content_type,byte_size,source_url,created_at,is_deleted) VALUES(?,?,?,?,?,?,0)`).bind(sha, objectKey, 'image/png', png.byteLength, `${origin}/purge-target.png`, now).run();
+    const image = await env.DB.prepare('SELECT id FROM images WHERE object_key=?').bind(objectKey).first<{ id: number }>();
+    await env.DB.prepare('INSERT INTO article_images(article_id,image_id,sort_order) VALUES(?,?,0)').bind(article!.id, image!.id).run();
+    await env.IMAGES_BUCKET.put(objectKey, png, { httpMetadata: { contentType: 'image/png' } });
+
+    const result = await cleanupArchiveDate(env, '2026-12-17', 'test-admin', 'physical purge test');
+    expect(result).toEqual({ date: '2026-12-17', articles: 2, images: 1 });
+    expect(await env.DB.prepare('SELECT id FROM articles WHERE id=?').bind(article!.id).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT id FROM articles WHERE id=?').bind(beijingBoundaryArticle!.id).first()).toBeNull();
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_images WHERE article_id=?').bind(article!.id).first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT id FROM images WHERE id=?').bind(image!.id).first()).toBeNull();
+    expect(await env.IMAGES_BUCKET.get(objectKey)).toBeNull();
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action='physical_delete' AND target_id='2026-12-17'").first<number>('count')).toBe(1);
   });
 
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {

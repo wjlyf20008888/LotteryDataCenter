@@ -1,4 +1,4 @@
-import { Env, addDays, beijingDate, DEFAULT_RETENTION_DAYS, nowIso, retentionWindow } from './domain';
+import { Env, addDays, beijingDate, beijingDayUtcRange, DEFAULT_RETENTION_DAYS, nowIso, retentionWindow } from './domain';
 
 const imageTempPrefix = 'tmp/images/';
 const imageObjectPrefix = 'images/';
@@ -100,17 +100,73 @@ export async function forceWithdraw(env: Env, date: string, actor: string, reaso
 }
 
 /**
- * Explicitly withdraw every article for one archive date, regardless of
- * source column. This is the date-scoped manual cleanup used by the admin UI;
- * it never deletes articles, images or R2 objects physically.
+ * Physically purge every article for one archive date, regardless of source
+ * column. Older rows may have archive_date=NULL, so collected_at is used as
+ * the compatibility fallback for a date-scoped administrator purge.
  */
 export async function cleanupArchiveDate(env: Env, date: string, actor: string, reason: string): Promise<{ date: string; articles: number; images: number }> {
-  const counts = await env.DB.prepare(`SELECT
-      (SELECT COUNT(*) FROM articles WHERE archive_date=? AND is_deleted=0) AS articles,
-      (SELECT COUNT(DISTINCT ai.image_id) FROM article_images ai JOIN articles a ON a.id=ai.article_id WHERE a.archive_date=? AND a.is_deleted=0) AS images`)
-    .bind(date, date).first<{ articles: number; images: number }>();
-  await forceWithdraw(env, date, actor, reason);
-  return { date, articles: Number(counts?.articles ?? 0), images: Number(counts?.images ?? 0) };
+  const result = await purgeArchiveDate(env, date, actor, reason);
+  return { date: result.date, articles: result.articles, images: result.images };
+}
+
+type PhysicalArchivePurgeResult = {
+  date: string;
+  articles: number;
+  images: number;
+  imageDeleteFailures: number;
+};
+
+/** Permanently removes date-scoped article data and unshared image objects. */
+export async function purgeArchiveDate(env: Env, date: string, actor: string, reason: string): Promise<PhysicalArchivePurgeResult> {
+  const { start, end } = beijingDayUtcRange(date);
+  const targetRows = await env.DB.prepare(`SELECT id FROM articles
+    WHERE archive_date=? OR (archive_date IS NULL AND collected_at>=? AND collected_at<?)`).bind(date, start, end).all<{ id: number }>();
+  const articleIds = (targetRows.results ?? []).map((row) => row.id);
+  const now = nowIso();
+  let imageRows: Array<{ id: number; objectKey: string }> = [];
+
+  if (articleIds.length) {
+    const articlePlaceholders = articleIds.map(() => '?').join(',');
+    const targetImages = await env.DB.prepare(`SELECT DISTINCT i.id,i.object_key AS objectKey
+      FROM images i JOIN article_images ai ON ai.image_id=i.id
+      WHERE ai.article_id IN (${articlePlaceholders})`).bind(...articleIds).all<{ id: number; objectKey: string }>();
+    const imageIds = (targetImages.results ?? []).map((row) => row.id);
+    if (imageIds.length) {
+      const imagePlaceholders = imageIds.map(() => '?').join(',');
+      const rows = await env.DB.prepare(`SELECT i.id,i.object_key AS objectKey FROM images i
+        WHERE i.id IN (${imagePlaceholders})
+          AND NOT EXISTS (SELECT 1 FROM article_images ai
+            WHERE ai.image_id=i.id AND ai.article_id NOT IN (${articlePlaceholders}))
+          AND NOT EXISTS (SELECT 1 FROM comment_images ci WHERE ci.image_id=i.id)
+          AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)`)
+        .bind(...imageIds, ...articleIds).all<{ id: number; objectKey: string }>();
+      imageRows = rows.results ?? [];
+    }
+  }
+
+  const statements: D1PreparedStatement[] = [];
+  if (articleIds.length) {
+    const placeholders = articleIds.map(() => '?').join(',');
+    statements.push(env.DB.prepare(`DELETE FROM article_images WHERE article_id IN (${placeholders})`).bind(...articleIds));
+    statements.push(env.DB.prepare(`DELETE FROM articles WHERE id IN (${placeholders})`).bind(...articleIds));
+    statements.push(env.DB.prepare(`DELETE FROM sync_changes WHERE archive_date=? OR (entity_type='article' AND entity_id IN (${placeholders}))`).bind(date, ...articleIds));
+  } else {
+    statements.push(env.DB.prepare('DELETE FROM sync_changes WHERE archive_date=?').bind(date));
+  }
+  if (imageRows.length) {
+    statements.push(env.DB.prepare(`DELETE FROM images WHERE id IN (${imageRows.map(() => '?').join(',')})`).bind(...imageRows.map((row) => row.id)));
+  }
+  statements.push(env.DB.prepare(`DELETE FROM archives WHERE archive_date=? AND NOT EXISTS (SELECT 1 FROM articles WHERE archive_date=?)`).bind(date, date));
+  statements.push(env.DB.prepare('DELETE FROM retention_exceptions WHERE archive_date=?').bind(date));
+  statements.push(env.DB.prepare(`INSERT INTO audit_logs(action, actor, target_type, target_id, detail_json, created_at)
+    VALUES('physical_delete', ?, 'archive', ?, ?, ?)`).bind(actor, date, JSON.stringify({ reason, articles: articleIds.length, images: imageRows.length }), now));
+  await env.DB.batch(statements);
+
+  let imageDeleteFailures = 0;
+  for (const image of imageRows) {
+    try { await env.IMAGES_BUCKET.delete(image.objectKey); } catch { imageDeleteFailures += 1; }
+  }
+  return { date, articles: articleIds.length, images: imageRows.length, imageDeleteFailures };
 }
 
 export async function markRetentionException(env: Env, date: string, actor: string, reason: string, expiresAt?: string): Promise<void> {

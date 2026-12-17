@@ -342,7 +342,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         ORDER BY t.id DESC LIMIT 100`).all();
       const deleted = Number(url.searchParams.get('deleted') ?? 'NaN');
       const skipped = Number(url.searchParams.get('skipped') ?? 'NaN');
-      const mode = url.searchParams.get('mode') === 'force' ? '彻底删除' : '安全删除';
+      const mode = url.searchParams.get('mode') === 'force' ? '物理删除' : '安全删除';
       const taskDeleteNotice = Number.isSafeInteger(deleted) && Number.isSafeInteger(skipped)
         ? `${mode}完成：已处理 ${deleted} 个，跳过 ${skipped} 个。`
         : undefined;

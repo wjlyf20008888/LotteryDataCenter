@@ -414,13 +414,13 @@ export function collectionContent(rows: Array<Record<string, unknown>>, csrf: st
     const resume = resumeProgressLabel(row.resumeState, row.nextRunAt);
     const id = escapeHtml(row.id);
     const dispatch = status === 'queued' && row.columnKey ? `<form class="dispatch-form" action="/admin/tasks/${id}/dispatch" method="post">${csrfField(csrf)}<button type="submit">分发一次</button></form>` : '';
-    const deleteCheckbox = `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}" title="安全删除会按策略跳过不可删除任务；彻底删除会删除任务控制记录">`;
+    const deleteCheckbox = `<input type="checkbox" name="taskId" value="${id}" form="task-delete-form" aria-label="选择任务 ${id}" title="安全删除会按策略跳过不可删除任务；物理删除会删除任务控制记录">`;
     const deleteButton = deletable.has(status) ? `<form class="inline-form" action="/admin/tasks/${id}/delete" method="post" onsubmit="return confirm('确认删除任务 ${id}？仅删除任务记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="submit">删除</button></form>` : '';
-    const forceDeleteButton = `<form class="inline-form" action="/admin/tasks/${id}/force-delete" method="post" onsubmit="return confirm('确认彻底删除任务 ${id}？只删除任务、执行记录、Ledger 和分发控制记录，不删除文章、图片或 R2 对象；正在执行的任务仍会被保护。');">${csrfField(csrf)}<button class="danger" type="submit">彻底删除</button></form>`;
+    const forceDeleteButton = `<form class="inline-form" action="/admin/tasks/${id}/force-delete" method="post" onsubmit="return confirm('确认物理删除任务 ${id}？将删除任务、Run、Ledger、租约、阶段数据和分发控制记录，不删除已入库文章及图片。');">${csrfField(csrf)}<button class="danger" type="submit">物理删除</button></form>`;
     return `<tr data-task-id="${id}"><td>${deleteCheckbox}<br>${id}</td><td>${escapeHtml(row.sourceKey ?? '—')} / ${escapeHtml(row.columnKey ?? '—')}</td><td>${escapeHtml(collectionTaskTypeLabels[String(row.taskType ?? '')] ?? row.taskType ?? '—')}</td><td>${escapeHtml(label[status] ?? status)}</td><td>${escapeHtml(collectionProgressLabels[String(row.progress ?? '')] ?? row.progress ?? '—')}<br><small>${escapeHtml(resume)}</small></td><td class="dispatch-cell"><span class="dispatch-badge dispatch-pending">等待分发</span><br><small class="dispatch-key">—</small></td><td class="github-run-cell">等待中</td><td>${escapeHtml(row.lastError ?? '—')}</td><td>${dispatch}<a class="secondary button-link" href="/admin/tasks/${id}/dispatch">分发详情</a>${status === 'queued' || status === 'running' ? `<form action="/admin/tasks/${id}/cancel" method="post">${csrfField(csrf)}<button class="secondary" type="submit">取消</button></form>` : ''}${status === 'failed' || status === 'cancelled' ? `<form action="/admin/tasks/${id}/retry" method="post">${csrfField(csrf)}<button type="submit">重试</button></form>` : ''}${deleteButton}${forceDeleteButton}</td></tr>`;
   }).join('');
   const notice = taskDeleteNotice ? `<p class="notice success" role="status">${escapeHtml(taskDeleteNotice)}</p>` : '';
-  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p>${notice}<div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认按所选方式处理任务？安全删除会跳过有执行证据的任务；彻底删除只清理任务控制记录，不删除文章、图片或 R2 对象。');">${csrfField(csrf)}<button class="secondary" type="button" id="select-all-tasks">选择所有任务</button> <button class="secondary" type="submit" name="deleteMode" value="safe">安全删除选中任务</button> <button class="danger" type="submit" name="deleteMode" value="force">彻底删除选中任务</button></form><p class="muted">安全删除遵守保护策略；彻底删除跳过历史证据检查，但仍保护正在执行、有效租约和活动分发的任务。两种方式都不会删除文章、图片或 R2 对象。</p></section>
+  return `<section class="panel"><p class="muted">任务状态、分发状态、GitHub Actions 和 Collector 状态分别显示；页面会从 D1 自动恢复分发进度。</p>${notice}<div id="queue-reconciliation" class="queue-reconciliation">正在读取 D1 与 GitHub 分发队列状态…</div><form id="task-delete-form" action="/admin/tasks/delete" method="post" onsubmit="return confirm('确认按所选方式处理任务？安全删除会跳过有执行证据的任务；物理删除将清理全部任务控制记录。');">${csrfField(csrf)}<button class="secondary" type="button" id="select-all-tasks">选择所有任务</button> <button class="secondary" type="submit" name="deleteMode" value="safe">安全删除选中任务</button> <button class="danger" type="submit" name="deleteMode" value="force">物理删除选中任务</button></form><p class="muted">安全删除遵守保护策略；物理删除不按任务状态跳过，将删除全部任务控制记录，但不删除已入库文章和图片。</p></section>
   <section class="panel table-wrap"><table><thead><tr><th>选择/ID</th><th>来源/栏目</th><th>类型</th><th>Task 状态</th><th>Collector 状态</th><th>Dispatch 状态</th><th>GitHub Run</th><th>错误</th><th>操作</th></tr></thead><tbody>${body}</tbody></table></section>
   <script src="/admin/app.js" defer></script>`;
 }
@@ -556,10 +556,10 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
     </form>
   </section>
   <section class="panel">
-    ${manual ? `<p class="notice success" role="status">已按日期清理 ${escapeHtml(manual.date)} 的全部栏目资料：文章 ${manual.articles} 篇，关联图片 ${manual.images} 张。</p>` : ''}
+    ${manual ? `<p class="notice success" role="status">已物理删除 ${escapeHtml(manual.date)} 的全部栏目资料：文章 ${manual.articles} 篇，关联图片 ${manual.images} 张。</p>` : ''}
     <h2>按日期清理全部栏目</h2>
-    <p>只选择日期，不区分栏目；会处理该日期下全部栏目的云端资料。此操作不会物理删除文章、图片或 R2 对象。</p>
-    <form class="actions" action="/admin/lifecycle/date-cleanup" method="post" onsubmit="return confirm('确认清理所选日期的全部栏目资料？此操作会将资料撤回，且不可通过后台恢复。');">
+    <p>只选择日期，不区分栏目；会物理删除该日期下全部栏目的文章、关联和可安全删除的图片/R2 对象。此操作不可恢复。</p>
+    <form class="actions" action="/admin/lifecycle/date-cleanup" method="post" onsubmit="return confirm('确认物理删除所选日期的全部栏目资料？文章、关联和独占图片/R2 对象将永久删除。');">
       ${csrfField(csrf)}
       <label>资料日期<input type="date" name="date" value="${escapeHtml(today)}" required></label>
       <label>清理原因<input name="reason" maxlength="500" required placeholder="例如：手动清理指定日期资料"></label>
