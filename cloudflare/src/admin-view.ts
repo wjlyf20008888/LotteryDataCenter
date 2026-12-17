@@ -517,7 +517,8 @@ export function adminScript(): Response {
   document.querySelectorAll('.dispatch-form').forEach((form) => form.addEventListener('submit', () => { const button = form.querySelector('button'); if (button) { button.disabled = true; button.textContent = '正在分发'; } }));
   const selectAll = document.querySelector('#select-all-tasks');
   if (selectAll) selectAll.addEventListener('click', () => {
-    const boxes = [...document.querySelectorAll('#task-delete-form input[name="taskId"]')];
+    // Task rows are outside the bulk form and associate their checkboxes via form="task-delete-form".
+    const boxes = [...document.querySelectorAll('input[name="taskId"][form="task-delete-form"]')];
     const shouldSelect = boxes.some((box) => !box.checked);
     boxes.forEach((box) => { box.checked = shouldSelect; });
     selectAll.textContent = shouldSelect ? '取消全选任务' : '选择所有任务';

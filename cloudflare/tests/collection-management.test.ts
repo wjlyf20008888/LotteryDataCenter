@@ -7,7 +7,7 @@ import { createColumn, createSource, listSourceOverviews, setColumnEnabled, setS
 import { enqueueDueDynamicColumns } from '../src/collection-schedule';
 import { runScheduled } from '../src/scheduler';
 import { handleCollectionAdminApi } from '../src/collection-admin';
-import { collectionContent, lifecycleContent, sourcesContent } from '../src/admin-view';
+import { adminScript, collectionContent, lifecycleContent, sourcesContent } from '../src/admin-view';
 import { claimTask, enqueueTask } from '../src/collection-tasks';
 import { sha256Hex, type Env } from '../src/domain';
 
@@ -229,6 +229,12 @@ describe('dynamic collection management and collector contract', () => {
     expect(html).toContain('name="articleLimit"');
     expect(html).toContain('name="imageLimit"');
     expect(html).toContain('name="autoScheduleEnabled"');
+  });
+
+  it('selects task checkboxes associated with the bulk form even when rows are outside the form', async () => {
+    const script = await adminScript().text();
+    expect(script).toContain('input[name="taskId"][form="task-delete-form"]');
+    expect(script).not.toContain('#task-delete-form input[name="taskId"]');
   });
 
   it('rejects unsafe or unbounded per-column collection limits', () => {
