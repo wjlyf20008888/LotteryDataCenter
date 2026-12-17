@@ -374,8 +374,15 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       let reachedCursor = false;
       for (const draft of parsed.comments) {
         ensureWithinBudget();
-        if (discovered >= maxComments) throw new Error('comment_batch_budget_exceeded');
         const key = draft.sourceCommentId ? `native:${draft.sourceCommentId}` : `fingerprint:${await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`)}`;
+        // The persisted boundary must remain observable even when the batch
+        // limit has been reached. Otherwise every invocation stops just before
+        // the boundary and can never transition from partial to completed.
+        if (cursor.lastCommentKey && key === cursor.lastCommentKey) {
+          reachedCursor = true;
+          break;
+        }
+        if (discovered >= maxComments) throw new Error('comment_batch_budget_exceeded');
         const decision = filterComment(draft, rules);
         const contentHash = await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`);
         const result = await env.DB.prepare(`INSERT INTO collection_comments(source_id,column_id,source_comment_id,identity_kind,comment_key,author,posted_at,body_text,body_html,issue_no,category,filter_state,filter_reason,like_count,source_url,content_hash,created_at,updated_at)
@@ -402,10 +409,6 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
             imageFailed += 1;
             imageLastError = error instanceof Error ? error.message : String(error);
           }
-        }
-        if (cursor.lastCommentKey && key === cursor.lastCommentKey) {
-          reachedCursor = true;
-          break;
         }
       }
       if (reachedCursor) { scanComplete = true; break; }
