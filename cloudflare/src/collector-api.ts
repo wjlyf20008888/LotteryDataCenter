@@ -690,11 +690,11 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
       SELECT ?,?,?,?,?,?,'received',?,? WHERE ${guard}
       ON CONFLICT(ingest_idempotency_key) DO UPDATE SET status=CASE WHEN collector_ingest_ledger.status='committed' THEN 'committed' ELSE excluded.status END,updated_at=excluded.updated_at`)
       .bind(article.ingestIdempotencyKey, task.taskId, task.sourceId, task.columnId, article.articleKey, article.contentHash, now, now, ...guardArgs),
-    env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction,issue_no)
-      SELECT 'new_macau_mark_six',?,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE ${guard}
-      ON CONFLICT(source_id,source_article_id) DO UPDATE SET category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
+    env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction,issue_no)
+      SELECT 'new_macau_mark_six',?,? ,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE ${guard}
+      ON CONFLICT(source_id,source_article_id) DO UPDATE SET source_column_id=excluded.source_column_id,category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
         WHERE articles.issue_no IS NULL OR excluded.issue_no IS NULL OR articles.issue_no=excluded.issue_no`)
-      .bind(task.sourceId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, ...guardArgs),
+      .bind(task.sourceId, task.columnId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, ...guardArgs),
     env.DB.prepare('INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,changes()=1)'),
     env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'),
     env.DB.prepare('DELETE FROM article_images WHERE article_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)').bind(task.sourceId, article.articleKey),
