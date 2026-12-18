@@ -52,7 +52,7 @@ const safety = {
   timeBudgetSeconds: 600,
 };
 
-function profile(key: string, name: string, section: string, candidateMode: JinniuCandidateMode, staticBlockSelector?: string): JinniuColumnProfile {
+function profile(key: string, name: string, section: string, candidateMode: JinniuCandidateMode, staticBlockSelector?: string, imageOnlyBlockSelector?: string): JinniuColumnProfile {
   return {
     key,
     name,
@@ -60,7 +60,7 @@ function profile(key: string, name: string, section: string, candidateMode: Jinn
     homepageSection: section,
     activation: candidateMode === 'not-ingested' ? 'excluded' : 'candidate',
     candidateMode,
-    parsingRules: { ...currentLotteryRules(section), ...(staticBlockSelector ? { staticBlockSelector } : {}) },
+    parsingRules: { ...currentLotteryRules(section), ...(staticBlockSelector ? { staticBlockSelector } : {}), ...(imageOnlyBlockSelector ? { imageOnlyBlockSelector } : {}) },
     safety,
   };
 }
@@ -80,9 +80,9 @@ export const JINNIU_ORDINARY_COLUMNS: readonly JinniuColumnProfile[] = [
   profile('大神公式', '大神公式', '#top_15', 'direct'),
   profile('东南漫画', '东南漫画', '#top_2', 'direct'),
   profile('幽默视频', '幽默视频', '#top_18', 'filtered'),
-  profile('看图找特', '看图找特', '#top_5', 'filtered'),
+  profile('看图找特', '看图找特', '#top_5', 'filtered', undefined, 'table.dz_title:first-of-type + div'),
   profile('红字解析', '红字解析', '#top_4', 'filtered', '.topic-item,.list-item,li[data-issue],li'),
-  profile('传真三肖', '传真三肖', '#top_14', 'filtered', '.dz_content,.topic-item,.list-item,li[data-issue]'),
+  profile('传真三肖', '传真三肖', '#top_14', 'filtered', '.dz_content,.topic-item,.list-item,li[data-issue]', 'table.dz_title:first-of-type + a[href*="/openimg.html"]'),
   profile('无错杀料', '无错杀料', '#top_21', 'filtered'),
 ] as const;
 
@@ -131,3 +131,4 @@ export const JINNIU_COMMENT_PROFILE: JinniuCommentProfile = {
 export function jinniuProfile(key: string): JinniuColumnProfile | undefined {
   return [...JINNIU_ORDINARY_COLUMNS, ...JINNIU_EXCLUDED_COLUMNS].find((item) => item.key === key);
 }
+

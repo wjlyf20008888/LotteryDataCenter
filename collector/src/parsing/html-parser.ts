@@ -147,6 +147,28 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
   };
 }
 
+function parseImageOnlyBlock(elementHtml: string, baseUrl: string, rules: ParsingRules, index: number, currentIssue?: number): { sourceUrl: string; article: ParsedArticle } | undefined {
+  const imageCandidates = parseArticleImageCandidates(elementHtml, baseUrl, 'img');
+  if (!imageCandidates.length) return undefined;
+  const source = new URL(baseUrl);
+  source.hash = '';
+  source.searchParams.set('__lcd_image_block', String(index + 1));
+  const section = sectionId(rules.listScopeSelector);
+  if (section) source.searchParams.set('__lcd_inline_section', section);
+  const candidates = imageCandidates.map((candidate) => ({ ...candidate, issueNo: currentIssue ?? candidate.issueNo }));
+  return {
+    sourceUrl: source.href,
+    article: {
+      title: currentIssue === undefined ? '图片资料' : `${currentIssue}期资料`,
+      body: '',
+      imageUrls: candidates.map((candidate) => candidate.url),
+      imageCandidates: candidates,
+      issueNo: currentIssue,
+      imageOnly: true,
+    },
+  };
+}
+
 function parseLeadingSectionImages(section$: CheerioAPI, staticBlockSelector: string | undefined, baseUrl: string): ReturnType<typeof parseArticleImageCandidates> {
   if (!staticBlockSelector) return [];
   const firstBlock = section$(staticBlockSelector).first();
@@ -205,7 +227,7 @@ function issueContext($: CheerioAPI, bodyElement: Cheerio<AnyNode>, titleSelecto
   return context.join('\n');
 }
 
-export function parseListPage(html: string, baseUrl: string, rules: ParsingRules): ListPage {
+export function parseListPage(html: string, baseUrl: string, rules: ParsingRules, currentIssue?: number): ListPage {
   const $ = load(html);
   const section$ = resolveSectionDocument($, rules.listScopeSelector);
   // Forum child pages are themselves the article. Forum index pages, such as
@@ -215,6 +237,19 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
   if (rules.parserMode === 'forum' && rules.forumPageMode === 'single'
     && $(rules.articleLinkSelector).length === 0) return { articleUrls: [baseUrl] };
   const inlineArticles: Array<{ sourceUrl: string; article: ParsedArticle }> = [];
+  if (rules.imageOnlyBlockSelector && currentIssue !== undefined) {
+    const scope = section$
+      ? section$(rules.imageOnlyBlockSelector)
+      : rules.listScopeSelector ? $(rules.listScopeSelector).find(rules.imageOnlyBlockSelector) : $(rules.imageOnlyBlockSelector);
+    scope.each((index, element) => {
+      try {
+        const parsed = parseImageOnlyBlock($.html(element), baseUrl, rules, index, currentIssue);
+        if (parsed) inlineArticles.push(parsed);
+      } catch {
+        // Ignore malformed image-only blocks; other candidates remain processable.
+      }
+    });
+  }
   const staticBlockSelector = rules.staticBlockSelector
     ?? (section$ && section$('.dz_content').length > 0 ? '.dz_content' : undefined);
   if (staticBlockSelector) {
@@ -337,3 +372,4 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
   const issueText = selectedIssueText || issueContext($, bodyElement, titleSelector, body);
   return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo };
 }
+

@@ -106,6 +106,10 @@ const jinniuSections: Readonly<Record<string, string>> = {
   '长沙淼哥': '#top_1', '大神公式': '#top_15', '东南漫画': '#top_2', '幽默视频': '#top_18',
   '看图找特': '#top_5', '红字解析': '#top_4', '传真三肖': '#top_14', '无错杀料': '#top_21',
 };
+const jinniuImageOnlySelectors: Readonly<Record<string, string>> = {
+  '看图找特': 'table.dz_title:first-of-type + div',
+  '传真三肖': 'table.dz_title:first-of-type + a[href*="/openimg.html"]',
+};
 const jinniuHost = 'wuujou.8onmt-kne3l-yqdoqc.cyou';
 
 // The stored forum landing pages are individual child pages. The live site
@@ -133,6 +137,7 @@ export function normalizeCollectorRules(columnKey: string, value: CollectorParsi
       imageMode: 'article', parserMode: 'article',
       issueSelector: value.issueSelector || '.big-tit h1,h1,.article-title,.post-title',
       listScopeSelector: jinniuSection, siteHost: jinniuHost, contentPolicy: 'current-lottery', maxPages: value.maxPages ?? 20,
+      ...(jinniuImageOnlySelectors[columnKey] ? { imageOnlyBlockSelector: jinniuImageOnlySelectors[columnKey] } : {}),
       ...(columnKey === '红字解析' || columnKey === '传真三肖'
         ? { staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]' } : {}),
     };
@@ -230,7 +235,7 @@ export function validateParsingRules(value: unknown): CollectorParsingRules {
     titleSelector: required('titleSelector'),
     bodySelector: required('bodySelector'),
   };
-  for (const key of ['articleLinkAttribute', 'dateSelector', 'imageSelector', 'imageAttribute', 'nextPageSelector', 'nextPageAttribute', 'siteHost', 'listScopeSelector', 'staticBlockSelector'] as const) {
+  for (const key of ['articleLinkAttribute', 'dateSelector', 'imageSelector', 'imageAttribute', 'nextPageSelector', 'nextPageAttribute', 'siteHost', 'listScopeSelector', 'staticBlockSelector', 'imageOnlyBlockSelector'] as const) {
     if (rules[key] !== undefined) result[key] = text(rules[key], `parsingRules.${key}`, 500);
   }
   if (rules.contentPolicy !== undefined) {
@@ -477,3 +482,4 @@ export async function deleteColumn(env: Env, id: number): Promise<void> {
   const result = await env.DB.prepare('DELETE FROM source_columns WHERE id=?').bind(id).run();
   if (result.meta.changes !== 1) throw new Error('column not found');
 }
+

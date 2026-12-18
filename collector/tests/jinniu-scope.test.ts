@@ -97,6 +97,29 @@ test('Jinniu lead images outside dz_content are attached to the first current bl
   assert.match(parsed.inlineArticles?.[0]?.sourceUrl ?? '', /__lcd_inline_section=top_5/u);
 });
 
+test('Jinniu image-only sections create current-issue image containers', () => {
+  const imageRules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '看图找特')!.parsingRules;
+  const imageOnly = parseListPage(`<div id="top_5"></div>
+    <table class="dz_title"><tr><td>澳门金牛论坛『看图找特』</td></tr></table>
+    <div><a href="https://external-gallery.invalid/item"><img class="lazyload" data-original="https://daai02.example.invalid/current-image"></a></div>
+    <div id="top_6"></div>`, JINNIU_BASE_URL, imageRules, 352);
+  assert.equal(imageOnly.inlineArticles?.length, 1);
+  assert.equal(imageOnly.inlineArticles?.[0]?.article.imageOnly, true);
+  assert.equal(imageOnly.inlineArticles?.[0]?.article.issueNo, 352);
+  assert.equal(imageOnly.inlineArticles?.[0]?.article.body, '');
+  assert.deepEqual(imageOnly.inlineArticles?.[0]?.article.imageUrls, ['https://daai02.example.invalid/current-image']);
+
+  const faxRules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '传真三肖')!.parsingRules;
+  const fax = parseListPage(`<div id="top_14"></div>
+    <table class="dz_title"><tr><td>澳门金牛论坛『内幕传真图』</td></tr></table>
+    <a href="/openimg.html?url=https://daai04.example.invalid/current-image"><img class="lazyload" data-original="https://daai04.example.invalid/current-image"></a>
+    <div id="top_15"></div>`, JINNIU_BASE_URL, faxRules, 352);
+  assert.equal(fax.inlineArticles?.length, 1);
+  assert.equal(fax.inlineArticles?.[0]?.article.imageOnly, true);
+  assert.equal(fax.inlineArticles?.[0]?.article.issueNo, 352);
+  assert.deepEqual(fax.inlineArticles?.[0]?.article.imageUrls, ['https://daai04.example.invalid/current-image']);
+});
+
 test('Jinniu detail content without an article heading gets a current-issue title', () => {
   const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
   const parsed = parseArticlePage(
@@ -176,6 +199,23 @@ test('current issue filter extracts only the requested issue and rejects placeho
   assert.equal(placeholder.reason, 'placeholder-only');
 });
 
+test('current issue filter accepts an explicitly selected image-only current block', () => {
+  const result = filterCurrentLotteryContent({
+    title: '352期资料',
+    body: '',
+    sourceUrl: `${JINNIU_BASE_URL}?__lcd_image_block=1`,
+    finalUrl: `${JINNIU_BASE_URL}?__lcd_image_block=1`,
+    siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
+    currentIssue: 352,
+    detectedIssue: 352,
+    imageOnly: true,
+    imageCount: 1,
+    policy: 'current-lottery',
+  });
+  assert.equal(result.accepted, true);
+  assert.equal(result.body, '');
+});
+
 test('current issue filter rejects an external final detail page but permits external CDN images later', () => {
   const result = filterCurrentLotteryContent({
     title: '349期资料',
@@ -214,3 +254,4 @@ test('comment filters support nickname, watchlist, blocklist and keyword selecti
   assert.equal(parsed.comments.length, 1);
   assert.equal(parsed.comments[0].author, '名单用户');
 });
+

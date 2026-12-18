@@ -16,6 +16,8 @@ export interface ContentFilterInput {
   siteHost?: string;
   currentIssue?: number;
   detectedIssue?: number;
+  imageOnly?: boolean;
+  imageCount?: number;
   policy?: 'none' | 'current-lottery';
 }
 
@@ -73,7 +75,12 @@ export function filterCurrentLotteryContent(input: ContentFilterInput): ContentF
   const expectedHost = input.siteHost?.toLowerCase().replace(/\.$/, '');
   const finalHost = hostOf(input.finalUrl);
   if (expectedHost && finalHost !== expectedHost) return { accepted: false, reason: 'external-detail', body };
-  if (!body) return { accepted: false, reason: 'empty-body', body };
+  if (!body) {
+    if (input.imageOnly && (input.imageCount ?? 0) > 0 && input.currentIssue !== undefined && input.detectedIssue === input.currentIssue) {
+      return { accepted: true, body };
+    }
+    return { accepted: false, reason: 'empty-body', body };
+  }
   if (isPlaceholderOnly(body)) return { accepted: false, reason: 'placeholder-only', body };
   if (isAdvertisementOnly(body)) return { accepted: false, reason: 'advertisement-only', body };
 
@@ -84,3 +91,4 @@ export function filterCurrentLotteryContent(input: ContentFilterInput): ContentF
   }
   return { accepted: true, body };
 }
+

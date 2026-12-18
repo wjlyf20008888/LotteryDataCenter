@@ -50,7 +50,8 @@ describe('Jinniu source registration contract', () => {
     expect(rules).toMatchObject({
       articleLinkSelector: 'a[href*="/topic/"]', parserMode: 'article', imageMode: 'article',
       listScopeSelector: '#top_14', siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
-      contentPolicy: 'current-lottery', staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]', maxPages: 20,
+      contentPolicy: 'current-lottery', staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]',
+      imageOnlyBlockSelector: 'table.dz_title:first-of-type + a[href*="/openimg.html"]', maxPages: 20,
     });
   });
 
@@ -59,3 +60,4 @@ describe('Jinniu source registration contract', () => {
     expect(normalizeCollectorRules('多说评论', rules)).toEqual(rules);
   });
 });
+

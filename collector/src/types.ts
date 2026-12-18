@@ -20,6 +20,8 @@ export interface ParsingRules {
   listScopeSelector?: string;
   /** Parse independent blocks embedded in a list page; never treats the page as one article. */
   staticBlockSelector?: string;
+  /** Parse explicitly configured image-only blocks as image containers. */
+  imageOnlyBlockSelector?: string;
   /** Deterministic source policy; unknown values are rejected by task parsing. */
   contentPolicy?: 'none' | 'current-lottery';
   nextPageSelector?: string;
@@ -169,6 +171,8 @@ export interface ParsedArticle {
   imageUrls: string[];
   issueNo?: number;
   imageCandidates?: ImageCandidate[];
+  /** This record is an image container with no source text body. */
+  imageOnly?: boolean;
 }
 
 export interface ImageCandidate {
@@ -196,3 +200,4 @@ export interface ResumeState {
   reason: ResumeReason;
   updatedAt: string;
 }
+

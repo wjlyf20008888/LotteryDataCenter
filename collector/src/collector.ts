@@ -398,7 +398,7 @@ export class Collector {
           retryBaseDelayMs,
           dynamicScriptCache,
         );
-        const page = parseListPage(hydratedListHtml, pageUrl, task.parsingRules);
+        const page = parseListPage(hydratedListHtml, pageUrl, task.parsingRules, task.currentIssue);
         local.candidateCount += page.articleUrls.length + (page.inlineArticles?.length ?? 0);
         const pageResults: Array<PageItemResult | undefined> = new Array(page.articleUrls.length);
         let nextIndex = cursor.articleIndex;
@@ -780,6 +780,8 @@ export class Collector {
       siteHost: task.parsingRules.siteHost,
       currentIssue: task.currentIssue,
       detectedIssue: parsed.issueNo,
+      imageOnly: parsed.imageOnly,
+      imageCount: parsed.imageCandidates?.length ?? parsed.imageUrls.length,
       policy: task.parsingRules.contentPolicy,
     });
     if (!contentDecision.accepted) {
@@ -908,4 +910,5 @@ export class Collector {
     }
   }
 }
+
 

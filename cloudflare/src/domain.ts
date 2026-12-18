@@ -100,6 +100,7 @@ export interface CollectorParsingRules {
   siteHost?: string;
   listScopeSelector?: string;
   staticBlockSelector?: string;
+  imageOnlyBlockSelector?: string;
   contentPolicy?: 'none' | 'current-lottery';
   nextPageSelector?: string;
   nextPageAttribute?: string;
@@ -223,3 +224,4 @@ export function csvEscape(value: unknown): string {
   const text = String(value ?? '');
   return `"${text.replaceAll('"', '""')}"`;
 }
+
