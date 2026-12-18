@@ -255,6 +255,7 @@ describe('dynamic collection management and collector contract', () => {
     const script = await adminScript().text();
     expect(script).toContain('input[name="taskId"][form="task-delete-form"]');
     expect(script).not.toContain('#task-delete-form input[name="taskId"]');
+    expect(script).toContain('状态不可读');
   });
 
   it('rejects unsafe or unbounded per-column collection limits', () => {

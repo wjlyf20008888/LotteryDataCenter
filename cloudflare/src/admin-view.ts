@@ -497,8 +497,14 @@ export function adminScript(): Response {
     const error = row.children[7];
     if (error) error.textContent = d.lastError || '—';
   };
+  const markUnavailable = (row) => {
+    const cell = row.querySelector('.dispatch-cell');
+    const runCell = row.querySelector('.github-run-cell');
+    if (cell) cell.innerHTML = '<span class="dispatch-badge dispatch-failed">状态不可读</span><br><small>请刷新后重试</small>';
+    if (runCell) runCell.textContent = '状态不可读';
+  };
   const refresh = async () => {
-    await Promise.all(rows.map(async (row) => { const id = row.getAttribute('data-task-id'); if (!id) return; try { const response = await fetch('/api/admin/tasks/' + encodeURIComponent(id) + '/dispatch', { credentials: 'same-origin', cache: 'no-store' }); if (response.ok) update(row, await response.json()); } catch (_) {} }));
+    await Promise.all(rows.map(async (row) => { const id = row.getAttribute('data-task-id'); if (!id) return; try { const response = await fetch('/api/admin/tasks/' + encodeURIComponent(id) + '/dispatch', { credentials: 'same-origin', cache: 'no-store' }); if (response.ok) update(row, await response.json()); else markUnavailable(row); } catch (_) { markUnavailable(row); } }));
     if (Date.now() - started < 600000) window.setTimeout(refresh, Date.now() - started < 120000 ? 3000 : 10000);
   };
   const refreshQueueSummary = async () => {
