@@ -230,6 +230,12 @@ function issueContext($: CheerioAPI, bodyElement: Cheerio<AnyNode>, titleSelecto
 export function parseListPage(html: string, baseUrl: string, rules: ParsingRules, currentIssue?: number): ListPage {
   const $ = load(html);
   const section$ = resolveSectionDocument($, rules.listScopeSelector);
+  // Image-only columns must not fall through to ordinary article-link or
+  // static-block discovery. Some source pages place historical text blocks,
+  // topic links, and advertisements beside the current image. Treating those
+  // as articles both creates false records and can consume the safety budget
+  // before the image result is committed.
+  const imageOnlyColumn = Boolean(rules.imageOnlyBlockSelector);
   // Forum child pages are themselves the article. Forum index pages, such as
   // 993345.com's homepage, contain links to many child pages and must be
   // expanded before the child-page parser is applied. This keeps the existing
@@ -250,7 +256,7 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
       }
     });
   }
-  const staticBlockSelector = rules.staticBlockSelector
+  const staticBlockSelector = imageOnlyColumn ? undefined : rules.staticBlockSelector
     ?? (section$ && section$('.dz_content').length > 0 ? '.dz_content' : undefined);
   if (staticBlockSelector) {
     const scope = section$
@@ -284,22 +290,24 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
   }
   const articleUrls: string[] = [];
   const seen = new Set<string>();
-  const links = section$
-    ? section$(rules.articleLinkSelector)
-    : rules.listScopeSelector
-    ? $(rules.listScopeSelector).find(rules.articleLinkSelector)
-    : $(rules.articleLinkSelector);
-  links.each((_, element) => {
-    const raw = readAttribute($, element, rules.articleLinkSelector, rules.articleLinkAttribute);
-    if (!raw) {
-      return;
-    }
-    const url = resolveUrl(raw, baseUrl);
-    if (url && !seen.has(url)) {
-      seen.add(url);
-      articleUrls.push(url);
-    }
-  });
+  if (!imageOnlyColumn) {
+    const links = section$
+      ? section$(rules.articleLinkSelector)
+      : rules.listScopeSelector
+      ? $(rules.listScopeSelector).find(rules.articleLinkSelector)
+      : $(rules.articleLinkSelector);
+    links.each((_, element) => {
+      const raw = readAttribute($, element, rules.articleLinkSelector, rules.articleLinkAttribute);
+      if (!raw) {
+        return;
+      }
+      const url = resolveUrl(raw, baseUrl);
+      if (url && !seen.has(url)) {
+        seen.add(url);
+        articleUrls.push(url);
+      }
+    });
+  }
 
   let nextPageUrl: string | undefined;
   if (rules.nextPageSelector) {

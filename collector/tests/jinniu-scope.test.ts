@@ -71,30 +71,32 @@ test('static content blocks produce separate articles and never promote the home
   assert.equal(parsed.inlineArticles?.[0]?.article.title, '349期红字');
 });
 
-test('Fax Three Xiao parses decoded dz_content blocks without a heading', () => {
+test('Fax Three Xiao ignores adjacent decoded text blocks because the column is image-only', () => {
   const rules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '传真三肖')!.parsingRules;
-  const parsed = parseListPage(`<div id="top_14"></div><div class="dz_content"><table><tr><td>352期传真三肖 特码 12 生肖牛</td></tr></table></div><div class="dz_content"><table><tr><td>351期历史传真三肖 特码 08</td></tr></table></div><div id="top_15"></div>`, JINNIU_BASE_URL, rules);
+  const parsed = parseListPage(`<div id="top_14"></div><table class="dz_title"><tr><td>内幕传真图</td></tr></table><a href="/openimg.html?url=https://daai04.example.invalid/current-image"><img data-original="https://daai04.example.invalid/current-image"></a><div class="dz_content"><table><tr><td>352期传真三肖文字块不应建文章</td></tr></table></div><div id="top_15"></div>`, JINNIU_BASE_URL, rules, 352);
   assert.equal(parsed.articleUrls.length, 0);
-  assert.equal(parsed.inlineArticles?.length, 2);
-  assert.equal(parsed.inlineArticles?.[0]?.article.issueNo, 352);
-  assert.equal(parsed.inlineArticles?.[0]?.article.title, '352期资料');
-  assert.equal(parsed.inlineArticles?.[1]?.article.issueNo, 351);
+  assert.equal(parsed.inlineArticles?.length, 1);
+  assert.equal(parsed.inlineArticles?.[0]?.article.imageOnly, true);
+  assert.deepEqual(parsed.inlineArticles?.[0]?.article.imageUrls, ['https://daai04.example.invalid/current-image']);
 });
 
-test('Jinniu lead images outside dz_content are attached to the first current block and ads are excluded', () => {
+test('Jinniu image-only section does not fall back to adjacent dz_content', () => {
   const rules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '看图找特')!.parsingRules;
   const parsed = parseListPage(`<div id="top_5"></div>
     <table class="dz_title"><tr><td>看图找特</td></tr></table>
     <div><a href="https://external-gallery.invalid/item"><img class="lazyload" data-original="https://daai02.example.invalid/current-image"></a></div>
-    <div class="advert"><img class="lazyload" data-original="https://ad.example.invalid/banner"></div>
-    <div class="dz_content"><p>352期看图找特有效资料</p></div>
+    <div class="dz_content"><p>352期看图找特文字块不应建文章</p></div>
     <div id="top_6"></div>`, JINNIU_BASE_URL, rules);
   const article = parsed.inlineArticles?.[0]?.article;
-  assert.equal(article?.issueNo, 352);
-  assert.deepEqual(article?.imageUrls, ['https://daai02.example.invalid/current-image']);
-  assert.equal(article?.imageCandidates?.[0]?.issueNo, 352);
-  assert.equal(article?.imageCandidates?.length, 1);
-  assert.match(parsed.inlineArticles?.[0]?.sourceUrl ?? '', /__lcd_inline_section=top_5/u);
+  assert.equal(article, undefined);
+  assert.deepEqual(parsed.articleUrls, []);
+  const parsedWithIssue = parseListPage(`<div id="top_5"></div><table class="dz_title"><tr><td>看图找特</td></tr></table><div><a href="https://external-gallery.invalid/item"><img class="lazyload" data-original="https://daai02.example.invalid/current-image"></a></div><div class="dz_content"><p>352期看图找特文字块不应建文章</p></div><div id="top_6"></div>`, JINNIU_BASE_URL, rules, 352);
+  const imageArticle = parsedWithIssue.inlineArticles?.[0]?.article;
+  assert.equal(imageArticle?.imageOnly, true);
+  assert.equal(imageArticle?.issueNo, 352);
+  assert.deepEqual(imageArticle?.imageUrls, ['https://daai02.example.invalid/current-image']);
+  assert.equal(imageArticle?.imageCandidates?.length, 1);
+  assert.match(parsedWithIssue.inlineArticles?.[0]?.sourceUrl ?? '', /__lcd_inline_section=top_5/u);
 });
 
 test('Jinniu image-only sections create current-issue image containers', () => {
@@ -118,6 +120,20 @@ test('Jinniu image-only sections create current-issue image containers', () => {
   assert.equal(fax.inlineArticles?.[0]?.article.imageOnly, true);
   assert.equal(fax.inlineArticles?.[0]?.article.issueNo, 352);
   assert.deepEqual(fax.inlineArticles?.[0]?.article.imageUrls, ['https://daai04.example.invalid/current-image']);
+});
+
+test('image-only Jinniu columns ignore adjacent topic links and text blocks', () => {
+  const faxRules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '传真三肖')!.parsingRules;
+  const parsed = parseListPage(`<div id="top_14"></div>
+    <table class="dz_title"><tr><td>澳门金牛论坛『内幕传真图』</td></tr></table>
+    <a href="/openimg.html?url=https://daai04.example.invalid/current-image"><img data-original="https://daai04.example.invalid/current-image"></a>
+    <div class="dz_content"><h3>352期文字块不应建文章</h3><p>外围历史说明</p></div>
+    <a href="/topic/390166.html">推荐稳定六肖</a>
+    <div id="top_15"></div>`, JINNIU_BASE_URL, faxRules, 352);
+  assert.deepEqual(parsed.articleUrls, []);
+  assert.equal(parsed.inlineArticles?.length, 1);
+  assert.equal(parsed.inlineArticles?.[0]?.article.imageOnly, true);
+  assert.deepEqual(parsed.inlineArticles?.[0]?.article.imageUrls, ['https://daai04.example.invalid/current-image']);
 });
 
 test('Jinniu detail content without an article heading gets a current-issue title', () => {
