@@ -90,10 +90,19 @@ export function hasHydratedSectionBoundary(html: string, selector: string | unde
  * as the homepage, but do not contain the article DOM until their external
  * document.writeln payloads have been decoded. This never executes remote JS.
  */
-export function hasHydratedArticleBody(html: string, selector: string | undefined): boolean {
+export function hasHydratedArticleBody(html: string, selector: string | undefined, siteHost?: string): boolean {
   if (!selector) return false;
   const $ = load(html);
-  return $(selector).toArray().some((element) => normalizeText($(element).text()).length > 0);
+  const normalizedHost = siteHost?.toLowerCase().replace(/\.$/u, '');
+  const selectors = selector.split(',').map((item) => item.trim()).filter(Boolean);
+  // Jinniu detail pages are script shells. Their initial <main>/<article>
+  // contains navigation text, so it must not be treated as hydrated content.
+  // Wait for a real content block (including the decoded topic-content).
+  const effectiveSelector = normalizedHost === JINNIU_HOST
+    ? [...selectors.filter((item) => item !== 'main' && item !== 'article'), JINNIU_DETAIL_BODY_FALLBACK]
+    : selectors;
+  return [...new Set(effectiveSelector)].some((item) => $(item).toArray()
+    .some((element) => normalizeText($(element).text()).length > 0));
 }
 
 function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: ParsingRules, index: number): { sourceUrl: string; article: ParsedArticle } | undefined {
@@ -109,8 +118,10 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
       block$(element).remove();
     }
   });
-  const title = normalizeText(block$('h1,h2,h3,h4,h5,caption,.title,.article-title,.post-title').first().text());
   const body = normalizeText(block$.root().text());
+  const detectedIssue = resolveIssue(body);
+  const title = normalizeText(block$('h1,h2,h3,h4,h5,caption,.title,.article-title,.post-title').first().text())
+    || (detectedIssue === undefined ? '' : `${detectedIssue}期资料`);
   if (!title || !body) return undefined;
   const blockHtml = block$.html() ?? elementHtml;
   const imageCandidates = parseArticleImageCandidates(blockHtml, baseUrl, 'img');
@@ -129,7 +140,7 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
       body,
       imageUrls,
       imageCandidates,
-      issueNo: resolveIssue(`${title}\n${body}`),
+      issueNo: detectedIssue ?? resolveIssue(`${title}\n${body}`),
     },
   };
 }

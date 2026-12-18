@@ -82,7 +82,7 @@ export const JINNIU_ORDINARY_COLUMNS: readonly JinniuColumnProfile[] = [
   profile('幽默视频', '幽默视频', '#top_18', 'filtered'),
   profile('看图找特', '看图找特', '#top_5', 'filtered'),
   profile('红字解析', '红字解析', '#top_4', 'filtered', '.topic-item,.list-item,li[data-issue],li'),
-  profile('传真三肖', '传真三肖', '#top_14', 'filtered', '.topic-item,.list-item,li[data-issue],li'),
+  profile('传真三肖', '传真三肖', '#top_14', 'filtered', '.dz_content,.topic-item,.list-item,li[data-issue]'),
   profile('无错杀料', '无错杀料', '#top_21', 'filtered'),
 ] as const;
 

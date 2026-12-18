@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { decodeDocumentWritelnScript, hasHydratedSectionBoundary, parseArticlePage, parseListPage } from '../src/parsing/html-parser.js';
+import { decodeDocumentWritelnScript, hasHydratedArticleBody, hasHydratedSectionBoundary, parseArticlePage, parseListPage } from '../src/parsing/html-parser.js';
 import { filterCurrentLotteryContent } from '../src/parsing/content-filter.js';
 import { JINNIU_BASE_URL, JINNIU_COMMENT_PROFILE, JINNIU_ORDINARY_COLUMNS, JINNIU_EXCLUDED_COLUMNS } from '../src/parsing/jinniu-rules.js';
 import { advanceJinniuCommentCursor, parseJinniuCommentPage } from '../src/comments/jinniu-comments.js';
@@ -40,6 +40,11 @@ test('decodes only the source static document.writeln payload and detects the hy
   assert.equal(decodeDocumentWritelnScript('window.eval("document.writeln(strdecode(\"not-static\"))")'), '');
 });
 
+test('does not treat a Jinniu shell main element as hydrated article content', () => {
+  assert.equal(hasHydratedArticleBody('<main>导航和页面壳</main>', '.dz_content,article,main', 'wuujou.8onmt-kne3l-yqdoqc.cyou'), false);
+  assert.equal(hasHydratedArticleBody('<main>导航</main><div class="topic-content">352期正文</div>', '.dz_content,article,main', 'wuujou.8onmt-kne3l-yqdoqc.cyou'), true);
+});
+
 test('hydrated Jinniu static blocks discover current and historical articles without collecting external ads', () => {
   const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
   const html = `<div id="top_10"></div>
@@ -64,6 +69,16 @@ test('static content blocks produce separate articles and never promote the home
   assert.equal(parsed.articleUrls.length, 0);
   assert.equal(parsed.inlineArticles?.length, 2);
   assert.equal(parsed.inlineArticles?.[0]?.article.title, '349期红字');
+});
+
+test('Fax Three Xiao parses decoded dz_content blocks without a heading', () => {
+  const rules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '传真三肖')!.parsingRules;
+  const parsed = parseListPage(`<div id="top_14"></div><div class="dz_content"><table><tr><td>352期传真三肖 特码 12 生肖牛</td></tr></table></div><div class="dz_content"><table><tr><td>351期历史传真三肖 特码 08</td></tr></table></div><div id="top_15"></div>`, JINNIU_BASE_URL, rules);
+  assert.equal(parsed.articleUrls.length, 0);
+  assert.equal(parsed.inlineArticles?.length, 2);
+  assert.equal(parsed.inlineArticles?.[0]?.article.issueNo, 352);
+  assert.equal(parsed.inlineArticles?.[0]?.article.title, '352期资料');
+  assert.equal(parsed.inlineArticles?.[1]?.article.issueNo, 351);
 });
 
 test('Jinniu detail content without an article heading gets a current-issue title', () => {

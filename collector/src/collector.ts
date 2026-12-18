@@ -677,7 +677,7 @@ export class Collector {
     dynamicScriptCache: Map<string, Promise<string>>,
   ): Promise<string> {
     const bodySelector = task.parsingRules.bodySelector;
-    if (hasHydratedArticleBody(html, bodySelector)) return html;
+    if (hasHydratedArticleBody(html, bodySelector, task.parsingRules.siteHost)) return html;
     const scriptUrls = extractExternalScriptUrls(html, pageUrl).filter((url) => !isStaticLibraryUrl(url));
     let hydrated = html;
     for (const scriptUrl of scriptUrls) {
@@ -685,7 +685,7 @@ export class Collector {
       try {
         const decoded = await this.getDynamicScriptPayload(scriptUrl, client, task, context, local, maxRetries, retryBaseDelayMs, dynamicScriptCache);
         if (decoded) hydrated += `\n${decoded}`;
-        if (hasHydratedArticleBody(hydrated, bodySelector)) break;
+        if (hasHydratedArticleBody(hydrated, bodySelector, task.parsingRules.siteHost)) break;
       } catch (error) {
         if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) break;
         // A non-content asset must not prevent later static content chunks from

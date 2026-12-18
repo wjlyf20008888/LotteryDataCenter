@@ -134,7 +134,7 @@ export function normalizeCollectorRules(columnKey: string, value: CollectorParsi
       issueSelector: value.issueSelector || '.big-tit h1,h1,.article-title,.post-title',
       listScopeSelector: jinniuSection, siteHost: jinniuHost, contentPolicy: 'current-lottery', maxPages: value.maxPages ?? 20,
       ...(columnKey === '红字解析' || columnKey === '传真三肖'
-        ? { staticBlockSelector: value.staticBlockSelector || '.topic-item,.list-item,li[data-issue],li' } : {}),
+        ? { staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]' } : {}),
     };
   }
   if (!forumColumns.has(columnKey)) return value;

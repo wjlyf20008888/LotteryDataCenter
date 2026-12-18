@@ -50,7 +50,7 @@ describe('Jinniu source registration contract', () => {
     expect(rules).toMatchObject({
       articleLinkSelector: 'a[href*="/topic/"]', parserMode: 'article', imageMode: 'article',
       listScopeSelector: '#top_14', siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
-      contentPolicy: 'current-lottery', staticBlockSelector: '.topic-item,.list-item,li[data-issue],li', maxPages: 20,
+      contentPolicy: 'current-lottery', staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]', maxPages: 20,
     });
   });
 
