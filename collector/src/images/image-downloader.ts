@@ -33,6 +33,24 @@ function sniffImageContentType(bytes: Buffer): string | undefined {
   return undefined;
 }
 
+/**
+ * The source site serves images as application/octet-stream and decodes them
+ * in its public blob loader.  The loader uses the first eight bytes as a
+ * repeating XOR key, then removes that key prefix before creating the Blob.
+ * Keep this as a bounded byte transform; never execute source-site script.
+ */
+function decodeSourceSiteImage(bytes: Buffer): { bytes: Buffer; contentType: string } | undefined {
+  if (bytes.length <= 8) return undefined;
+
+  const key = bytes.subarray(0, 8);
+  const decoded = Buffer.allocUnsafe(bytes.length - 8);
+  for (let index = 8; index < bytes.length; index += 1) {
+    decoded[index - 8] = bytes[index] ^ key[(index - 8) % key.length];
+  }
+  const contentType = sniffImageContentType(decoded);
+  return contentType ? { bytes: decoded, contentType } : undefined;
+}
+
 export class ImageDownloader {
   private readonly maxBytes: number;
 
@@ -76,19 +94,23 @@ export class ImageDownloader {
 
       const bytes = await readResponseBytes(response, this.maxBytes, sourceUrl);
       const sniffedContentType = sniffImageContentType(bytes);
+      const decodedSourceImage = sniffedContentType === undefined && declaredContentType === 'application/octet-stream'
+        ? decodeSourceSiteImage(bytes)
+        : undefined;
+      const imageBytes = decodedSourceImage?.bytes ?? bytes;
       const declaredImageContentType = /^image\/(?:jpeg|png|gif|webp)$/u.test(declaredContentType) ? declaredContentType : undefined;
-      const contentType = sniffedContentType ?? declaredImageContentType;
+      const contentType = sniffedContentType ?? decodedSourceImage?.contentType ?? declaredImageContentType;
       if (!contentType) {
         throw new ImageDownloadError(`Image response is not a supported image: ${declaredContentType || '(missing)'}`);
       }
-      const sha256 = createHash('sha256').update(bytes).digest('hex');
+      const sha256 = createHash('sha256').update(imageBytes).digest('hex');
       return {
         sourceUrl,
         finalUrl: managed.finalUrl,
         contentType,
-        byteLength: bytes.byteLength,
+        byteLength: imageBytes.byteLength,
         sha256,
-        bytes,
+        bytes: imageBytes,
       };
     } catch (error) {
       if (error instanceof ImageDownloadError) {
