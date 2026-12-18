@@ -100,6 +100,7 @@ export interface CollectorParsingRules {
   siteHost?: string;
   listScopeSelector?: string;
   staticBlockSelector?: string;
+  staticBlockLimit?: number;
   imageOnlyBlockSelector?: string;
   contentPolicy?: 'none' | 'current-lottery';
   nextPageSelector?: string;

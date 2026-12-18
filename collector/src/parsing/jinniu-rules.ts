@@ -42,6 +42,13 @@ const currentLotteryRules = (section: string): ParsingRules => ({
   maxPages: 20,
 });
 
+const primaryArticleSelectors: Readonly<Record<string, string>> = {
+  '挂牌解析': '.list04 a[href*="/topic/"]',
+  '金牛秘报': '.box a[href*="/topic/"]',
+  '高手资料': '.zzhl a[href*="/topic/"]',
+  '平码专区': '.zzhl a[href*="/topic/"]',
+};
+
 const safety = {
   articleLimitMode: 'auto' as const,
   imageLimitMode: 'auto' as const,
@@ -53,6 +60,7 @@ const safety = {
 };
 
 function profile(key: string, name: string, section: string, candidateMode: JinniuCandidateMode, staticBlockSelector?: string, imageOnlyBlockSelector?: string): JinniuColumnProfile {
+  const primaryArticleSelector = primaryArticleSelectors[key];
   return {
     key,
     name,
@@ -60,7 +68,12 @@ function profile(key: string, name: string, section: string, candidateMode: Jinn
     homepageSection: section,
     activation: candidateMode === 'not-ingested' ? 'excluded' : 'candidate',
     candidateMode,
-    parsingRules: { ...currentLotteryRules(section), ...(staticBlockSelector ? { staticBlockSelector } : {}), ...(imageOnlyBlockSelector ? { imageOnlyBlockSelector } : {}) },
+    parsingRules: {
+      ...currentLotteryRules(section),
+      ...(primaryArticleSelector ? { articleLinkSelector: primaryArticleSelector, staticBlockSelector: '.dz_content', staticBlockLimit: 1 } : {}),
+      ...(staticBlockSelector ? { staticBlockSelector } : {}),
+      ...(imageOnlyBlockSelector ? { imageOnlyBlockSelector } : {}),
+    },
     safety,
   };
 }

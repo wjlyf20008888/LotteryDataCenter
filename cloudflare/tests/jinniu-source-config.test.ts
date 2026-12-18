@@ -55,6 +55,20 @@ describe('Jinniu source registration contract', () => {
     });
   });
 
+  it('keeps primary Jinniu sections separate from recommendation blocks', () => {
+    expect(normalizeCollectorRules('挂牌解析', {
+      articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'article',
+    })).toMatchObject({
+      articleLinkSelector: '.list04 a[href*="/topic/"]',
+      listScopeSelector: '#top_10',
+      staticBlockSelector: '.dz_content',
+      staticBlockLimit: 1,
+    });
+    expect(normalizeCollectorRules('金牛秘报', {
+      articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'article',
+    }).articleLinkSelector).toBe('.box a[href*="/topic/"]');
+  });
+
   it('leaves the dedicated comment column out of article normalization', () => {
     const rules = { articleLinkSelector: '.ecomment', titleSelector: '.ecommentauthor', bodySelector: '.ecommentcontent' };
     expect(normalizeCollectorRules('多说评论', rules)).toEqual(rules);

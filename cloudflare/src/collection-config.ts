@@ -110,6 +110,15 @@ const jinniuImageOnlySelectors: Readonly<Record<string, string>> = {
   '看图找特': 'table.dz_title:first-of-type + div',
   '传真三肖': 'table.dz_title:first-of-type + a[href*="/openimg.html"]',
 };
+// These are the primary content containers observed in the live decoded
+// homepage.  The same sections also contain recommendation/auxiliary blocks;
+// restricting discovery here prevents those blocks from becoming articles.
+const jinniuPrimaryArticleSelectors: Readonly<Record<string, string>> = {
+  '挂牌解析': '.list04 a[href*="/topic/"]',
+  '金牛秘报': '.box a[href*="/topic/"]',
+  '高手资料': '.zzhl a[href*="/topic/"]',
+  '平码专区': '.zzhl a[href*="/topic/"]',
+};
 const jinniuHost = 'wuujou.8onmt-kne3l-yqdoqc.cyou';
 
 // The stored forum landing pages are individual child pages. The live site
@@ -129,7 +138,7 @@ export function normalizeCollectorRules(columnKey: string, value: CollectorParsi
   if (jinniuSection) {
     return {
       ...value,
-      articleLinkSelector: 'a[href*="/topic/"]',
+      articleLinkSelector: jinniuPrimaryArticleSelectors[columnKey] ?? 'a[href*="/topic/"]',
       titleSelector: value.titleSelector || '.big-tit h1,h1,.article-title,.post-title',
       bodySelector: value.bodySelector || '.big-con,.article-content,.post-content,article,main',
       dateSelector: value.dateSelector || '.publish-time,.post-time,.article-time,.date,.time,time',
@@ -138,6 +147,7 @@ export function normalizeCollectorRules(columnKey: string, value: CollectorParsi
       issueSelector: value.issueSelector || '.big-tit h1,h1,.article-title,.post-title',
       listScopeSelector: jinniuSection, siteHost: jinniuHost, contentPolicy: 'current-lottery', maxPages: value.maxPages ?? 20,
       ...(jinniuImageOnlySelectors[columnKey] ? { imageOnlyBlockSelector: jinniuImageOnlySelectors[columnKey] } : {}),
+      ...(jinniuPrimaryArticleSelectors[columnKey] ? { staticBlockSelector: '.dz_content', staticBlockLimit: 1 } : {}),
       ...(columnKey === '红字解析' || columnKey === '传真三肖'
         ? { staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]' } : {}),
     };
@@ -238,6 +248,7 @@ export function validateParsingRules(value: unknown): CollectorParsingRules {
   for (const key of ['articleLinkAttribute', 'dateSelector', 'imageSelector', 'imageAttribute', 'nextPageSelector', 'nextPageAttribute', 'siteHost', 'listScopeSelector', 'staticBlockSelector', 'imageOnlyBlockSelector'] as const) {
     if (rules[key] !== undefined) result[key] = text(rules[key], `parsingRules.${key}`, 500);
   }
+  if (rules.staticBlockLimit !== undefined) result.staticBlockLimit = positiveInt(rules.staticBlockLimit, 'parsingRules.staticBlockLimit', 1, 20);
   if (rules.contentPolicy !== undefined) {
     if (rules.contentPolicy !== 'none' && rules.contentPolicy !== 'current-lottery') throw new Error('parsingRules.contentPolicy is invalid');
     result.contentPolicy = rules.contentPolicy;

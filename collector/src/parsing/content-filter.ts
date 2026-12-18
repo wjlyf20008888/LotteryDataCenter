@@ -55,10 +55,28 @@ export function selectCurrentIssueBlock(body: string, currentIssue: number | und
   return clean(body.slice(start, next?.index ?? body.length));
 }
 
-function isPlaceholderOnly(body: string): boolean {
+function compactContent(value: string): string {
+  return value
+    .replace(/(?:第\s*)?\d{1,4}\s*期/g, '')
+    .replace(/(?:已公开|已发布|资料|正文)/g, '')
+    .replace(/[\s，。,.、:：;；!！?？_\-()（）\[\]【】「」“”]+/g, '');
+}
+
+function isPlaceholderOnly(body: string, title: string): boolean {
   const withoutIssueMarkers = body.replace(/(?:第\s*)?\d{1,4}\s*期/g, '');
-  const compact = withoutIssueMarkers.replace(/[\s，。,.、:：;；!！?？_\-()（）\[\]【】]/g, '');
-  return compact.length === 0 || /^[?？0]+$/.test(compact);
+  const compact = compactContent(body);
+  if (compact.length === 0 || /^[?？0０]+$/.test(compact)) return true;
+
+  // The source uses short status posts such as "四肖八码开？00准" while the
+  // real content is published in the primary block/detail.  Keep concrete
+  // predictions (for example a zodiac value) but reject these metadata-only
+  // placeholders and bodies that merely repeat the title.
+  const statusMatch = withoutIssueMarkers.match(/(?:开|出|结果)?[?？0０]+(?:准|中|赢|对|错|√|×)*\s*$/u);
+  if (!statusMatch) return false;
+  const payload = compactContent(withoutIssueMarkers.slice(0, statusMatch.index));
+  const titlePayload = compactContent(title);
+  if (!payload || (titlePayload && (payload === titlePayload || payload.includes(titlePayload)))) return true;
+  return /^(?:买啥开啥|四肖八码|绝杀三肖|18码中特|三肖四尾|波色\d{1,2}码|精选平特|女王特尾|平特[一二三四]?肖|平特一肖|无错杀料)$/u.test(payload);
 }
 
 function isAdvertisementOnly(body: string): boolean {
@@ -81,7 +99,7 @@ export function filterCurrentLotteryContent(input: ContentFilterInput): ContentF
     }
     return { accepted: false, reason: 'empty-body', body };
   }
-  if (isPlaceholderOnly(body)) return { accepted: false, reason: 'placeholder-only', body };
+  if (isPlaceholderOnly(body, input.title)) return { accepted: false, reason: 'placeholder-only', body };
   if (isAdvertisementOnly(body)) return { accepted: false, reason: 'advertisement-only', body };
 
   const issue = input.detectedIssue ?? resolveIssue(`${input.title}\n${body}`);

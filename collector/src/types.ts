@@ -20,6 +20,8 @@ export interface ParsingRules {
   listScopeSelector?: string;
   /** Parse independent blocks embedded in a list page; never treats the page as one article. */
   staticBlockSelector?: string;
+  /** Limit embedded blocks when the source exposes auxiliary/recommendation blocks after the primary block. */
+  staticBlockLimit?: number;
   /** Parse explicitly configured image-only blocks as image containers. */
   imageOnlyBlockSelector?: string;
   /** Deterministic source policy; unknown values are rejected by task parsing. */

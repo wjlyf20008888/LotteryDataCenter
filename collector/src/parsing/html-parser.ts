@@ -263,6 +263,7 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
       ? section$(staticBlockSelector)
       : rules.listScopeSelector ? $(rules.listScopeSelector).find(staticBlockSelector) : $(staticBlockSelector);
     scope.each((index, element) => {
+      if (rules.staticBlockLimit !== undefined && index >= rules.staticBlockLimit) return;
       try {
         const parsed = parseInlineArticleBlock($.html(element), baseUrl, rules, index);
         if (parsed) inlineArticles.push(parsed);

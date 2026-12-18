@@ -20,13 +20,13 @@ test('Jinniu scope contains exactly 12 ordinary candidates and seven explicit ex
 });
 
 test('homepage section scope does not discover links from another section', () => {
-  const html = `<section id="top_10"><a href="/topic/160693.html">挂牌</a></section><section id="top_11"><a href="/topic/216309.html">金牛</a></section>`;
+  const html = `<section id="top_10"><div class="list04"><a href="/topic/160693.html">挂牌</a></div></section><section id="top_11"><div class="box"><a href="/topic/216309.html">金牛</a></div></section>`;
   const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
   assert.deepEqual(parseListPage(html, JINNIU_BASE_URL, rules).articleUrls, [`${JINNIU_BASE_URL}topic/160693.html`]);
 });
 
 test('empty homepage anchors scope the sibling section until the next anchor', () => {
-  const html = `<div id="top_10"></div><table class="dz_title"><tr><td>挂牌解析</td></tr></table><div class="dz_content"><a href="/topic/350.html">350期挂牌</a></div><div id="top_11"></div><a href="/topic/other.html">其他栏目</a>`;
+  const html = `<div id="top_10"></div><table class="dz_title"><tr><td>挂牌解析</td></tr></table><div class="list04"><a href="/topic/350.html">350期挂牌</a></div><div id="top_11"></div><a href="/topic/other.html">其他栏目</a>`;
   const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
   assert.deepEqual(parseListPage(html, JINNIU_BASE_URL, rules).articleUrls, [`${JINNIU_BASE_URL}topic/350.html`]);
 });
@@ -54,13 +54,26 @@ test('hydrated Jinniu static blocks discover current and historical articles wit
     <div id="top_11"></div>`;
   const parsed = parseListPage(html, JINNIU_BASE_URL, rules);
   assert.equal(parsed.articleUrls.length, 0);
-  assert.equal(parsed.inlineArticles?.length, 2);
+  assert.equal(parsed.inlineArticles?.length, 1);
   assert.equal(parsed.inlineArticles?.[0]?.article.issueNo, 350);
   assert.match(parsed.inlineArticles?.[0]?.article.body ?? '', /350期/);
   assert.doesNotMatch(parsed.inlineArticles?.[0]?.article.body ?? '', /投注广告/);
   assert.equal(new URL(parsed.inlineArticles?.[0]?.sourceUrl ?? '').hash, '');
   assert.equal(new URL(parsed.inlineArticles?.[0]?.sourceUrl ?? '').searchParams.get('__lcd_inline_block'), '1');
-  assert.equal(parsed.inlineArticles?.[1]?.article.issueNo, 349);
+  assert.equal(parsed.inlineArticles?.[1], undefined);
+});
+
+test('Jinniu primary containers exclude recommendation links and auxiliary blocks', () => {
+  const rules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '金牛秘报')!.parsingRules;
+  const parsed = parseListPage(`<div id="top_11"></div>
+    <div class="box"><a href="/topic/primary.html">352期正一特</a><a href="/topic/primary-2.html">352期正二特</a></div>
+    <div class="sj01"><a href="/topic/recommended.html">352期推荐帖子</a></div>
+    <div class="dz_content"><h3>352期主内容</h3><p>352期当前资料 特码 12 生肖牛</p></div>
+    <div class="dz_content"><h3>352期辅助内容</h3><p>352期辅助资料</p></div>
+    <div id="top_12"></div>`, JINNIU_BASE_URL, rules);
+  assert.deepEqual(parsed.articleUrls, [`${JINNIU_BASE_URL}topic/primary.html`, `${JINNIU_BASE_URL}topic/primary-2.html`]);
+  assert.equal(parsed.inlineArticles?.length, 1);
+  assert.match(parsed.inlineArticles?.[0]?.article.body ?? '', /当前资料/);
 });
 
 test('static content blocks produce separate articles and never promote the homepage itself', () => {
@@ -213,6 +226,31 @@ test('current issue filter extracts only the requested issue and rejects placeho
   });
   assert.equal(placeholder.accepted, false);
   assert.equal(placeholder.reason, 'placeholder-only');
+
+  const sourcePlaceholder = filterCurrentLotteryContent({
+    title: '352期四肖八码',
+    body: '352期:四肖八码开？00准',
+    sourceUrl: `${JINNIU_BASE_URL}topic/3.html`,
+    finalUrl: `${JINNIU_BASE_URL}topic/3.html`,
+    siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
+    currentIssue: 352,
+    detectedIssue: 352,
+    policy: 'current-lottery',
+  });
+  assert.equal(sourcePlaceholder.accepted, false);
+  assert.equal(sourcePlaceholder.reason, 'placeholder-only');
+
+  const concrete = filterCurrentLotteryContent({
+    title: '352期平特一肖',
+    body: '352期:平特①肖【兔】开00准',
+    sourceUrl: `${JINNIU_BASE_URL}topic/4.html`,
+    finalUrl: `${JINNIU_BASE_URL}topic/4.html`,
+    siteHost: 'wuujou.8onmt-kne3l-yqdoqc.cyou',
+    currentIssue: 352,
+    detectedIssue: 352,
+    policy: 'current-lottery',
+  });
+  assert.equal(concrete.accepted, true);
 });
 
 test('current issue filter accepts an explicitly selected image-only current block', () => {

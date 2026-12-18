@@ -88,6 +88,7 @@ function parseRules(value: unknown): ParsingRules {
     siteHost: rules.siteHost === undefined ? undefined : requiredString(rules.siteHost, 'parsingRules.siteHost').toLowerCase(),
     listScopeSelector: rules.listScopeSelector === undefined ? undefined : requiredString(rules.listScopeSelector, 'parsingRules.listScopeSelector'),
     staticBlockSelector: rules.staticBlockSelector === undefined ? undefined : requiredString(rules.staticBlockSelector, 'parsingRules.staticBlockSelector'),
+    staticBlockLimit: optionalPositiveInteger(rules.staticBlockLimit, 'parsingRules.staticBlockLimit', 20),
     imageOnlyBlockSelector: rules.imageOnlyBlockSelector === undefined ? undefined : requiredString(rules.imageOnlyBlockSelector, 'parsingRules.imageOnlyBlockSelector'),
     contentPolicy: rules.contentPolicy === undefined ? undefined : parseContentPolicy(rules.contentPolicy),
     nextPageSelector: rules.nextPageSelector === undefined ? undefined : requiredString(rules.nextPageSelector, 'parsingRules.nextPageSelector'),
