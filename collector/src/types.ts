@@ -200,4 +200,3 @@ export interface ResumeState {
   reason: ResumeReason;
   updatedAt: string;
 }
-

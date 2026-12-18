@@ -482,4 +482,3 @@ export async function deleteColumn(env: Env, id: number): Promise<void> {
   const result = await env.DB.prepare('DELETE FROM source_columns WHERE id=?').bind(id).run();
   if (result.meta.changes !== 1) throw new Error('column not found');
 }
-

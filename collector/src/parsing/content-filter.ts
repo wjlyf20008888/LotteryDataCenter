@@ -91,4 +91,3 @@ export function filterCurrentLotteryContent(input: ContentFilterInput): ContentF
   }
   return { accepted: true, body };
 }
-

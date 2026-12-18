@@ -131,4 +131,3 @@ export const JINNIU_COMMENT_PROFILE: JinniuCommentProfile = {
 export function jinniuProfile(key: string): JinniuColumnProfile | undefined {
   return [...JINNIU_ORDINARY_COLUMNS, ...JINNIU_EXCLUDED_COLUMNS].find((item) => item.key === key);
 }
-

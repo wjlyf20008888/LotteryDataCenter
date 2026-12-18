@@ -196,4 +196,3 @@ export function parseIncrementalCursor(raw: string | undefined, fallbackUrl: str
 export function serializeIncrementalCursor(pageUrl: string, articleIndex: number): string {
   return JSON.stringify({ pageUrl, articleIndex });
 }
-

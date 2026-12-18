@@ -60,4 +60,3 @@ describe('Jinniu source registration contract', () => {
     expect(normalizeCollectorRules('多说评论', rules)).toEqual(rules);
   });
 });
-

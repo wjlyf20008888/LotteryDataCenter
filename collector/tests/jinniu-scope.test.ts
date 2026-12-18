@@ -254,4 +254,3 @@ test('comment filters support nickname, watchlist, blocklist and keyword selecti
   assert.equal(parsed.comments.length, 1);
   assert.equal(parsed.comments[0].author, '名单用户');
 });
-
