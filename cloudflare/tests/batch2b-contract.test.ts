@@ -164,6 +164,38 @@ describe('Batch2-B Worker and Collector contract', () => {
     expect((await requestCollector(env, `/api/collector/tasks/${rawTask.taskId}/result`, body)).status).toBe(200);
   }, 60_000);
 
+  it('reuses a partial task on the next schedule window and dispatches the saved cursor', async () => {
+    vi.stubGlobal('fetch', currentIssueFetch());
+    await createColumn(env, sourceId, { columnKey: 'auto-resume', name: 'Auto resume', listUrl: 'https://993345.com/list.aspx?id=103', articleLimitMode: 'auto', imageLimitMode: 'auto',
+      parsingRules: { articleLinkSelector: 'a[href*="article.aspx"]', titleSelector: 'h1', bodySelector: '.big-con' },
+      schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai', articleLimit: 1, imageLimit: 1, maxPages: 2, maxRequests: 30, timeBudgetSeconds: 60, maxImages: 10, maxArticles: 10, autoScheduleEnabled: true } });
+    expect(await enqueueDueDynamicColumns(env, clock, clock)).toBe(1);
+    const first = await env.DB.prepare('SELECT id FROM collection_tasks LIMIT 1').first<{ id: number }>();
+    expect(first).toBeTruthy();
+    await env.DB.prepare(`UPDATE collection_tasks SET status='queued',progress='partial',resume_state_json=?,next_run_at=?,retry_after=?,last_error=? WHERE id=?`)
+      .bind(JSON.stringify({ schemaVersion: 1, pageUrl: 'https://993345.com/list.aspx?id=103', articleIndex: 3, attempt: 0, reason: 'max-requests', updatedAt: clock.toISOString() }), '2000-01-01T00:00:00.000Z', null, 'collector reported partial', first!.id).run();
+
+    const nextWindow = new Date(clock.getTime() + 30 * 60_000);
+    expect(await enqueueDueDynamicColumns(env, nextWindow, nextWindow)).toBe(1);
+    const tasks = await env.DB.prepare('SELECT id,task_key AS taskKey,status,progress,payload_json AS payload FROM collection_tasks ORDER BY id').all<{ id: number; taskKey: string; status: string; progress: string; payload: string }>();
+    expect(tasks.results).toHaveLength(1);
+    expect(tasks.results[0]).toMatchObject({ id: first!.id, status: 'queued', progress: 'partial' });
+    expect(JSON.parse(tasks.results[0].payload)).toMatchObject({ scheduleWindowKey: expect.stringContaining('T08:30:column:') });
+
+    const githubFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/app/installations/189274994/access_tokens')) return new Response(JSON.stringify({ token: 'mock-installation-token', expires_at: new Date(Date.now() + 3_600_000).toISOString() }), { status: 201 });
+      if (url.endsWith('/app')) return new Response(JSON.stringify({ id: 6069628, slug: 'lottery-data-center' }), { status: 200 });
+      if (url.includes('/app/installations/189274994')) return new Response(JSON.stringify({ id: 189274994, app_id: 6069628 }), { status: 200 });
+      const body = JSON.parse(String(init?.body)) as { inputs: { dispatchKey: string } };
+      expect(body.inputs.dispatchKey).toContain(`collector:${first!.id}`);
+      return new Response(null, { status: 204 });
+    }) as unknown as typeof fetch;
+    const dispatched = await dispatchDueCollectorBatch(env, nextWindow, githubFetch, undefined, `dynamic:${beijingToday}T08:30:column:`);
+    expect(dispatched.status).toBe('accepted');
+    expect(dispatched.taskIds).toEqual([first!.id]);
+  }, 60_000);
+
   it('keeps the canonical title parser behavior for ampersands and Chinese text', () => {
     const parsed = parseArticlePage('<div class="big-tit"><h1>A &amp; 中文标题</h1></div><div class="big-con">B1 正文</div>', 'https://993345.com/article.aspx?id=1', { articleLinkSelector: 'a', titleSelector: '.big-tit h1,h1', bodySelector: '.big-con' });
     expect(parsed.title).toBe('A & 中文标题');

@@ -103,6 +103,10 @@ class SafetyLimitExceededError extends Error {
   }
 }
 
+function safetyResumeReason(reason: SafetyLimitExceededError['reason']): ResumeReason {
+  return reason;
+}
+
 class TaskContext {
   private readonly deadline: number;
   private readonly controller = new AbortController();
@@ -374,7 +378,7 @@ export class Collector {
         } catch (error) {
           if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
             status = 'partial';
-            rememberResume(cursor, 'time-budget');
+            rememberResume(cursor, error instanceof SafetyLimitExceededError ? safetyResumeReason(error.reason) : 'time-budget');
             break;
           }
           addFailure('list', pageUrl, error);
@@ -399,6 +403,7 @@ export class Collector {
         const pageResults: Array<PageItemResult | undefined> = new Array(page.articleUrls.length);
         let nextIndex = cursor.articleIndex;
         let stopScheduling = false;
+        let stopReason: ResumeReason = 'time-budget';
         const runArticle = async (articleUrl: string, index: number): Promise<void> => {
           if (stopScheduling || !context.isAvailable()) {
             return;
@@ -423,6 +428,7 @@ export class Collector {
           } catch (error) {
             if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
               stopScheduling = true;
+              if (error instanceof SafetyLimitExceededError) stopReason = safetyResumeReason(error.reason);
               pageResults[index] = { kind: 'pending', index };
               return;
             }
@@ -455,7 +461,7 @@ export class Collector {
             } catch (error) {
               if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
                 status = 'partial';
-                rememberResume({ pageUrl, articleIndex: page.articleUrls.length }, 'time-budget');
+                rememberResume({ pageUrl, articleIndex: page.articleUrls.length }, error instanceof SafetyLimitExceededError ? safetyResumeReason(error.reason) : 'time-budget');
                 break;
               }
               const stageError = error instanceof StageError ? error : new StageError('article', inline.sourceUrl, error instanceof Error ? error.message : String(error), true);
@@ -507,7 +513,7 @@ export class Collector {
         }
         if (pendingIndex >= 0 || !context.isAvailable()) {
           status = 'partial';
-          rememberResume({ pageUrl, articleIndex: pendingIndex >= 0 ? pendingIndex : Math.max(cursor.articleIndex, nextIndex) }, 'time-budget');
+          rememberResume({ pageUrl, articleIndex: pendingIndex >= 0 ? pendingIndex : Math.max(cursor.articleIndex, nextIndex) }, stopReason);
           break;
         }
 
@@ -547,7 +553,7 @@ export class Collector {
     } catch (error) {
       if (error instanceof TimeBudgetExceededError || error instanceof SafetyLimitExceededError) {
         status = 'partial';
-        rememberResume(cursor, 'time-budget');
+        rememberResume(cursor, error instanceof SafetyLimitExceededError ? safetyResumeReason(error.reason) : 'time-budget');
       } else {
         addFailure('task', cursor.pageUrl, error);
         status = 'failed';

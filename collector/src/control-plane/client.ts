@@ -105,7 +105,7 @@ export function assertArticleLimit(taskId: string, articleLimit: number | undefi
 export function assertAutomaticBounds(task: CollectorTask, result: TaskRunResult): void {
   if (task.articleLimitMode !== 'auto' && task.imageLimitMode !== 'auto') return;
   const maxArticles = task.maxArticles ?? 100;
-  const maxImages = task.maxImages ?? 32;
+  const maxImages = task.maxImages ?? 100;
   const imageCount = result.articles.reduce((sum, article) => sum + article.images.length, 0);
   if (result.articles.length > maxArticles || imageCount > maxImages) {
     throw new ControlPlaneDiagnosticError({

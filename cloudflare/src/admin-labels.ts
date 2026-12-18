@@ -52,6 +52,18 @@ export const collectionTaskTypeLabels: Record<string, string> = {
   history_backfill: '历史补采',
 };
 
+const resumeReasonLabels: Record<string, string> = {
+  'time-budget': '执行时间上限',
+  'max-pages': '分页上限',
+  'max-requests': '请求上限',
+  'max-articles': '文章上限',
+  'max-images': '图片上限',
+  'article-failure': '文章处理失败',
+  'list-failure': '列表处理失败',
+  'page-limit': '安全分页上限',
+  'task-failure': '任务失败',
+};
+
 export const collectorRunStatusLabels: Record<string, string> = {
   running: '采集中',
   completed: '采集完成',
@@ -67,7 +79,7 @@ export function resumeProgressLabel(raw: unknown, nextRunAt?: unknown): string {
     const page = Number.isSafeInteger(value.page) ? `第${value.page}页` : value.pageUrl ? '当前分页' : '待续采';
     const articleIndex = Number.isSafeInteger(value.articleIndex) ? `第${Number(value.articleIndex) + 1}项` : '';
     const attempt = Number.isSafeInteger(value.attempt) ? `重试${value.attempt}次` : '';
-    const reason = typeof value.reason === 'string' ? value.reason : '';
+    const reason = typeof value.reason === 'string' ? (resumeReasonLabels[value.reason] ?? value.reason) : '';
     const next = nextRunAt ? `；下次${String(nextRunAt)}` : '';
     return `续采：${page}${articleIndex ? ` ${articleIndex}` : ''}${attempt ? `；${attempt}` : ''}${reason ? `；原因${reason}` : ''}${next}`;
   } catch {

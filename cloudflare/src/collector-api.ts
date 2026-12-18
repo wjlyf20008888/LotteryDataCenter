@@ -250,12 +250,12 @@ function taskLimits(
   const articleLimitMode = payload.articleLimitMode === 'auto' || fallbackArticleMode === 'auto' ? 'auto' : 'fixed';
   const imageLimitMode = payload.imageLimitMode === 'auto' || fallbackImageMode === 'auto' ? 'auto' : 'fixed';
   const maxArticles = positiveSafety(payload.maxArticles, 100, 'maxArticles', 500);
-  const maxImages = taskLimit(payload.maxImages, 32, 'maxImages', 100);
+  const maxImages = taskLimit(payload.maxImages, 100, 'maxImages', 100);
   const result: TaskLimits = {
     articleLimitMode, imageLimitMode,
     maxPages: positiveSafety(payload.maxPages, 20, 'maxPages', 100),
-    maxRequests: positiveSafety(payload.maxRequests, 120, 'maxRequests', 1000),
-    timeBudgetSeconds: positiveSafety(payload.timeBudgetSeconds, 180, 'timeBudgetSeconds', 900),
+    maxRequests: positiveSafety(payload.maxRequests, 500, 'maxRequests', 1000),
+    timeBudgetSeconds: positiveSafety(payload.timeBudgetSeconds, 600, 'timeBudgetSeconds', 900),
     maxArticles, maxImages,
   };
   if (articleLimitMode === 'fixed') result.articleLimit = taskLimit(payload.articleLimit, fallbackArticleLimit, 'articleLimit', maxArticles);

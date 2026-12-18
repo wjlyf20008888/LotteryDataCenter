@@ -264,7 +264,7 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
   if (value === undefined) return {
     intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai',
     articleLimit: 1, imageLimit: 1, autoScheduleEnabled: true,
-    maxPages: 20, maxRequests: 120, timeBudgetSeconds: 180, maxImages: 32, maxArticles: 100,
+    maxPages: 20, maxRequests: 500, timeBudgetSeconds: 600, maxImages: 100, maxArticles: 100,
   };
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('schedule is invalid');
   const schedule = value as Record<string, unknown>;
@@ -278,9 +278,9 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
   const articleLimit = boundedInt(schedule.articleLimit, 'schedule.articleLimit', 1, 1, 100);
   const imageLimit = boundedInt(schedule.imageLimit, 'schedule.imageLimit', 1, 0, 100);
   const maxPages = positiveInt(schedule.maxPages, 'schedule.maxPages', 20, 100);
-  const maxRequests = positiveInt(schedule.maxRequests, 'schedule.maxRequests', 120, 1000);
-  const timeBudgetSeconds = positiveInt(schedule.timeBudgetSeconds, 'schedule.timeBudgetSeconds', 180, 900);
-  const maxImages = boundedInt(schedule.maxImages, 'schedule.maxImages', 32, 0, 100);
+  const maxRequests = positiveInt(schedule.maxRequests, 'schedule.maxRequests', 500, 1000);
+  const timeBudgetSeconds = positiveInt(schedule.timeBudgetSeconds, 'schedule.timeBudgetSeconds', 600, 900);
+  const maxImages = boundedInt(schedule.maxImages, 'schedule.maxImages', 100, 0, 100);
   const maxArticles = positiveInt(schedule.maxArticles, 'schedule.maxArticles', 100, 500);
   const storedAutoSchedule = schedule.autoScheduleEnabled;
   if (storedAutoSchedule !== undefined && storedAutoSchedule !== true && storedAutoSchedule !== false && storedAutoSchedule !== 0 && storedAutoSchedule !== 1) {

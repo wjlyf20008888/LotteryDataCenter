@@ -142,9 +142,9 @@ function columnInputFromForm(form: URLSearchParams): ColumnInput {
     schedule: {
       intervalMinutes: formNumber(form, 'intervalMinutes'), startTime: form.get('startTime') ?? '', endTime: form.get('endTime') ?? '', timezone: 'Asia/Shanghai',
       maxPages: form.has('maxPages') ? formNumber(form, 'maxPages') : 20,
-      maxRequests: form.has('maxRequests') ? formNumber(form, 'maxRequests') : 120,
-      timeBudgetSeconds: form.has('timeBudgetSeconds') ? formNumber(form, 'timeBudgetSeconds') : 180,
-      maxImages: form.has('maxImages') ? formNumber(form, 'maxImages') : 32,
+      maxRequests: form.has('maxRequests') ? formNumber(form, 'maxRequests') : 500,
+      timeBudgetSeconds: form.has('timeBudgetSeconds') ? formNumber(form, 'timeBudgetSeconds') : 600,
+      maxImages: form.has('maxImages') ? formNumber(form, 'maxImages') : 100,
       maxArticles: form.has('maxArticles') ? formNumber(form, 'maxArticles') : 100,
     },
     articleLimit: formNumber(form, 'articleLimit'),

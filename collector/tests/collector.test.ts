@@ -652,6 +652,25 @@ test('enforces article concurrency and resumes from a time-budget cursor', async
   }
 });
 
+test('records a request safety limit separately from the time budget', async () => {
+  const mock = await startMockServer();
+  try {
+    const collector = new Collector({ urlPolicy: testPolicy() });
+    const requestLimitedTask = parseCollectorJob({ tasks: [task(`${mock.baseUrl}`, {
+      listUrl: `${mock.baseUrl}/limit/list`, taskId: 'request-limit', concurrencyLimit: 1,
+      articleLimitMode: 'auto', imageLimitMode: 'auto', maxRequests: 2, maxArticles: 100, maxImages: 100,
+      parsingRules: { articleLinkSelector: 'a.a-link', titleSelector: 'h1.title', bodySelector: '.content' },
+    })] }).tasks[0];
+    const result = await collector.run({ tasks: [requestLimitedTask] });
+    assert.equal(result.status, 'partial');
+    assert.equal(result.statistics.requestCount, 2);
+    assert.equal(result.results[0].articles.length, 1);
+    assert.equal(result.results[0].resumeState?.reason, 'max-requests');
+  } finally {
+    await mock.close();
+  }
+});
+
 test('downloads JPEG, PNG, WebP and unknown-length images with SHA-256 integrity', async () => {
   const mock = await startMockServer();
   try {

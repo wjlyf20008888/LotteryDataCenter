@@ -46,10 +46,10 @@ const safety = {
   articleLimitMode: 'auto' as const,
   imageLimitMode: 'auto' as const,
   maxPages: 20,
-  maxRequests: 120,
+  maxRequests: 500,
   maxArticles: 100,
-  maxImages: 32,
-  timeBudgetSeconds: 180,
+  maxImages: 100,
+  timeBudgetSeconds: 600,
 };
 
 function profile(key: string, name: string, section: string, candidateMode: JinniuCandidateMode, staticBlockSelector?: string): JinniuColumnProfile {

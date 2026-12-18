@@ -32,6 +32,12 @@ interface ScheduleConfig {
   timezone?: string;
 }
 
+interface PartialTaskRow {
+  id: number;
+  payload: string;
+  nextRunAt: string | null;
+}
+
 function validTime(value: unknown): value is string {
   return typeof value === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
 }
@@ -134,6 +140,7 @@ export async function enqueueDueDynamicColumns(env: Env, scheduledAt = new Date(
   for (const row of due) {
     const rules = parseRules(row.rulesJson, row.columnKey);
     const effectiveListUrl = normalizeCollectorListUrl(row.columnKey, row.listUrl);
+    const schedule = validateSchedule(JSON.parse(row.scheduleJson));
     const windowKey = `dynamic:${date}T${time}:column:${row.columnId}:v${row.rulesVersion}`;
     const existingWindow = await env.DB.prepare('SELECT id FROM collection_schedule_runs WHERE column_id=? AND window_key=?').bind(row.columnId, windowKey).first<{ id: number }>();
     if (existingWindow) continue;
@@ -153,6 +160,68 @@ export async function enqueueDueDynamicColumns(env: Env, scheduledAt = new Date(
       await env.DB.prepare('UPDATE source_columns SET last_run_at=?,next_run_at=?,updated_at=? WHERE id=? AND is_enabled=1 AND auto_schedule_enabled=1')
         .bind(now, nextRunAt(row.scheduleJson, date, time), now, row.columnId).run();
       continue;
+    }
+
+    // A partial result is already a durable task with a cursor. Reuse that
+    // task for the next scheduled window instead of creating a second task
+    // that starts from the beginning. The scheduleWindowKey in the payload
+    // lets the normal dynamic dispatch filter include a resumed manual task
+    // without changing its historical task_key.
+    if (autoMode && resolved && issueEpoch !== undefined) {
+      const partial = await env.DB.prepare(`SELECT id,payload_json AS payload,next_run_at AS nextRunAt
+        FROM collection_tasks
+        WHERE source_id=? AND column_id=? AND task_type='listing' AND status='queued' AND progress='partial'
+          AND cancel_requested=0 AND execution_mode='normal' AND rules_version=? AND issue_epoch=?
+          AND json_extract(payload_json,'$.currentIssue')=?
+        ORDER BY updated_at ASC,id ASC LIMIT 1`)
+        .bind(row.sourceId, row.columnId, row.rulesVersion, issueEpoch, resolved.targetIssue)
+        .first<PartialTaskRow>();
+      if (partial) {
+        if (partial.nextRunAt && partial.nextRunAt > now) {
+          await env.DB.prepare(`INSERT OR IGNORE INTO collection_schedule_runs(window_key,column_id,checked_at,task_count,status,error)
+            VALUES(?,?,?,1,'queued',?)`).bind(windowKey, row.columnId, now, 'partial continuation backoff').run();
+          await env.DB.prepare('UPDATE source_columns SET last_run_at=?,next_run_at=?,updated_at=? WHERE id=? AND is_enabled=1 AND auto_schedule_enabled=1')
+            .bind(now, nextRunAt(row.scheduleJson, date, time), now, row.columnId).run();
+          scheduled += 1;
+          continue;
+        }
+        let payload: Record<string, unknown>;
+        try {
+          const parsed = JSON.parse(partial.payload) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('partial task payload is invalid');
+          payload = parsed as Record<string, unknown>;
+        } catch {
+          await env.DB.prepare(`INSERT OR IGNORE INTO collection_schedule_runs(window_key,column_id,checked_at,task_count,status,error)
+            VALUES(?,?,?,0,'failed',?)`).bind(windowKey, row.columnId, now, 'partial task payload cannot be resumed safely').run();
+          await env.DB.prepare('UPDATE source_columns SET last_run_at=?,next_run_at=?,updated_at=? WHERE id=? AND is_enabled=1 AND auto_schedule_enabled=1')
+            .bind(now, nextRunAt(row.scheduleJson, date, time), now, row.columnId).run();
+          continue;
+        }
+        Object.assign(payload, {
+          scheduleWindowKey: windowKey,
+          currentIssue: resolved.targetIssue,
+          issueEpoch,
+          currentIssueResolution: resolved,
+          maxPages: schedule.maxPages,
+          maxRequests: schedule.maxRequests,
+          timeBudgetSeconds: schedule.timeBudgetSeconds,
+          maxImages: schedule.maxImages,
+          maxArticles: schedule.maxArticles,
+        });
+        const resumed = await env.DB.prepare(`UPDATE collection_tasks
+          SET payload_json=?,next_run_at=?,retry_after=NULL,dispatch_after=NULL,last_error=NULL,updated_at=?
+          WHERE id=? AND status='queued' AND progress='partial' AND cancel_requested=0
+            AND (next_run_at IS NULL OR next_run_at<=?)`).bind(
+          JSON.stringify(payload), now, now, partial.id, now,
+        ).run();
+        if (resumed.meta.changes !== 1) continue;
+        await env.DB.prepare(`INSERT OR IGNORE INTO collection_schedule_runs(window_key,column_id,checked_at,task_count,status)
+          VALUES(?,?,?,1,'queued')`).bind(windowKey, row.columnId, now).run();
+        await env.DB.prepare('UPDATE source_columns SET last_run_at=?,next_run_at=?,updated_at=? WHERE id=? AND is_enabled=1 AND auto_schedule_enabled=1')
+          .bind(now, nextRunAt(row.scheduleJson, date, time), now, row.columnId).run();
+        scheduled += 1;
+        continue;
+      }
     }
     await enqueueTask(env, {
       key: windowKey,

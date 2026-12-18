@@ -175,10 +175,10 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
   if (!config) return { status: 'disabled' };
   await recoverCollectorDispatches(env, clock);
   const now = clock.toISOString();
-  const taskFilter = `${onlyTaskId === undefined ? '' : ' AND t.id=?'}${taskKeyPrefix === undefined ? '' : ' AND t.task_key LIKE ?'}`;
+  const taskFilter = `${onlyTaskId === undefined ? '' : ' AND t.id=?'}${taskKeyPrefix === undefined ? '' : " AND (t.task_key LIKE ? OR json_extract(t.payload_json,'$.scheduleWindowKey') LIKE ?)"}`;
   const taskBinds = onlyTaskId === undefined
-    ? (taskKeyPrefix === undefined ? [now, now] : [now, now, `${taskKeyPrefix}%`])
-    : (taskKeyPrefix === undefined ? [now, now, onlyTaskId] : [now, now, onlyTaskId, `${taskKeyPrefix}%`]);
+    ? (taskKeyPrefix === undefined ? [now, now] : [now, now, `${taskKeyPrefix}%`, `${taskKeyPrefix}%`])
+    : (taskKeyPrefix === undefined ? [now, now, onlyTaskId] : [now, now, onlyTaskId, `${taskKeyPrefix}%`, `${taskKeyPrefix}%`]);
   const rows = await env.DB.prepare(`SELECT t.id FROM collection_tasks t
     JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
     WHERE t.column_id IS NOT NULL AND t.status='queued' AND t.cancel_requested=0 AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'

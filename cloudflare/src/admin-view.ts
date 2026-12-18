@@ -337,9 +337,9 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
         <label>固定文章上限（Auto 忽略）<input name="articleLimit" type="number" min="1" max="100" value="1" required></label>
         <label>固定图片上限（Auto 忽略）<input name="imageLimit" type="number" min="0" max="100" value="1" required></label>
         <label>最大分页<input name="maxPages" type="number" min="1" max="100" value="20" required></label>
-        <label>最大请求数<input name="maxRequests" type="number" min="1" max="1000" value="120" required></label>
-        <label>最大执行秒数<input name="timeBudgetSeconds" type="number" min="1" max="900" value="180" required></label>
-        <label>最大图片数（安全上限）<input name="maxImages" type="number" min="0" max="100" value="32" required></label>
+        <label>最大请求数<input name="maxRequests" type="number" min="1" max="1000" value="500" required></label>
+        <label>最大执行秒数<input name="timeBudgetSeconds" type="number" min="1" max="900" value="600" required></label>
+        <label>最大图片数（安全上限）<input name="maxImages" type="number" min="0" max="100" value="100" required></label>
         <label>最大文章数（安全上限）<input name="maxArticles" type="number" min="1" max="500" value="100" required></label>
         <label>文章链接选择器<input name="articleLinkSelector" required></label>
         <label>标题选择器<input name="titleSelector" required></label>
@@ -368,9 +368,9 @@ function columnEditForm(column: SourceOverview['columns'][number], csrf: string)
         <label>固定文章上限（Auto 忽略）<input name="articleLimit" type="number" min="1" max="100" value="${escapeHtml(column.articleLimit ?? schedule.articleLimit ?? 1)}" required></label>
         <label>固定图片上限（Auto 忽略）<input name="imageLimit" type="number" min="0" max="100" value="${escapeHtml(column.imageLimit ?? schedule.imageLimit ?? 1)}" required></label>
         <label>最大分页<input name="maxPages" type="number" min="1" max="100" value="${escapeHtml(schedule.maxPages ?? 20)}" required></label>
-        <label>最大请求数<input name="maxRequests" type="number" min="1" max="1000" value="${escapeHtml(schedule.maxRequests ?? 120)}" required></label>
-        <label>最大执行秒数<input name="timeBudgetSeconds" type="number" min="1" max="900" value="${escapeHtml(schedule.timeBudgetSeconds ?? 180)}" required></label>
-        <label>最大图片数（安全上限）<input name="maxImages" type="number" min="0" max="100" value="${escapeHtml(schedule.maxImages ?? 32)}" required></label>
+        <label>最大请求数<input name="maxRequests" type="number" min="1" max="1000" value="${escapeHtml(schedule.maxRequests ?? 500)}" required></label>
+        <label>最大执行秒数<input name="timeBudgetSeconds" type="number" min="1" max="900" value="${escapeHtml(schedule.timeBudgetSeconds ?? 600)}" required></label>
+        <label>最大图片数（安全上限）<input name="maxImages" type="number" min="0" max="100" value="${escapeHtml(schedule.maxImages ?? 100)}" required></label>
         <label>最大文章数（安全上限）<input name="maxArticles" type="number" min="1" max="500" value="${escapeHtml(schedule.maxArticles ?? 100)}" required></label>
         <label>文章链接选择器<input name="articleLinkSelector" value="${escapeHtml(column.rules.articleLinkSelector)}" required></label>
         <label>标题选择器<input name="titleSelector" value="${escapeHtml(column.rules.titleSelector)}" required></label>

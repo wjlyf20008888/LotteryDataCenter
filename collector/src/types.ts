@@ -182,7 +182,8 @@ export interface IncrementalCursor {
   articleIndex: number;
 }
 
-export type ResumeReason = 'time-budget' | 'article-failure' | 'list-failure' | 'page-limit' | 'task-failure';
+export type ResumeReason = 'time-budget' | 'max-pages' | 'max-requests' | 'max-articles' | 'max-images'
+  | 'article-failure' | 'list-failure' | 'page-limit' | 'task-failure';
 
 export interface ResumeState {
   schemaVersion: 1;

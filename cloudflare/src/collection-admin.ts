@@ -411,8 +411,8 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
       collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
       ...(autoArticle ? { articleLimitMode: 'auto' } : { articleLimit: articleLimit ?? row.articleLimit, articleLimitMode: 'fixed' }),
       ...(autoImage ? { imageLimitMode: 'auto' } : { imageLimit: imageLimit ?? row.imageLimit, imageLimitMode: 'fixed' }),
-      maxRequests: Number(schedule.maxRequests ?? 120), timeBudgetSeconds: Number(schedule.timeBudgetSeconds ?? 180),
-      maxImages: Number(schedule.maxImages ?? 32), maxArticles: Number(schedule.maxArticles ?? 100),
+      maxRequests: Number(schedule.maxRequests ?? 500), timeBudgetSeconds: Number(schedule.timeBudgetSeconds ?? 600),
+      maxImages: Number(schedule.maxImages ?? 100), maxArticles: Number(schedule.maxArticles ?? 100),
       ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, issueEpoch: issueBinding?.issueEpoch, requireCurrentIssue: true, currentIssueResolution: issueBinding ?? issueResolution }),
       parsingRules: { ...parsingRules, maxPages: effectiveMaxPages }, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
