@@ -34,6 +34,12 @@ export interface AdminImageListResult {
   limit: number;
 }
 
+function committedColumnIdFor(alias: string): string {
+  return `COALESCE(${alias}.source_column_id,(SELECT c_l.column_id FROM collector_ingest_ledger c_l
+    WHERE c_l.source_id=${alias}.source_id AND c_l.source_article_id=${alias}.source_article_id AND c_l.status='committed'
+    ORDER BY c_l.updated_at DESC LIMIT 1))`;
+}
+
 function integer(value: string | null, fallback: number, max: number): number {
   const parsed = Number(value);
   return Number.isSafeInteger(parsed) && parsed >= 0 ? Math.min(parsed, max) : fallback;
@@ -66,7 +72,8 @@ function where(query: ImageListQuery): { sql: string; params: Array<string | num
     params.push(query.sourceId);
   }
   if (query.columnId !== undefined) {
-    conditions.push('EXISTS (SELECT 1 FROM article_images c_ai JOIN articles c_a ON c_a.id=c_ai.article_id JOIN collector_ingest_ledger c_l ON c_l.source_id=c_a.source_id AND c_l.source_article_id=c_a.source_article_id AND c_l.status=\'committed\' WHERE c_ai.image_id=i.id AND c_l.column_id=?)');
+    conditions.push(`EXISTS (SELECT 1 FROM article_images c_ai JOIN articles c_a ON c_a.id=c_ai.article_id
+      WHERE c_ai.image_id=i.id AND ${committedColumnIdFor('c_a')}=?)`);
     params.push(query.columnId);
   }
   if (query.issueNo !== undefined) {
@@ -81,7 +88,9 @@ const projection = `i.id,i.sha256,i.object_key AS objectKey,i.content_type AS co
   (SELECT COUNT(*) FROM article_images c_ai JOIN articles c_a ON c_a.id=c_ai.article_id WHERE c_ai.image_id=i.id AND c_a.is_deleted=0) AS articleCount,
   (SELECT c_a.title FROM article_images c_ai JOIN articles c_a ON c_a.id=c_ai.article_id WHERE c_ai.image_id=i.id AND c_a.is_deleted=0 ORDER BY c_a.collected_at DESC,c_a.id DESC LIMIT 1) AS articleTitle,
   (SELECT s.name FROM article_images s_ai JOIN articles s_a ON s_a.id=s_ai.article_id JOIN sources s ON s.id=s_a.source_id WHERE s_ai.image_id=i.id AND s_a.is_deleted=0 ORDER BY s_a.id DESC LIMIT 1) AS sourceName,
-  (SELECT sc.name FROM article_images d_ai JOIN articles d_a ON d_a.id=d_ai.article_id JOIN collector_ingest_ledger d_l ON d_l.source_id=d_a.source_id AND d_l.source_article_id=d_a.source_article_id AND d_l.status='committed' JOIN source_columns sc ON sc.id=d_l.column_id WHERE d_ai.image_id=i.id ORDER BY d_a.id DESC LIMIT 1) AS columnName,
+  (SELECT sc.name FROM article_images d_ai JOIN articles d_a ON d_a.id=d_ai.article_id
+    JOIN source_columns sc ON sc.id=${committedColumnIdFor('d_a')}
+    WHERE d_ai.image_id=i.id ORDER BY d_a.id DESC LIMIT 1) AS columnName,
   (SELECT i_a.issue_no FROM article_images i_ai JOIN articles i_a ON i_a.id=i_ai.article_id WHERE i_ai.image_id=i.id AND i_a.is_deleted=0 ORDER BY i_a.id DESC LIMIT 1) AS issueNo`;
 
 export async function listAdminImages(env: Env, query: ImageListQuery): Promise<AdminImageListResult> {

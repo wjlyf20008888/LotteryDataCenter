@@ -81,6 +81,22 @@ test('Fax Three Xiao parses decoded dz_content blocks without a heading', () => 
   assert.equal(parsed.inlineArticles?.[1]?.article.issueNo, 351);
 });
 
+test('Jinniu lead images outside dz_content are attached to the first current block and ads are excluded', () => {
+  const rules = JINNIU_ORDINARY_COLUMNS.find((item) => item.name === '看图找特')!.parsingRules;
+  const parsed = parseListPage(`<div id="top_5"></div>
+    <table class="dz_title"><tr><td>看图找特</td></tr></table>
+    <div><a href="https://external-gallery.invalid/item"><img class="lazyload" data-original="https://daai02.example.invalid/current-image"></a></div>
+    <div class="advert"><img class="lazyload" data-original="https://ad.example.invalid/banner"></div>
+    <div class="dz_content"><p>352期看图找特有效资料</p></div>
+    <div id="top_6"></div>`, JINNIU_BASE_URL, rules);
+  const article = parsed.inlineArticles?.[0]?.article;
+  assert.equal(article?.issueNo, 352);
+  assert.deepEqual(article?.imageUrls, ['https://daai02.example.invalid/current-image']);
+  assert.equal(article?.imageCandidates?.[0]?.issueNo, 352);
+  assert.equal(article?.imageCandidates?.length, 1);
+  assert.match(parsed.inlineArticles?.[0]?.sourceUrl ?? '', /__lcd_inline_section=top_5/u);
+});
+
 test('Jinniu detail content without an article heading gets a current-issue title', () => {
   const rules = JINNIU_ORDINARY_COLUMNS[0].parsingRules;
   const parsed = parseArticlePage(

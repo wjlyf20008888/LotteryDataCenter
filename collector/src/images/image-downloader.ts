@@ -24,6 +24,15 @@ export class ImageDownloadError extends Error {
   }
 }
 
+function sniffImageContentType(bytes: Buffer): string | undefined {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
+    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) return 'image/png';
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return 'image/gif';
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') return 'image/webp';
+  return undefined;
+}
+
 export class ImageDownloader {
   private readonly maxBytes: number;
 
@@ -51,11 +60,7 @@ export class ImageDownloader {
         await response.body?.cancel().catch(() => undefined);
         throw new ImageDownloadError(`HTTP ${response.status} for image ${sourceUrl}`, response.status >= 500 || response.status === 429);
       }
-      const contentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
-      if (!contentType.startsWith('image/')) {
-        await response.body?.cancel().catch(() => undefined);
-        throw new ImageDownloadError(`Image response has invalid Content-Type: ${contentType || '(missing)'}`);
-      }
+      const declaredContentType = response.headers.get('content-type')?.split(';', 1)[0]?.trim().toLowerCase() ?? '';
       const declaredLength = response.headers.get('content-length');
       if (declaredLength !== null) {
         const parsedLength = Number(declaredLength);
@@ -70,6 +75,12 @@ export class ImageDownloader {
       }
 
       const bytes = await readResponseBytes(response, this.maxBytes, sourceUrl);
+      const sniffedContentType = sniffImageContentType(bytes);
+      const declaredImageContentType = /^image\/(?:jpeg|png|gif|webp)$/u.test(declaredContentType) ? declaredContentType : undefined;
+      const contentType = sniffedContentType ?? declaredImageContentType;
+      if (!contentType) {
+        throw new ImageDownloadError(`Image response is not a supported image: ${declaredContentType || '(missing)'}`);
+      }
       const sha256 = createHash('sha256').update(bytes).digest('hex');
       return {
         sourceUrl,

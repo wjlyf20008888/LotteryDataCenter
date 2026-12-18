@@ -34,6 +34,8 @@ describe('admin article center', () => {
       VALUES('993345','金多宝心水论坛','https://993345.com/','https://993345.com/','new_macau_mark_six','approved','unknown',1,15000,1,1,1,?,?)`).bind(now, now).run();
     await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,is_enabled,rules_version,created_at,updated_at)
       VALUES(2,'xinsui-48','心水资料','https://993345.com/list.aspx?id=48','{}','{}',1,1,?,?)`).bind(now, now).run();
+    await env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,is_enabled,rules_version,created_at,updated_at)
+      VALUES(2,'wrong-column','错误历史栏','https://993345.com/list.aspx?id=49','{}','{}',1,1,?,?)`).bind(now, now).run();
     const task = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,source_id,column_id,status,progress,payload_json,created_at,updated_at)
       VALUES('test:993345','listing',2,1,'succeeded','result_committed','{}',?,?) RETURNING id`).bind(now, now).first<{ id: number }>();
     await env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
@@ -42,6 +44,9 @@ describe('admin article center', () => {
       VALUES(1,'fixture-1','Fixture 文章','<p>Fixture 正文</p>','Fixture 正文','https://fixture.invalid/article/1',?,?,?,'approved',1)`).bind(now, now, 'fixture-hash').run();
     const article = await env.DB.prepare(`INSERT INTO articles(source_id,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction)
       VALUES(2,'2147470474','341期：夜雨精选','<p>第一行</p><p>第二行</p>','第一行\n第二行','https://993345.com/article.aspx?id=2147470474',?,?,?,'pending_review',1) RETURNING id`).bind(now, now, 'real-hash').first<{ id: number }>();
+    await env.DB.prepare('UPDATE articles SET source_column_id=1 WHERE id=?').bind(article!.id).run();
+    await env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
+      VALUES('ledger-993345-wrong',?,?,2,'2147470474','hash-993345','committed',?,?)`).bind(task!.id, 2, now, now).run();
     await env.DB.prepare(`INSERT INTO images(sha256,object_key,content_type,byte_size,source_url,created_at)
       VALUES(?,'articles/test/image.png','image/png',68,'https://993345.com/image.png',?)`).bind('a'.repeat(64), now).run();
     await env.DB.prepare('INSERT INTO article_images(article_id,image_id,sort_order) VALUES(?,?,0)').bind(article!.id, 1).run();
@@ -95,6 +100,12 @@ describe('admin article center', () => {
     expect(nav).toContain('四不像图');
     expect(nav).toContain('精华帖子');
     expect(nav).toContain('高手精帖');
+    const wrongColumn = await request('/api/admin/articles?sourceId=2&columnId=2');
+    expect(wrongColumn.status).toBe(200);
+    expect(await wrongColumn.json()).toMatchObject({ total: 0, items: [] });
+    const wrongChannel = await request('/api/admin/articles?channel=wrong-column');
+    expect(wrongChannel.status).toBe(200);
+    expect(await wrongChannel.json()).toMatchObject({ total: 0, items: [] });
   });
 
   it('does not render historical channel links when the live column list is empty', () => {

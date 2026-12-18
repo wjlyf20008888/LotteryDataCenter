@@ -86,6 +86,12 @@ function committedColumnIdSql(): string {
     ORDER BY l.updated_at DESC LIMIT 1))`;
 }
 
+function committedColumnIdFor(alias: string): string {
+  return `COALESCE(${alias}.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l
+    WHERE l.source_id=${alias}.source_id AND l.source_article_id=${alias}.source_article_id AND l.status='committed'
+    ORDER BY l.updated_at DESC LIMIT 1))`;
+}
+
 function fromSql(): string {
   return `
     FROM articles a
@@ -103,10 +109,9 @@ function buildWhere(query: ArticleListQuery): { sql: string; params: Array<strin
     params.push(value, value, value);
   }
   if (query.channel) {
-    conditions.push(`EXISTS (SELECT 1 FROM collector_ingest_ledger l
-      JOIN source_columns channel_column ON channel_column.id=l.column_id
-      WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id
-        AND channel_column.column_key=? AND l.status='committed')`);
+    conditions.push(`EXISTS (SELECT 1 FROM source_columns channel_column
+      WHERE channel_column.id=${committedColumnIdFor('a')}
+        AND channel_column.column_key=?)`);
     params.push(query.channel);
   }
   if (query.sourceId !== undefined) {
@@ -114,9 +119,7 @@ function buildWhere(query: ArticleListQuery): { sql: string; params: Array<strin
     params.push(query.sourceId);
   }
   if (query.columnId !== undefined) {
-    conditions.push(`EXISTS (SELECT 1 FROM collector_ingest_ledger l
-      WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id
-        AND l.column_id=? AND l.status='committed')`);
+    conditions.push(`${committedColumnIdFor('a')}=?`);
     params.push(query.columnId);
   }
   if (query.collectedFrom) {

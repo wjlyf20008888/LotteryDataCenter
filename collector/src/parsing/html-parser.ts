@@ -132,6 +132,8 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
   const source = new URL(baseUrl);
   source.hash = '';
   source.searchParams.set('__lcd_inline_block', String(index + 1));
+  const section = sectionId(rules.listScopeSelector);
+  if (section) source.searchParams.set('__lcd_inline_section', section);
   const sourceUrl = source.href;
   return {
     sourceUrl,
@@ -143,6 +145,15 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
       issueNo: detectedIssue ?? resolveIssue(`${title}\n${body}`),
     },
   };
+}
+
+function parseLeadingSectionImages(section$: CheerioAPI, staticBlockSelector: string | undefined, baseUrl: string): ReturnType<typeof parseArticleImageCandidates> {
+  if (!staticBlockSelector) return [];
+  const firstBlock = section$(staticBlockSelector).first();
+  if (!firstBlock.length) return [];
+  const html = firstBlock.prevAll().toArray().reverse()
+    .map((sibling) => section$.html(sibling as never) ?? '').join('');
+  return html ? parseArticleImageCandidates(`<div>${html}</div>`, baseUrl, 'img') : [];
 }
 
 /**
@@ -219,6 +230,22 @@ export function parseListPage(html: string, baseUrl: string, rules: ParsingRules
         // promoted to a synthetic article.
       }
     });
+  }
+  if (section$ && staticBlockSelector && inlineArticles.length) {
+    const leadingImages = parseLeadingSectionImages(section$, staticBlockSelector, baseUrl);
+    if (leadingImages.length) {
+      const fallbackIssue = inlineArticles[0].article.issueNo;
+      const existing = inlineArticles[0].article.imageCandidates ?? [];
+      const merged = [...existing, ...leadingImages.map((candidate) => ({
+        ...candidate,
+        issueNo: candidate.issueNo ?? fallbackIssue,
+      }))].filter((candidate, index, all) => all.findIndex((item) => item.url === candidate.url) === index);
+      inlineArticles[0].article = {
+        ...inlineArticles[0].article,
+        imageCandidates: merged,
+        imageUrls: merged.map((candidate) => candidate.url),
+      };
+    }
   }
   const articleUrls: string[] = [];
   const seen = new Set<string>();

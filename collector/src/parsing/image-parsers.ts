@@ -22,8 +22,10 @@ function isAdOrDecoration($: CheerioAPI, element: unknown, url: string): boolean
     const parsed = new URL(url);
     if (AD_HOSTS.has(parsed.hostname.toLowerCase())) return true;
   } catch { return true; }
+  if ($(element as never).closest('.advert,.advertisement,.ad,.ads,.banner,.sponsor').length > 0) return true;
   const text = `${$(element as never).attr('class') ?? ''} ${$(element as never).attr('id') ?? ''} ${$(element as never).attr('alt') ?? ''}`.toLowerCase();
-  return /(logo|icon|avatar|banner|ad[-_ ]|advert|sponsor|qrcode|二维码|广告|装饰)/u.test(text);
+  return /(?:^|[\s_-])(?:logo|icon|avatar|banner|ad|advert|sponsor|qrcode)(?:$|[\s_-])/u.test(text)
+    || /(二维码|广告|装饰)/u.test(text);
 }
 
 function candidatesFromElements($: CheerioAPI, elements: ReturnType<CheerioAPI>, baseUrl: string, kind: ImageCandidate['kind'], includeUrlIssueEvidence = true): ImageCandidate[] {
