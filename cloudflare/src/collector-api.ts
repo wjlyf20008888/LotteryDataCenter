@@ -264,7 +264,7 @@ function taskLimits(
 }
 
 async function claimableTask(env: Env, id: number, clock: Date, executionMode: ExecutionMode): Promise<{ task: ClaimedTask; row: ClaimRow } | null> {
-  const task = await claimTask(env, id, clock, { allowDynamic: true, executionMode });
+  const task = await claimTask(env, id, clock, { allowDynamic: true, executionMode, leaseSeconds: leaseSeconds(env) });
   if (!task || task.columnId === null || task.sourceId === null) return null;
   const row = await env.DB.prepare(`SELECT t.id,t.task_key AS key,t.task_type AS type,t.archive_date AS date,t.source_id AS sourceId,
     t.column_id AS columnId,s.source_key AS sourceKey,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,

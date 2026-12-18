@@ -22,6 +22,7 @@ export interface ControlPlaneClientOptions {
   collectorOptions?: Omit<CollectorOptions, 'onImage' | 'store'>;
   maxRequestRetries?: number;
   imageTransferTimeoutMs?: number;
+  leaseHeartbeatMs?: number;
   workerVersion?: string;
 }
 
@@ -265,6 +266,7 @@ export class CloudflareCollectorClient {
   private readonly collectorOptions: Omit<CollectorOptions, 'onImage' | 'store'>;
   private readonly maxRequestRetries: number;
   private readonly imageTransferTimeoutMs: number;
+  private readonly leaseHeartbeatMs: number;
   private readonly workerVersion: string;
 
   constructor(options: ControlPlaneClientOptions) {
@@ -280,6 +282,7 @@ export class CloudflareCollectorClient {
     this.collectorOptions = options.collectorOptions ?? {};
     this.maxRequestRetries = Math.max(0, Math.min(3, Math.floor(options.maxRequestRetries ?? 2)));
     this.imageTransferTimeoutMs = Math.max(100, Math.min(120_000, Math.floor(options.imageTransferTimeoutMs ?? 15_000)));
+    this.leaseHeartbeatMs = Math.max(1, Math.min(60_000, Math.floor(options.leaseHeartbeatMs ?? 30_000)));
     this.workerVersion = options.workerVersion?.trim() || 'unknown';
     if (!this.token) throw new Error('Cloudflare collector token is required');
   }
@@ -340,6 +343,15 @@ export class CloudflareCollectorClient {
   private async runTask(task: LeasedCollectorTask): Promise<TaskExecutionResult> {
     const runId = randomUUID();
     await this.progress(task, runId, 'running');
+    let heartbeatInFlight: Promise<void> | null = null;
+    const sendHeartbeat = (): Promise<void> => {
+      if (heartbeatInFlight) return heartbeatInFlight;
+      heartbeatInFlight = this.progress(task, runId, 'running')
+        .catch(() => undefined)
+        .finally(() => { heartbeatInFlight = null; });
+      return heartbeatInFlight;
+    };
+    const heartbeatTimer = setInterval(() => { void sendHeartbeat(); }, this.leaseHeartbeatMs);
     const collector = new Collector({
       ...this.collectorOptions,
       store: new InMemoryCollectorStore(task.knownArticles ?? []),
@@ -353,9 +365,13 @@ export class CloudflareCollectorClient {
     try {
       result = await collector.run({ tasks: [task] });
     } catch (error) {
+      clearInterval(heartbeatTimer);
+      if (heartbeatInFlight) await heartbeatInFlight;
       await this.submitFailure(task, runId, error instanceof Error ? error.message : String(error));
         return { taskId: task.taskId, status: 'failed', runId, error: error instanceof Error ? error.message : String(error) };
     }
+    clearInterval(heartbeatTimer);
+    if (heartbeatInFlight) await heartbeatInFlight;
     const taskResult = result.results[0];
     if (!taskResult) {
       await this.submitFailure(task, runId, 'Collector returned no task result');

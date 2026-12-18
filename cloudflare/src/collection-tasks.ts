@@ -43,7 +43,7 @@ export interface ClaimedTask {
 
 const maxFailures = 5;
 const taskTypes = "'listing','article','image','publish','cleanup','draw_check','history_backfill'";
-const leaseMs = 120_000;
+const defaultLeaseSeconds = 120;
 const dispatchDelayMs = 120_000;
 const dispatchSize = 16;
 
@@ -77,10 +77,12 @@ export function enqueueTask(env: Env, seed: TaskSeed, now: string, parent?: Clai
     ...(parent ? taskOwner(parent, now) : []));
 }
 
-export async function claimTask(env: Env, id: number, clock: Date, options: { allowDynamic?: boolean; executionMode?: ExecutionMode } = {}): Promise<ClaimedTask | null> {
+export async function claimTask(env: Env, id: number, clock: Date, options: { allowDynamic?: boolean; executionMode?: ExecutionMode; leaseSeconds?: number } = {}): Promise<ClaimedTask | null> {
   const now = clock.toISOString();
   const legacyOnly = options.allowDynamic ? '' : ' AND column_id IS NULL';
   const executionMode = options.executionMode ?? 'normal';
+  const configuredLeaseSeconds = Number(options.leaseSeconds ?? defaultLeaseSeconds);
+  const claimLeaseMs = (Number.isSafeInteger(configuredLeaseSeconds) ? Math.min(900, Math.max(defaultLeaseSeconds, configuredLeaseSeconds)) : defaultLeaseSeconds) * 1000;
   return env.DB.prepare(`
     UPDATE collection_tasks SET status='running',progress='running',lease_token=?,lease_expires_at=?,
       locked_at=?,started_at=?,updated_at=?,lease_generation=lease_generation+1,retry_after=NULL
@@ -91,7 +93,7 @@ export async function claimTask(env: Env, id: number, clock: Date, options: { al
       column_id AS columnId, rules_version AS rulesVersion, issue_epoch AS issueEpoch, source_article_id AS articleId, category_slug AS category,
       payload_json AS payload, retry_count AS retryCount, retry_after AS retryAfter, resume_state_json AS resumeState,
       cancel_requested AS cancelRequested, lease_generation AS leaseGeneration, lease_token AS token
-  `).bind(crypto.randomUUID(), new Date(clock.getTime() + leaseMs).toISOString(), now, now, now, id, executionMode, now)
+  `).bind(crypto.randomUUID(), new Date(clock.getTime() + claimLeaseMs).toISOString(), now, now, now, id, executionMode, now)
     .first<ClaimedTask>();
 }
 
@@ -143,7 +145,7 @@ export async function recoverExpiredDynamicTasks(env: Env, clock: Date, executio
       const targetProgress = cancelled ? 'cancelled' : terminal ? 'failed' : 'lease_expired_retry';
       const message = cancelled ? 'Task cancelled during stale-run recovery' : 'Task lease expired; stale Collector Run recovered';
       const recoveryToken = crypto.randomUUID();
-      const recoveryLease = new Date(clock.getTime() + leaseMs).toISOString();
+      const recoveryLease = new Date(clock.getTime() + defaultLeaseSeconds * 1000).toISOString();
 
       // Temporarily rebind the expired task to a private recovery lease. This
       // lets the 0016 finalization trigger close the old Run atomically instead
@@ -236,7 +238,7 @@ export async function finalizeCollectorRunAfterRunnerStatus(
       continue;
     }
     const recoveryToken = crypto.randomUUID();
-    const recoveryLease = new Date(clock.getTime() + leaseMs).toISOString();
+    const recoveryLease = new Date(clock.getTime() + defaultLeaseSeconds * 1000).toISOString();
 
     await env.DB.batch([
       env.DB.prepare(`UPDATE collection_tasks SET lease_token=?,lease_expires_at=?,updated_at=?

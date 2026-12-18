@@ -94,3 +94,34 @@ test('finalizes a failed Run when the Worker rejects a valid Result', async () =
   assert.equal(resultAttempts, 2);
   assert.deepEqual(calls.filter((call) => call.path.endsWith('/result')).map((call) => call.body.status), ['completed', 'failed']);
 });
+
+test('renews the task lease while a collection is still running', async () => {
+  let progressCalls = 0;
+  const task = {
+    taskId: 'heartbeat-1', leaseToken: 'lease-heartbeat', leaseExpiresAt: '2099-12-16T08:30:00.000Z', leaseGeneration: 1, rulesVersion: 1,
+    sourceId: 'source', columnId: 'column', listUrl: 'https://example.com/list',
+    articleLimitMode: 'fixed', articleLimit: 1, imageLimitMode: 'fixed', imageLimit: 1, maxPages: 1, maxRequests: 10, maxArticles: 1, maxImages: 1,
+    parsingRules: { articleLinkSelector: 'a.detail', titleSelector: 'h1', bodySelector: '.body' },
+  };
+  const client = new CloudflareCollectorClient({
+    baseUrl: 'https://example.com', token: 'local-test-token', maxRequestRetries: 0, leaseHeartbeatMs: 5,
+    fetchImpl: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/runs/queued') || url.pathname.endsWith('/runs/start') || url.pathname.endsWith('/runs/status')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (url.pathname.endsWith('/tasks/claim')) return new Response(JSON.stringify({ tasks: [task] }), { status: 200 });
+      if (url.pathname.endsWith('/progress')) { progressCalls += 1; return new Response(JSON.stringify({ ok: true }), { status: 200 }); }
+      if (url.pathname.endsWith('/result')) return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      if (init?.method) throw new Error(`unexpected control-plane request ${url.pathname}`);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return new Response('<a class="detail" href="/article">文章</a>', { status: 200 });
+    },
+    collectorOptions: { fetchImpl: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/list')) { await new Promise((resolve) => setTimeout(resolve, 25)); return new Response('<a class="detail" href="/article">文章</a>', { status: 200 }); }
+      return new Response('<h1>350期文章</h1><div class="body">350期正文</div>', { status: 200 });
+    } },
+  });
+  const batch = await client.runBatch(1);
+  assert.equal(batch.results[0]?.status, 'completed');
+  assert.ok(progressCalls >= 2, `expected initial and heartbeat progress calls, got ${progressCalls}`);
+});
