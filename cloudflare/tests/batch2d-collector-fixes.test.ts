@@ -113,6 +113,25 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
     expect((await env.DB.prepare('SELECT status,progress FROM collection_tasks WHERE id=?').bind(Number(first.taskId)).first())).toEqual({ status: 'succeeded', progress: 'result_committed' });
   });
 
+  it('records storage outcomes separately from parsed article count', async () => {
+    await addTask('storage-counts-first');
+    const first = await claim('storage-counts-runner-a');
+    const firstArticle = await article('storage-counts-article');
+    expect((await request(`/api/collector/tasks/${first.taskId}/result`, { method: 'POST', body: JSON.stringify({
+      leaseToken: first.leaseToken, runId: 'storage-counts-run-1', status: 'completed', articles: [firstArticle], statistics: { articleCount: 1 },
+    }) })).status).toBe(200);
+    const firstStats = await env.DB.prepare('SELECT statistics_json AS statistics FROM collector_runs WHERE run_id=?').bind('storage-counts-run-1').first<{ statistics: string }>();
+    expect(JSON.parse(firstStats!.statistics)).toMatchObject({ articleCount: 1, insertedArticleCount: 1, updatedArticleCount: 0, deduplicatedArticleCount: 0 });
+
+    await addTask('storage-counts-second');
+    const second = await claim('storage-counts-runner-b');
+    expect((await request(`/api/collector/tasks/${second.taskId}/result`, { method: 'POST', body: JSON.stringify({
+      leaseToken: second.leaseToken, runId: 'storage-counts-run-2', status: 'completed', articles: [firstArticle], statistics: { articleCount: 1 },
+    }) })).status).toBe(200);
+    const secondStats = await env.DB.prepare('SELECT statistics_json AS statistics FROM collector_runs WHERE run_id=?').bind('storage-counts-run-2').first<{ statistics: string }>();
+    expect(JSON.parse(secondStats!.statistics)).toMatchObject({ articleCount: 1, insertedArticleCount: 0, updatedArticleCount: 0, deduplicatedArticleCount: 1 });
+  });
+
   it('rejects an illegal mixed result and unconfirmed partial images before linking data', async () => {
     await addTask('invalid-partial');
     const task = await claim('invalid-runner');

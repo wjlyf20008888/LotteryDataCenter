@@ -1,5 +1,5 @@
 import { beijingDate, jsonResponse, nowIso, type CollectorParsingRules, type Env } from './domain';
-import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, normalizeCollectorListUrl, normalizeCollectorRules, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
+import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, normalizeCollectorListUrl, normalizeCollectorRules, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, validateSchedule, type ColumnInput, type SourceInput } from './collection-config';
 import { enqueueTask } from './collection-tasks';
 import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
 import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
@@ -394,7 +394,7 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
     && parsingRules.listScopeSelector.trim().length > 0;
   if (!forumColumn && !hostScopedHomePage && (!Number.isSafeInteger(parsedCategoryId) || parsedCategoryId < 1)) return bad('列表地址缺少有效栏目编号。');
   const categoryId = Number.isSafeInteger(parsedCategoryId) && parsedCategoryId > 0 ? parsedCategoryId : undefined;
-  const schedule = JSON.parse(row.scheduleJson) as Record<string, unknown>;
+  const schedule = validateSchedule(JSON.parse(row.scheduleJson));
   const autoArticle = row.articleLimitMode === 'auto';
   const autoImage = row.imageLimitMode === 'auto';
   const issueResolution = await resolveCurrentIssue(env);
@@ -411,8 +411,8 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
       collectionMode: row.committedCount > 0 ? 'incremental' : 'initial',
       ...(autoArticle ? { articleLimitMode: 'auto' } : { articleLimit: articleLimit ?? row.articleLimit, articleLimitMode: 'fixed' }),
       ...(autoImage ? { imageLimitMode: 'auto' } : { imageLimit: imageLimit ?? row.imageLimit, imageLimitMode: 'fixed' }),
-      maxRequests: Number(schedule.maxRequests ?? 500), timeBudgetSeconds: Number(schedule.timeBudgetSeconds ?? 600),
-      maxImages: Number(schedule.maxImages ?? 100), maxArticles: Number(schedule.maxArticles ?? 100),
+      maxRequests: schedule.maxRequests, timeBudgetSeconds: schedule.timeBudgetSeconds,
+      maxImages: schedule.maxImages, maxArticles: schedule.maxArticles,
       ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, issueEpoch: issueBinding?.issueEpoch, requireCurrentIssue: true, currentIssueResolution: issueBinding ?? issueResolution }),
       parsingRules: { ...parsingRules, maxPages: effectiveMaxPages }, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);

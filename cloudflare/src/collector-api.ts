@@ -708,6 +708,20 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
   return { statements };
 }
 
+type StorageClassification = 'inserted' | 'updated' | 'duplicate';
+
+async function classifyArticleStorage(env: Env, task: LeaseRow, article: CollectorArticleInput): Promise<StorageClassification> {
+  const [existingArticle, existingLedger] = await Promise.all([
+    env.DB.prepare('SELECT content_hash AS contentHash FROM articles WHERE source_id=? AND source_article_id=?')
+      .bind(task.sourceId, article.articleKey).first<{ contentHash: string }>(),
+    env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?')
+      .bind(article.ingestIdempotencyKey).first<{ status: string }>(),
+  ]);
+  if (existingLedger?.status === 'committed') return 'duplicate';
+  if (!existingArticle) return 'inserted';
+  return existingArticle.contentHash.toLowerCase() === article.contentHash.toLowerCase() ? 'duplicate' : 'updated';
+}
+
 function taskPayload(task: LeaseRow): Record<string, unknown> {
   try {
     const payload = JSON.parse(task.payload) as unknown;
@@ -953,11 +967,26 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
       }
     }
     const articleWriteStatements: D1PreparedStatement[] = [];
+    const storageCounts = { insertedArticleCount: 0, updatedArticleCount: 0, deduplicatedArticleCount: 0 };
     if (status === 'completed' || status === 'partial') {
       for (const article of articles as CollectorArticleInput[]) {
+        const classification = await classifyArticleStorage(env, lease, article);
         const prepared = await prepareArticleCommit(env, lease, article, now);
-        if (prepared) articleWriteStatements.push(...prepared.statements);
+        if (!prepared) {
+          storageCounts.deduplicatedArticleCount += 1;
+          continue;
+        }
+        articleWriteStatements.push(...prepared.statements);
+        if (classification === 'inserted') storageCounts.insertedArticleCount += 1;
+        else if (classification === 'updated') storageCounts.updatedArticleCount += 1;
+        else storageCounts.deduplicatedArticleCount += 1;
       }
+    }
+    if (status === 'completed' || status === 'partial') {
+      const parsedStatistics = JSON.parse(statistics) as unknown;
+      const statisticsObject = parsedStatistics && typeof parsedStatistics === 'object' && !Array.isArray(parsedStatistics)
+        ? parsedStatistics as Record<string, unknown> : {};
+      statistics = JSON.stringify({ ...statisticsObject, ...storageCounts });
     }
     const retryableFailure = status === 'failed' && lease.retryCount + 1 < 5;
     const next = status === 'partial' ? new Date(Date.now() + 60_000).toISOString()

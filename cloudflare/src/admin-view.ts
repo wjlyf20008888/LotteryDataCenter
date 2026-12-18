@@ -472,7 +472,7 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
     <dt>GitHub Run</dt><dd>${dispatch.githubRunUrl ? `<a href="${escapeHtml(dispatch.githubRunUrl)}" target="_blank" rel="noreferrer">${escapeHtml(dispatch.actionsRunId ?? '等待中')}</a>` : escapeHtml(dispatch.actionsRunId ?? '等待中')}</dd>
     ${times.map(([name, value]) => `<dt>${name}</dt><dd>${waiting(value)} <small>北京时间</small></dd>`).join('')}
     <dt>最后错误</dt><dd>${escapeHtml(dispatch.lastError ?? dispatch.runError ?? '—')}</dd><dt>错误代码</dt><dd>${escapeHtml(dispatch.lastErrorCode ?? '—')}</dd>
-    <dt>采集统计</dt><dd>候选 ${escapeHtml(metric('candidateCount'))}；识别期号 ${escapeHtml(detectedIssueCounts)}；解析成功 ${escapeHtml(metric('articleCount'))}；失败 ${escapeHtml(metric('failedCount'))}；图片 ${escapeHtml(metric('imageCount'))}；请求 ${escapeHtml(metric('requestCount'))}；耗时 ${escapeHtml(metric('wallTimeMs'))} ms${failureDetails}</dd>
+    <dt>采集统计</dt><dd>候选 ${escapeHtml(metric('candidateCount'))}；识别期号 ${escapeHtml(detectedIssueCounts)}；解析成功 ${escapeHtml(metric('articleCount'))}；新增入库 ${escapeHtml(metric('insertedArticleCount'))}；更新 ${escapeHtml(metric('updatedArticleCount'))}；重复跳过 ${escapeHtml(metric('deduplicatedArticleCount'))}；失败 ${escapeHtml(metric('failedCount'))}；图片 ${escapeHtml(metric('imageCount'))}；请求 ${escapeHtml(metric('requestCount'))}；耗时 ${escapeHtml(metric('wallTimeMs'))} ms${failureDetails}</dd>
     <dt>分发耗时</dt><dd>${duration(durations.dispatchMs)}</dd><dt>排队耗时</dt><dd>${duration(durations.queueMs)}</dd><dt>采集耗时</dt><dd>${duration(durations.collectionMs)}</dd><dt>总耗时</dt><dd>${duration(durations.totalMs)}</dd>
   </dl><a class="secondary button-link" href="/admin/collection">返回采集任务</a></section>`;
 }

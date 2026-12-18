@@ -119,6 +119,25 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE column_id=? AND window_key LIKE 'dynamic:%'").bind(columnId).first<number>('count')).toBe(1);
   });
 
+  it('upgrades the legacy safety tuple for new manual tasks without changing auto mode', async () => {
+    await updateColumn(env, columnId, {
+      columnKey: 'news', name: '旧安全参数栏目', listUrl: `${origin}/list.aspx?id=1`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+      articleLimitMode: 'auto', imageLimitMode: 'auto', autoScheduleEnabled: false,
+      schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai', maxPages: 20, maxRequests: 120, timeBudgetSeconds: 180, maxImages: 32, maxArticles: 100 },
+    });
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
+    try {
+      const manual = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/1/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ currentIssue: 341 }) }), env, '/api/admin/columns/1/run');
+      expect(manual?.status).toBe(201);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+    }
+    const stored = await env.DB.prepare('SELECT payload_json AS payload FROM collection_tasks ORDER BY id DESC LIMIT 1').first<{ payload: string }>();
+    expect(JSON.parse(stored!.payload)).toMatchObject({ maxPages: 20, maxRequests: 500, timeBudgetSeconds: 600, maxImages: 100, maxArticles: 100, articleLimitMode: 'auto', imageLimitMode: 'auto' });
+  });
+
   it('loads legacy numeric auto-schedule flags without breaking source management', async () => {
     await env.DB.prepare('UPDATE source_columns SET schedule_json=? WHERE id=?').bind(JSON.stringify({
       intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai',

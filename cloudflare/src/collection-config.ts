@@ -277,11 +277,20 @@ export function validateSchedule(value: unknown): CollectionScheduleConfig {
   if (schedule.timezone !== undefined && schedule.timezone !== 'Asia/Shanghai') throw new Error('Only Asia/Shanghai is supported');
   const articleLimit = boundedInt(schedule.articleLimit, 'schedule.articleLimit', 1, 1, 100);
   const imageLimit = boundedInt(schedule.imageLimit, 'schedule.imageLimit', 1, 0, 100);
-  const maxPages = positiveInt(schedule.maxPages, 'schedule.maxPages', 20, 100);
-  const maxRequests = positiveInt(schedule.maxRequests, 'schedule.maxRequests', 500, 1000);
-  const timeBudgetSeconds = positiveInt(schedule.timeBudgetSeconds, 'schedule.timeBudgetSeconds', 600, 900);
-  const maxImages = boundedInt(schedule.maxImages, 'schedule.maxImages', 100, 0, 100);
-  const maxArticles = positiveInt(schedule.maxArticles, 'schedule.maxArticles', 100, 500);
+  let maxPages = positiveInt(schedule.maxPages, 'schedule.maxPages', 20, 100);
+  let maxRequests = positiveInt(schedule.maxRequests, 'schedule.maxRequests', 500, 1000);
+  let timeBudgetSeconds = positiveInt(schedule.timeBudgetSeconds, 'schedule.timeBudgetSeconds', 600, 900);
+  let maxImages = boundedInt(schedule.maxImages, 'schedule.maxImages', 100, 0, 100);
+  let maxArticles = positiveInt(schedule.maxArticles, 'schedule.maxArticles', 100, 500);
+  // Existing Preview rows created with the original defaults used this exact
+  // safety tuple. Treat that tuple as a legacy default so new manual and
+  // scheduled tasks do not silently inherit the old 120-request/180-second
+  // cap. Any explicitly changed value remains untouched.
+  if (maxPages === 20 && maxRequests === 120 && timeBudgetSeconds === 180 && maxImages === 32 && maxArticles === 100) {
+    maxRequests = 500;
+    timeBudgetSeconds = 600;
+    maxImages = 100;
+  }
   const storedAutoSchedule = schedule.autoScheduleEnabled;
   if (storedAutoSchedule !== undefined && storedAutoSchedule !== true && storedAutoSchedule !== false && storedAutoSchedule !== 0 && storedAutoSchedule !== 1) {
     throw new Error('schedule.autoScheduleEnabled is invalid');
