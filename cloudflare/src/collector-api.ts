@@ -1,6 +1,6 @@
 import { digestToHex, IncrementalSha256 } from './incremental-sha256';
 import { handleFixtureAuthProbe } from './fixture-auth';
-import { claimTask, recoverExpiredDynamicTasks, type ClaimedTask, type ExecutionMode } from './collection-tasks';
+import { claimTask, finalizeCollectorRunAfterRunnerStatus, recoverExpiredDynamicTasks, type ClaimedTask, type ExecutionMode } from './collection-tasks';
 import { nowIso, sha256Hex, type CollectorParsingRules, type CollectorResumeState, type Env } from './domain';
 import { dispatchStaleSeconds } from './github-dispatch';
 import { normalizeCollectorListUrl, normalizeCollectorRules } from './collection-config';
@@ -490,6 +490,9 @@ async function finishCollectorRun(request: Request, env: Env, executionMode: Exe
     WHERE dispatch_key=? AND execution_mode=? AND external_run_id=? AND runner_status IN ('started','partial')`)
     .bind(dispatchStatus, status, dispatchState, status, now, now, retryAt, lastError, status === 'completed' ? null : `collector_${status}`, now, dispatchKey, executionMode, runId).run();
   if (updated.meta.changes !== 1) return error('分发运行租约已失效或已完成。', 409);
+  const dispatch = await env.DB.prepare('SELECT task_ids_json AS taskIdsJson FROM collector_dispatches WHERE dispatch_key=? AND execution_mode=?')
+    .bind(dispatchKey, executionMode).first<{ taskIdsJson: string }>();
+  if (dispatch) await finalizeCollectorRunAfterRunnerStatus(env, parseDispatchTaskIds(dispatch.taskIdsJson), status, new Date(now), executionMode);
   return ok({ ok: true, dispatchKey, runId, status, dispatchState });
 }
 

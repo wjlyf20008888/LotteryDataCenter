@@ -181,6 +181,83 @@ export async function recoverExpiredDynamicTasks(env: Env, clock: Date, executio
   `).bind(maxFailures, now, executionMode).run();
 }
 
+/**
+ * Close a dynamic Collector Run when the GitHub runner has ended without
+ * submitting a terminal Result. The 0016 trigger remains the single owner of
+ * the task projection; a temporary recovery lease satisfies its guard and
+ * prevents a late callback from writing into the task.
+ */
+export async function finalizeCollectorRunAfterRunnerStatus(
+  env: Env,
+  taskIds: number[],
+  runnerStatus: string,
+  clock: Date,
+  executionMode: ExecutionMode = 'normal',
+): Promise<void> {
+  const now = clock.toISOString();
+  for (const taskId of [...new Set(taskIds)]) {
+    const task = await env.DB.prepare(`SELECT id,active_run_id AS activeRunId,retry_count AS retryCount,cancel_requested AS cancelRequested,
+        payload_json AS payload,status
+      FROM collection_tasks WHERE id=? AND column_id IS NOT NULL AND execution_mode=? AND status='running'`)
+      .bind(taskId, executionMode).first<{ id: number; activeRunId: string; retryCount: number; cancelRequested: number; payload: string; status: string }>();
+    if (!task) continue;
+
+    let configuredRetries = maxFailures;
+    try {
+      const payload = JSON.parse(task.payload) as { maxRetries?: unknown };
+      if (Number.isSafeInteger(payload.maxRetries) && Number(payload.maxRetries) >= 0 && Number(payload.maxRetries) <= 10) configuredRetries = Number(payload.maxRetries);
+    } catch {
+      // Keep the fail-closed platform default for malformed payloads.
+    }
+    const cancelled = task.cancelRequested === 1 || runnerStatus === 'cancelled';
+    const partial = runnerStatus === 'partial';
+    const terminal = !cancelled && !partial && task.retryCount + 1 >= configuredRetries;
+    const retryable = !cancelled && !terminal;
+    const next = cancelled || terminal ? null : new Date(clock.getTime() + (partial ? 60_000 : 60_000 * 2 ** Math.min(task.retryCount, 4))).toISOString();
+    const targetStatus = cancelled ? 'cancelled' : partial || retryable ? 'queued' : 'failed';
+    const targetProgress = cancelled ? 'cancelled' : partial ? 'partial' : retryable ? 'retry_wait' : 'failed';
+    const message = cancelled
+      ? 'Collector runner cancelled before Result submission'
+      : partial
+        ? 'Collector runner reported partial without a terminal Result'
+        : runnerStatus === 'completed'
+          ? 'Collector runner completed without a terminal Result'
+          : `Collector runner reported ${runnerStatus}`;
+    if (!task.activeRunId) {
+      // A runner can terminate after claiming a task but before its first
+      // progress heartbeat creates collector_runs. There is no finalization
+      // trigger to project in that case, so close the task with the same
+      // guarded state transition used by the trigger.
+      await env.DB.prepare(`UPDATE collection_tasks SET status=?,progress=?,retry_count=retry_count+?,next_run_at=?,retry_after=?,last_error=?,finished_at=?,cancel_requested=CASE WHEN ?=1 THEN 1 ELSE cancel_requested END,
+          lease_token=NULL,lease_expires_at=NULL,dispatch_after=NULL,locked_at=NULL,active_run_id=NULL,updated_at=?
+        WHERE id=? AND status='running' AND active_run_id IS NULL AND execution_mode=?`)
+        .bind(targetStatus, targetProgress, cancelled || partial ? 0 : 1, next, next, message, cancelled || terminal ? now : null, cancelled ? 1 : 0, now, task.id, executionMode)
+        .run();
+      continue;
+    }
+    const recoveryToken = crypto.randomUUID();
+    const recoveryLease = new Date(clock.getTime() + leaseMs).toISOString();
+
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE collection_tasks SET lease_token=?,lease_expires_at=?,updated_at=?
+        WHERE id=? AND status='running' AND active_run_id=? AND execution_mode=?`)
+        .bind(recoveryToken, recoveryLease, now, task.id, task.activeRunId, executionMode),
+      env.DB.prepare(`UPDATE collector_runs SET status='failed',error=?,target_task_status=?,target_task_progress=?,target_next_run_at=?,
+          target_retry_after=?,target_finished_at=?,target_last_error=?,target_retry_count_delta=?,updated_at=?
+        WHERE run_id=? AND task_id=? AND status='running' AND EXISTS (
+          SELECT 1 FROM collection_tasks WHERE id=? AND active_run_id=? AND lease_token=? AND status='running' AND lease_expires_at>?
+        )`)
+        .bind(message, targetStatus, targetProgress, next, next, cancelled || terminal ? now : null, message, cancelled || partial ? 0 : 1, now,
+          task.activeRunId, task.id, task.id, task.activeRunId, recoveryToken, now),
+      // If another request finalized the Run between the read and this batch,
+      // release only the temporary lease. A successful trigger projection has
+      // already cleared it.
+      env.DB.prepare(`UPDATE collection_tasks SET lease_token=NULL,lease_expires_at=NULL,active_run_id=NULL,updated_at=?
+        WHERE id=? AND status='running' AND lease_token=? AND active_run_id=?`).bind(now, task.id, recoveryToken, task.activeRunId),
+    ]);
+  }
+}
+
 export async function dispatchDueTasks(env: Env, clock: Date): Promise<void> {
   const queue = env.COLLECTION_QUEUE;
   if (!queue) throw new Error('Collection queue binding is required');

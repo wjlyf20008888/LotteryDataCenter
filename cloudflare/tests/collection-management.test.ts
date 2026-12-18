@@ -436,6 +436,52 @@ describe('dynamic collection management and collector contract', () => {
     }
   });
 
+  it('finalizes a dynamic task when the runner fails before submitting a Result', async () => {
+    await enqueueTask(env, {
+      key: 'runner-failure-reconcile', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list.aspx?id=1`, maxRetries: 3 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const task = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='runner-failure-reconcile'").first<{ id: number }>();
+    const dispatchKey = 'collector:runner-failure-reconcile';
+    const now = new Date('2026-12-05T00:00:00.000Z').toISOString();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+      VALUES(?,'accepted',?,1,?,?,?)`).bind(dispatchKey, JSON.stringify([task!.id]), now, now, now).run();
+    expect((await request('/api/collector/runs/queued', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-run-reconcile', runnerId: 'runner-reconcile' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect((await request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-run-reconcile', runnerId: 'runner-reconcile' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    const claimed = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'runner-reconcile', maxTasks: 1, dispatchKey }), headers: { 'content-type': 'application/json' } });
+    expect(claimed.status).toBe(200);
+    const claimedBody = await claimed.json() as { tasks: Array<{ leaseToken: string }> };
+    expect(claimedBody.tasks).toHaveLength(1);
+    const progress = await request(`/api/collector/tasks/${task!.id}/progress`, {
+      method: 'POST',
+      body: JSON.stringify({ leaseToken: claimedBody.tasks[0].leaseToken, runId: 'collector-run-reconcile', dispatchRunId: 'github-run-reconcile', progress: 'running', statistics: {} }),
+      headers: { 'content-type': 'application/json' },
+    });
+    expect(progress.status).toBe(200);
+    const finished = await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-run-reconcile', status: 'failed' }), headers: { 'content-type': 'application/json' } });
+    expect(finished.status).toBe(200);
+    expect(await env.DB.prepare('SELECT status,progress,active_run_id AS activeRunId FROM collection_tasks WHERE id=?').bind(task!.id).first()).toMatchObject({ status: 'queued', progress: 'retry_wait', activeRunId: null });
+    expect(await env.DB.prepare('SELECT status,error FROM collector_runs WHERE task_id=?').bind(task!.id).first()).toMatchObject({ status: 'failed', error: 'Collector runner reported failed' });
+  });
+
+  it('closes a claimed task when the runner exits before creating a Collector Run', async () => {
+    await enqueueTask(env, {
+      key: 'runner-exits-before-heartbeat', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list.aspx?id=1`, maxRetries: 3 },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const task = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='runner-exits-before-heartbeat'").first<{ id: number }>();
+    const dispatchKey = 'collector:runner-exits-before-heartbeat';
+    const now = new Date('2026-12-05T00:00:00.000Z').toISOString();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at)
+      VALUES(?,'accepted',?,1,?,?,?)`).bind(dispatchKey, JSON.stringify([task!.id]), now, now, now).run();
+    expect((await request('/api/collector/runs/queued', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-run-no-heartbeat', runnerId: 'runner-no-heartbeat' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect((await request('/api/collector/runs/start', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-run-no-heartbeat', runnerId: 'runner-no-heartbeat' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect((await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'runner-no-heartbeat', maxTasks: 1, dispatchKey }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect((await request('/api/collector/runs/status', { method: 'POST', body: JSON.stringify({ dispatchKey, runId: 'github-run-no-heartbeat', status: 'failed' }), headers: { 'content-type': 'application/json' } })).status).toBe(200);
+    expect(await env.DB.prepare('SELECT status,progress,active_run_id AS activeRunId FROM collection_tasks WHERE id=?').bind(task!.id).first()).toMatchObject({ status: 'queued', progress: 'retry_wait', activeRunId: null });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_runs WHERE task_id=?').bind(task!.id).first<number>('count')).toBe(0);
+  });
+
   it('persists queued, starting, running and succeeded dispatch states', async () => {
     await enqueueTask(env, {
       key: 'dispatch-state-task', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
