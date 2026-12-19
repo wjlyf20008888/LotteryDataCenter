@@ -8,7 +8,7 @@ import worker from '../src/index';
 
 const localToken = 'local-only-preflight-token';
 const pepper = '08'.repeat(32);
-const adminPassword = 'isolated test password only';
+const adminPassword = 'test-password-only';
 const origin = 'https://preflight.invalid';
 const png = Uint8Array.from(Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jBFsAAAAASUVORK5CYII=',
@@ -306,7 +306,7 @@ describe('Cloudflare local deployment preflight', () => {
     }
   });
 
-  it('round-trips D1/R2 fixtures and withholds unapproved, off-target and expired content', async () => {
+  it('round-trips D1/R2 fixtures and withholds off-target and expired content after review-gate removal', async () => {
     const approvedSource = await ensureSource(env, 'local-approved', 'https://approved.invalid');
     const unapprovedSource = await ensureSource(env, 'local-unapproved', 'https://unapproved.invalid');
     await env.DB.prepare("UPDATE sources SET license_status='approved' WHERE id=?").bind(approvedSource).run();
@@ -341,7 +341,9 @@ describe('Cloudflare local deployment preflight', () => {
     expect(image).toBeTypeOf('number');
     const link = (article: number) => env.DB.prepare('INSERT INTO article_images(article_id,image_id) VALUES(?,?)').bind(article, image).run();
     await link(pending);
-    expect((await request('/api/v1/images/' + image, localToken)).status).toBe(404);
+    // Migration 0014 removes review_status as a publication gate. The pending
+    // label is retained for clients, but an approved source/archive remains visible.
+    expect((await request('/api/v1/images/' + image, localToken)).status).toBe(200);
     await link(visible);
 
     const imageResponse = await request('/api/v1/images/' + image, localToken);
@@ -352,7 +354,7 @@ describe('Cloudflare local deployment preflight', () => {
       .bind(nowIso(), nowIso()).run();
     const cookie = sessionCookie(await login(adminPassword, origin, '192.0.2.9'));
     const dashboard = await (await adminRequest('/admin', { headers: { cookie } })).text();
-    expect(metricCounts(dashboard)).toEqual([2, 1, 1, 1]);
+    expect(metricCounts(dashboard)).toEqual([2, 2, 1, 1]);
     expect(dashboard).not.toContain('暂无归档、已发布资料或失败任务。');
     const articleModule = await adminRequest('/admin/articles', { headers: { cookie } });
     expect(await articleModule.text()).toContain('Local test fixture');
@@ -360,15 +362,15 @@ describe('Cloudflare local deployment preflight', () => {
     expect((await request('/api/v1/images/' + image, localToken)).status).toBe(404);
 
     const list = await (await request('/api/v1/articles?date=' + date, localToken)).json<{ items: Array<{ id: number }> }>();
-    expect(list.items.map(({ id }) => id)).toEqual([visible]);
-    for (const id of [pending, other, unapproved, expired]) {
+    expect(list.items.map(({ id }) => id).sort((a, b) => a - b)).toEqual([visible, pending].sort((a, b) => a - b));
+    for (const id of [other, unapproved, expired]) {
       expect((await request('/api/v1/articles/' + id, localToken)).status).toBe(404);
     }
     const archive = await (await request('/api/v1/archives/' + date + '/articles', localToken)).json<{ articles: Array<{ id: number }> }>();
-    expect(archive.articles.map(({ id }) => id)).toEqual([visible]);
-    expect(archive.articles[0]).not.toHaveProperty('bodyHtml');
+    expect(archive.articles.map(({ id }) => id).sort((a, b) => a - b)).toEqual([visible, pending].sort((a, b) => a - b));
+    expect(archive.articles.find(({ id }) => id === visible)).not.toHaveProperty('bodyHtml');
     const feed = await (await request('/api/v1/sync/changes', localToken)).json<{ changes: Array<{ entityId: number }> }>();
-    expect(feed.changes.map(({ entityId }) => entityId)).toEqual([visible]);
+    expect(feed.changes.map(({ entityId }) => entityId).sort((a, b) => a - b)).toEqual([visible, pending].sort((a, b) => a - b));
   });
 
   it('keeps the 14-day retention boundary and emits the existing expiry sync event', async () => {

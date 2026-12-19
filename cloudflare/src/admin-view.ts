@@ -381,6 +381,12 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
       <label><input type="checkbox" name="autoScheduleEnabled" value="1" checked> 启用自动调度</label>
       <button type="submit">新增栏目</button>
     </form>
+    <form class="config-form compact" action="/admin/sources/${source.id}/columns/bulk-create" method="post">
+      ${csrfField(csrf)}<h3>批量新增栏目</h3>
+      <p class="muted">仅用于受控注册已核验栏目。每项需包含 columnKey、name、listUrl、articleLinkSelector、titleSelector、bodySelector；批量写入默认使用 Auto，自动调度保持关闭。</p>
+      <label>栏目 JSON 数组<textarea name="columnsJson" rows="6" required placeholder='[{"columnKey":"amzc-text-1","name":"澳门挂牌","listUrl":"https://b.amzc.cc/list.aspx?id=1","articleLinkSelector":"a[href*=&quot;article.aspx?id=&quot;]","titleSelector":"h1","bodySelector":"div.box"}]'></textarea></label>
+      <button type="submit">批量新增栏目</button>
+    </form>
   </details>`;
 }
 
@@ -419,10 +425,12 @@ function columnEditForm(column: SourceOverview['columns'][number], csrf: string)
   </details>`;
 }
 
-export function sourcesContent(sources: SourceOverview[], csrf: string): string {
+export function sourcesContent(sources: SourceOverview[], csrf: string, bulkCreated = 0): string {
+  const notice = bulkCreated > 0 ? `<p class="notice success" role="status">已批量新增 ${bulkCreated} 个栏目；自动调度保持关闭。</p>` : '';
   return `<section class="panel">
     <h2>动态来源与栏目</h2>
     <p class="muted">配置保存到 D1；调度器只登记任务，网页采集由授权的 GitHub 执行器完成。</p>
+    ${notice}
     <form class="config-form" action="/admin/sources/create" method="post">
       ${csrfField(csrf)}<h3>新增来源</h3>
       <div class="form-grid">

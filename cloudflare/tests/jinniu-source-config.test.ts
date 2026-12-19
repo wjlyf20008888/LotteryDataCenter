@@ -87,4 +87,17 @@ describe('Jinniu source registration contract', () => {
       });
     }
   });
+
+  it('reuses the AMZC adapter for newly registered namespaced columns', () => {
+    const rules = normalizeCollectorRules('amzc-gallery-86', {
+      articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'body',
+    });
+    expect(rules).toMatchObject({
+      articleLinkSelector: 'a[href*="article.aspx?id="]',
+      listScopeSelector: 'div.white-box:has(> .list-title)',
+      siteHost: 'b.amzc.cc',
+      contentPolicy: 'current-lottery',
+      imageMode: 'article',
+    });
+  });
 });

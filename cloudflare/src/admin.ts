@@ -7,7 +7,7 @@ import { clearAdminCookie, getAdminSession, revokeAdminSession, signInAdmin } fr
 import { hasTrustedRequestSource, issueLoginCsrf, sessionCsrfToken, trustedAdminOrigin, verifyLoginCsrf, verifySessionCsrf } from './admin-csrf';
 import { isAdminPepper, normalizeAdminUsername } from './admin-password';
 import { getDispatchDetailData, handleCollectionAdminApi } from './collection-admin';
-import { createColumn, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
+import { createColumn, createColumns, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCollectionDates, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
@@ -39,17 +39,17 @@ function methodNotAllowed(allowed: string): Response {
   });
 }
 
-async function smallBody(request: Request, type: string): Promise<string | null> {
+async function smallBody(request: Request, type: string, maxBytes = bodyLimit): Promise<string | null> {
   const contentType = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   if (contentType !== type || !request.body) return null;
   const reader = request.body.getReader();
-  const bytes = new Uint8Array(bodyLimit);
+  const bytes = new Uint8Array(maxBytes);
   let offset = 0;
   try {
     while (true) {
       const chunk = await reader.read();
       if (chunk.done) return new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
-      if (offset + chunk.value.byteLength > bodyLimit) {
+      if (offset + chunk.value.byteLength > maxBytes) {
         await reader.cancel();
         return null;
       }
@@ -106,8 +106,8 @@ async function dashboardMetrics(env: Env) {
   return metrics;
 }
 
-async function pageForm(request: Request): Promise<URLSearchParams | null> {
-  const body = await smallBody(request, 'application/x-www-form-urlencoded');
+async function pageForm(request: Request, maxBytes = bodyLimit): Promise<URLSearchParams | null> {
+  const body = await smallBody(request, 'application/x-www-form-urlencoded', maxBytes);
   return body === null ? null : new URLSearchParams(body);
 }
 
@@ -156,12 +156,25 @@ function columnInputFromForm(form: URLSearchParams): ColumnInput {
   };
 }
 
+function bulkColumnInput(value: unknown): ColumnInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('bulk column item is invalid');
+  const item = value as Record<string, unknown>;
+  const textValue = (key: string): string => typeof item[key] === 'string' ? item[key] as string : '';
+  return {
+    columnKey: textValue('columnKey'), name: textValue('name'), listUrl: textValue('listUrl'),
+    parsingRules: { articleLinkSelector: textValue('articleLinkSelector'), titleSelector: textValue('titleSelector'), bodySelector: textValue('bodySelector') },
+    schedule: { intervalMinutes: 30, startTime: '08:00', endTime: '20:30', timezone: 'Asia/Shanghai', articleLimit: 1, imageLimit: 1,
+      maxPages: 20, maxRequests: 500, timeBudgetSeconds: 600, maxImages: 100, maxArticles: 100, autoScheduleEnabled: false },
+    articleLimit: 1, imageLimit: 1, articleLimitMode: 'auto', imageLimitMode: 'auto', autoScheduleEnabled: false, isEnabled: true,
+  };
+}
+
 async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
   if (request.method !== 'POST' || !session) return null;
-  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
+  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|columns\/bulk-create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
   if (!isCollectionAction) return null;
   if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
-  const form = await pageForm(request);
+  const form = await pageForm(request, path.endsWith('/columns/bulk-create') ? 65536 : bodyLimit);
   if (!form || !await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
   try {
     if (path === '/admin/schedule/control') {
@@ -183,6 +196,16 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
     if (sourceColumnCreate) {
       await createColumn(env, Number(sourceColumnCreate[1]), columnInputFromForm(form));
       return redirect('/admin/sources');
+    }
+    const sourceColumnBulkCreate = path.match(/^\/admin\/sources\/(\d+)\/columns\/bulk-create$/);
+    if (sourceColumnBulkCreate) {
+      const raw = form.get('columnsJson');
+      if (!raw) return errorResponse('批量栏目数据为空。', 400);
+      let parsed: unknown;
+      try { parsed = JSON.parse(raw); } catch { return errorResponse('批量栏目 JSON 无效。', 400); }
+      if (!Array.isArray(parsed)) return errorResponse('批量栏目必须是数组。', 400);
+      const ids = await createColumns(env, Number(sourceColumnBulkCreate[1]), parsed.map(bulkColumnInput));
+      return redirect(`/admin/sources?bulkCreated=${ids.length}`);
     }
     const columnEdit = path.match(/^\/admin\/columns\/(\d+)\/edit$/);
     if (columnEdit) {
@@ -333,7 +356,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       articles: Number(url.searchParams.get('articles') ?? 0),
       images: Number(url.searchParams.get('images') ?? 0),
     } : undefined); break;
-    case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf); break;
+    case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf, Number(url.searchParams.get('bulkCreated') ?? 0)); break;
     case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), csrf); break;
     case '/admin/collection': {
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,

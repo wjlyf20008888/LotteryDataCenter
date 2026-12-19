@@ -127,6 +127,9 @@ const jinniuHost = 'wuujou.8onmt-kne3l-yqdoqc.cyou';
 // column keys (for example, the old `gold-color` column).
 const amzcHost = 'b.amzc.cc';
 const amzcColumns = new Set(['amzc-gold-color', 'amzc-premium-images', 'amzc-advanced-images', 'amzc-hanging-color']);
+function isAmzcColumn(columnKey: string): boolean {
+  return amzcColumns.has(columnKey) || columnKey.startsWith('amzc-');
+}
 const amzcPrimaryDetailBlock = 'div.box:has(> table td b):not(:has(> table td a))';
 const amzcPrimaryDetailImage = `${amzcPrimaryDetailBlock} img`;
 
@@ -161,7 +164,7 @@ export function normalizeCollectorRules(columnKey: string, value: CollectorParsi
         ? { staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]' } : {}),
     };
   }
-  if (amzcColumns.has(columnKey)) {
+  if (isAmzcColumn(columnKey)) {
     return {
       ...value,
       articleLinkSelector: 'a[href*="article.aspx?id="]',
@@ -477,6 +480,31 @@ export async function createColumn(env: Env, sourceId: number, input: ColumnInpu
     value.articleLimit, value.imageLimit, value.articleLimitMode, value.imageLimitMode, value.autoScheduleEnabled, value.isEnabled, 1, now, now).first<{ id: number }>();
   if (!row) throw new Error('column was not created');
   return row.id;
+}
+
+/**
+ * Create a validated group of columns in one D1 batch. This is an admin-only
+ * helper used by the source-management bulk registration form; it does not
+ * create tasks or enable scheduling.
+ */
+export async function createColumns(env: Env, sourceId: number, inputs: ColumnInput[]): Promise<number[]> {
+  if (!Array.isArray(inputs) || inputs.length < 1 || inputs.length > 120) throw new Error('columns must contain 1-120 items');
+  const source = await env.DB.prepare('SELECT id FROM sources WHERE id=?').bind(sourceId).first<{ id: number }>();
+  if (!source) throw new Error('source not found');
+  const options = { allowLocalTestEndpoints: env.WORKER_ENVIRONMENT === 'local', allowPublicHttpsPorts: configuredPublicHttpsPorts(env), allowPublicHttpsHosts: configuredPublicHttpsHosts(env) };
+  const values = inputs.map((input) => validateColumnInput(input, options));
+  const keys = values.map((value) => value.columnKey);
+  if (new Set(keys).size !== keys.length) throw new Error('duplicate columnKey in bulk request');
+  const existing = await env.DB.prepare(`SELECT column_key AS columnKey FROM source_columns WHERE source_id=? AND column_key IN (${keys.map(() => '?').join(',')})`)
+    .bind(sourceId, ...keys).all<{ columnKey: string }>();
+  const existingKeys = new Set((existing.results ?? []).map((row) => String(row.columnKey)));
+  const duplicate = keys.find((key) => existingKeys.has(key));
+  if (duplicate) throw new Error(`column already exists: ${duplicate}`);
+  const now = nowIso();
+  const results = await env.DB.batch(values.map((value) => env.DB.prepare(`INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,article_limit,image_limit,article_limit_mode,image_limit_mode,auto_schedule_enabled,is_enabled,rules_version,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).bind(sourceId, value.columnKey, value.name, value.listUrl, value.rulesJson, value.scheduleJson,
+    value.articleLimit, value.imageLimit, value.articleLimitMode, value.imageLimitMode, value.autoScheduleEnabled, value.isEnabled, 1, now, now)));
+  return results.map((result) => Number((result as { results?: Array<{ id?: unknown }> }).results?.[0]?.id)).filter((id) => Number.isSafeInteger(id) && id > 0);
 }
 
 export async function updateColumn(env: Env, id: number, input: ColumnInput): Promise<void> {

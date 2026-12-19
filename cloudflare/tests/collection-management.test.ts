@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import worker from '../src/index';
 import { runCollectionQueue } from '../src/collector';
-import { createColumn, createSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, validateColumnInput, validateSourceInput } from '../src/collection-config';
+import { createColumn, createColumns, createSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, validateColumnInput, validateSourceInput } from '../src/collection-config';
 import { enqueueDueDynamicColumns } from '../src/collection-schedule';
 import { runScheduled } from '../src/scheduler';
 import { handleCollectionAdminApi } from '../src/collection-admin';
@@ -74,6 +74,31 @@ describe('dynamic collection management and collector contract', () => {
     expect(await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'))).toBe(0);
     const claimedAfterDisable = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'disabled-source-worker' }), headers: { 'content-type': 'application/json' } });
     expect((await claimedAfterDisable.json() as { tasks: unknown[] }).tasks).toHaveLength(0);
+  });
+
+  it('bulk-registers namespaced AMZC columns without creating tasks or enabling scheduling', async () => {
+    const ids = await createColumns(env, sourceId, [
+      {
+        columnKey: 'amzc-gallery-86', name: '精版好图', listUrl: `${origin}/list.aspx?id=86`,
+        parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'div.box' }, articleLimitMode: 'auto', imageLimitMode: 'auto', autoScheduleEnabled: false,
+      },
+      {
+        columnKey: 'amzc-gallery-87', name: '高级彩图', listUrl: `${origin}/list.aspx?id=87`,
+        parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'div.box' }, articleLimitMode: 'auto', imageLimitMode: 'auto', autoScheduleEnabled: false,
+      },
+    ]);
+    expect(ids).toHaveLength(2);
+    const rows = await env.DB.prepare(`SELECT column_key AS key, article_limit_mode AS articleMode, image_limit_mode AS imageMode,
+      auto_schedule_enabled AS autoSchedule, is_enabled AS enabled FROM source_columns WHERE id IN (?,?) ORDER BY id`).bind(...ids).all();
+    expect(rows.results).toEqual([
+      { key: 'amzc-gallery-86', articleMode: 'auto', imageMode: 'auto', autoSchedule: 0, enabled: 1 },
+      { key: 'amzc-gallery-87', articleMode: 'auto', imageMode: 'auto', autoSchedule: 0, enabled: 1 },
+    ]);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(...ids).first<number>('count')).toBe(0);
+    await expect(createColumns(env, sourceId, [{
+      columnKey: 'amzc-gallery-86', name: '重复栏目', listUrl: `${origin}/list.aspx?id=86`,
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'div.box' }, articleLimitMode: 'auto', imageLimitMode: 'auto', autoScheduleEnabled: false,
+    }])).rejects.toThrow('column already exists');
   });
 
   it('propagates the manual one-article limit to the collector task contract', async () => {
