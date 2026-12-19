@@ -6,6 +6,7 @@ export { parseCollectorJob } from './task.js';
 export { evaluateIssue, isCurrentIssue, resolveIssue, resolveLatestIssue } from './current-issue.js';
 export { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './parsing/image-parsers.js';
 export { NINE_NINE_THREE_THREE_FOUR_FIVE_CHANNELS, NINE_NINE_THREE_THREE_FOUR_FIVE_FORUM_CHANNELS, NINE_NINE_THREE_THREE_FOUR_FIVE_HOSTS } from './parsing/993345-rules.js';
+export { AMZC_CANONICAL_HOST, AMZC_COLUMNS, AMZC_FALLBACK_HOST } from './parsing/amzc-rules.js';
 export { parseForumPostPage } from './parsing/forum-parser.js';
 export { resolveGalleryIssue } from './parsing/gallery-issue-resolver.js';
 export { assertArticleLimit, assertAutomaticBounds, CloudflareCollectorClient, ControlPlaneError, resolveControlPlaneUrl } from './control-plane/client.js';

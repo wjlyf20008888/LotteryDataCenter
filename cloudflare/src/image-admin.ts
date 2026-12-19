@@ -1,10 +1,15 @@
-import type { Env } from './domain';
+import { beijingDayUtcRange, type Env } from './domain';
+import type { CollectionDateOption } from './article-admin';
 
 export interface ImageListQuery {
   q: string;
   sourceId?: number;
   columnId?: number;
   issueNo?: number;
+  collectionDate?: string;
+  allDates?: boolean;
+  collectedFrom?: string;
+  collectedTo?: string;
   offset: number;
   limit: number;
 }
@@ -54,12 +59,20 @@ export function parseImageListQuery(search: URLSearchParams): ImageListQuery {
     sourceId: sourceId > 0 ? sourceId : undefined,
     columnId: columnId > 0 ? columnId : undefined,
     issueNo: issueNo > 0 ? issueNo : undefined,
+    collectionDate: dateFilter(search.get('collectionDate')),
+    allDates: search.get('allDates') === '1',
+    collectedFrom: dateFilter(search.get('collectedFrom')),
+    collectedTo: dateFilter(search.get('collectedTo')),
     offset: integer(search.get('offset'), 0, 1_000_000),
     limit: Math.max(1, Math.min(50, integer(search.get('limit'), 20, 50) || 20)),
   };
 }
 
-function where(query: ImageListQuery): { sql: string; params: Array<string | number> } {
+function dateFilter(value: string | null): string | undefined {
+  return value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : undefined;
+}
+
+function where(query: ImageListQuery, includeCollectionDate = true): { sql: string; params: Array<string | number> } {
   const conditions = ['i.is_deleted=0'];
   const params: Array<string | number> = [];
   if (query.q) {
@@ -79,6 +92,24 @@ function where(query: ImageListQuery): { sql: string; params: Array<string | num
   if (query.issueNo !== undefined) {
     conditions.push('EXISTS (SELECT 1 FROM article_images n_ai JOIN articles n_a ON n_a.id=n_ai.article_id WHERE n_ai.image_id=i.id AND n_a.issue_no=?)');
     params.push(query.issueNo);
+  }
+  if (includeCollectionDate && query.collectionDate) {
+    const range = beijingDayUtcRange(query.collectionDate);
+    conditions.push(`EXISTS (SELECT 1 FROM article_images d_ai JOIN articles d_a ON d_a.id=d_ai.article_id
+      WHERE d_ai.image_id=i.id AND d_a.is_deleted=0 AND d_a.collected_at>=? AND d_a.collected_at<?)`);
+    params.push(range.start, range.end);
+  }
+  if (query.collectedFrom) {
+    const range = beijingDayUtcRange(query.collectedFrom);
+    conditions.push(`EXISTS (SELECT 1 FROM article_images f_ai JOIN articles f_a ON f_a.id=f_ai.article_id
+      WHERE f_ai.image_id=i.id AND f_a.is_deleted=0 AND f_a.collected_at>=?)`);
+    params.push(range.start);
+  }
+  if (query.collectedTo) {
+    const range = beijingDayUtcRange(query.collectedTo);
+    conditions.push(`EXISTS (SELECT 1 FROM article_images t_ai JOIN articles t_a ON t_a.id=t_ai.article_id
+      WHERE t_ai.image_id=i.id AND t_a.is_deleted=0 AND t_a.collected_at<?)`);
+    params.push(range.end);
   }
   return { sql: conditions.join(' AND '), params };
 }
@@ -108,6 +139,16 @@ export async function listAdminImages(env: Env, query: ImageListQuery): Promise<
       url: `/api/admin/images/${Number(row.id)}/content`,
     })),
   };
+}
+
+export async function listImageCollectionDates(env: Env, query: ImageListQuery): Promise<CollectionDateOption[]> {
+  const filter = where(query, false);
+  const rows = await env.DB.prepare(`SELECT substr(datetime(a.collected_at,'+8 hours'),1,10) AS date,COUNT(DISTINCT i.id) AS count
+    FROM images i JOIN article_images ai ON ai.image_id=i.id JOIN articles a ON a.id=ai.article_id
+    WHERE ${filter.sql} AND a.is_deleted=0
+    GROUP BY substr(datetime(a.collected_at,'+8 hours'),1,10)
+    ORDER BY date DESC`).bind(...filter.params).all<Record<string, unknown>>();
+  return (rows.results ?? []).map((row) => ({ date: String(row.date), count: Number(row.count ?? 0) }));
 }
 
 export async function getAdminImage(env: Env, id: number): Promise<AdminImageListItem | null> {

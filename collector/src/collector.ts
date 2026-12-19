@@ -257,10 +257,13 @@ export class Collector {
   async run(job: CollectorJob): Promise<CollectionRunResult> {
     const started = performance.now();
     const cpuStarted = process.cpuUsage();
-    const results: TaskRunResult[] = [];
-    await runWithConcurrency(job.tasks, clampInteger(job.taskConcurrencyLimit, this.defaultTaskConcurrency, 4), async (task) => {
+    // Keep the public result order stable even when tasks finish out of order.
+    // Aggregated statistics are order-independent, but callers use the result
+    // position to associate a task with its original input record.
+    const results: TaskRunResult[] = new Array(job.tasks.length);
+    await runWithConcurrency(job.tasks, clampInteger(job.taskConcurrencyLimit, this.defaultTaskConcurrency, 4), async (task, index) => {
       const result = await this.runTask(task);
-      results.push(result);
+      results[index] = result;
     });
 
     const failures = results.flatMap((result) => result.failures);

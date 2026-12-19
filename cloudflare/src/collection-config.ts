@@ -121,6 +121,15 @@ const jinniuPrimaryArticleSelectors: Readonly<Record<string, string>> = {
 };
 const jinniuHost = 'wuujou.8onmt-kne3l-yqdoqc.cyou';
 
+// 澳门中彩网 publishes the target lists as server-rendered list.aspx pages
+// and the actual article body as the first table-backed .box on article.aspx.
+// Keep these keys namespaced so they cannot collide with the existing forum
+// column keys (for example, the old `gold-color` column).
+const amzcHost = 'b.amzc.cc';
+const amzcColumns = new Set(['amzc-gold-color', 'amzc-premium-images', 'amzc-advanced-images', 'amzc-hanging-color']);
+const amzcPrimaryDetailBlock = 'div.box:has(> table td b):not(:has(> table td a))';
+const amzcPrimaryDetailImage = `${amzcPrimaryDetailBlock} img`;
+
 // The stored forum landing pages are individual child pages. The live site
 // publishes the current featured/expert post links on its homepage, so route
 // new manual and scheduled runs to that index without mutating the stored
@@ -150,6 +159,21 @@ export function normalizeCollectorRules(columnKey: string, value: CollectorParsi
       ...(jinniuPrimaryArticleSelectors[columnKey] ? { staticBlockSelector: '.dz_content', staticBlockLimit: 1 } : {}),
       ...(columnKey === '红字解析' || columnKey === '传真三肖'
         ? { staticBlockSelector: '.dz_content,.topic-item,.list-item,li[data-issue]' } : {}),
+    };
+  }
+  if (amzcColumns.has(columnKey)) {
+    return {
+      ...value,
+      articleLinkSelector: 'a[href*="article.aspx?id="]',
+      titleSelector: `${amzcPrimaryDetailBlock} table b,${amzcPrimaryDetailBlock} h1,${amzcPrimaryDetailBlock} h2`,
+      bodySelector: amzcPrimaryDetailBlock,
+      imageSelector: amzcPrimaryDetailImage,
+      imageMode: 'article', parserMode: 'article',
+      issueSelector: `${amzcPrimaryDetailBlock} table b,${amzcPrimaryDetailBlock}`,
+      siteHost: amzcHost,
+      listScopeSelector: 'div.white-box:has(> .list-title)',
+      contentPolicy: 'current-lottery',
+      maxPages: value.maxPages ?? 20,
     };
   }
   if (!forumColumns.has(columnKey)) return value;

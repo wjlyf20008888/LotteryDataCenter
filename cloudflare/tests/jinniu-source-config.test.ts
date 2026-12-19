@@ -73,4 +73,18 @@ describe('Jinniu source registration contract', () => {
     const rules = { articleLinkSelector: '.ecomment', titleSelector: '.ecommentauthor', bodySelector: '.ecommentcontent' };
     expect(normalizeCollectorRules('多说评论', rules)).toEqual(rules);
   });
+
+  it('normalizes all namespaced AMZC columns to the real list and primary detail block', () => {
+    for (const key of ['amzc-gold-color', 'amzc-premium-images', 'amzc-advanced-images', 'amzc-hanging-color']) {
+      expect(normalizeCollectorRules(key, {
+        articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: 'article',
+      })).toMatchObject({
+        articleLinkSelector: 'a[href*="article.aspx?id="]',
+        bodySelector: 'div.box:has(> table td b):not(:has(> table td a))',
+        imageSelector: 'div.box:has(> table td b):not(:has(> table td a)) img',
+        listScopeSelector: 'div.white-box:has(> .list-title)',
+        siteHost: 'b.amzc.cc', contentPolicy: 'current-lottery', imageMode: 'article',
+      });
+    }
+  });
 });

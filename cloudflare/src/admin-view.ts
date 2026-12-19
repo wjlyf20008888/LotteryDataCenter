@@ -1,5 +1,5 @@
 import type { AdminSession } from './admin-auth';
-import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery } from './article-admin';
+import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery, CollectionDateOption } from './article-admin';
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
@@ -183,6 +183,8 @@ function articleQueryString(query: Partial<ArticleListQuery>, offset: number): s
   if (query.channel) params.set('channel', query.channel);
   if (query.sourceId !== undefined) params.set('sourceId', String(query.sourceId));
   if (query.columnId !== undefined) params.set('columnId', String(query.columnId));
+  if (query.collectionDate) params.set('collectionDate', query.collectionDate);
+  if (query.allDates) params.set('allDates', '1');
   if (query.collectedFrom) params.set('collectedFrom', query.collectedFrom);
   if (query.collectedTo) params.set('collectedTo', query.collectedTo);
   params.set('offset', String(offset));
@@ -190,11 +192,31 @@ function articleQueryString(query: Partial<ArticleListQuery>, offset: number): s
   return `/admin/articles?${params.toString()}`;
 }
 
+function imageQueryString(query: Partial<ImageListQuery>, offset: number): string {
+  const params = new URLSearchParams({ view: 'gallery', offset: String(offset), limit: String(query.limit ?? 20) });
+  if (query.q) params.set('q', query.q);
+  if (query.sourceId !== undefined) params.set('sourceId', String(query.sourceId));
+  if (query.columnId !== undefined) params.set('columnId', String(query.columnId));
+  if (query.issueNo !== undefined) params.set('issueNo', String(query.issueNo));
+  if (query.collectionDate) params.set('collectionDate', query.collectionDate);
+  if (query.allDates) params.set('allDates', '1');
+  if (query.collectedFrom) params.set('collectedFrom', query.collectedFrom);
+  if (query.collectedTo) params.set('collectedTo', query.collectedTo);
+  return `/admin/articles?${params.toString()}`;
+}
+
+function collectionDateNav(dates: ReadonlyArray<CollectionDateOption>, href: (date?: string) => string, selected?: string, allDates?: boolean): string {
+  if (!dates.length) return '';
+  const all = `<a${allDates ? ' aria-current="page"' : ''} href="${href()}">全部日期</a>`;
+  const links = dates.map((item) => `<a${!allDates && selected === item.date ? ' aria-current="page"' : ''} href="${href(item.date)}">${escapeHtml(item.date)}<small>（${item.count}）</small></a>`).join('');
+  return `<nav class="collection-date-nav" aria-label="采集日期"><span>采集日期</span>${all}${links}</nav>`;
+}
+
 const articleStatusLabels: Record<string, string> = {
   approved: '已通过', pending_review: '待审核', rejected: '已拒绝',
 };
 
-export function articleListContent(result: AdminArticleListResult, query: ArticleListQuery, options: ArticleFilterOptions): string {
+export function articleListContent(result: AdminArticleListResult, query: ArticleListQuery, options: ArticleFilterOptions, dates: ReadonlyArray<CollectionDateOption> = []): string {
   const pages = Math.max(1, Math.ceil(result.total / result.limit));
   const currentPage = Math.floor(result.offset / result.limit) + 1;
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="${articleQueryString(query, Math.max(0, result.offset - result.limit))}">上一页</a>` : '';
@@ -202,7 +224,7 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
     ? `<a class="secondary button-link" href="${articleQueryString(query, result.offset + result.limit)}">下一页</a>` : '';
   const sourceOptions = [`<option value="">全部来源</option>`, ...options.sources.map((source) =>
     `<option value="${source.id}"${query.sourceId === source.id ? ' selected' : ''}>${escapeHtml(source.name)}（${escapeHtml(source.sourceKey)}）</option>`)].join('');
-  const columnOptions = [`<option value="">全部栏目</option>`, ...options.columns.map((column) =>
+  const columnOptions = [`<option value="">全部栏目</option>`, ...options.columns.filter((column) => query.sourceId === undefined || column.sourceId === query.sourceId).map((column) =>
     `<option value="${column.id}"${query.columnId === column.id ? ' selected' : ''}>${escapeHtml(column.name)}</option>`)].join('');
   const rows = result.items.length ? result.items.map((article) => `<tr>
       <td>${article.id}</td>
@@ -215,10 +237,14 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
       <td>${article.hasImages ? `有（${article.imageCount}）` : '无'}</td>
       <td><a href="/admin/articles/${article.id}">查看详情</a></td>
     </tr>`).join('') : '<tr><td colspan="9">没有符合条件的文章。</td></tr>';
-  return `${articleCenterNav('all', query.columnId === undefined ? query.channel : String(query.columnId), options.columns)}
+  const nav = articleCenterNav('all', query.columnId === undefined ? query.channel : String(query.columnId), options.columns, options.sources, query.sourceId);
+  const dateNav = collectionDateNav(dates, (date) => articleQueryString({ ...query, collectionDate: date, allDates: date === undefined }, 0), query.collectionDate, query.allDates);
+  return `${nav}${dateNav}
   <section class="panel">
       <form class="config-form article-filters" method="get" action="/admin/articles">
         ${query.channel ? `<input type="hidden" name="channel" value="${escapeHtml(query.channel)}">` : ''}
+        ${query.collectionDate ? `<input type="hidden" name="collectionDate" value="${escapeHtml(query.collectionDate)}">` : ''}
+        ${query.allDates ? '<input type="hidden" name="allDates" value="1">' : ''}
       <div class="form-grid">
         <label>标题、正文或 URL<input name="q" value="${escapeHtml(query.q)}" maxlength="120" placeholder="搜索文章"></label>
         <label>来源<select name="sourceId">${sourceOptions}</select></label>
@@ -238,35 +264,42 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
   </section>`;
 }
 
-export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all', activeChannel?: string, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = []): string {
+export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all', activeChannel?: string, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = [], sources: ReadonlyArray<ArticleFilterOptions['sources'][number]> = [], activeSourceId?: number): string {
   const links = [
     ['overview', '资料总览', '/admin/articles?view=overview'],
     ['all', '全部资料', '/admin/articles'],
     ['gallery', '图片图库', '/admin/articles?view=gallery'],
   ] as const;
-  const channelLinks = channels.map((column) => {
+  const legacyChannelLinks = sources.length ? '' : channels.map((column) => {
     const label = `${column.sourceName} / ${column.name}`;
     const href = `/admin/articles?view=all&columnId=${column.id}`;
     return `<a${activeChannel === String(column.id) || activeChannel === column.columnKey ? ' aria-current="page"' : ''} href="${href}">${escapeHtml(label)}</a>`;
   }).join('');
-  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}${channels.length ? '<span class="nav-divider">采集分栏目</span>' : ''}${channelLinks}</nav>`;
+  const sourceLinks = sources.length ? `<div class="article-sources"><span class="nav-divider">主栏目（按来源）</span><a${activeSourceId === undefined ? ' aria-current="page"' : ''} href="/admin/articles?view=${active}">全部来源</a>${sources.map((source) => `<a${activeSourceId === source.id ? ' aria-current="page"' : ''} href="/admin/articles?view=${active}&sourceId=${source.id}">${escapeHtml(source.name)}</a>`).join('')}</div>` : '';
+  const selectedColumns = activeSourceId === undefined ? [] : channels.filter((column) => column.sourceId === activeSourceId);
+  const subLinks = sources.length && activeSourceId !== undefined ? `<div class="article-subcolumns"><span class="nav-divider">${escapeHtml(sources.find((source) => source.id === activeSourceId)?.name ?? '当前来源')} — 子栏目</span><a${activeChannel === undefined ? ' aria-current="page"' : ''} href="/admin/articles?view=${active}&sourceId=${activeSourceId}">全部栏目</a>${selectedColumns.map((column) => `<a${activeChannel === String(column.id) ? ' aria-current="page"' : ''} href="/admin/articles?view=${active}&sourceId=${activeSourceId}&columnId=${column.id}">${escapeHtml(column.name)}</a>`).join('')}</div>` : '';
+  return `<nav class="article-center-nav" aria-label="图文资料中心内部导航">${links.map(([key, label, href]) => `<a${key === active ? ' aria-current="page"' : ''} href="${href}">${label}</a>`).join('')}${sourceLinks}${subLinks}${!sources.length && channels.length ? '<span class="nav-divider">采集分栏目</span>' : ''}${legacyChannelLinks}</nav>`;
 }
 
-export function articleOverviewContent(stats: { currentIssue: number | null; activeChannels: number; articles: number; images: number; todayArticles: number; todayImages: number; uploadedImages: number; failedImages: number; pending: number; duplicates: number }, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = []): string {
-  return `${articleCenterNav('overview', undefined, channels)}<div class="metrics">${[
+export function articleOverviewContent(stats: { currentIssue: number | null; activeChannels: number; articles: number; images: number; todayArticles: number; todayImages: number; uploadedImages: number; failedImages: number; pending: number; duplicates: number }, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = [], sources: ReadonlyArray<ArticleFilterOptions['sources'][number]> = []): string {
+  return `${articleCenterNav('overview', undefined, channels, sources)}<div class="metrics">${[
     ['当前采集期数', stats.currentIssue ?? '待识别'], ['有效栏目', stats.activeChannels], ['当期文章', stats.articles], ['当期图片', stats.images],
     ['今日新增文章', stats.todayArticles], ['今日新增图片', stats.todayImages], ['上传成功', stats.uploadedImages], ['上传失败', stats.failedImages],
     ['待处理', stats.pending], ['重复数据', stats.duplicates],
   ].map(([label, value]) => `<div class="panel metric"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><section class="panel"><p class="muted">统计来自当前 Worker 绑定的 D1 articles、images、article_images、image_uploads 和 source_columns。</p></section>`;
 }
 
-export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = []): string {
+export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = [], sources: ReadonlyArray<ArticleFilterOptions['sources'][number]> = [], dates: ReadonlyArray<CollectionDateOption> = []): string {
   const pages = Math.max(1, Math.ceil(result.total / result.limit));
   const currentPage = Math.floor(result.offset / result.limit) + 1;
-  const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/articles?view=gallery&offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
-  const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/articles?view=gallery&offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
+  const previous = result.offset > 0 ? `<a class="secondary button-link" href="${imageQueryString(query, Math.max(0, result.offset - result.limit))}">上一页</a>` : '';
+  const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="${imageQueryString(query, result.offset + result.limit)}">下一页</a>` : '';
   const rows = result.items.length ? result.items.map((image) => `<tr><td>${image.id}</td><td><a href="${escapeHtml(image.url)}"><img class="gallery-thumb" src="${escapeHtml(image.url)}" alt="图片 ${image.id}" loading="lazy"></a></td><td>${escapeHtml(image.articleTitle ?? '独立图库图片')}</td><td>${escapeHtml(image.sourceName ?? '—')}</td><td>${escapeHtml(image.columnName ?? '—')}</td><td>${image.issueNo ?? '待识别'}</td><td>${escapeHtml(image.contentType)}</td><td>${image.byteSize}</td><td>${image.articleCount}</td><td><code>${escapeHtml(image.sha256.slice(0, 16))}…</code></td></tr>`).join('') : '<tr><td colspan="10">没有图片。</td></tr>';
-  return `${articleCenterNav('gallery', undefined, channels)}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery"><div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
+  const nav = articleCenterNav('gallery', query.columnId === undefined ? undefined : String(query.columnId), channels, sources, query.sourceId);
+  const dateNav = collectionDateNav(dates, (date) => imageQueryString({ ...query, collectionDate: date, allDates: date === undefined }, 0), query.collectionDate, query.allDates);
+  const sourceOptions = [`<option value="">全部来源</option>`, ...sources.map((source) => `<option value="${source.id}"${query.sourceId === source.id ? ' selected' : ''}>${escapeHtml(source.name)}</option>`)].join('');
+  const columnOptions = [`<option value="">全部栏目</option>`, ...channels.filter((column) => query.sourceId === undefined || column.sourceId === query.sourceId).map((column) => `<option value="${column.id}"${query.columnId === column.id ? ' selected' : ''}>${escapeHtml(column.name)}</option>`)].join('');
+  return `${nav}${dateNav}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery">${query.collectionDate ? `<input type="hidden" name="collectionDate" value="${escapeHtml(query.collectionDate)}">` : ''}${query.allDates ? '<input type="hidden" name="allDates" value="1">' : ''}<div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>来源<select name="sourceId">${sourceOptions}</select></label><label>栏目<select name="columnId">${columnOptions}</select></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>采集起始日期<input type="date" name="collectedFrom" value="${escapeHtml(query.collectedFrom ?? '')}"></label><label>采集结束日期<input type="date" name="collectedTo" value="${escapeHtml(query.collectedTo ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
 }
 
 export function articleDetailContent(article: AdminArticleDetail): string {
@@ -638,6 +671,13 @@ export function adminStylesheet(): Response {
     .article-center-nav a { padding: .3rem .55rem; border-radius: .35rem; text-decoration: none; }
     .article-center-nav a[aria-current="page"] { background: var(--primary); color: #fff; }
     .article-center-nav .nav-divider { color: var(--muted); padding: .3rem .2rem; font-weight: 650; }
+    .article-sources, .article-subcolumns { display: flex; gap: .4rem; flex-wrap: wrap; width: 100%; align-items: center; }
+    .article-subcolumns { border-top: 1px solid var(--line); padding-top: .45rem; }
+    .collection-date-nav { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; margin: 0 0 1rem; padding: .55rem .7rem; background: #fff; border: 1px solid var(--line); border-radius: .55rem; }
+    .collection-date-nav > span { color: var(--muted); font-weight: 650; margin-right: .15rem; }
+    .collection-date-nav a { padding: .25rem .55rem; border: 1px solid #cbd7e2; border-radius: 999px; text-decoration: none; }
+    .collection-date-nav a[aria-current="page"] { background: var(--primary); color: #fff; border-color: var(--primary); }
+    .collection-date-nav small { color: inherit; }
     .metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .9rem; margin-bottom: 1rem; }
     .dashboard-empty { margin: 0 0 1rem; }
     .panel { background: white; border: 1px solid var(--line); border-radius: .65rem; padding: 1.1rem; min-width: 0; }

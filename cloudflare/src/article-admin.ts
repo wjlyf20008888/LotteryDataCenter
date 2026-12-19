@@ -5,10 +5,17 @@ export interface ArticleListQuery {
   channel?: string;
   sourceId?: number;
   columnId?: number;
+  collectionDate?: string;
+  allDates?: boolean;
   collectedFrom?: string;
   collectedTo?: string;
   offset: number;
   limit: number;
+}
+
+export interface CollectionDateOption {
+  date: string;
+  count: number;
 }
 
 export interface ArticleFilterOptions {
@@ -100,7 +107,7 @@ function fromSql(): string {
   `;
 }
 
-function buildWhere(query: ArticleListQuery): { sql: string; params: Array<string | number> } {
+function buildWhere(query: ArticleListQuery, includeCollectionDate = true): { sql: string; params: Array<string | number> } {
   const conditions = ['a.is_deleted=0'];
   const params: Array<string | number> = [];
   if (query.q) {
@@ -121,6 +128,12 @@ function buildWhere(query: ArticleListQuery): { sql: string; params: Array<strin
   if (query.columnId !== undefined) {
     conditions.push(`${committedColumnIdFor('a')}=?`);
     params.push(query.columnId);
+  }
+  if (includeCollectionDate && query.collectionDate) {
+    const range = beijingDayUtcRange(query.collectionDate);
+    conditions.push('a.collected_at>=?');
+    conditions.push('a.collected_at<?');
+    params.push(range.start, range.end);
   }
   if (query.collectedFrom) {
     conditions.push('a.collected_at>=?');
@@ -151,6 +164,8 @@ export function parseArticleListQuery(search: URLSearchParams): ArticleListQuery
     channel: channel || undefined,
     sourceId: sourceId > 0 ? sourceId : undefined,
     columnId: columnId > 0 ? columnId : undefined,
+    collectionDate: dateFilter(search.get('collectionDate')),
+    allDates: search.get('allDates') === '1',
     collectedFrom: dateFilter(search.get('collectedFrom')),
     collectedTo: dateFilter(search.get('collectedTo')),
     offset: positiveInt(search.get('offset'), 0, 1_000_000),
@@ -188,6 +203,15 @@ export async function listAdminArticles(env: Env, query: ArticleListQuery): Prom
     hasImages: Number(row.imageCount ?? 0) > 0,
   }));
   return { items, total: Number(count?.count ?? 0), offset: query.offset, limit: query.limit };
+}
+
+export async function listArticleCollectionDates(env: Env, query: ArticleListQuery): Promise<CollectionDateOption[]> {
+  const filter = buildWhere(query, false);
+  const rows = await env.DB.prepare(`SELECT substr(datetime(a.collected_at,'+8 hours'),1,10) AS date,COUNT(*) AS count
+    ${fromSql()} WHERE ${filter.sql}
+    GROUP BY substr(datetime(a.collected_at,'+8 hours'),1,10)
+    ORDER BY date DESC`).bind(...filter.params).all<Record<string, unknown>>();
+  return (rows.results ?? []).map((row) => ({ date: String(row.date), count: Number(row.count ?? 0) }));
 }
 
 export async function getAdminArticle(env: Env, id: number): Promise<AdminArticleDetail | null> {

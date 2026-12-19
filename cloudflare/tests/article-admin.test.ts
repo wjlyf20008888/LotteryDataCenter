@@ -5,6 +5,8 @@ import { hashAdminPassword } from '../src/admin-password';
 import { nowIso, type Env } from '../src/domain';
 import worker from '../src/index';
 import { articleCenterNav } from '../src/admin-view';
+import { listArticleCollectionDates, listArticleFilterOptions } from '../src/article-admin';
+import { listImageCollectionDates } from '../src/image-admin';
 
 const origin = 'https://article-admin.test';
 const password = 'test-article-admin-password';
@@ -77,8 +79,9 @@ describe('admin article center', () => {
     const page = await request('/admin/articles');
     const html = await page.text();
     expect(page.status).toBe(200);
-    expect(html).toContain('341期：夜雨精选');
     expect(html).toContain('Fixture 文章');
+    const allPage = await request('/admin/articles?allDates=1');
+    expect((await allPage.text())).toContain('341期：夜雨精选');
     expect(html).not.toContain('此入口的详情与业务操作将在后续阶段提供');
   });
 
@@ -149,5 +152,26 @@ describe('admin article center', () => {
     const response = await request('/api/admin/articles?collectedFrom=2026-12-07&collectedTo=2026-12-07');
     expect(response.status).toBe(200);
     expect(await response.json()).toMatchObject({ total: 1, items: [expect.objectContaining({ id: 2 })] });
+  });
+
+  it('builds source/subcolumn and collection-date navigation from D1', async () => {
+    await env.DB.prepare("UPDATE articles SET collected_at='2026-12-06T16:00:00.000Z' WHERE id=2").run();
+    await env.DB.prepare("UPDATE articles SET collected_at='2026-12-07T16:00:00.000Z' WHERE id=1").run();
+    const dates = await listArticleCollectionDates(env, { q: '', offset: 0, limit: 20 });
+    expect(dates).toEqual([
+      { date: '2026-12-08', count: 1 },
+      { date: '2026-12-07', count: 1 },
+    ]);
+    const imageDates = await listImageCollectionDates(env, { q: '', offset: 0, limit: 20 });
+    expect(imageDates).toEqual([{ date: '2026-12-07', count: 1 }]);
+    const options = await listArticleFilterOptions(env);
+    const page = await request('/admin/articles?sourceId=2&allDates=1');
+    const html = await page.text();
+    expect(html).toContain('主栏目（按来源）');
+    expect(html).toContain('金多宝心水论坛');
+    expect(html).toContain('金多宝心水论坛 — 子栏目');
+    expect(html).toContain('2026-12-07');
+    expect(html).not.toContain('Fixture 文章');
+    expect(options.columns.some((column) => column.sourceId === 2 && column.name === '心水资料')).toBe(true);
   });
 });

@@ -8,8 +8,8 @@ import { hasTrustedRequestSource, issueLoginCsrf, sessionCsrfToken, trustedAdmin
 import { isAdminPepper, normalizeAdminUsername } from './admin-password';
 import { getDispatchDetailData, handleCollectionAdminApi } from './collection-admin';
 import { createColumn, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
-import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
-import { listAdminImages, parseImageListQuery } from './image-admin';
+import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCollectionDates, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
+import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
 import { listAdminComments, parseCommentListQuery, triggerCommentSync, updateCommentRules } from './comment-admin';
@@ -354,7 +354,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       const view = url.searchParams.get('view');
       const articleFilters = await listArticleFilterOptions(env);
       if (view === 'gallery') {
-        content = imageGalleryContent(await listAdminImages(env, parseImageListQuery(url.searchParams)), parseImageListQuery(url.searchParams), articleFilters.columns);
+        let query = parseImageListQuery(url.searchParams);
+        const dates = await listImageCollectionDates(env, query);
+        if (!query.collectionDate && !query.allDates && dates.length) query = { ...query, collectionDate: dates[0].date };
+        content = imageGalleryContent(await listAdminImages(env, query), query, articleFilters.columns, articleFilters.sources, dates);
       } else if (view === 'overview') {
         const today = beijingDayUtcRange(beijingDate());
         const stats = await env.DB.prepare(`SELECT
@@ -373,8 +376,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
           todayArticles: Number(stats?.todayArticles ?? 0), todayImages: Number(stats?.todayImages ?? 0), uploadedImages: Number(stats?.uploadedImages ?? 0), failedImages: Number(stats?.failedImages ?? 0), pending: Number(stats?.pending ?? 0), duplicates: Number(stats?.duplicates ?? 0),
         }, articleFilters.columns);
       } else {
-        const query = parseArticleListQuery(url.searchParams);
-        content = articleListContent(await listAdminArticles(env, query), query, articleFilters);
+        let query = parseArticleListQuery(url.searchParams);
+        const dates = await listArticleCollectionDates(env, query);
+        if (!query.collectionDate && !query.allDates && dates.length) query = { ...query, collectionDate: dates[0].date };
+        content = articleListContent(await listAdminArticles(env, query), query, articleFilters, dates);
       }
       break;
     }

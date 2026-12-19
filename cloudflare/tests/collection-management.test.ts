@@ -643,6 +643,39 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action='physical_delete' AND target_id='2026-12-17'").first<number>('count')).toBe(1);
   });
 
+  it('chunks physical date cleanup when more than 100 article IDs match', async () => {
+    const now = '2026-12-18T02:00:00.000Z';
+    await env.DB.prepare("INSERT INTO archives(archive_date,lottery_id,expires_at,updated_at) VALUES('2026-12-18','new_macau_mark_six','2026-12-29T23:59:59Z',?)").bind(now).run();
+    const inserts = Array.from({ length: 130 }, (_, index) => env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,category_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
+      'new_macau_mark_six', sourceId, null, '2026-12-18', 352, `bulk-purge-${index}`, `批量清理资料 ${index}`, '<p>正文</p>', '正文', `${origin}/bulk-purge-${index}`, now, now, `${String(index).padStart(2, '0')}${'d'.repeat(62)}`, 'pending_review', 1, 0, columnId,
+    ));
+    await env.DB.batch(inserts);
+    await enqueueTask(env, {
+      key: 'bulk-purge-ledger-task', type: 'listing', date: '2026-12-18', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, now).run();
+    const ledgerTask = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='bulk-purge-ledger-task'").first<{ id: number }>();
+    await env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).bind('bulk-purge-ledger-key', ledgerTask!.id, sourceId, columnId, 'bulk-purge-0', 'e'.repeat(64), 'committed', now, now).run();
+
+    const result = await cleanupArchiveDate(env, '2026-12-18', 'test-admin', 'bulk physical purge test');
+    expect(result).toEqual({ date: '2026-12-18', articles: 130, images: 0 });
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM articles WHERE archive_date='2026-12-18'").first<number>('count')).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collector_ingest_ledger WHERE ingest_idempotency_key='bulk-purge-ledger-key'").first<number>('count')).toBe(0);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action='physical_delete' AND target_id='2026-12-18'").first<number>('count')).toBe(1);
+
+    await enqueueTask(env, {
+      key: 'post-purge-ledger-task', type: 'listing', date: '2026-12-18', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, now).run();
+    const postPurgeTask = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='post-purge-ledger-task'").first<{ id: number }>();
+    await env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`).bind('post-purge-ledger-key', postPurgeTask!.id, sourceId, columnId, 'post-purge-only-ledger', 'f'.repeat(64), 'committed', now, now).run();
+    await cleanupArchiveDate(env, '2026-12-18', 'test-admin', 'remove stale ledger test');
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collector_ingest_ledger WHERE ingest_idempotency_key='post-purge-ledger-key'").first<number>('count')).toBe(0);
+  });
+
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {
     await enqueueDueDynamicColumns(env, new Date('2026-12-05T00:00:00.000Z'), new Date('2026-12-05T00:00:00.000Z'));
     const claim = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: 'worker-a' }), headers: { 'content-type': 'application/json' } });

@@ -2,6 +2,16 @@ import { Env, addDays, beijingDate, beijingDayUtcRange, DEFAULT_RETENTION_DAYS, 
 
 const imageTempPrefix = 'tmp/images/';
 const imageObjectPrefix = 'images/';
+// Cloudflare D1 allows at most 100 bound parameters in one SQL statement.
+// Keep room for date/range parameters in statements that combine IDs with a
+// legacy collected_at fallback predicate.
+const physicalPurgeChunkSize = 80;
+
+function chunks<T>(values: T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let offset = 0; offset < values.length; offset += size) result.push(values.slice(offset, offset + size));
+  return result;
+}
 
 export async function cleanupOrphanImageObjects(
   env: Env, now = nowIso(), limit = 16, orphanAgeMs = 6 * 60 * 60 * 1000,
@@ -124,37 +134,62 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
   const articleIds = (targetRows.results ?? []).map((row) => row.id);
   const now = nowIso();
   let imageRows: Array<{ id: number; objectKey: string }> = [];
+  const ledgerKeys = new Set<string>();
+  const dateLedger = await env.DB.prepare(`SELECT l.ingest_idempotency_key AS ingestIdempotencyKey
+    FROM collector_ingest_ledger l
+    WHERE EXISTS (SELECT 1 FROM collection_tasks t WHERE t.id=l.task_id AND t.archive_date=?)`).bind(date)
+    .all<{ ingestIdempotencyKey: string }>();
+  for (const row of dateLedger.results ?? []) ledgerKeys.add(row.ingestIdempotencyKey);
 
   if (articleIds.length) {
-    const articlePlaceholders = articleIds.map(() => '?').join(',');
-    const targetImages = await env.DB.prepare(`SELECT DISTINCT i.id,i.object_key AS objectKey
-      FROM images i JOIN article_images ai ON ai.image_id=i.id
-      WHERE ai.article_id IN (${articlePlaceholders})`).bind(...articleIds).all<{ id: number; objectKey: string }>();
-    const imageIds = (targetImages.results ?? []).map((row) => row.id);
-    if (imageIds.length) {
-      const imagePlaceholders = imageIds.map(() => '?').join(',');
+    const targetImageById = new Map<number, { id: number; objectKey: string }>();
+    for (const articleIdChunk of chunks(articleIds, physicalPurgeChunkSize)) {
+      const placeholders = articleIdChunk.map(() => '?').join(',');
+      const targetLedger = await env.DB.prepare(`SELECT DISTINCT l.ingest_idempotency_key AS ingestIdempotencyKey
+        FROM collector_ingest_ledger l JOIN articles a
+          ON a.source_id=l.source_id AND a.source_article_id=l.source_article_id
+        WHERE a.id IN (${placeholders})`).bind(...articleIdChunk).all<{ ingestIdempotencyKey: string }>();
+      for (const row of targetLedger.results ?? []) ledgerKeys.add(row.ingestIdempotencyKey);
+
+      const targetImages = await env.DB.prepare(`SELECT DISTINCT i.id,i.object_key AS objectKey
+        FROM images i JOIN article_images ai ON ai.image_id=i.id
+        WHERE ai.article_id IN (${placeholders})`).bind(...articleIdChunk).all<{ id: number; objectKey: string }>();
+      for (const row of targetImages.results ?? []) targetImageById.set(row.id, row);
+    }
+
+    const imageIds = [...targetImageById.keys()];
+    const deletableImageById = new Map<number, { id: number; objectKey: string }>();
+    for (const imageIdChunk of chunks(imageIds, physicalPurgeChunkSize)) {
+      const placeholders = imageIdChunk.map(() => '?').join(',');
       const rows = await env.DB.prepare(`SELECT i.id,i.object_key AS objectKey FROM images i
-        WHERE i.id IN (${imagePlaceholders})
-          AND NOT EXISTS (SELECT 1 FROM article_images ai
-            WHERE ai.image_id=i.id AND ai.article_id NOT IN (${articlePlaceholders}))
+        WHERE i.id IN (${placeholders})
+          AND NOT EXISTS (SELECT 1 FROM article_images ai JOIN articles linked ON linked.id=ai.article_id
+            WHERE ai.image_id=i.id
+              AND COALESCE(linked.archive_date=? OR (linked.archive_date IS NULL AND linked.collected_at>=? AND linked.collected_at<?), 0)=0)
           AND NOT EXISTS (SELECT 1 FROM comment_images ci WHERE ci.image_id=i.id)
           AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)`)
-        .bind(...imageIds, ...articleIds).all<{ id: number; objectKey: string }>();
-      imageRows = rows.results ?? [];
+        .bind(...imageIdChunk, date, start, end).all<{ id: number; objectKey: string }>();
+      for (const row of rows.results ?? []) deletableImageById.set(row.id, row);
     }
+    imageRows = [...deletableImageById.values()];
   }
 
   const statements: D1PreparedStatement[] = [];
+  for (const ledgerKeyChunk of chunks([...ledgerKeys], physicalPurgeChunkSize)) {
+    statements.push(env.DB.prepare(`DELETE FROM collector_ingest_ledger WHERE ingest_idempotency_key IN (${ledgerKeyChunk.map(() => '?').join(',')})`).bind(...ledgerKeyChunk));
+  }
   if (articleIds.length) {
-    const placeholders = articleIds.map(() => '?').join(',');
-    statements.push(env.DB.prepare(`DELETE FROM article_images WHERE article_id IN (${placeholders})`).bind(...articleIds));
-    statements.push(env.DB.prepare(`DELETE FROM articles WHERE id IN (${placeholders})`).bind(...articleIds));
-    statements.push(env.DB.prepare(`DELETE FROM sync_changes WHERE archive_date=? OR (entity_type='article' AND entity_id IN (${placeholders}))`).bind(date, ...articleIds));
+    for (const articleIdChunk of chunks(articleIds, physicalPurgeChunkSize)) {
+      const placeholders = articleIdChunk.map(() => '?').join(',');
+      statements.push(env.DB.prepare(`DELETE FROM article_images WHERE article_id IN (${placeholders})`).bind(...articleIdChunk));
+      statements.push(env.DB.prepare(`DELETE FROM articles WHERE id IN (${placeholders})`).bind(...articleIdChunk));
+      statements.push(env.DB.prepare(`DELETE FROM sync_changes WHERE archive_date=? OR (entity_type='article' AND entity_id IN (${placeholders}))`).bind(date, ...articleIdChunk));
+    }
   } else {
     statements.push(env.DB.prepare('DELETE FROM sync_changes WHERE archive_date=?').bind(date));
   }
-  if (imageRows.length) {
-    statements.push(env.DB.prepare(`DELETE FROM images WHERE id IN (${imageRows.map(() => '?').join(',')})`).bind(...imageRows.map((row) => row.id)));
+  for (const imageRowChunk of chunks(imageRows, physicalPurgeChunkSize)) {
+    statements.push(env.DB.prepare(`DELETE FROM images WHERE id IN (${imageRowChunk.map(() => '?').join(',')})`).bind(...imageRowChunk.map((row) => row.id)));
   }
   statements.push(env.DB.prepare(`DELETE FROM archives WHERE archive_date=? AND NOT EXISTS (SELECT 1 FROM articles WHERE archive_date=?)`).bind(date, date));
   statements.push(env.DB.prepare('DELETE FROM retention_exceptions WHERE archive_date=?').bind(date));
