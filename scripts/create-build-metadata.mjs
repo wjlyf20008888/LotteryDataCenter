@@ -4,8 +4,13 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { dirname, join, relative, resolve } from 'node:path';
 
 const root = resolve(process.cwd());
-const outputIndex = process.argv.indexOf('--out');
-const output = outputIndex >= 0 ? process.argv[outputIndex + 1] : null;
+function option(name) {
+  const index = process.argv.indexOf(name);
+  return index >= 0 ? process.argv[index + 1] || null : null;
+}
+
+const output = option('--out');
+const artifactInput = option('--artifact') || process.env.ARTIFACT_PATH || null;
 
 function gitAt(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -50,6 +55,10 @@ function hashFiles(files, base) {
   return hash.digest('hex');
 }
 
+function hashFile(file) {
+  return createHash('sha256').update(readFileSync(file)).digest('hex');
+}
+
 function walk(dir) {
   if (!existsSync(dir)) return [];
   const files = [];
@@ -70,12 +79,18 @@ function trackedHash(cwd, base) {
 const collector = resolveCollectorRoot();
 const gitCommit = process.env.GITHUB_SHA || gitAt(root, 'rev-parse', 'HEAD');
 const gitRef = process.env.GITHUB_REF_NAME || process.env.GITHUB_REF || gitAt(root, 'branch', '--show-current') || 'detached';
+const gitTreeSha = gitAt(root, 'rev-parse', `${gitCommit}^{tree}`);
 const sourceTreeSha256 = trackedHash(root, root);
 const collectorCheckoutSha = gitAt(collector.checkoutRoot, 'rev-parse', 'HEAD');
+const collectorGitTreeSha = gitAt(collector.checkoutRoot, 'rev-parse', 'HEAD^{tree}');
 const collectorTreeSha256 = hashFiles(walk(collector.sourceRoot), collector.checkoutRoot);
+const artifactPath = artifactInput ? resolve(root, artifactInput) : null;
+if (artifactPath && !existsSync(artifactPath)) throw new Error(`artifact does not exist: ${artifactInput}`);
+const artifactSha256 = artifactPath ? hashFile(artifactPath) : process.env.ARTIFACT_SHA256 || null;
+const buildAt = new Date().toISOString();
 const missingEvidence = [];
 for (const [name, value] of [
-  ['artifactSha256', process.env.ARTIFACT_SHA256],
+  ['artifactSha256', artifactSha256],
   ['workerVersionId', process.env.CLOUDFLARE_WORKER_VERSION_ID],
   ['deploymentId', process.env.CLOUDFLARE_DEPLOYMENT_ID],
 ]) {
@@ -83,21 +98,25 @@ for (const [name, value] of [
 }
 
 const metadata = {
-  schemaVersion: 2,
+  schemaVersion: 3,
   gitCommit,
+  gitTreeSha,
   gitRef,
   sourceTreeSha256,
   collectorRoot: collector.name,
   collectorCheckoutSha,
+  collectorGitTreeSha,
   collectorTreeSha256,
-  artifactSha256: process.env.ARTIFACT_SHA256 || null,
+  artifactSha256,
+  artifactPath: artifactPath ? relative(root, artifactPath).replaceAll('\\', '/') : null,
   workerName: process.env.WORKER_NAME || 'lottery-data-center-preview',
   workerVersionId: process.env.CLOUDFLARE_WORKER_VERSION_ID || null,
   deploymentId: process.env.CLOUDFLARE_DEPLOYMENT_ID || null,
   actionsRunId: process.env.GITHUB_RUN_ID || null,
   environment: process.env.DEPLOY_ENVIRONMENT || 'offline',
   missingEvidence,
-  createdAt: new Date().toISOString(),
+  buildAt,
+  createdAt: buildAt,
 };
 
 const text = JSON.stringify(metadata, null, 2) + '\n';

@@ -3,7 +3,7 @@
   "identity": "full filename plus SHA-256 of Git-normalized UTF-8 migration bytes",
   "hashBasis": "git-normalized-utf8",
   "baselineRef": "origin/main",
-  "baselineCommit": "8ff470e7a6cea0b745be6652378fd3b79cf4bdd9",
+  "baselineCommit": "267f530f689e8666c42ef702e95c82802975a9bb",
   "knownDuplicatePrefixes": [
     "0013"
   ],
@@ -23,7 +23,13 @@
     { "name": "0013_auto_collection_modes.sql", "prefix": "0013", "sha256": "ae62451266fa1a7a4abbab7c8b4d7c5f6bc4e591ebd25dbec2a36118b28d0d46" },
     { "name": "0013_dispatch_status_tracking.sql", "prefix": "0013", "sha256": "71d99c677838a5450ab61492fb6220dfb92f7748aa27a04521d46b0ac921abc2" },
     { "name": "0014_collection_control_settings.sql", "prefix": "0014", "sha256": "d9e9caecd0f19ab9b34059662694b8bc092f7ecebe1890128ca4529355a36506" },
-    { "name": "0015_forum_issue_identity.sql", "prefix": "0015", "sha256": "bd27e5f29ccff99402955c533f7f9ddcfaf7c832584a5a9ae095b98f6e46fefc" }
+    { "name": "0014_remove_article_review_and_add_collection_cleanup.sql", "prefix": "0014", "sha256": "f259394e1589d44889c0943d268c33e323e84ce8d4ec5e5c440f9418ad9d67fc" },
+    { "name": "0015_forum_issue_identity.sql", "prefix": "0015", "sha256": "bd27e5f29ccff99402955c533f7f9ddcfaf7c832584a5a9ae095b98f6e46fefc" },
+    { "name": "0016_issue_epoch_and_run_finalization.sql", "prefix": "0016", "sha256": "2e7ebdf48d39d5a605a0d75a56024cbe63acc20224df17f29cabe4cf05a88c73" },
+    { "name": "0017_result_idempotency_fingerprint.sql", "prefix": "0017", "sha256": "3daab65f3e217bb0d73eb7c46ef6a2efc44bb00235906f3af5732fc1c1d82c3c" },
+    { "name": "0018_provisional_run_attempts.sql", "prefix": "0018", "sha256": "e243be61b78f529b081d1154418be5d244c00320926f77da1090d8e5147cd691" },
+    { "name": "0019_jinniu_comments.sql", "prefix": "0019", "sha256": "a56d071a8f204222cf3ac765824fa4e6010f387124c7ee6de59c215a9e4f70795" },
+    { "name": "0020_article_source_column.sql", "prefix": "0020", "sha256": "e538a3651402061da0a34c93cf50aa8bc3475b2c25d11b2a876cd5620ccd2c7" }
   ],
   "observedHistoricalVariants": [
     { "source": "root-current", "name": "0013_auto_collection_modes.sql", "prefix": "0013", "sha256": "e208b63456a87470337fe94c047ec6de10fe34be71b1b572bdb43fda517d1d2e" }
