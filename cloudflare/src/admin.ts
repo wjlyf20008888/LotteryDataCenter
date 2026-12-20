@@ -13,6 +13,7 @@ import { listAdminImages, listImageCollectionDates, parseImageListQuery } from '
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
 import { listAdminComments, parseCommentListQuery, triggerCommentSync, updateCommentRules } from './comment-admin';
+import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
   commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
@@ -422,7 +423,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) return errorResponse('日期无效。', 400);
     if (!reason || reason.length > 500) return errorResponse('请填写清理原因。', 400);
     const result = await cleanupArchiveDate(env, date, session.username, reason);
-    return redirect(`/admin/lifecycle?manual=1&date=${encodeURIComponent(result.date)}&articles=${result.articles}&images=${result.images}`);
+    return redirect(`/admin/lifecycle?manual=1&date=${encodeURIComponent(result.date)}&articles=${result.articles}&images=${result.images}&imageDeleteFailures=${result.imageDeleteFailures}${result.cleanupId ? `&cleanupId=${encodeURIComponent(result.cleanupId)}` : ''}`);
   }
   if (path === '/admin/lifecycle/cleanup') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
@@ -470,6 +471,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       date: url.searchParams.get('date') ?? date,
       articles: Number(url.searchParams.get('articles') ?? 0),
       images: Number(url.searchParams.get('images') ?? 0),
+      imageDeleteFailures: Number(url.searchParams.get('imageDeleteFailures') ?? 0),
+      cleanupId: url.searchParams.get('cleanupId') ?? undefined,
     } : undefined); break;
     case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf, Number(url.searchParams.get('bulkCreated') ?? 0)); break;
     case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), csrf); break;
@@ -495,7 +498,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         let query = parseImageListQuery(url.searchParams);
         const dates = await listImageCollectionDates(env, query);
         if (!query.collectionDate && !query.allDates && dates.length) query = { ...query, collectionDate: dates[0].date };
-        content = imageGalleryContent(await listAdminImages(env, query), query, articleFilters.columns, articleFilters.sources, dates);
+        content = imageGalleryContent(await listAdminImages(env, query), query, articleFilters.columns, articleFilters.sources, dates, csrf);
       } else if (view === 'overview') {
         const today = beijingDayUtcRange(beijingDate());
         const stats = await env.DB.prepare(`SELECT
@@ -517,7 +520,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         let query = parseArticleListQuery(url.searchParams);
         const dates = await listArticleCollectionDates(env, query);
         if (!query.collectionDate && !query.allDates && dates.length) query = { ...query, collectionDate: dates[0].date };
-        content = articleListContent(await listAdminArticles(env, query), query, articleFilters, dates);
+        content = articleListContent(await listAdminArticles(env, query), query, articleFilters, dates, csrf);
       }
       break;
     }
@@ -555,6 +558,35 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
   if (path === '/api/admin/comments') {
     if (request.method !== 'GET') return methodNotAllowed('GET');
     return jsonResponse(await listAdminComments(env, parseCommentListQuery(new URL(request.url).searchParams)));
+  }
+  if (path === '/api/admin/storage-audit') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    return jsonResponse(await auditImageStorage(env));
+  }
+  if (path === '/api/admin/storage-cleanup/preview') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { reason?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。'); }
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+    if (!reason || reason.length > 500) return errorResponse('请填写有效的清理原因。');
+    const preview = await createImageCleanupPreview(env, session.username, reason);
+    return jsonResponse({ ok: true, ...preview }, 201);
+  }
+  const storageCleanup = path.match(/^\/api\/admin\/storage-cleanup\/([a-f0-9-]+)(?:\/execute)?$/i);
+  if (storageCleanup) {
+    const cleanupId = storageCleanup[1];
+    if (request.method === 'GET') {
+      const task = await env.DB.prepare('SELECT cleanup_id AS cleanupId,scope_type AS scopeType,status,actor,reason,object_count AS objectCount,byte_count AS byteCount,deleted_count AS deletedCount,failed_count AS failedCount,created_at AS createdAt,started_at AS startedAt,finished_at AS finishedAt,last_error AS lastError FROM image_cleanup_tasks WHERE cleanup_id=?').bind(cleanupId).first();
+      const objects = await env.DB.prepare('SELECT object_key AS objectKey,byte_size AS byteSize,candidate_type AS candidateType,status,error FROM image_cleanup_objects WHERE cleanup_id=? ORDER BY object_key').bind(cleanupId).all();
+      return jsonResponse({ task, objects: objects.results ?? [] });
+    }
+    if (request.method !== 'POST' || !path.endsWith('/execute')) return methodNotAllowed('GET, POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { confirmed?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。'); }
+    if (body?.confirmed !== true) return errorResponse('必须明确确认物理删除。', 400);
+    return jsonResponse(await executeImageCleanup(env, cleanupId, session.username));
   }
   if (path === '/api/admin/comment-filters') {
     if (request.method !== 'POST' && request.method !== 'PATCH') return methodNotAllowed('POST, PATCH');

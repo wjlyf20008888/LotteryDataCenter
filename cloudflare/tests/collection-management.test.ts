@@ -101,6 +101,30 @@ describe('dynamic collection management and collector contract', () => {
     }])).rejects.toThrow('column already exists');
   });
 
+  it('creates same-source batch manual tasks, reuses active tasks, and excludes unsupported column types', async () => {
+    const secondColumnId = await createColumn(env, sourceId, {
+      columnKey: 'gallery', name: '图文栏目', listUrl: `${origin}/gallery.aspx?id=2`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    const excludedColumnId = await createColumn(env, sourceId, {
+      columnKey: 'formula', name: '玄机公式', listUrl: `${origin}/formula.aspx?id=3`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    const first = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/manual-run-batch', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId, excludedColumnId] }),
+    }), env, '/api/admin/columns/manual-run-batch');
+    expect(first?.status).toBe(201);
+    const firstBody = await first?.json() as { submittedCount: number; skippedCount: number; created: Array<Record<string, unknown>> };
+    expect(firstBody.submittedCount).toBe(2);
+    expect(firstBody.skippedCount).toBe(1);
+    const second = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/manual-run-batch', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId] }),
+    }), env, '/api/admin/columns/manual-run-batch');
+    const secondBody = await second?.json() as { created: Array<Record<string, unknown>> };
+    expect(secondBody.created.every((item) => item.duplicate === true)).toBe(true);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(columnId, secondColumnId).first<number>('count')).toBe(2);
+  });
+
   it('propagates the manual one-article limit to the collector task contract', async () => {
     const originalFetch = globalThis.fetch;
     vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));

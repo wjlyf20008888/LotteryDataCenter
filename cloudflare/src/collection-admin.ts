@@ -71,6 +71,10 @@ function parseTaskIds(raw: string): number[] {
   }
 }
 
+function isExcludedManualColumn(name: string, key: string): boolean {
+  return /玄机诗|谜语|公式|全年资料|全年/.test(name) || /poem|riddle|formula|yearly|annual/i.test(key);
+}
+
 type DispatchDetailRow = {
   dispatchKey: string;
   status: string;
@@ -495,6 +499,49 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
       if (!body) return bad('请求 JSON 无效。');
       const id = await createSource(env, body as unknown as SourceInput);
       return response({ ok: true, id }, 201);
+    }
+
+    if (path === '/api/admin/columns/manual-run-batch') {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
+      const body = await jsonBody(request);
+      const rawIds = Array.isArray(body?.columnIds) ? body.columnIds : [];
+      const columnIds = [...new Set(rawIds.filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0))];
+      if (!columnIds.length || columnIds.length > 100) return bad('请选择 1 到 100 个栏目。');
+      const rows = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.name,c.column_key AS columnKey,c.is_enabled AS isEnabled,s.is_enabled AS sourceEnabled,s.license_status AS licenseStatus
+        FROM source_columns c JOIN sources s ON s.id=c.source_id WHERE c.id IN (${columnIds.map(() => '?').join(',')})`).bind(...columnIds).all<{
+          id: number; sourceId: number; name: string; columnKey: string; isEnabled: number; sourceEnabled: number; licenseStatus: string;
+        }>();
+      const selected = rows.results ?? [];
+      if (selected.length !== columnIds.length) return bad('部分栏目不存在，已停止本次批量采集。', 404);
+      const sourceIds = new Set(selected.map((row) => Number(row.sourceId)));
+      if (sourceIds.size !== 1) return bad('一次批量采集只能选择同一来源下的栏目。');
+      const skipped: Array<{ columnId: number; name: string; reason: string }> = [];
+      const created: Array<Record<string, unknown>> = [];
+      for (const row of selected) {
+        if (Number(row.isEnabled) !== 1 || Number(row.sourceEnabled) !== 1 || row.licenseStatus !== 'approved') {
+          skipped.push({ columnId: row.id, name: row.name, reason: '栏目或来源未启用，或来源许可未批准' });
+          continue;
+        }
+        if (isExcludedManualColumn(row.name, row.columnKey)) {
+          skipped.push({ columnId: row.id, name: row.name, reason: '按规则排除玄机诗、谜语、公式或全年资料栏目' });
+          continue;
+        }
+        const active = await env.DB.prepare(`SELECT id,status,progress FROM collection_tasks
+          WHERE column_id=? AND archive_date=? AND status IN ('queued','running','partial','retry_wait')
+          ORDER BY id DESC LIMIT 1`).bind(row.id, beijingDate()).first<{ id: number; status: string; progress: string }>();
+        if (active) {
+          created.push({ columnId: row.id, name: row.name, taskId: Number(active.id), duplicate: true, status: active.status, progress: active.progress });
+          continue;
+        }
+        const runResponse = await manualRun(env, row.id, new Request('https://admin.internal/api', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '2' }, body: '{}' }));
+        const payload = await runResponse.json() as Record<string, unknown>;
+        if (!runResponse.ok) {
+          skipped.push({ columnId: row.id, name: row.name, reason: String(payload.error ?? `HTTP ${runResponse.status}`) });
+          continue;
+        }
+        created.push({ columnId: row.id, name: row.name, ...payload });
+      }
+      return response({ ok: true, created, skipped, submittedCount: created.length, skippedCount: skipped.length }, 201);
     }
 
     const sourceId = idFrom(path, '/api/admin/sources');

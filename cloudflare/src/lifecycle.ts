@@ -114,9 +114,11 @@ export async function forceWithdraw(env: Env, date: string, actor: string, reaso
  * column. Older rows may have archive_date=NULL, so collected_at is used as
  * the compatibility fallback for a date-scoped administrator purge.
  */
-export async function cleanupArchiveDate(env: Env, date: string, actor: string, reason: string): Promise<{ date: string; articles: number; images: number }> {
+export async function cleanupArchiveDate(env: Env, date: string, actor: string, reason: string): Promise<{ date: string; articles: number; images: number; imageDeleteFailures?: number; cleanupId?: string }> {
   const result = await purgeArchiveDate(env, date, actor, reason);
-  return { date: result.date, articles: result.articles, images: result.images };
+  return { date: result.date, articles: result.articles, images: result.images,
+    ...(result.imageDeleteFailures ? { imageDeleteFailures: result.imageDeleteFailures } : {}),
+    ...(result.cleanupId ? { cleanupId: result.cleanupId } : {}) };
 }
 
 type PhysicalArchivePurgeResult = {
@@ -124,6 +126,7 @@ type PhysicalArchivePurgeResult = {
   articles: number;
   images: number;
   imageDeleteFailures: number;
+  cleanupId?: string;
 };
 
 /** Permanently removes date-scoped article data and unshared image objects. */
@@ -133,7 +136,7 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
     WHERE archive_date=? OR (archive_date IS NULL AND collected_at>=? AND collected_at<?)`).bind(date, start, end).all<{ id: number }>();
   const articleIds = (targetRows.results ?? []).map((row) => row.id);
   const now = nowIso();
-  let imageRows: Array<{ id: number; objectKey: string }> = [];
+  let imageRows: Array<{ id: number; objectKey: string; sha256: string; byteSize: number }> = [];
   const ledgerKeys = new Set<string>();
   const dateLedger = await env.DB.prepare(`SELECT l.ingest_idempotency_key AS ingestIdempotencyKey
     FROM collector_ingest_ledger l
@@ -142,7 +145,7 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
   for (const row of dateLedger.results ?? []) ledgerKeys.add(row.ingestIdempotencyKey);
 
   if (articleIds.length) {
-    const targetImageById = new Map<number, { id: number; objectKey: string }>();
+    const targetImageById = new Map<number, { id: number; objectKey: string; sha256: string; byteSize: number }>();
     for (const articleIdChunk of chunks(articleIds, physicalPurgeChunkSize)) {
       const placeholders = articleIdChunk.map(() => '?').join(',');
       const targetLedger = await env.DB.prepare(`SELECT DISTINCT l.ingest_idempotency_key AS ingestIdempotencyKey
@@ -151,24 +154,24 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
         WHERE a.id IN (${placeholders})`).bind(...articleIdChunk).all<{ ingestIdempotencyKey: string }>();
       for (const row of targetLedger.results ?? []) ledgerKeys.add(row.ingestIdempotencyKey);
 
-      const targetImages = await env.DB.prepare(`SELECT DISTINCT i.id,i.object_key AS objectKey
+      const targetImages = await env.DB.prepare(`SELECT DISTINCT i.id,i.object_key AS objectKey,i.sha256,i.byte_size AS byteSize
         FROM images i JOIN article_images ai ON ai.image_id=i.id
-        WHERE ai.article_id IN (${placeholders})`).bind(...articleIdChunk).all<{ id: number; objectKey: string }>();
+        WHERE ai.article_id IN (${placeholders})`).bind(...articleIdChunk).all<{ id: number; objectKey: string; sha256: string; byteSize: number }>();
       for (const row of targetImages.results ?? []) targetImageById.set(row.id, row);
     }
 
     const imageIds = [...targetImageById.keys()];
-    const deletableImageById = new Map<number, { id: number; objectKey: string }>();
+    const deletableImageById = new Map<number, { id: number; objectKey: string; sha256: string; byteSize: number }>();
     for (const imageIdChunk of chunks(imageIds, physicalPurgeChunkSize)) {
       const placeholders = imageIdChunk.map(() => '?').join(',');
-      const rows = await env.DB.prepare(`SELECT i.id,i.object_key AS objectKey FROM images i
+      const rows = await env.DB.prepare(`SELECT i.id,i.object_key AS objectKey,i.sha256,i.byte_size AS byteSize FROM images i
         WHERE i.id IN (${placeholders})
           AND NOT EXISTS (SELECT 1 FROM article_images ai JOIN articles linked ON linked.id=ai.article_id
             WHERE ai.image_id=i.id
               AND COALESCE(linked.archive_date=? OR (linked.archive_date IS NULL AND linked.collected_at>=? AND linked.collected_at<?), 0)=0)
           AND NOT EXISTS (SELECT 1 FROM comment_images ci WHERE ci.image_id=i.id)
           AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)`)
-        .bind(...imageIdChunk, date, start, end).all<{ id: number; objectKey: string }>();
+        .bind(...imageIdChunk, date, start, end).all<{ id: number; objectKey: string; sha256: string; byteSize: number }>();
       for (const row of rows.results ?? []) deletableImageById.set(row.id, row);
     }
     imageRows = [...deletableImageById.values()];
@@ -198,10 +201,24 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
   await env.DB.batch(statements);
 
   let imageDeleteFailures = 0;
+  const failedImages: Array<{ id: number; objectKey: string; sha256: string; byteSize: number; error: string }> = [];
   for (const image of imageRows) {
-    try { await env.IMAGES_BUCKET.delete(image.objectKey); } catch { imageDeleteFailures += 1; }
+    try { await env.IMAGES_BUCKET.delete(image.objectKey); } catch (error) {
+      imageDeleteFailures += 1;
+      failedImages.push({ ...image, error: (error instanceof Error ? error.message : String(error)).slice(0, 500) });
+    }
   }
-  return { date, articles: articleIds.length, images: imageRows.length, imageDeleteFailures };
+  let cleanupId: string | undefined;
+  if (failedImages.length) {
+    cleanupId = crypto.randomUUID();
+    await env.DB.batch([
+      env.DB.prepare(`INSERT INTO image_cleanup_tasks(cleanup_id,scope_type,scope_value,status,actor,reason,object_count,byte_count,failed_count,created_at,last_error)
+        VALUES(?,'archive_date',?,'partial',?,?,?,?,?,?,?)`).bind(cleanupId, date, actor, reason, failedImages.length, failedImages.reduce((sum, image) => sum + image.byteSize, 0), failedImages.length, now, 'R2对象删除失败，可通过存储清理重试。'),
+      ...failedImages.map((image) => env.DB.prepare(`INSERT INTO image_cleanup_objects(cleanup_id,object_key,image_id,sha256,byte_size,candidate_type,status,error)
+        VALUES(?,?,?,?,?,'archive_unshared','failed',?)`).bind(cleanupId, image.objectKey, image.id, image.sha256, image.byteSize, image.error)),
+    ]);
+  }
+  return { date, articles: articleIds.length, images: imageRows.length, imageDeleteFailures, cleanupId };
 }
 
 export async function markRetentionException(env: Env, date: string, actor: string, reason: string, expiresAt?: string): Promise<void> {

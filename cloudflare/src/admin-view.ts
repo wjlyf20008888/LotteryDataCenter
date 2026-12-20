@@ -264,7 +264,42 @@ const articleStatusLabels: Record<string, string> = {
   approved: '已通过', pending_review: '待审核', rejected: '已拒绝',
 };
 
-export function articleListContent(result: AdminArticleListResult, query: ArticleListQuery, options: ArticleFilterOptions, dates: ReadonlyArray<CollectionDateOption> = []): string {
+function manualCollectionPanel(activeSourceId: number | undefined, columns: ReadonlyArray<ArticleFilterOptions['columns'][number]>, sources: ReadonlyArray<ArticleFilterOptions['sources'][number]>, csrf: string): string {
+  if (activeSourceId === undefined) return `<section class="panel manual-collection-panel"><strong>批量手动采集</strong><p class="muted">请先选择一个来源，再选择该来源下的子栏目。一次操作只会提交同一来源的栏目。</p></section>`;
+  const source = sources.find((item) => item.id === activeSourceId);
+  const selectable = columns.filter((column) => column.sourceId === activeSourceId && column.isEnabled !== false && !/玄机诗|谜语|公式|全年资料|全年/.test(column.name) && !/poem|riddle|formula|yearly|annual/i.test(column.columnKey));
+  const cards = selectable.map((column) => `<label class="manual-column-option" data-column-name="${escapeHtml(`${column.name} ${column.columnKey}`)}"><input type="checkbox" value="${column.id}"><span>${escapeHtml(column.name)}</span></label>`).join('');
+  return `<section class="panel manual-collection-panel" data-manual-source-id="${activeSourceId}">
+    <div class="manual-collection-head"><div><strong>批量手动采集${source ? ` · ${escapeHtml(source.name)}` : ''}</strong><p class="muted">只提交已启用的有效栏目；玄机诗、谜语、公式和全年资料不会进入采集。</p></div><span id="manual-selected-count">已选 0 个栏目</span></div>
+    <div class="manual-collection-toolbar"><input id="manual-column-search" type="search" placeholder="搜索栏目"><button type="button" class="secondary" id="manual-select-all">全选</button><button type="button" class="secondary" id="manual-invert">反选</button><button type="button" class="secondary" id="manual-clear">清空</button></div>
+    <div class="manual-column-grid" id="manual-column-grid">${cards || '<span class="muted">当前来源没有可手动采集的启用栏目。</span>'}</div>
+    <div class="manual-collection-footer"><button type="button" id="manual-collect-button"${selectable.length ? '' : ' disabled'}>立即手动采集</button><span id="manual-collect-result" class="muted" role="status"></span></div>
+    <script>
+      (() => {
+        const panel = document.querySelector('.manual-collection-panel'); if (!panel) return;
+        const boxes = () => [...panel.querySelectorAll('input[type="checkbox"]')];
+        const update = () => { const count = boxes().filter((item) => item.checked).length; const label = document.getElementById('manual-selected-count'); if (label) label.textContent = '已选 ' + count + ' 个栏目'; const button = document.getElementById('manual-collect-button'); if (button) button.disabled = count === 0; };
+        panel.querySelectorAll('input[type="checkbox"]').forEach((item) => item.addEventListener('change', update));
+        document.getElementById('manual-select-all')?.addEventListener('click', () => { boxes().forEach((item) => { if (item.closest('.manual-column-option')?.getAttribute('hidden') !== 'true') item.checked = true; }); update(); });
+        document.getElementById('manual-invert')?.addEventListener('click', () => { boxes().forEach((item) => { if (item.closest('.manual-column-option')?.getAttribute('hidden') !== 'true') item.checked = !item.checked; }); update(); });
+        document.getElementById('manual-clear')?.addEventListener('click', () => { boxes().forEach((item) => { item.checked = false; }); update(); });
+        document.getElementById('manual-column-search')?.addEventListener('input', (event) => { const query = String(event.target.value || '').trim().toLowerCase(); panel.querySelectorAll('.manual-column-option').forEach((item) => { item.toggleAttribute('hidden', !String(item.getAttribute('data-column-name') || '').toLowerCase().includes(query)); }); });
+        document.getElementById('manual-collect-button')?.addEventListener('click', async (event) => {
+          const button = event.currentTarget; const result = document.getElementById('manual-collect-result'); const columnIds = boxes().filter((item) => item.checked).map((item) => Number(item.value));
+          if (!columnIds.length || button.disabled) return; button.disabled = true; if (result) result.textContent = '正在提交任务…';
+          try {
+            const response = await fetch('/api/admin/columns/manual-run-batch', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': '${escapeHtml(csrf)}' }, body: JSON.stringify({ columnIds }) });
+            const data = await response.json(); if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+            if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个；任务状态请到采集任务查看。';
+          } catch (error) { if (result) result.textContent = '提交失败：' + (error instanceof Error ? error.message : String(error)); }
+          update();
+        });
+      })();
+    </script>
+  </section>`;
+}
+
+export function articleListContent(result: AdminArticleListResult, query: ArticleListQuery, options: ArticleFilterOptions, dates: ReadonlyArray<CollectionDateOption> = [], csrf = ''): string {
   const pages = Math.max(1, Math.ceil(result.total / result.limit));
   const currentPage = Math.floor(result.offset / result.limit) + 1;
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="${articleQueryString(query, Math.max(0, result.offset - result.limit))}">上一页</a>` : '';
@@ -287,7 +322,7 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
     </tr>`).join('') : '<tr><td colspan="9">没有符合条件的文章。</td></tr>';
   const nav = articleCenterNav('all', query.columnId === undefined ? query.channel : String(query.columnId), options.columns, options.sources, query.sourceId);
   const dateNav = collectionDateNav(dates, (date) => articleQueryString({ ...query, collectionDate: date, allDates: date === undefined }, 0), query.collectionDate, query.allDates);
-  return `${nav}${dateNav}
+  return `${nav}${manualCollectionPanel(query.sourceId, options.columns, options.sources, csrf)}${dateNav}
   <section class="panel">
       <form class="config-form article-filters" method="get" action="/admin/articles">
         ${query.channel ? `<input type="hidden" name="channel" value="${escapeHtml(query.channel)}">` : ''}
@@ -337,7 +372,7 @@ export function articleOverviewContent(stats: { currentIssue: number | null; act
   ].map(([label, value]) => `<div class="panel metric"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><section class="panel"><p class="muted">统计来自当前 Worker 绑定的 D1 articles、images、article_images、image_uploads 和 source_columns。</p></section>`;
 }
 
-export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = [], sources: ReadonlyArray<ArticleFilterOptions['sources'][number]> = [], dates: ReadonlyArray<CollectionDateOption> = []): string {
+export function imageGalleryContent(result: AdminImageListResult, query: ImageListQuery, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = [], sources: ReadonlyArray<ArticleFilterOptions['sources'][number]> = [], dates: ReadonlyArray<CollectionDateOption> = [], csrf = ''): string {
   const pages = Math.max(1, Math.ceil(result.total / result.limit));
   const currentPage = Math.floor(result.offset / result.limit) + 1;
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="${imageQueryString(query, Math.max(0, result.offset - result.limit))}">上一页</a>` : '';
@@ -347,7 +382,7 @@ export function imageGalleryContent(result: AdminImageListResult, query: ImageLi
   const dateNav = collectionDateNav(dates, (date) => imageQueryString({ ...query, collectionDate: date, allDates: date === undefined }, 0), query.collectionDate, query.allDates);
   const sourceOptions = [`<option value="">全部来源</option>`, ...sources.map((source) => `<option value="${source.id}"${query.sourceId === source.id ? ' selected' : ''}>${escapeHtml(source.name)}</option>`)].join('');
   const columnOptions = [`<option value="">全部栏目</option>`, ...channels.filter((column) => query.sourceId === undefined || column.sourceId === query.sourceId).map((column) => `<option value="${column.id}"${query.columnId === column.id ? ' selected' : ''}>${escapeHtml(column.name)}</option>`)].join('');
-  return `${nav}${dateNav}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery">${query.collectionDate ? `<input type="hidden" name="collectionDate" value="${escapeHtml(query.collectionDate)}">` : ''}${query.allDates ? '<input type="hidden" name="allDates" value="1">' : ''}<div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>来源<select name="sourceId">${sourceOptions}</select></label><label>栏目<select name="columnId">${columnOptions}</select></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>采集起始日期<input type="date" name="collectedFrom" value="${escapeHtml(query.collectedFrom ?? '')}"></label><label>采集结束日期<input type="date" name="collectedTo" value="${escapeHtml(query.collectedTo ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
+  return `${nav}${manualCollectionPanel(query.sourceId, channels, sources, csrf)}${dateNav}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery">${query.collectionDate ? `<input type="hidden" name="collectionDate" value="${escapeHtml(query.collectionDate)}">` : ''}${query.allDates ? '<input type="hidden" name="allDates" value="1">' : ''}<div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>来源<select name="sourceId">${sourceOptions}</select></label><label>栏目<select name="columnId">${columnOptions}</select></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>采集起始日期<input type="date" name="collectedFrom" value="${escapeHtml(query.collectedFrom ?? '')}"></label><label>采集结束日期<input type="date" name="collectedTo" value="${escapeHtml(query.collectedTo ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
 }
 
 export function articleDetailContent(article: AdminArticleDetail): string {
@@ -669,7 +704,11 @@ export function calendarContent(rows: CalendarRow[]): string {
   </table></section>`;
 }
 
-export function lifecycleContent(done: boolean, csrf: string, today: string, manual?: { date: string; articles: number; images: number }): string {
+export function lifecycleContent(done: boolean, csrf: string, today: string, manual?: { date: string; articles: number; images: number; imageDeleteFailures?: number; cleanupId?: string }): string {
+  const failureCount = Number(manual?.imageDeleteFailures ?? 0);
+  const manualNotice = manual ? (failureCount > 0
+    ? `<p class="notice" role="alert">日期 ${escapeHtml(manual.date)} 已删除文章 ${manual.articles} 篇、D1 图片记录 ${manual.images} 条，但有 ${failureCount} 个 R2 对象删除失败。${manual.cleanupId ? `已保存重试任务 <code>${escapeHtml(manual.cleanupId)}</code>。` : '请刷新后重新核对存储。'}</p>`
+    : `<p class="notice success" role="status">已物理删除 ${escapeHtml(manual.date)} 的全部栏目资料：文章 ${manual.articles} 篇，图片记录 ${manual.images} 条，R2 删除无失败。</p>`) : '';
   return `<section class="panel">
     ${done ? '<p class="notice success" role="status">云端到期清理已执行。</p>' : ''}
     <h2>自然到期清理</h2>
@@ -681,7 +720,7 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
     </form>
   </section>
   <section class="panel">
-    ${manual ? `<p class="notice success" role="status">已物理删除 ${escapeHtml(manual.date)} 的全部栏目资料：文章 ${manual.articles} 篇，关联图片 ${manual.images} 张。</p>` : ''}
+    ${manualNotice}
     <h2>按日期清理全部栏目</h2>
     <p>只选择日期，不区分栏目；会物理删除该日期下全部栏目的文章、关联和可安全删除的图片/R2 对象。此操作不可恢复。</p>
     <form class="actions" action="/admin/lifecycle/date-cleanup" method="post" onsubmit="return confirm('确认物理删除所选日期的全部栏目资料？文章、关联和独占图片/R2 对象将永久删除。');">
@@ -691,6 +730,26 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
       <label><input type="checkbox" name="confirmed" value="yes" required> 我确认清理当天全部栏目</label>
       <button class="danger" type="submit">执行日期清理</button>
     </form>
+  </section>
+  <section class="panel storage-audit-panel">
+    <h2>R2 存储核对与孤立对象清理</h2>
+    <p class="muted">先完整扫描 Preview R2 与 D1 引用关系。创建预览不会删除对象；只有再次确认且对象仍未被引用时才会物理删除。</p>
+    <div id="storage-audit-result" class="queue-reconciliation">正在读取实际 R2 对象列表…</div>
+    <form id="storage-preview-form" class="actions">
+      <input id="storage-preview-reason" maxlength="500" placeholder="清理原因，例如：清理已确认的孤立测试对象" required>
+      <button type="submit">创建清理预览</button>
+    </form>
+    <div id="storage-preview-result"></div>
+    <script>
+      (() => {
+        const csrf = '${escapeHtml(csrf)}'; const auditBox = document.getElementById('storage-audit-result'); const previewBox = document.getElementById('storage-preview-result');
+        const fmt = (bytes) => (Number(bytes || 0) / 1024 / 1024).toFixed(2) + ' MB';
+        const renderAudit = (data) => { const orphan = Array.isArray(data.orphanObjects) ? data.orphanObjects : []; auditBox.innerHTML = '<strong>R2：</strong> ' + data.r2.objectCount + ' 个对象，' + fmt(data.r2.byteCount) + '；<strong>D1：</strong> 有效图片记录 ' + data.d1.activeImageRows + '，文章图片关联 ' + data.d1.articleImageLinks + '，评论图片关联 ' + data.d1.commentImageLinks + '。<br><strong>待核查 R2 对象：</strong> ' + orphan.length + (orphan.length ? '<ul>' + orphan.map((item) => '<li><code>' + String(item.key).replace(/[&<>]/g, '') + '</code> · ' + fmt(item.size) + ' · ' + item.candidateType + '</li>').join('') + '</ul>' : '（无）') + '<br><small>未引用的 D1 图片记录：' + (data.unreferencedImageRows || []).length + '；缺失 R2 对象的 D1 记录：' + (data.missingObjects || []).length + '。</small>'; };
+        const load = async () => { try { const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store' }); const data = await response.json(); if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status)); renderAudit(data); } catch (error) { auditBox.textContent = '存储核对失败：' + (error instanceof Error ? error.message : String(error)); auditBox.classList.add('queue-warning'); } };
+        document.getElementById('storage-preview-form')?.addEventListener('submit', async (event) => { event.preventDefault(); const reason = String(document.getElementById('storage-preview-reason')?.value || '').trim(); if (!reason) return; previewBox.textContent = '正在创建只读清理预览…'; try { const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }) }); const data = await response.json(); if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status)); const items = data.previewObjects || []; previewBox.innerHTML = '<p class="notice success">预览已保存：' + data.cleanupId + '，可删除对象 ' + items.length + ' 个。当前实现不会自动执行删除。</p>' + (items.length ? '<button type="button" id="storage-execute">确认物理删除预览对象</button>' : '<p class="muted">没有达到安全等待时间且未被引用的对象。</p>'); document.getElementById('storage-execute')?.addEventListener('click', async () => { if (!confirm('确认只删除此预览中仍未被引用的对象？')) return; const execute = await fetch('/api/admin/storage-cleanup/' + encodeURIComponent(data.cleanupId) + '/execute', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ confirmed: true }) }); const result = await execute.json(); previewBox.textContent = execute.ok ? '清理结果：' + result.status + '，已删除 ' + result.deletedCount + ' 个，失败 ' + result.failedCount + ' 个。' : '清理失败：' + (result.error || ('HTTP ' + execute.status)); await load(); }); } catch (error) { previewBox.textContent = '创建预览失败：' + (error instanceof Error ? error.message : String(error)); } });
+        load();
+      })();
+    </script>
   </section>`;
 }
 
@@ -759,6 +818,14 @@ export function adminStylesheet(): Response {
     .article-center-nav .nav-divider { color: var(--muted); padding: .3rem .2rem; font-weight: 650; }
     .article-sources, .article-subcolumns { display: flex; gap: .4rem; flex-wrap: wrap; width: 100%; align-items: center; }
     .article-subcolumns { border-top: 1px solid var(--line); padding-top: .45rem; }
+    .manual-collection-panel { margin: 0 0 1rem; }
+    .manual-collection-head, .manual-collection-toolbar, .manual-collection-footer { display: flex; gap: .6rem; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+    .manual-collection-toolbar { justify-content: flex-start; margin-top: .7rem; }
+    .manual-collection-toolbar input { min-width: min(100%, 18rem); border: 1px solid #a8bac9; border-radius: .35rem; padding: .45rem .55rem; }
+    .manual-column-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .55rem; margin: .75rem 0; }
+    .manual-column-option { display: flex; gap: .5rem; align-items: center; padding: .55rem .7rem; border: 1px solid var(--line); border-radius: .45rem; background: #f7fafb; cursor: pointer; }
+    .manual-column-option:has(input:checked) { background: #dff2eb; border-color: #65aa97; }
+    .manual-collection-footer { border-top: 1px solid var(--line); padding-top: .7rem; }
     .collection-date-nav { display: flex; gap: .4rem; flex-wrap: wrap; align-items: center; margin: 0 0 1rem; padding: .55rem .7rem; background: #fff; border: 1px solid var(--line); border-radius: .55rem; }
     .collection-date-nav > span { color: var(--muted); font-weight: 650; margin-right: .15rem; }
     .collection-date-nav a { padding: .25rem .55rem; border: 1px solid #cbd7e2; border-radius: 999px; text-decoration: none; }

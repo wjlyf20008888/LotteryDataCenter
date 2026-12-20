@@ -170,6 +170,9 @@ describe('admin article center', () => {
     expect(html).toContain('主栏目（按来源）');
     expect(html).toContain('金多宝心水论坛');
     expect(html).toContain('金多宝心水论坛 — 子栏目');
+    expect(html).toContain('批量手动采集');
+    expect(html).toContain('立即手动采集');
+    expect(html).toContain('/api/admin/columns/manual-run-batch');
     expect(html).toContain('2026-12-07');
     expect(html).not.toContain('Fixture 文章');
     expect(options.columns.some((column) => column.sourceId === 2 && column.name === '心水资料')).toBe(true);
