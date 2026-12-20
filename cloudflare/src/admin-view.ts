@@ -118,10 +118,56 @@ export function adminPage(page: AdminModule, session: AdminSession, scheduled: b
     </div>`);
 }
 
-export function dashboardContent(metrics: { archives: number; articles: number; images: number; failed: number }): string {
-  const empty = Object.values(metrics).every((count) => count === 0)
+type DashboardSourceMetric = {
+  sourceId: number;
+  sourceKey: string;
+  sourceName: string;
+  collectedArticles: number;
+  currentArticles: number;
+  todayArticles: number;
+  imageRecords: number;
+  articleImageLinks: number;
+  r2ObjectKeys: number;
+};
+
+type DashboardMetrics = {
+  archives: number;
+  articles: number;
+  images: number;
+  failed: number;
+  activeIssue: number | null;
+  collectedArticles: number;
+  currentArticles: number;
+  todayArticles: number;
+  imageRecords: number;
+  currentImageRecords: number;
+  todayImageRecords: number;
+  articleImageLinks: number;
+  currentArticleImageLinks: number;
+  todayArticleImageLinks: number;
+  r2ObjectCount: number;
+  r2ObjectCountComplete: boolean;
+  sources: DashboardSourceMetric[];
+};
+
+export function dashboardContent(metrics: DashboardMetrics): string {
+  const empty = metrics.archives === 0 && metrics.articles === 0 && metrics.images === 0 && metrics.failed === 0
+    && metrics.collectedArticles === 0 && metrics.imageRecords === 0
     ? '<p class="muted dashboard-empty">暂无归档、已发布资料或失败任务。</p>'
     : '';
+  const collected = [
+    ['有效采集文章', metrics.collectedArticles, '/admin/articles'],
+    [`当期采集文章${metrics.activeIssue ? `（${metrics.activeIssue}期）` : ''}`, metrics.currentArticles, '/admin/articles'],
+    ['今日采集文章', metrics.todayArticles, '/admin/articles'],
+    ['实际图片记录', metrics.imageRecords, '/admin/articles?view=gallery'],
+    ['当期图片记录', metrics.currentImageRecords, '/admin/articles?view=gallery'],
+    ['今日图片记录', metrics.todayImageRecords, '/admin/articles?view=gallery'],
+    ['当期文章图片关联', metrics.currentArticleImageLinks, '/admin/articles?view=gallery'],
+    ['今日文章图片关联', metrics.todayArticleImageLinks, '/admin/articles?view=gallery'],
+    ['文章图片关联总数', metrics.articleImageLinks, '/admin/articles?view=gallery'],
+    ['R2对象数量', `${metrics.r2ObjectCount}${metrics.r2ObjectCountComplete ? '' : '+'}`, '/admin/articles?view=gallery'],
+  ];
+  const sourceRows = metrics.sources.length ? metrics.sources.map((source) => `<tr><td>${escapeHtml(source.sourceName)} <small>${escapeHtml(source.sourceKey)}</small></td><td>${escapeHtml(source.collectedArticles)}</td><td>${escapeHtml(source.currentArticles)}</td><td>${escapeHtml(source.todayArticles)}</td><td>${escapeHtml(source.imageRecords)}</td><td>${escapeHtml(source.articleImageLinks)}</td><td>${escapeHtml(source.r2ObjectKeys)}</td></tr>`).join('') : '<tr><td colspan="7" class="muted">暂无来源采集记录。</td></tr>';
   return `<div class="metrics">${[
     ['归档日期', metrics.archives, '/admin/calendar'],
     ['已发布图文', metrics.articles, '/admin/articles'],
@@ -130,6 +176,8 @@ export function dashboardContent(metrics: { archives: number; articles: number; 
   ].map(([title, count, path]) =>
     `<a class="panel metric" href="${path}"><span>${title}</span><strong>${escapeHtml(count)}</strong></a>`).join('')}</div>
   ${empty}
+  <section class="panel dashboard-collected"><h2>实时采集统计</h2><p class="muted">以下数据直接来自当前有效资料、文章图片关联和 R2 对象列表；不要求资料先形成归档发布记录。控制面当前期：${escapeHtml(metrics.activeIssue ?? '未确认')}</p><div class="metrics collected-metrics">${collected.map(([title, count, path]) => `<a class="metric" href="${path}"><span>${escapeHtml(title)}</span><b>${escapeHtml(count)}</b></a>`).join('')}</div></section>
+  <section class="panel dashboard-source-stats"><h2>按来源采集统计</h2><div class="table-wrap"><table><thead><tr><th>来源</th><th>有效文章</th><th>当期文章</th><th>今日文章</th><th>图片记录</th><th>文章图片关联</th><th>R2对象键</th></tr></thead><tbody>${sourceRows}</tbody></table></div></section>
   <section class="panel quick"><h2>管理入口</h2><div class="actions">
     <a href="/admin/calendar">查看归档日历</a><a href="/admin/lifecycle">检查云端过期归档</a>
   </div></section>`;
@@ -506,6 +554,7 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
     <dt>Task ID</dt><dd>${escapeHtml(task.id)}</dd><dt>Task 状态</dt><dd>${escapeHtml(adminLabel(collectionTaskStatusLabels, task.status))}</dd>
     <dt>来源/栏目</dt><dd>${escapeHtml(task.sourceKey)} / ${escapeHtml(task.columnKey)}</dd>
     <dt>Dispatch Key</dt><dd><code>${escapeHtml(dispatch.dispatchKey)}</code></dd>
+    <dt>执行尝试</dt><dd>${escapeHtml(dispatch.attempt ?? '—')} · Collector Run ${escapeHtml(dispatch.collectorRunId ?? '未领取')}</dd>
     <dt>Dispatch 状态</dt><dd><span class="dispatch-badge dispatch-${escapeHtml(dispatch.dispatchState)}">${escapeHtml(dispatch.dispatchLabel)}</span></dd>
     <dt>Collector 状态</dt><dd>${escapeHtml(dispatch.collectorStatusLabel ?? '未领取')}</dd>
     <dt>最终采集结果</dt><dd>${escapeHtml(dispatch.collectionOutcomeLabel ?? '未确定')}</dd>
@@ -538,27 +587,56 @@ export function adminScript(): Response {
     const error = row.children[7];
     if (error) error.textContent = d.lastError || '—';
   };
-  const markUnavailable = (row) => {
+  const markUnavailable = (row, status = 0, detail = '') => {
     const cell = row.querySelector('.dispatch-cell');
     const runCell = row.querySelector('.github-run-cell');
-    if (cell) cell.innerHTML = '<span class="dispatch-badge dispatch-failed">状态不可读</span><br><small>请刷新后重试</small>';
-    if (runCell) runCell.textContent = '状态不可读';
+    const suffix = status ? 'HTTP ' + status : '网络或会话错误';
+    const message = detail ? '：' + escape(detail).slice(0, 240) : '';
+    if (cell) cell.innerHTML = '<span class="dispatch-badge dispatch-failed">状态读取失败</span><br><small>' + suffix + message + '</small>';
+    if (runCell) runCell.textContent = suffix;
+  };
+  const readError = async (response) => {
+    const text = (await response.text()).trim();
+    if (!text) return '';
+    try {
+      const value = JSON.parse(text);
+      if (value && typeof value === 'object') return String(value.error || value.code || value.message || '').slice(0, 240);
+    } catch (_) { /* keep the bounded plain-text diagnostic */ }
+    return text.slice(0, 240);
   };
   const refresh = async () => {
-    await Promise.all(rows.map(async (row) => { const id = row.getAttribute('data-task-id'); if (!id) return; try { const response = await fetch('/api/admin/tasks/' + encodeURIComponent(id) + '/dispatch', { credentials: 'same-origin', cache: 'no-store' }); if (response.ok) update(row, await response.json()); else markUnavailable(row); } catch (_) { markUnavailable(row); } }));
+    let cursor = 0;
+    const refreshWorker = async () => {
+      while (cursor < rows.length) {
+        const row = rows[cursor++];
+        const id = row.getAttribute('data-task-id');
+        if (!id) continue;
+        try {
+          const response = await fetch('/api/admin/tasks/' + encodeURIComponent(id) + '/dispatch', { credentials: 'same-origin', cache: 'no-store' });
+          if (!response.ok) markUnavailable(row, response.status, await readError(response));
+          else {
+            try { update(row, await response.json()); }
+            catch (_) { markUnavailable(row, response.status, '响应格式无效'); }
+          }
+        } catch (_) { markUnavailable(row); }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(8, Math.max(rows.length, 1)) }, () => refreshWorker()));
     if (Date.now() - started < 600000) window.setTimeout(refresh, Date.now() - started < 120000 ? 3000 : 10000);
   };
   const refreshQueueSummary = async () => {
     if (!queueSummary) return;
     try {
       const response = await fetch('/api/admin/collection-queue-summary', { credentials: 'same-origin', cache: 'no-store' });
-      if (!response.ok) throw new Error('summary');
+      if (!response.ok) throw new Error('HTTP ' + response.status + '：' + (await readError(response)));
       const s = await response.json();
       const mismatch = Number(s.d1WaitingDispatch || 0);
       queueSummary.innerHTML = '<strong>队列分层：</strong> D1 排队任务 ' + escape(s.d1Queued) + '；尚未创建 Dispatch ' + escape(s.d1WaitingDispatch) + '；GitHub 已接收/排队 ' + escape(s.githubQueued) + '；Collector 执行中 ' + escape(s.githubRunning) + '。<br><small>' + (mismatch ? 'D1 排队不等于 GitHub 队列：仍有 ' + escape(mismatch) + ' 个任务没有有效 Dispatch，本页不会自动补发历史任务。' : '已创建 Dispatch 的任务与 GitHub 控制面状态一致。') + '</small>';
       queueSummary.classList.toggle('queue-warning', mismatch > 0);
-    } catch (_) {
-      queueSummary.textContent = '队列状态暂时无法读取，请刷新后重试。';
+    } catch (error) {
+      const message = String(error && error.message ? error.message : '网络或会话错误').slice(0, 300);
+      queueSummary.textContent = '队列状态读取失败：' + message;
+      queueSummary.classList.add('queue-warning');
     }
   };
   document.querySelectorAll('.dispatch-form').forEach((form) => form.addEventListener('submit', () => { const button = form.querySelector('button'); if (button) { button.disabled = true; button.textContent = '正在分发'; } }));

@@ -6,7 +6,7 @@ import { runCollectionQueue } from '../src/collector';
 import { createColumn, createColumns, createSource, listSourceOverviews, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, validateColumnInput, validateSourceInput } from '../src/collection-config';
 import { enqueueDueDynamicColumns } from '../src/collection-schedule';
 import { runScheduled } from '../src/scheduler';
-import { handleCollectionAdminApi } from '../src/collection-admin';
+import { getDispatchDetailData, handleCollectionAdminApi } from '../src/collection-admin';
 import { adminScript, collectionContent, lifecycleContent, sourcesContent } from '../src/admin-view';
 import { claimTask, enqueueTask } from '../src/collection-tasks';
 import { sha256Hex, type Env } from '../src/domain';
@@ -280,7 +280,8 @@ describe('dynamic collection management and collector contract', () => {
     const script = await adminScript().text();
     expect(script).toContain('input[name="taskId"][form="task-delete-form"]');
     expect(script).not.toContain('#task-delete-form input[name="taskId"]');
-    expect(script).toContain('状态不可读');
+    expect(script).toContain('状态读取失败');
+    expect(script).toContain('HTTP ');
   });
 
   it('rejects unsafe or unbounded per-column collection limits', () => {
@@ -639,6 +640,26 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collector_ingest_ledger WHERE task_id=?').bind(activeTask!.id).first<number>('count')).toBe(0);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_schedule_runs WHERE window_key=?').bind('physical-delete-active-task').first<number>('count')).toBe(0);
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collector_dispatches WHERE dispatch_key='collector:physical-delete-active-task'").first<number>('count')).toBe(0);
+  });
+
+  it('keeps a historical dispatch timeout while presenting the matching completed Run as the final result', async () => {
+    const createdAt = '2026-12-05T00:00:00.000Z';
+    await enqueueTask(env, {
+      key: 'dispatch-timeout-followed-by-success', type: 'listing', date: '2026-12-05', sourceId, columnId, category: 'news', rulesVersion: 1,
+      payload: { listUrl: `${origin}/list`, articleLimit: 1, imageLimit: 1 },
+    }, createdAt).run();
+    const task = await env.DB.prepare("SELECT id FROM collection_tasks WHERE task_key='dispatch-timeout-followed-by-success'").first<{ id: number }>();
+    await env.DB.prepare("UPDATE collection_tasks SET status='succeeded',progress='result_committed',updated_at=? WHERE id=?").bind(createdAt, task!.id).run();
+    await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,dispatch_state,collector_claimed_at,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?)`).bind(`collector:${task!.id}`, 'failed', JSON.stringify([task!.id]), 1, 'timeout', createdAt, createdAt, createdAt).run();
+    await env.DB.prepare(`INSERT INTO collector_runs(run_id,task_id,status,statistics_json,created_at,updated_at,target_task_status,target_task_progress)
+      VALUES(?,?,?,?,?,?,?,?)`).bind('run-timeout-followed-by-success', task!.id, 'completed', JSON.stringify({ articleCount: 1 }), createdAt, createdAt, 'succeeded', 'result_committed').run();
+
+    const detail = await getDispatchDetailData(env, task!.id);
+    expect(detail?.dispatch).toMatchObject({
+      dispatchState: 'timeout', collectorRunId: 'run-timeout-followed-by-success',
+      collectionOutcome: 'succeeded_after_dispatch_timeout', collectionOutcomeLabel: '采集成功（分发请求曾超时）',
+    });
   });
 
   it('physically deletes date-scoped legacy articles and their unshared image objects', async () => {

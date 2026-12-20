@@ -195,6 +195,8 @@ describe('Cloudflare local deployment preflight', () => {
     expect(html).toContain('退出登录');
     expect(html).toContain('调度已暂停');
     expect(html).toContain('暂无归档、已发布资料或失败任务。');
+    expect(html).toContain('实时采集统计');
+    expect(html).toContain('按来源采集统计');
     expect(metricCounts(html)).toEqual([0, 0, 0, 0]);
     const active = await adminRequest('/admin', { headers: { cookie } }, { ...env, SCHEDULED_JOBS_ENABLED: 'true' });
     expect(await active.text()).toContain('调度已开启');
@@ -355,6 +357,11 @@ describe('Cloudflare local deployment preflight', () => {
     const cookie = sessionCookie(await login(adminPassword, origin, '192.0.2.9'));
     const dashboard = await (await adminRequest('/admin', { headers: { cookie } })).text();
     expect(metricCounts(dashboard)).toEqual([2, 2, 1, 1]);
+    expect(dashboard).toMatch(/有效采集文章<\/span><b>5<\/b>/);
+    expect(dashboard).toMatch(/今日采集文章<\/span><b>5<\/b>/);
+    expect(dashboard).toMatch(/实际图片记录<\/span><b>1<\/b>/);
+    expect(dashboard).toMatch(/文章图片关联总数<\/span><b>2<\/b>/);
+    expect(dashboard).toContain('local-approved');
     expect(dashboard).not.toContain('暂无归档、已发布资料或失败任务。');
     const articleModule = await adminRequest('/admin/articles', { headers: { cookie } });
     expect(await articleModule.text()).toContain('Local test fixture');
