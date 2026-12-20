@@ -15,6 +15,8 @@ export interface Env {
   COMMENT_SYNC_MAX_PAGES?: string;
   SCHEDULED_JOBS_ENABLED?: string;
   ADMIN_TOKEN?: string;
+  /** Narrow read-only token for the Windows desktop client. Never reuse ADMIN_TOKEN. */
+  CLIENT_READ_TOKEN?: string;
   ADMIN_PASSWORD_PEPPER?: string;
   ADMIN_ALLOW_INSECURE_LOCAL?: string;
   ADMIN_ALLOWED_ORIGINS?: string;

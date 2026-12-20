@@ -6,6 +6,7 @@ import { runCollectionQueue } from './collector';
 import { handleCollectorApi } from './collector-api';
 import { isControlEffective } from './collection-control';
 import { runJinniuCommentScheduler } from './comment-scheduler';
+import { handleClientApi } from './client-api';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -44,6 +45,7 @@ export default {
       if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await handleAdminPage(request, env, url);
       if (url.pathname.startsWith('/api/admin/')) return privateResponse(await handleAdminApi(request, env, url.pathname));
       if (url.pathname.startsWith('/api/collector/')) return privateResponse(await handleCollectorApi(request, env, url));
+      if (url.pathname.startsWith('/api/client/v1/')) return await handleClientApi(request, env, url.pathname);
       if (!url.pathname.startsWith('/api/v1/')) return errorResponse('not found', 404);
       // Preserve the trial's existing bearer contract for data clients.
       const denied = requireClientToken(request, env);

@@ -185,8 +185,9 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
     for (const articleIdChunk of chunks(articleIds, physicalPurgeChunkSize)) {
       const placeholders = articleIdChunk.map(() => '?').join(',');
       statements.push(env.DB.prepare(`DELETE FROM article_images WHERE article_id IN (${placeholders})`).bind(...articleIdChunk));
+      statements.push(env.DB.prepare(`INSERT INTO sync_changes(entity_type,entity_id,archive_date,operation,payload_json,created_at)
+        SELECT 'article',id,archive_date,'delete',json_object('reason','physical_delete','localDataPreserved',false),? FROM articles WHERE id IN (${placeholders})`).bind(now, ...articleIdChunk));
       statements.push(env.DB.prepare(`DELETE FROM articles WHERE id IN (${placeholders})`).bind(...articleIdChunk));
-      statements.push(env.DB.prepare(`DELETE FROM sync_changes WHERE archive_date=? OR (entity_type='article' AND entity_id IN (${placeholders}))`).bind(date, ...articleIdChunk));
     }
   } else {
     statements.push(env.DB.prepare('DELETE FROM sync_changes WHERE archive_date=?').bind(date));

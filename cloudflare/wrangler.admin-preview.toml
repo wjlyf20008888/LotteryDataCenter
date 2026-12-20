@@ -45,6 +45,8 @@ DYNAMIC_SCHEDULER_ENABLED = "false"
 LEGACY_SCHEDULER_ENABLED = "false"
 SOURCE_BASE_URL = "https://disabled.invalid"
 SOURCE_KEY = "preview-disabled"
+# CLIENT_READ_TOKEN is an independent Workers Secret for the Windows desktop client.
+# It must never be placed in this file or in the desktop source tree.
 # The non-default source port is narrowly paired with the exact Jinniu host.
 SOURCE_ALLOWED_HTTPS_PORTS = "17466"
 SOURCE_ALLOWED_HTTPS_HOSTS = "wuujou.8onmt-kne3l-yqdoqc.cyou"
