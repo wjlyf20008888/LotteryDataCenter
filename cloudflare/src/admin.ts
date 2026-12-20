@@ -95,15 +95,130 @@ async function handleLogin(request: Request, env: Env, origin: string): Promise<
   }
 }
 
-async function dashboardMetrics(env: Env) {
+type DashboardSourceMetric = {
+  sourceId: number;
+  sourceKey: string;
+  sourceName: string;
+  collectedArticles: number;
+  currentArticles: number;
+  todayArticles: number;
+  imageRecords: number;
+  articleImageLinks: number;
+  r2ObjectKeys: number;
+};
+
+type DashboardMetrics = {
+  // These four fields intentionally retain their historical published/archive
+  // semantics. Existing clients and preflight checks depend on them.
+  archives: number;
+  articles: number;
+  images: number;
+  failed: number;
+  activeIssue: number | null;
+  collectedArticles: number;
+  currentArticles: number;
+  todayArticles: number;
+  imageRecords: number;
+  currentImageRecords: number;
+  todayImageRecords: number;
+  articleImageLinks: number;
+  currentArticleImageLinks: number;
+  todayArticleImageLinks: number;
+  r2ObjectCount: number;
+  r2ObjectCountComplete: boolean;
+  sources: DashboardSourceMetric[];
+};
+
+async function countDashboardR2Objects(env: Env): Promise<{ count: number; complete: boolean }> {
+  let count = 0;
+  let cursor: string | undefined;
+  // Dashboard reads must remain bounded even if an old bucket contains an
+  // unexpectedly large number of objects. Temporary upload objects are not
+  // counted as usable image objects.
+  for (let page = 0; page < 10; page += 1) {
+    const listed = await env.IMAGES_BUCKET.list({ limit: 1000, ...(cursor ? { cursor } : {}) });
+    count += listed.objects.filter((object) => !object.key.startsWith('tmp/')).length;
+    if (!listed.truncated || !listed.cursor) return { count, complete: true };
+    cursor = listed.cursor;
+  }
+  return { count, complete: false };
+}
+
+async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
+  const today = beijingDayUtcRange(beijingDate());
   const metrics = await env.DB.prepare(`
     SELECT (SELECT COUNT(*) FROM archives) AS archives,
            (SELECT COUNT(*) FROM published_articles) AS articles,
            (SELECT COUNT(*) FROM published_images) AS images,
-           (SELECT COUNT(*) FROM collection_tasks WHERE status = 'failed') AS failed
-  `).first<{ archives: number; articles: number; images: number; failed: number }>();
+           (SELECT COUNT(*) FROM collection_tasks WHERE status = 'failed') AS failed,
+           (SELECT issue_no FROM collection_issue_state
+              WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+              ORDER BY updated_at DESC LIMIT 1) AS activeIssue,
+           (SELECT COUNT(*) FROM articles WHERE is_deleted=0) AS collectedArticles,
+           (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND lottery_id='new_macau_mark_six'
+              AND issue_no=(SELECT issue_no FROM collection_issue_state
+                WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+                ORDER BY updated_at DESC LIMIT 1)) AS currentArticles,
+           (SELECT COUNT(*) FROM articles WHERE is_deleted=0 AND collected_at>=? AND collected_at<?) AS todayArticles,
+           (SELECT COUNT(*) FROM images WHERE is_deleted=0) AS imageRecords,
+           (SELECT COUNT(DISTINCT ai.image_id) FROM article_images ai
+              JOIN articles a ON a.id=ai.article_id
+              JOIN images i ON i.id=ai.image_id
+              WHERE a.is_deleted=0 AND i.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
+                AND a.issue_no=(SELECT issue_no FROM collection_issue_state
+                  WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+                  ORDER BY updated_at DESC LIMIT 1)) AS currentImageRecords,
+           (SELECT COUNT(*) FROM images WHERE is_deleted=0 AND created_at>=? AND created_at<?) AS todayImageRecords,
+           (SELECT COUNT(*) FROM article_images ai
+              JOIN articles a ON a.id=ai.article_id
+              JOIN images i ON i.id=ai.image_id
+              WHERE a.is_deleted=0 AND i.is_deleted=0) AS articleImageLinks,
+           (SELECT COUNT(*) FROM article_images ai
+              JOIN articles a ON a.id=ai.article_id
+              JOIN images i ON i.id=ai.image_id
+              WHERE a.is_deleted=0 AND i.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
+                AND a.issue_no=(SELECT issue_no FROM collection_issue_state
+                  WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+                  ORDER BY updated_at DESC LIMIT 1)) AS currentArticleImageLinks,
+           (SELECT COUNT(*) FROM article_images ai
+              JOIN articles a ON a.id=ai.article_id
+              JOIN images i ON i.id=ai.image_id
+              WHERE a.is_deleted=0 AND i.is_deleted=0 AND a.collected_at>=? AND a.collected_at<?) AS todayArticleImageLinks
+  `).bind(today.start, today.end, today.start, today.end, today.start, today.end).first<Record<string, unknown>>();
   if (!metrics) throw new Error('D1 returned no dashboard aggregates');
-  return metrics;
+
+  const sourceRows = await env.DB.prepare(`
+    SELECT s.id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
+      COUNT(DISTINCT CASE WHEN a.is_deleted=0 THEN a.id END) AS collectedArticles,
+      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
+        AND a.issue_no=(SELECT issue_no FROM collection_issue_state
+          WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+          ORDER BY updated_at DESC LIMIT 1) THEN a.id END) AS currentArticles,
+      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.collected_at>=? AND a.collected_at<? THEN a.id END) AS todayArticles,
+      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.id END) AS imageRecords,
+      COUNT(CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN ai.image_id END) AS articleImageLinks,
+      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.object_key END) AS r2ObjectKeys
+    FROM sources s
+    LEFT JOIN articles a ON a.source_id=s.id
+    LEFT JOIN article_images ai ON ai.article_id=a.id
+    LEFT JOIN images i ON i.id=ai.image_id
+    GROUP BY s.id,s.source_key,s.name
+    ORDER BY s.id
+  `).bind(today.start, today.end).all<DashboardSourceMetric>();
+  const r2 = await countDashboardR2Objects(env);
+  return {
+    archives: Number(metrics.archives ?? 0), articles: Number(metrics.articles ?? 0), images: Number(metrics.images ?? 0), failed: Number(metrics.failed ?? 0),
+    activeIssue: metrics.activeIssue == null ? null : Number(metrics.activeIssue),
+    collectedArticles: Number(metrics.collectedArticles ?? 0), currentArticles: Number(metrics.currentArticles ?? 0), todayArticles: Number(metrics.todayArticles ?? 0),
+    imageRecords: Number(metrics.imageRecords ?? 0), currentImageRecords: Number(metrics.currentImageRecords ?? 0), todayImageRecords: Number(metrics.todayImageRecords ?? 0),
+    articleImageLinks: Number(metrics.articleImageLinks ?? 0), currentArticleImageLinks: Number(metrics.currentArticleImageLinks ?? 0), todayArticleImageLinks: Number(metrics.todayArticleImageLinks ?? 0),
+    r2ObjectCount: r2.count, r2ObjectCountComplete: r2.complete,
+    sources: (sourceRows.results ?? []).map((row) => ({
+      sourceId: Number(row.sourceId), sourceKey: String(row.sourceKey), sourceName: String(row.sourceName),
+      collectedArticles: Number(row.collectedArticles ?? 0), currentArticles: Number(row.currentArticles ?? 0), todayArticles: Number(row.todayArticles ?? 0),
+      imageRecords: Number(row.imageRecords ?? 0), articleImageLinks: Number(row.articleImageLinks ?? 0), r2ObjectKeys: Number(row.r2ObjectKeys ?? 0),
+    })),
+  };
 }
 
 async function pageForm(request: Request, maxBytes = bodyLimit): Promise<URLSearchParams | null> {

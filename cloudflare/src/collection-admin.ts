@@ -41,6 +41,13 @@ function failure(error: unknown): Response {
   return bad('管理操作失败。', 500);
 }
 
+function safeDiagnostic(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/(authorization|cookie|token|secret|password)\s*[=:]\s*[^\s,;]+/gi, '$1=[已脱敏]')
+    .slice(0, 240);
+}
+
 function idFrom(path: string, prefix: string): number | null {
   const match = path.match(new RegExp(`^${prefix.replaceAll('/', '\\/')}\\/(\\d+)(?:$|\\/)`));
   return match ? Number(match[1]) : null;
@@ -151,11 +158,12 @@ function sourceUpdateDiagnostic(task: Record<string, unknown>, statistics: Recor
 
 async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, unknown> | null> {
   const task = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.status,t.progress,t.last_error AS lastError,
-      t.created_at AS createdAt,t.updated_at AS updatedAt,t.payload_json AS payload,s.source_key AS sourceKey,c.column_key AS columnKey
+      t.created_at AS createdAt,t.updated_at AS updatedAt,t.payload_json AS payload,t.active_run_id AS activeRunId,
+      t.issue_epoch AS issueEpoch,s.source_key AS sourceKey,c.column_key AS columnKey
     FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
     WHERE t.id=?`).bind(taskId).first<Record<string, unknown>>();
   if (!task) return null;
-  const rows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,dispatch_state AS dispatchState,
+  const row = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,dispatch_state AS dispatchState,
       runner_status AS runnerStatus,task_ids_json AS taskIdsJson,attempt_count AS attemptCount,
       next_attempt_at AS nextAttemptAt,external_run_id AS externalRunId,runner_id AS runnerId,last_error AS lastError,
       created_at AS createdAt,updated_at AS updatedAt,dispatch_requested_at AS dispatchRequestedAt,
@@ -163,11 +171,27 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
       runner_started_at AS runnerStartedAt,collector_claimed_at AS collectorClaimedAt,
       collector_completed_at AS collectorCompletedAt,github_run_url AS githubRunUrl,github_status AS githubStatus,
       github_conclusion AS githubConclusion,last_http_status AS lastHttpStatus,last_error_code AS lastErrorCode
-    FROM collector_dispatches ORDER BY created_at DESC LIMIT 100`).all<DispatchDetailRow>();
-  const row = (rows.results ?? []).find((candidate) => parseTaskIds(candidate.taskIdsJson).includes(taskId));
+    FROM collector_dispatches d
+    WHERE json_valid(d.task_ids_json)=1
+      AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=?)
+    ORDER BY d.created_at DESC LIMIT 1`).bind(taskId).first<DispatchDetailRow>();
   if (!row) return { task, dispatch: null };
-  const run = await env.DB.prepare(`SELECT status,statistics_json AS statisticsJson,resume_state_json AS resumeState,error
-    FROM collector_runs WHERE task_id=? ORDER BY created_at DESC LIMIT 1`).bind(taskId).first<{ status: string; statisticsJson: string; resumeState: string | null; error: string | null }>();
+  const activeRunId = typeof task.activeRunId === 'string' ? task.activeRunId : null;
+  type CollectorRunDetail = { runId: string; status: string; statisticsJson: string; resumeState: string | null; error: string | null; createdAt: string };
+  const runRows = await env.DB.prepare(`SELECT run_id AS runId,status,statistics_json AS statisticsJson,resume_state_json AS resumeState,error,created_at AS createdAt
+      FROM collector_runs WHERE task_id=? ORDER BY created_at DESC LIMIT 20`).bind(taskId).all<CollectorRunDetail>();
+  const run = activeRunId
+    ? (runRows.results ?? []).find((candidate) => candidate.runId === activeRunId)
+    : (() => {
+      const candidates = (runRows.results ?? []).filter((candidate) => ['completed', 'partial', 'failed', 'rejected'].includes(candidate.status));
+      const pool = candidates.length ? candidates : (runRows.results ?? []);
+      const dispatchTime = Date.parse(row.collectorClaimedAt ?? row.createdAt);
+      return pool.sort((left, right) => {
+        const leftDistance = Math.abs(Date.parse(left.createdAt) - dispatchTime);
+        const rightDistance = Math.abs(Date.parse(right.createdAt) - dispatchTime);
+        return leftDistance - rightDistance;
+      })[0];
+    })();
   const state = asDispatchState(row.dispatchState);
   const outcome = collectionOutcome(task.status, task.progress, state);
   const runStatistics = parseStatistics(run?.statisticsJson);
@@ -179,6 +203,9 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
     dispatchLabel: dispatchDisplayLabel(row, state),
     collectorStatus: run?.status ?? null,
     collectorStatusLabel: run ? (collectorRunStatusLabels[run.status] ?? run.status) : null,
+    collectorRunId: run?.runId ?? null,
+    attempt: Number(row.attemptCount ?? 0),
+    issueEpoch: task.issueEpoch ?? null,
     runStatistics,
     runResumeState: run?.resumeState ?? null,
     runError: run?.error ?? null,
@@ -454,7 +481,12 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     }
     if (path === '/api/admin/collection-queue-summary') {
       if (request.method !== 'GET') return methodNotAllowed('GET');
-      return response(await getCollectionQueueSummary(env));
+      try {
+        return response(await getCollectionQueueSummary(env));
+      } catch (error) {
+        console.error('collection queue summary failed', error);
+        return response({ error: '队列状态读取失败。', code: 'queue_summary_failed', detail: safeDiagnostic(error) }, 500);
+      }
     }
     if (path === '/api/admin/sources') {
       if (request.method === 'GET') return response({ items: await listSourceOverviews(env) });
@@ -549,7 +581,12 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
       return response(await forceDeleteCollectionTasks(env, [taskId]));
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch` && request.method === 'GET') {
-      return getDispatchDetail(env, taskId);
+      try {
+        return await getDispatchDetail(env, taskId);
+      } catch (error) {
+        console.error('collection dispatch detail failed', error);
+        return response({ error: '任务状态读取失败。', code: 'dispatch_detail_failed', detail: safeDiagnostic(error) }, 500);
+      }
     }
     if (taskId !== null && path === `/api/admin/tasks/${taskId}/dispatch`) {
       if (request.method !== 'POST') return methodNotAllowed('GET, POST');
