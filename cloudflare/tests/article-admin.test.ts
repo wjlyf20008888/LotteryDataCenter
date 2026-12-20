@@ -167,6 +167,7 @@ describe('admin article center', () => {
     const options = await listArticleFilterOptions(env);
     const page = await request('/admin/articles?sourceId=2&allDates=1');
     const html = await page.text();
+    expect(page.headers.get('content-security-policy')).toContain("connect-src 'self'");
     expect(html).toContain('主栏目（按来源）');
     expect(html).toContain('金多宝心水论坛');
     expect(html).toContain('金多宝心水论坛 — 子栏目');
