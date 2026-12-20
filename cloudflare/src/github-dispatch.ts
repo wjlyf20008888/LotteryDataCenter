@@ -169,21 +169,42 @@ export async function recoverCollectorDispatches(env: Env, clock = new Date()): 
   }
 }
 
-export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fetchImpl: typeof fetch = fetch, onlyTaskId?: number, taskKeyPrefix?: string): Promise<CollectorDispatchResult> {
+export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fetchImpl: typeof fetch = fetch, onlyTaskId?: number, taskKeyPrefix?: string, eligibleTaskIds?: readonly number[]): Promise<CollectorDispatchResult> {
   if (!(await isControlEffective(env, 'github_dispatch'))) return { status: 'disabled', error: 'github_actions_dispatch_disabled' };
   const config = dispatchConfig(env);
   if (!config) return { status: 'disabled' };
   await recoverCollectorDispatches(env, clock);
   const now = clock.toISOString();
-  const taskFilter = `${onlyTaskId === undefined ? '' : ' AND t.id=?'}${taskKeyPrefix === undefined ? '' : " AND (t.task_key LIKE ? OR json_extract(t.payload_json,'$.scheduleWindowKey') LIKE ?)"}`;
-  const taskBinds = onlyTaskId === undefined
-    ? (taskKeyPrefix === undefined ? [now, now] : [now, now, `${taskKeyPrefix}%`, `${taskKeyPrefix}%`])
-    : (taskKeyPrefix === undefined ? [now, now, onlyTaskId] : [now, now, onlyTaskId, `${taskKeyPrefix}%`, `${taskKeyPrefix}%`]);
+  const filters = [
+    't.column_id IS NOT NULL',
+    "t.status='queued'",
+    't.cancel_requested=0',
+    's.is_enabled=1',
+    'c.is_enabled=1',
+    "s.license_status='approved'",
+    '(t.next_run_at IS NULL OR t.next_run_at<=?)',
+    '(t.dispatch_after IS NULL OR t.dispatch_after<=?)',
+  ];
+  const taskBinds: unknown[] = [now, now];
+  if (onlyTaskId !== undefined) {
+    filters.push('t.id=?');
+    taskBinds.push(onlyTaskId);
+  }
+  if (taskKeyPrefix !== undefined) {
+    filters.push("(t.task_key LIKE ? OR json_extract(t.payload_json,'$.scheduleWindowKey') LIKE ?)");
+    taskBinds.push(`${taskKeyPrefix}%`, `${taskKeyPrefix}%`);
+  }
+  const selectedTaskIds = eligibleTaskIds === undefined
+    ? undefined
+    : [...new Set(eligibleTaskIds)].filter((id) => Number.isSafeInteger(id) && id > 0).slice(0, 100);
+  if (selectedTaskIds !== undefined) {
+    if (!selectedTaskIds.length) return { status: 'no_tasks' };
+    filters.push(`t.id IN (${selectedTaskIds.map(() => '?').join(',')})`);
+    taskBinds.push(...selectedTaskIds);
+  }
   const rows = await env.DB.prepare(`SELECT t.id FROM collection_tasks t
     JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
-    WHERE t.column_id IS NOT NULL AND t.status='queued' AND t.cancel_requested=0 AND s.is_enabled=1 AND c.is_enabled=1 AND s.license_status='approved'
-      AND (t.next_run_at IS NULL OR t.next_run_at<=?) AND (t.dispatch_after IS NULL OR t.dispatch_after<=?)
-      ${taskFilter} ORDER BY t.id LIMIT 8`).bind(...taskBinds).all<DispatchTaskRow>();
+    WHERE ${filters.join(' AND ')} ORDER BY t.id LIMIT 8`).bind(...taskBinds).all<DispatchTaskRow>();
   const taskIds = (rows.results ?? []).map((row) => row.id);
   if (!taskIds.length) return { status: 'no_tasks' };
   const baseDispatchKey = `collector:${taskIds.join('-')}`;

@@ -395,7 +395,7 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
   return { deleted, skipped };
 }
 
-async function manualRun(env: Env, columnId: number, request: Request): Promise<Response> {
+async function manualRun(env: Env, columnId: number, request: Request, dispatchNow = true): Promise<Response> {
   const body = await jsonBody(request);
   const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
   const articleLimit = optionalInteger(body, 'articleLimit', 1, 100);
@@ -454,15 +454,15 @@ async function manualRun(env: Env, columnId: number, request: Request): Promise<
     VALUES(?,?,?,1,'queued')`).bind(key, row.id, now).run();
   // Dynamic tasks are owned by the GitHub collector. They must stay out of the
   // legacy Cloudflare Queue consumer; the collector claims durable queued work.
-  const dispatch = await isControlEffective(env, 'github_dispatch')
+  const dispatch = dispatchNow && await isControlEffective(env, 'github_dispatch')
     ? await dispatchDueCollectorBatch(env, new Date(), fetch, task.id)
     : null;
   return response({
     ok: true,
     taskId: task.id,
     dispatched: dispatch?.status === 'accepted',
-    dispatchMode: dispatch ? 'github-actions' : 'collector-poll',
-    dispatchStatus: dispatch?.status ?? 'disabled',
+    dispatchMode: dispatchNow ? (dispatch ? 'github-actions' : 'collector-poll') : 'queued-batch',
+    dispatchStatus: dispatchNow ? (dispatch?.status ?? 'disabled') : 'deferred',
     articleLimit: articleLimit ?? row.articleLimit,
     imageLimit: imageLimit ?? row.imageLimit,
     articleLimitMode: row.articleLimitMode,
@@ -533,7 +533,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
           created.push({ columnId: row.id, name: row.name, taskId: Number(active.id), duplicate: true, status: active.status, progress: active.progress });
           continue;
         }
-        const runResponse = await manualRun(env, row.id, new Request('https://admin.internal/api', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '2' }, body: '{}' }));
+        const runResponse = await manualRun(env, row.id, new Request('https://admin.internal/api', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '2' }, body: '{}' }), false);
         const payload = await runResponse.json() as Record<string, unknown>;
         if (!runResponse.ok) {
           skipped.push({ columnId: row.id, name: row.name, reason: String(payload.error ?? `HTTP ${runResponse.status}`) });
@@ -541,7 +541,27 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
         }
         created.push({ columnId: row.id, name: row.name, ...payload });
       }
-      return response({ ok: true, created, skipped, submittedCount: created.length, skippedCount: skipped.length }, 201);
+      const dispatchTaskIds = created
+        .filter((item) => item.duplicate !== true)
+        .map((item) => Number(item.taskId))
+        .filter((taskId) => Number.isSafeInteger(taskId) && taskId > 0);
+      const batchDispatch = dispatchTaskIds.length && await isControlEffective(env, 'github_dispatch')
+        ? await dispatchDueCollectorBatch(env, new Date(), fetch, undefined, undefined, dispatchTaskIds)
+        : null;
+      const dispatched = new Set(batchDispatch?.status === 'accepted' ? (batchDispatch.taskIds ?? []) : []);
+      for (const item of created) {
+        const taskId = Number(item.taskId);
+        if (dispatched.has(taskId)) {
+          item.dispatched = true;
+          item.dispatchStatus = batchDispatch?.status ?? 'accepted';
+          item.dispatchKey = batchDispatch?.dispatchKey ?? null;
+        } else if (item.duplicate !== true && Number.isSafeInteger(taskId)) {
+          item.dispatched = false;
+          item.dispatchStatus = batchDispatch?.status === 'failed' ? 'failed' : 'queued';
+        }
+      }
+      return response({ ok: true, created, skipped, submittedCount: created.length, skippedCount: skipped.length,
+        dispatch: batchDispatch, dispatchedCount: dispatched.size, queuedCount: Math.max(0, dispatchTaskIds.length - dispatched.size) }, 201);
     }
 
     const sourceId = idFrom(path, '/api/admin/sources');

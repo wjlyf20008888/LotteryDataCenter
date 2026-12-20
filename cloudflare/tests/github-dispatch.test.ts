@@ -109,6 +109,48 @@ describe('GitHub Actions dispatch boundary', () => {
     expect(columnId).toBeGreaterThan(0);
   });
 
+  it('keeps a manual batch within the shared eight-task dispatch gate and ignores unrelated queued work', async () => {
+    const eligibleTaskIds: number[] = [];
+    for (let index = 0; index < 9; index += 1) {
+      const columnId = await createColumn(env, sourceId, {
+        columnKey: `manual-batch-${index}`, name: `批量栏目${index}`, listUrl: `https://source.test/manual-batch-${index}`,
+        parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+      });
+      await enqueueTask(env, {
+        key: `manual-batch-task-${index}`, type: 'listing', date: '2026-12-05', sourceId, columnId, category: `manual-batch-${index}`, rulesVersion: 1,
+        payload: { listUrl: `https://source.test/manual-batch-${index}` },
+      }, '2026-12-05T00:00:00.000Z').run();
+      const task = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind(`manual-batch-task-${index}`).first<{ id: number }>();
+      eligibleTaskIds.push(task!.id);
+    }
+    const unrelatedColumnId = await createColumn(env, sourceId, {
+      columnKey: 'unrelated-queued', name: '非本次栏目', listUrl: 'https://source.test/unrelated-queued',
+      parsingRules: { articleLinkSelector: 'a', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    await enqueueTask(env, {
+      key: 'unrelated-queued-task', type: 'listing', date: '2026-12-05', sourceId, columnId: unrelatedColumnId, category: 'unrelated-queued', rulesVersion: 1,
+      payload: { listUrl: 'https://source.test/unrelated-queued' },
+    }, '2026-12-05T00:00:00.000Z').run();
+    const unrelatedTask = await env.DB.prepare('SELECT id FROM collection_tasks WHERE task_key=?').bind('unrelated-queued-task').first<{ id: number }>();
+
+    const fetchImpl = vi.fn()
+      .mockResolvedValueOnce(installationTokenResponse())
+      .mockImplementationOnce(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as { inputs: { maxTasks: string } };
+        expect(String(input)).toContain('/actions/workflows/collector.yml/dispatches');
+        expect(body.inputs.maxTasks).toBe('8');
+        return new Response(null, { status: 204 });
+      });
+    const result = await dispatchDueCollectorBatch(env, new Date('2026-12-05T00:00:00.000Z'), fetchImpl, undefined, undefined, eligibleTaskIds);
+    expect(result.status).toBe('accepted');
+    expect(result.taskIds).toEqual(eligibleTaskIds.slice(0, 8));
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_tasks WHERE status='queued' AND dispatch_after IS NULL AND id IN (?,?)")
+      .bind(eligibleTaskIds[8], unrelatedTask!.id).first<number>('count')).toBe(2);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_tasks WHERE status='queued' AND dispatch_after IS NOT NULL AND id IN (?,?,?,?,?,?,?,?)")
+      .bind(...eligibleTaskIds.slice(0, 8)).first<number>('count')).toBe(8);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it('scopes scheduled dispatch to the current dynamic window', async () => {
     const oldColumn = await createColumn(env, sourceId, {
       columnKey: 'old-window', name: '旧窗口', listUrl: 'https://source.test/old-window',
