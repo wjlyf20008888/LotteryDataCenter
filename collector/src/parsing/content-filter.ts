@@ -51,7 +51,11 @@ export function selectCurrentIssueBlock(body: string, currentIssue: number | und
   const matches = [...body.matchAll(marker)];
   const start = matches.find((match) => Number(match[1]) === currentIssue)?.index;
   if (start === undefined) return clean(body);
-  const next = matches.find((match) => (match.index ?? 0) > start);
+  // A detail page commonly repeats the current issue in its heading and at
+  // the beginning of the actual body.  Only a different issue starts the
+  // next historical block; treating the repeated current marker as a
+  // boundary truncates the body to the title alone.
+  const next = matches.find((match) => (match.index ?? 0) > start && Number(match[1]) !== currentIssue);
   return clean(body.slice(start, next?.index ?? body.length));
 }
 
