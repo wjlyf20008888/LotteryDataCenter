@@ -269,33 +269,11 @@ function manualCollectionPanel(activeSourceId: number | undefined, columns: Read
   const source = sources.find((item) => item.id === activeSourceId);
   const selectable = columns.filter((column) => column.sourceId === activeSourceId && column.isEnabled !== false && !/玄机诗|谜语|公式|全年资料|全年/.test(column.name) && !/poem|riddle|formula|yearly|annual/i.test(column.columnKey));
   const cards = selectable.map((column) => `<label class="manual-column-option" data-column-name="${escapeHtml(`${column.name} ${column.columnKey}`)}"><input type="checkbox" value="${column.id}"><span>${escapeHtml(column.name)}</span></label>`).join('');
-  return `<section class="panel manual-collection-panel" data-manual-source-id="${activeSourceId}">
+  return `<section class="panel manual-collection-panel" data-manual-source-id="${activeSourceId}" data-csrf="${escapeHtml(csrf)}">
     <div class="manual-collection-head"><div><strong>批量手动采集${source ? ` · ${escapeHtml(source.name)}` : ''}</strong><p class="muted">只提交已启用的有效栏目；玄机诗、谜语、公式和全年资料不会进入采集。</p></div><span id="manual-selected-count">已选 0 个栏目</span></div>
     <div class="manual-collection-toolbar"><input id="manual-column-search" type="search" placeholder="搜索栏目"><button type="button" class="secondary" id="manual-select-all">全选</button><button type="button" class="secondary" id="manual-invert">反选</button><button type="button" class="secondary" id="manual-clear">清空</button></div>
     <div class="manual-column-grid" id="manual-column-grid">${cards || '<span class="muted">当前来源没有可手动采集的启用栏目。</span>'}</div>
     <div class="manual-collection-footer"><button type="button" id="manual-collect-button"${selectable.length ? '' : ' disabled'}>立即手动采集</button><span id="manual-collect-result" class="muted" role="status"></span></div>
-    <script>
-      (() => {
-        const panel = document.querySelector('.manual-collection-panel'); if (!panel) return;
-        const boxes = () => [...panel.querySelectorAll('input[type="checkbox"]')];
-        const update = () => { const count = boxes().filter((item) => item.checked).length; const label = document.getElementById('manual-selected-count'); if (label) label.textContent = '已选 ' + count + ' 个栏目'; const button = document.getElementById('manual-collect-button'); if (button) button.disabled = count === 0; };
-        panel.querySelectorAll('input[type="checkbox"]').forEach((item) => item.addEventListener('change', update));
-        document.getElementById('manual-select-all')?.addEventListener('click', () => { boxes().forEach((item) => { if (item.closest('.manual-column-option')?.getAttribute('hidden') !== 'true') item.checked = true; }); update(); });
-        document.getElementById('manual-invert')?.addEventListener('click', () => { boxes().forEach((item) => { if (item.closest('.manual-column-option')?.getAttribute('hidden') !== 'true') item.checked = !item.checked; }); update(); });
-        document.getElementById('manual-clear')?.addEventListener('click', () => { boxes().forEach((item) => { item.checked = false; }); update(); });
-        document.getElementById('manual-column-search')?.addEventListener('input', (event) => { const query = String(event.target.value || '').trim().toLowerCase(); panel.querySelectorAll('.manual-column-option').forEach((item) => { item.toggleAttribute('hidden', !String(item.getAttribute('data-column-name') || '').toLowerCase().includes(query)); }); });
-        document.getElementById('manual-collect-button')?.addEventListener('click', async (event) => {
-          const button = event.currentTarget; const result = document.getElementById('manual-collect-result'); const columnIds = boxes().filter((item) => item.checked).map((item) => Number(item.value));
-          if (!columnIds.length || button.disabled) return; button.disabled = true; if (result) result.textContent = '正在提交任务…';
-          try {
-            const response = await fetch('/api/admin/columns/manual-run-batch', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': '${escapeHtml(csrf)}' }, body: JSON.stringify({ columnIds }) });
-            const data = await response.json(); if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
-            if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个；任务状态请到采集任务查看。';
-          } catch (error) { if (result) result.textContent = '提交失败：' + (error instanceof Error ? error.message : String(error)); }
-          update();
-        });
-      })();
-    </script>
   </section>`;
 }
 
@@ -344,7 +322,8 @@ export function articleListContent(result: AdminArticleListResult, query: Articl
       <tbody>${rows}</tbody>
     </table>
     <div class="actions pagination">${previous}${next}</div>
-  </section>`;
+  </section>
+  <script src="/admin/app.js" defer></script>`;
 }
 
 export function articleCenterNav(active: 'overview' | 'all' | 'gallery' = 'all', activeChannel?: string, channels: ReadonlyArray<ArticleFilterOptions['columns'][number]> = [], sources: ReadonlyArray<ArticleFilterOptions['sources'][number]> = [], activeSourceId?: number): string {
@@ -382,7 +361,7 @@ export function imageGalleryContent(result: AdminImageListResult, query: ImageLi
   const dateNav = collectionDateNav(dates, (date) => imageQueryString({ ...query, collectionDate: date, allDates: date === undefined }, 0), query.collectionDate, query.allDates);
   const sourceOptions = [`<option value="">全部来源</option>`, ...sources.map((source) => `<option value="${source.id}"${query.sourceId === source.id ? ' selected' : ''}>${escapeHtml(source.name)}</option>`)].join('');
   const columnOptions = [`<option value="">全部栏目</option>`, ...channels.filter((column) => query.sourceId === undefined || column.sourceId === query.sourceId).map((column) => `<option value="${column.id}"${query.columnId === column.id ? ' selected' : ''}>${escapeHtml(column.name)}</option>`)].join('');
-  return `${nav}${manualCollectionPanel(query.sourceId, channels, sources, csrf)}${dateNav}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery">${query.collectionDate ? `<input type="hidden" name="collectionDate" value="${escapeHtml(query.collectionDate)}">` : ''}${query.allDates ? '<input type="hidden" name="allDates" value="1">' : ''}<div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>来源<select name="sourceId">${sourceOptions}</select></label><label>栏目<select name="columnId">${columnOptions}</select></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>采集起始日期<input type="date" name="collectedFrom" value="${escapeHtml(query.collectedFrom ?? '')}"></label><label>采集结束日期<input type="date" name="collectedTo" value="${escapeHtml(query.collectedTo ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section>`;
+  return `${nav}${manualCollectionPanel(query.sourceId, channels, sources, csrf)}${dateNav}<section class="panel"><form class="config-form" method="get" action="/admin/articles"><input type="hidden" name="view" value="gallery">${query.collectionDate ? `<input type="hidden" name="collectionDate" value="${escapeHtml(query.collectionDate)}">` : ''}${query.allDates ? '<input type="hidden" name="allDates" value="1">' : ''}<div class="form-grid"><label>搜索<input name="q" value="${escapeHtml(query.q)}" placeholder="标题、对象键或 URL"></label><label>来源<select name="sourceId">${sourceOptions}</select></label><label>栏目<select name="columnId">${columnOptions}</select></label><label>期数<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>采集起始日期<input type="date" name="collectedFrom" value="${escapeHtml(query.collectedFrom ?? '')}"></label><label>采集结束日期<input type="date" name="collectedTo" value="${escapeHtml(query.collectedTo ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="list-summary">共 ${result.total} 张，第 ${currentPage}/${pages} 页</div><table><thead><tr><th>ID</th><th>预览</th><th>关联文章</th><th>来源</th><th>栏目</th><th>期数</th><th>MIME</th><th>大小</th><th>关联数</th><th>SHA-256</th></tr></thead><tbody>${rows}</tbody></table><div class="actions pagination">${previous}${next}</div></section><script src="/admin/app.js" defer></script>`;
 }
 
 export function articleDetailContent(article: AdminArticleDetail): string {
@@ -683,6 +662,98 @@ export function adminScript(): Response {
     boxes.forEach((box) => { box.checked = shouldSelect; });
     selectAll.textContent = shouldSelect ? '取消全选任务' : '选择所有任务';
   });
+  const manualPanel = document.querySelector('.manual-collection-panel[data-manual-source-id]');
+  if (manualPanel) {
+    const boxes = () => [...manualPanel.querySelectorAll('.manual-column-option input[type="checkbox"]')];
+    const visible = (box) => box.closest('.manual-column-option')?.getAttribute('hidden') !== 'true';
+    const updateManualSelection = () => {
+      const count = boxes().filter((box) => box.checked).length;
+      const label = document.getElementById('manual-selected-count');
+      const button = document.getElementById('manual-collect-button');
+      if (label) label.textContent = '已选 ' + count + ' 个栏目';
+      if (button) button.disabled = count === 0;
+    };
+    boxes().forEach((box) => box.addEventListener('change', updateManualSelection));
+    document.getElementById('manual-select-all')?.addEventListener('click', () => { boxes().forEach((box) => { if (visible(box)) box.checked = true; }); updateManualSelection(); });
+    document.getElementById('manual-invert')?.addEventListener('click', () => { boxes().forEach((box) => { if (visible(box)) box.checked = !box.checked; }); updateManualSelection(); });
+    document.getElementById('manual-clear')?.addEventListener('click', () => { boxes().forEach((box) => { box.checked = false; }); updateManualSelection(); });
+    document.getElementById('manual-column-search')?.addEventListener('input', (event) => {
+      const query = String(event.target?.value || '').trim().toLowerCase();
+      manualPanel.querySelectorAll('.manual-column-option').forEach((item) => {
+        item.toggleAttribute('hidden', !String(item.getAttribute('data-column-name') || '').toLowerCase().includes(query));
+      });
+    });
+    document.getElementById('manual-collect-button')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      const result = document.getElementById('manual-collect-result');
+      const columnIds = boxes().filter((box) => box.checked).map((box) => Number(box.value));
+      if (!columnIds.length || button.disabled) return;
+      button.disabled = true;
+      if (result) result.textContent = '正在提交任务…';
+      try {
+        const response = await fetch('/api/admin/columns/manual-run-batch', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', 'x-csrf-token': manualPanel.getAttribute('data-csrf') || '' },
+          body: JSON.stringify({ columnIds }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        const dispatchText = data.dispatchedCount === undefined ? '' : '，已进入分发 ' + data.dispatchedCount + ' 个，队列中 ' + (data.queuedCount || 0) + ' 个';
+        if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个' + dispatchText + '；任务状态请到采集任务查看。';
+      } catch (error) {
+        if (result) result.textContent = '提交失败：' + (error instanceof Error ? error.message : String(error));
+      }
+      updateManualSelection();
+    });
+    updateManualSelection();
+  }
+  const storagePanel = document.querySelector('.storage-audit-panel');
+  if (storagePanel) {
+    const csrf = storagePanel.getAttribute('data-csrf') || '';
+    const auditBox = document.getElementById('storage-audit-result');
+    const previewBox = document.getElementById('storage-preview-result');
+    const fmt = (bytes) => (Number(bytes || 0) / 1024 / 1024).toFixed(2) + ' MB';
+    const renderAudit = (data) => {
+      const orphan = Array.isArray(data.orphanObjects) ? data.orphanObjects : [];
+      if (!auditBox) return;
+      auditBox.innerHTML = '<strong>R2：</strong> ' + data.r2.objectCount + ' 个对象，' + fmt(data.r2.byteCount) + '；<strong>D1：</strong> 有效图片记录 ' + data.d1.activeImageRows + '，文章图片关联 ' + data.d1.articleImageLinks + '，评论图片关联 ' + data.d1.commentImageLinks + '。<br><strong>待核查 R2 对象：</strong> ' + orphan.length + (orphan.length ? '<ul>' + orphan.map((item) => '<li><code>' + String(item.key).replace(/[&<>]/g, '') + '</code> · ' + fmt(item.size) + ' · ' + item.candidateType + '</li>').join('') + '</ul>' : '（无）') + '<br><small>未引用的 D1 图片记录：' + (data.unreferencedImageRows || []).length + '；缺失 R2 对象的 D1 记录：' + (data.missingObjects || []).length + '。</small>';
+    };
+    const loadStorageAudit = async () => {
+      if (!auditBox) return;
+      try {
+        const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        renderAudit(data);
+      } catch (error) {
+        auditBox.textContent = '存储核对失败：' + (error instanceof Error ? error.message : String(error));
+        auditBox.classList.add('queue-warning');
+      }
+    };
+    document.getElementById('storage-preview-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const reason = String(document.getElementById('storage-preview-reason')?.value || '').trim();
+      if (!reason || !previewBox) return;
+      previewBox.textContent = '正在创建只读清理预览…';
+      try {
+        const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }) });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        const items = data.previewObjects || [];
+        previewBox.innerHTML = '<p class="notice success">预览已保存：' + data.cleanupId + '，可删除对象 ' + items.length + ' 个。当前实现不会自动执行删除。</p>' + (items.length ? '<button type="button" id="storage-execute">确认物理删除预览对象</button>' : '<p class="muted">没有达到安全等待时间且未被引用的对象。</p>');
+        document.getElementById('storage-execute')?.addEventListener('click', async () => {
+          if (!window.confirm('确认只删除此预览中仍未被引用的对象？')) return;
+          const execute = await fetch('/api/admin/storage-cleanup/' + encodeURIComponent(data.cleanupId) + '/execute', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ confirmed: true }) });
+          const result = await execute.json();
+          previewBox.textContent = execute.ok ? '清理结果：' + result.status + '，已删除 ' + result.deletedCount + ' 个，失败 ' + result.failedCount + ' 个。' : '清理失败：' + (result.error || ('HTTP ' + execute.status));
+          await loadStorageAudit();
+        });
+      } catch (error) {
+        previewBox.textContent = '创建预览失败：' + (error instanceof Error ? error.message : String(error));
+      }
+    });
+    loadStorageAudit();
+  }
   refresh();
   refreshQueueSummary();
   if (queueSummary) window.setInterval(refreshQueueSummary, 10000);
@@ -731,7 +802,7 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
       <button class="danger" type="submit">执行日期清理</button>
     </form>
   </section>
-  <section class="panel storage-audit-panel">
+  <section class="panel storage-audit-panel" data-csrf="${escapeHtml(csrf)}">
     <h2>R2 存储核对与孤立对象清理</h2>
     <p class="muted">先完整扫描 Preview R2 与 D1 引用关系。创建预览不会删除对象；只有再次确认且对象仍未被引用时才会物理删除。</p>
     <div id="storage-audit-result" class="queue-reconciliation">正在读取实际 R2 对象列表…</div>
@@ -740,16 +811,6 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
       <button type="submit">创建清理预览</button>
     </form>
     <div id="storage-preview-result"></div>
-    <script>
-      (() => {
-        const csrf = '${escapeHtml(csrf)}'; const auditBox = document.getElementById('storage-audit-result'); const previewBox = document.getElementById('storage-preview-result');
-        const fmt = (bytes) => (Number(bytes || 0) / 1024 / 1024).toFixed(2) + ' MB';
-        const renderAudit = (data) => { const orphan = Array.isArray(data.orphanObjects) ? data.orphanObjects : []; auditBox.innerHTML = '<strong>R2：</strong> ' + data.r2.objectCount + ' 个对象，' + fmt(data.r2.byteCount) + '；<strong>D1：</strong> 有效图片记录 ' + data.d1.activeImageRows + '，文章图片关联 ' + data.d1.articleImageLinks + '，评论图片关联 ' + data.d1.commentImageLinks + '。<br><strong>待核查 R2 对象：</strong> ' + orphan.length + (orphan.length ? '<ul>' + orphan.map((item) => '<li><code>' + String(item.key).replace(/[&<>]/g, '') + '</code> · ' + fmt(item.size) + ' · ' + item.candidateType + '</li>').join('') + '</ul>' : '（无）') + '<br><small>未引用的 D1 图片记录：' + (data.unreferencedImageRows || []).length + '；缺失 R2 对象的 D1 记录：' + (data.missingObjects || []).length + '。</small>'; };
-        const load = async () => { try { const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store' }); const data = await response.json(); if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status)); renderAudit(data); } catch (error) { auditBox.textContent = '存储核对失败：' + (error instanceof Error ? error.message : String(error)); auditBox.classList.add('queue-warning'); } };
-        document.getElementById('storage-preview-form')?.addEventListener('submit', async (event) => { event.preventDefault(); const reason = String(document.getElementById('storage-preview-reason')?.value || '').trim(); if (!reason) return; previewBox.textContent = '正在创建只读清理预览…'; try { const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }) }); const data = await response.json(); if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status)); const items = data.previewObjects || []; previewBox.innerHTML = '<p class="notice success">预览已保存：' + data.cleanupId + '，可删除对象 ' + items.length + ' 个。当前实现不会自动执行删除。</p>' + (items.length ? '<button type="button" id="storage-execute">确认物理删除预览对象</button>' : '<p class="muted">没有达到安全等待时间且未被引用的对象。</p>'); document.getElementById('storage-execute')?.addEventListener('click', async () => { if (!confirm('确认只删除此预览中仍未被引用的对象？')) return; const execute = await fetch('/api/admin/storage-cleanup/' + encodeURIComponent(data.cleanupId) + '/execute', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ confirmed: true }) }); const result = await execute.json(); previewBox.textContent = execute.ok ? '清理结果：' + result.status + '，已删除 ' + result.deletedCount + ' 个，失败 ' + result.failedCount + ' 个。' : '清理失败：' + (result.error || ('HTTP ' + execute.status)); await load(); }); } catch (error) { previewBox.textContent = '创建预览失败：' + (error instanceof Error ? error.message : String(error)); } });
-        load();
-      })();
-    </script>
   </section>`;
 }
 

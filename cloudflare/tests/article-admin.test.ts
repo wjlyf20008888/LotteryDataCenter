@@ -4,7 +4,7 @@ import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wr
 import { hashAdminPassword } from '../src/admin-password';
 import { nowIso, type Env } from '../src/domain';
 import worker from '../src/index';
-import { articleCenterNav } from '../src/admin-view';
+import { adminScript, articleCenterNav } from '../src/admin-view';
 import { listArticleCollectionDates, listArticleFilterOptions } from '../src/article-admin';
 import { listImageCollectionDates } from '../src/image-admin';
 
@@ -172,7 +172,9 @@ describe('admin article center', () => {
     expect(html).toContain('金多宝心水论坛 — 子栏目');
     expect(html).toContain('批量手动采集');
     expect(html).toContain('立即手动采集');
-    expect(html).toContain('/api/admin/columns/manual-run-batch');
+    expect(html).toContain('data-csrf=');
+    expect(html).toContain('/admin/app.js');
+    expect(await adminScript().text()).toContain('/api/admin/columns/manual-run-batch');
     expect(html).toContain('2026-12-07');
     expect(html).not.toContain('Fixture 文章');
     expect(options.columns.some((column) => column.sourceId === 2 && column.name === '心水资料')).toBe(true);
