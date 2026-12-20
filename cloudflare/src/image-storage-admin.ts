@@ -13,7 +13,7 @@ export type ImageStorageAudit = {
   orphanObjects: Array<R2AuditObject & { candidateType: 'r2_orphan' | 'deleted_image_residue' }>;
   missingObjects: Array<{ imageId: number; objectKey: string; sha256: string; byteSize: number; deleted: boolean }>;
   unreferencedImageRows: Array<{ imageId: number; objectKey: string; sha256: string; byteSize: number }>;
-  protectedUploadObjects: Array<{ objectKey: string; sha256: string; status: string }>;
+  protectedUploadObjects: Array<{ objectKey: string; sha256: string | null; status: string }>;
 };
 
 async function listAllObjects(env: Env): Promise<{ objects: R2AuditObject[]; complete: boolean }> {
@@ -52,7 +52,10 @@ export async function auditImageStorage(env: Env, at = nowIso()): Promise<ImageS
   const dbByKey = new Map(rows.map((row) => [row.objectKey, row]));
   const articleRef = new Map((articleLinks.results ?? []).map((row) => [row.imageId, Number(row.count)]));
   const commentRef = new Map((commentLinks.results ?? []).map((row) => [row.imageId, Number(row.count)]));
-  const protectedUploadObjects = uploadRows.results ?? [];
+  const protectedUploadObjects: ImageStorageAudit['protectedUploadObjects'] = [
+    ...(uploadRows.results ?? []),
+    ...objects.filter((object) => object.key.startsWith('test/round3/')).map((object) => ({ objectKey: object.key, sha256: object.sha256, status: 'test-fixture' })),
+  ];
   const protectedKeys = new Set(protectedUploadObjects.map((row) => row.objectKey));
   const r2Keys = new Set(objects.map((object) => object.key));
   const orphanObjects: ImageStorageAudit['orphanObjects'] = [];
