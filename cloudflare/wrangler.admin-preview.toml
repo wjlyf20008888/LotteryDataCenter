@@ -28,6 +28,24 @@ migrations_dir = "migrations"
 binding = "IMAGES_BUCKET"
 bucket_name = "lottery-data-image-cpu-preview"
 
+# `wrangler deploy` targets the Worker-level configuration. Keep this aligned
+# with the existing Preview logging settings so a deploy does not disable logs.
+[observability]
+enabled = true
+head_sampling_rate = 1
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = false
+head_sampling_rate = 1
+persist = true
+
 [vars]
 GITHUB_ACTIONS_DISPATCH_ENABLED = "true"
 FIXTURE_API_ENABLED = "false"
@@ -65,8 +83,15 @@ IMAGE_CPU_TEST_SOURCE_BASE_URL = "https://lottery-data-center-preview.liming1234
 [previews.observability]
 enabled = true
 head_sampling_rate = 1
+redact_query_string = false
 
 [previews.observability.logs]
 enabled = true
+head_sampling_rate = 1
 invocation_logs = true
+persist = true
+
+[previews.observability.traces]
+enabled = false
+head_sampling_rate = 1
 persist = true
