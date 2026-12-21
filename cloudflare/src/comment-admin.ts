@@ -1,5 +1,6 @@
 import type { Env } from './domain';
 import { addDays, beijingDate, beijingDayUtcRange, nowIso, jsonResponse, errorResponse } from './domain';
+import { logAudit } from './db';
 import { reclassifyStoredComments, syncJinniuComments, type CommentSyncResult } from './jinniu-comment-sync';
 import { readEffectiveCurrentIssue } from './current-issue';
 
@@ -19,6 +20,8 @@ export interface CommentListQuery {
   syncDeduplicated?: number;
   syncContinuations?: number;
   syncError?: string;
+  cursorReset?: boolean;
+  cursorResetColumn?: string;
 }
 
 export interface ManualCommentSyncOptions {
@@ -213,6 +216,8 @@ export function parseCommentListQuery(params: URLSearchParams): CommentListQuery
     syncDeduplicated: integer('deduplicated'),
     syncContinuations: integer('continuations'),
     syncError: (params.get('error') ?? '').trim().slice(0, 200) || undefined,
+    cursorReset: params.get('cursorReset') === '1',
+    cursorResetColumn: (params.get('cursorResetColumn') ?? '').trim().slice(0, 80) || undefined,
   };
 }
 
@@ -287,6 +292,20 @@ async function resolveCommentColumn(env: Env, body: Record<string, unknown>): Pr
     WHERE c.id=? AND c.source_id=? AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'`)
     .bind(ids.columnId, ids.sourceId).first<{ id: number }>();
   return row ? ids : null;
+}
+
+export async function resetCommentSyncCursor(env: Env, body: Record<string, unknown>, actor: string): Promise<{ sourceId: number; columnId: number }> {
+  const ids = await resolveCommentColumn(env, body);
+  if (!ids) throw new Error('来源与评论栏目不匹配。');
+  const current = await env.DB.prepare('SELECT status FROM comment_sync_state WHERE source_id=? AND column_id=?').bind(ids.sourceId, ids.columnId).first<{ status: string }>();
+  if (current?.status === 'running') throw new Error('当前评论栏目正在采集，不能重置游标。');
+  const at = nowIso();
+  await env.DB.prepare(`INSERT INTO comment_sync_state(source_id,column_id,cursor_json,status,last_success_at,next_run_at,backoff_seconds,last_error,updated_at)
+    VALUES(?,?,?,'idle',NULL,NULL,0,NULL,?)
+    ON CONFLICT(source_id,column_id) DO UPDATE SET cursor_json='{}',status='idle',last_success_at=NULL,next_run_at=NULL,backoff_seconds=0,last_error=NULL,updated_at=excluded.updated_at`)
+    .bind(ids.sourceId, ids.columnId, '{}', at).run();
+  await logAudit(env, 'comment_sync_cursor_reset', actor, 'comment_column', `${ids.sourceId}:${ids.columnId}`, { reason: 'manual_test_recollect' });
+  return ids;
 }
 
 export async function listAdminComments(env: Env, query: CommentListQuery): Promise<{ items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }> {

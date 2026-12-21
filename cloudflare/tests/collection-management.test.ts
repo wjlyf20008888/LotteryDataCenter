@@ -11,7 +11,7 @@ import { adminScript, collectionContent, lifecycleContent, sourcesContent } from
 import { claimTask, enqueueTask } from '../src/collection-tasks';
 import { sha256Hex, type Env } from '../src/domain';
 import { cleanupArchiveDate } from '../src/lifecycle';
-import { previewCommentCleanup } from '../src/comment-admin';
+import { previewCommentCleanup, resetCommentSyncCursor } from '../src/comment-admin';
 
 const origin = 'https://collector.example.test';
 const token = 'local-collector-test-token';
@@ -787,6 +787,20 @@ describe('dynamic collection management and collector contract', () => {
     expect(preview.imageCount).toBe(0);
     expect(preview.status).toBe('preview');
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM comment_cleanup_comments WHERE cleanup_id=?').bind(preview.cleanupId).first<number>('count')).toBe(130);
+  });
+
+  it('resets only the selected comment cursor for an explicit test re-collection', async () => {
+    const at = '2026-12-21T13:00:00.000Z';
+    await env.DB.prepare("UPDATE source_columns SET column_key='多说评论' WHERE id=?").bind(columnId).run();
+    await env.DB.prepare(`INSERT INTO comment_sync_state(source_id,column_id,cursor_json,status,last_success_at,next_run_at,backoff_seconds,last_error,updated_at)
+      VALUES(?,?,?,'backoff',?,?,120,'old_error',?)`).bind(sourceId, columnId, '{"lastCommentKey":"native:old"}', at, at, at).run();
+
+    const result = await resetCommentSyncCursor(env, { commentColumn: `${sourceId}:${columnId}` }, 'test-admin');
+    expect(result).toEqual({ sourceId, columnId });
+    expect(await env.DB.prepare('SELECT cursor_json AS cursorJson,status,last_success_at AS lastSuccessAt,next_run_at AS nextRunAt,backoff_seconds AS backoffSeconds,last_error AS lastError FROM comment_sync_state WHERE source_id=? AND column_id=?').bind(sourceId, columnId).first()).toEqual({
+      cursorJson: '{}', status: 'idle', lastSuccessAt: null, nextRunAt: null, backoffSeconds: 0, lastError: null,
+    });
+    expect(await env.DB.prepare("SELECT action,target_id FROM audit_logs WHERE action='comment_sync_cursor_reset' ORDER BY id DESC LIMIT 1").first()).toEqual({ action: 'comment_sync_cursor_reset', target_id: `${sourceId}:${columnId}` });
   });
 
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {

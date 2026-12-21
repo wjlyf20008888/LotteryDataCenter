@@ -12,7 +12,7 @@ import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCo
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
-import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
+import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
@@ -441,6 +441,19 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
     if (result.error) params.set('error', result.error);
     if (form.get('commentColumn')) params.set('commentColumn', form.get('commentColumn')!);
     return redirect(`/admin/comments?${params.toString()}`);
+  }
+  if (path === '/admin/comments/sync/reset-cursor') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    try {
+      const ids = await resetCommentSyncCursor(env, { commentColumn: form.get('commentColumn') ?? '' }, session.username);
+      return redirect(`/admin/comments?cursorReset=1&cursorResetColumn=${encodeURIComponent(`${ids.sourceId}:${ids.columnId}`)}`);
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : String(error), 400);
+    }
   }
   if (path === '/admin/comments/filters') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
