@@ -11,6 +11,7 @@ import { adminScript, collectionContent, lifecycleContent, sourcesContent } from
 import { claimTask, enqueueTask } from '../src/collection-tasks';
 import { sha256Hex, type Env } from '../src/domain';
 import { cleanupArchiveDate } from '../src/lifecycle';
+import { previewCommentCleanup } from '../src/comment-admin';
 
 const origin = 'https://collector.example.test';
 const token = 'local-collector-test-token';
@@ -769,6 +770,23 @@ describe('dynamic collection management and collector contract', () => {
       VALUES(?,?,?,?,?,?,?,?,?)`).bind('post-purge-ledger-key', postPurgeTask!.id, sourceId, columnId, 'post-purge-only-ledger', 'f'.repeat(64), 'committed', now, now).run();
     await cleanupArchiveDate(env, '2026-12-18', 'test-admin', 'remove stale ledger test');
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collector_ingest_ledger WHERE ingest_idempotency_key='post-purge-ledger-key'").first<number>('count')).toBe(0);
+  });
+
+  it('chunks comment-image lookup when a date contains more than one D1 parameter batch', async () => {
+    const postedAt = '2026-12-16T15:00:00.000Z';
+    await env.DB.batch(Array.from({ length: 130 }, (_, index) => env.DB.prepare(`INSERT INTO collection_comments(
+      source_id,column_id,source_comment_id,identity_kind,comment_key,author,posted_at,body_text,body_html,issue_no,category,filter_state,source_url,content_hash,created_at,updated_at
+    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(
+      sourceId, columnId, `comment-${index}`, 'native-id', `comment-${index}`, '测试用户', postedAt,
+      `测试评论 ${index}`, `<p>测试评论 ${index}</p>`, 355, 'current-lottery', 'accepted', `${origin}/comment/${index}`,
+      `${String(index).padStart(2, '0')}${'a'.repeat(62)}`, postedAt, postedAt,
+    )));
+
+    const preview = await previewCommentCleanup(env, '2026-12-16', '2026-12-16', 'test-admin', 'chunked comment cleanup test');
+    expect(preview.commentCount).toBe(130);
+    expect(preview.imageCount).toBe(0);
+    expect(preview.status).toBe('preview');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM comment_cleanup_comments WHERE cleanup_id=?').bind(preview.cleanupId).first<number>('count')).toBe(130);
   });
 
   it('backs off collector-reported failures instead of leaving a lease permanently running', async () => {

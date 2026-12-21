@@ -90,10 +90,22 @@ export async function previewCommentCleanup(env: Env, startDate: string, endDate
   const comments = await env.DB.prepare(`SELECT c.id FROM collection_comments c
     WHERE COALESCE(NULLIF(c.posted_at,''),c.created_at)>=? AND COALESCE(NULLIF(c.posted_at,''),c.created_at)<? ORDER BY c.id`).bind(start, end).all<{ id: number }>();
   const commentIds = (comments.results ?? []).map((row) => Number(row.id)).filter(Number.isSafeInteger);
-  const images = commentIds.length ? await env.DB.prepare(`SELECT DISTINCT ci.image_id AS imageId,i.object_key AS objectKey
-    FROM comment_images ci JOIN images i ON i.id=ci.image_id
-    WHERE ci.comment_id IN (${commentIds.map(() => '?').join(',')})`).bind(...commentIds).all<{ imageId: number; objectKey: string }>() : { results: [] as Array<{ imageId: number; objectKey: string }> };
-  const imageRows = (images.results ?? []).filter((row) => Number.isSafeInteger(Number(row.imageId)) && row.objectKey);
+  // D1 limits the number of bound parameters in one statement.  A single
+  // cleanup preview can legitimately contain hundreds of comments, so do not
+  // put every comment id into one IN (...) clause.  Keep the image set
+  // de-duplicated because one image may be referenced by multiple comments.
+  const imageById = new Map<number, { imageId: number; objectKey: string }>();
+  for (const group of chunks(commentIds, 80)) {
+    if (!group.length) continue;
+    const images = await env.DB.prepare(`SELECT ci.image_id AS imageId,i.object_key AS objectKey
+      FROM comment_images ci JOIN images i ON i.id=ci.image_id
+      WHERE ci.comment_id IN (${group.map(() => '?').join(',')})`).bind(...group).all<{ imageId: number; objectKey: string }>();
+    for (const row of images.results ?? []) {
+      const imageId = Number(row.imageId);
+      if (Number.isSafeInteger(imageId) && row.objectKey && !imageById.has(imageId)) imageById.set(imageId, { imageId, objectKey: row.objectKey });
+    }
+  }
+  const imageRows = [...imageById.values()];
   const cleanupId = crypto.randomUUID();
   const at = nowIso();
   await env.DB.prepare(`INSERT INTO comment_cleanup_runs(cleanup_id,start_date,end_date,reason,actor,status,comment_count,image_count,created_at)
