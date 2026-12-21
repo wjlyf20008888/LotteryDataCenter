@@ -112,7 +112,7 @@ function getWranglerPath() {
 }
 
 function readWranglerJson(command, args) {
-  const output = execFileSync(process.execPath, [getWranglerPath(), command, ...args, '--config', configFile, '--json'], {
+  const output = execFileSync(process.execPath, [getWranglerPath(), command, ...args, '--config', configFile, '--name', workerName, '--json'], {
     cwd: cloudflareRoot,
     encoding: 'utf8',
     env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
