@@ -22,7 +22,7 @@ export async function runJinniuCommentScheduler(env: Env, now = new Date()): Pro
       AND (st.status IS NULL OR (st.status!='paused' AND (st.next_run_at IS NULL OR st.next_run_at<=?)))`).bind(nowText).all<{ sourceId: number; columnId: number }>();
   const nextRun = new Date(now.getTime() + jinniuCommentIntervalSeconds(now) * 1000).toISOString();
   for (const row of rows.results ?? []) {
-    const result = await syncJinniuComments(env, row.sourceId, row.columnId, { maxPages: Number(env.COMMENT_SYNC_MAX_PAGES ?? 3), now });
+    const result = await syncJinniuComments(env, row.sourceId, row.columnId, { maxPages: Number(env.COMMENT_SYNC_MAX_PAGES ?? 3), trigger: 'scheduled', now });
     if (result.status === 'completed') {
       await env.DB.prepare(`UPDATE comment_sync_state SET next_run_at=CASE WHEN status='paused' THEN next_run_at ELSE ? END,updated_at=? WHERE source_id=? AND column_id=?`).bind(nextRun, nowText, row.sourceId, row.columnId).run();
     }

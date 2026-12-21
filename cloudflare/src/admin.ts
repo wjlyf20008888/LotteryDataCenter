@@ -12,7 +12,7 @@ import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCo
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
-import { listAdminComments, parseCommentListQuery, triggerCommentSync, updateCommentRules } from './comment-admin';
+import { listAdminComments, listCommentAdminColumns, parseCommentListQuery, runManualCommentSync, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
@@ -392,8 +392,15 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
-    const result = await triggerCommentSync(env, { sourceId: Number(form.get('sourceId')), columnId: Number(form.get('columnId')), currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined });
-    return redirect(`/admin/comments?sync=${result.ok ? 'completed' : 'failed'}`);
+    const result = await runManualCommentSync(env, { commentColumn: form.get('commentColumn') ?? '', currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined });
+    const params = new URLSearchParams({ sync: result.status });
+    if (result.runId) params.set('runId', result.runId);
+    params.set('inserted', String(result.inserted));
+    params.set('updated', String(result.updated));
+    params.set('deduplicated', String(result.deduplicated));
+    if (result.error) params.set('error', result.error);
+    if (form.get('commentColumn')) params.set('commentColumn', form.get('commentColumn')!);
+    return redirect(`/admin/comments?${params.toString()}`);
   }
   if (path === '/admin/comments/filters') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
@@ -403,8 +410,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     const lines = (name: string) => (form.get(name) ?? '').split(/\r?\n/).map((value) => value.trim()).filter(Boolean).slice(0, 100);
     const result = await updateCommentRules(env, {
-      sourceId: Number(form.get('sourceId')),
-      columnId: Number(form.get('columnId')),
+      commentColumn: form.get('commentColumn') ?? '',
       rules: { includeKeywords: lines('includeKeywords'), excludeKeywords: lines('excludeKeywords'), includeRegex: lines('includeRegex'), excludeRegex: lines('excludeRegex'), watchlist: lines('watchlist'), blocklist: lines('blocklist') },
     });
     return redirect(`/admin/comments?filters=${result.ok ? 'saved' : 'failed'}`);
@@ -490,7 +496,14 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       content = collectionContent(rows.results ?? [], csrf, taskDeleteNotice);
       break;
     }
-    case '/admin/comments': content = commentAdminContent(await listAdminComments(env, parseCommentListQuery(url.searchParams)), parseCommentListQuery(url.searchParams), csrf); break;
+    case '/admin/comments': {
+      const commentQuery = parseCommentListQuery(url.searchParams);
+      content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
+        columns: await listCommentAdminColumns(env),
+        autoEnabled: env.COMMENT_SYNC_ENABLED === 'true',
+      });
+      break;
+    }
     case '/admin/articles': {
       const view = url.searchParams.get('view');
       const articleFilters = await listArticleFilterOptions(env);

@@ -95,6 +95,22 @@ describe('Jinniu comment image publication', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM comment_images').first<number>('count')).toBe(1);
   });
 
+  it('allows an authenticated manual run while scheduled comment polling is disabled', async () => {
+    env.COMMENT_SYNC_ENABLED = 'false';
+    fetchMock
+      .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
+      .mockResolvedValueOnce(new Response('ok', { status: 200 }))
+      .mockResolvedValueOnce(new Response(recordPayloadFor([9051], 1), { status: 200 }));
+
+    const manual = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, trigger: 'manual' });
+    expect(manual.status).toBe('completed');
+    expect(manual.inserted).toBe(1);
+    expect((await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count'))).toBe(1);
+
+    const scheduled = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, trigger: 'scheduled' });
+    expect(scheduled.status).toBe('disabled');
+  });
+
   it('keeps the comment but returns partial and backoff when image publication fails', async () => {
     fetchMock
       .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
