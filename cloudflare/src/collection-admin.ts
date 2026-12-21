@@ -542,7 +542,11 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
         created.push({ columnId: row.id, name: row.name, ...payload });
       }
       const dispatchTaskIds = created
-        .filter((item) => item.duplicate !== true)
+        // A previous submission may have created durable queued tasks before
+        // its dispatch attempt failed. Include those queued duplicates so a
+        // later click can resume formal dispatch without creating new tasks;
+        // running/partial/retry-wait tasks remain excluded.
+        .filter((item) => item.duplicate !== true || item.status === 'queued')
         .map((item) => Number(item.taskId))
         .filter((taskId) => Number.isSafeInteger(taskId) && taskId > 0);
       // Task creation is durable and must not be reported as a generic 500 if

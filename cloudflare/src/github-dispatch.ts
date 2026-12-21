@@ -115,11 +115,17 @@ function attemptNumber(dispatchKey: string): number {
 }
 
 async function dispatchHistory(env: Env, baseKey: string, taskIds: number[]): Promise<DispatchRow[]> {
+  // Avoid a bound LIKE pattern here. D1/SQLite can reject sufficiently complex
+  // LIKE/GLOB patterns even though the dispatch key itself is short; dispatch
+  // history is an internal key lookup and does not need wildcard matching.
   const rows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,dispatch_state AS dispatchState,
       next_attempt_at AS nextAttemptAt,accepted_at AS acceptedAt,runner_started_at AS runnerStartedAt,
       last_heartbeat_at AS lastHeartbeatAt,task_ids_json AS taskIdsJson,created_at AS createdAt
-    FROM collector_dispatches WHERE dispatch_key=? OR dispatch_key LIKE ? ORDER BY updated_at DESC`)
-    .bind(baseKey, `${baseKey}:attempt-%`).all<DispatchRow>();
+    FROM collector_dispatches
+    WHERE dispatch_key=?
+       OR (substr(dispatch_key,1,?)=? AND substr(dispatch_key,?)=':attempt-')
+    ORDER BY updated_at DESC`)
+    .bind(baseKey, baseKey.length, baseKey, baseKey.length + 1).all<DispatchRow>();
   return (rows.results ?? []).filter((row) => sameTaskIds(parseTaskIds(row.taskIdsJson), taskIds));
 }
 

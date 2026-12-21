@@ -139,6 +139,13 @@ describe('dynamic collection management and collector contract', () => {
     expect(body).toMatchObject({ ok: true, submittedCount: 2, queuedCount: 2 });
     expect(body.dispatchFailure).toContain('GitHub');
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(columnId, secondColumnId).first<number>('count')).toBe(2);
+
+    const retryResponse = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/manual-run-batch', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId] }),
+    }), env, '/api/admin/columns/manual-run-batch');
+    const retryBody = await retryResponse?.json() as { submittedCount: number; dispatchFailure: string | null; queuedCount: number };
+    expect(retryBody).toMatchObject({ submittedCount: 2, queuedCount: 2 });
+    expect(retryBody.dispatchFailure).toContain('GitHub');
   });
 
   it('propagates the manual one-article limit to the collector task contract', async () => {
