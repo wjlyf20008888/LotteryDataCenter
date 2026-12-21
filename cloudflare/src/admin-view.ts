@@ -713,7 +713,8 @@ export function adminScript(): Response {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
         const dispatchText = data.dispatchedCount === undefined ? '' : '，已进入分发 ' + data.dispatchedCount + ' 个，队列中 ' + (data.queuedCount || 0) + ' 个';
-        if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个' + dispatchText + '；任务状态请到采集任务查看。';
+        const failureText = data.dispatchFailure ? '；分发未完成：' + data.dispatchFailure + '，任务已保留在队列中' : '';
+        if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个' + dispatchText + failureText + '；任务状态请到采集任务查看。';
       } catch (error) {
         if (result) result.textContent = '提交失败：' + (error instanceof Error ? error.message : String(error));
       }

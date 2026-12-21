@@ -125,6 +125,22 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(columnId, secondColumnId).first<number>('count')).toBe(2);
   });
 
+  it('keeps created tasks when batch GitHub dispatch configuration throws', async () => {
+    const secondColumnId = await createColumn(env, sourceId, {
+      columnKey: 'news-second', name: '第二文章栏目', listUrl: `${origin}/list.aspx?id=2`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    env.GITHUB_ACTIONS_DISPATCH_ENABLED = 'true';
+    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/manual-run-batch', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId] }),
+    }), env, '/api/admin/columns/manual-run-batch');
+    expect(response?.status).toBe(201);
+    const body = await response?.json() as { ok: boolean; submittedCount: number; dispatchFailure: string | null; queuedCount: number };
+    expect(body).toMatchObject({ ok: true, submittedCount: 2, queuedCount: 2 });
+    expect(body.dispatchFailure).toContain('GitHub');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(columnId, secondColumnId).first<number>('count')).toBe(2);
+  });
+
   it('propagates the manual one-article limit to the collector task contract', async () => {
     const originalFetch = globalThis.fetch;
     vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
