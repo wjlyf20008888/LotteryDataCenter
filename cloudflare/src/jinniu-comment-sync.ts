@@ -348,6 +348,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
   let inserted = 0; let updated = 0; let deduplicated = 0; let discovered = 0; let imageDiscovered = 0; let imageUploaded = 0; let imageFailed = 0; let imageLastError: string | undefined;
   let visibleTotal: number | undefined; let lastKey: string | undefined; let newestPostedAt: string | undefined; let page = 1; let pagesScanned = 0;
   let scanComplete = false;
+  let batchLimitReached = false;
   const deadline = Date.now() + 25_000;
   const ensureWithinBudget = (): void => {
     if (Date.now() > deadline) throw new Error('comment_sync_time_budget_exceeded');
@@ -389,7 +390,13 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
           reachedCursor = true;
           break;
         }
-        if (discovered >= maxComments) throw new Error('comment_batch_budget_exceeded');
+        if (discovered >= maxComments) {
+          // Reaching the per-invocation batch size is an expected checkpoint,
+          // not a source failure. The cursor was persisted after the previous
+          // comment, so the next invocation can continue from this boundary.
+          batchLimitReached = true;
+          break;
+        }
         const decision = filterComment(draft, rules);
         const contentHash = await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`);
         const existing = await env.DB.prepare('SELECT id,content_hash AS contentHash FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key=?')
@@ -425,6 +432,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
         }
       }
       if (reachedCursor) { scanComplete = true; break; }
+      if (batchLimitReached) break;
       const tail = parsed.comments[parsed.comments.length - 1];
       lastId = tail.sourceCommentId;
       lastTop = tail.likeCount;
@@ -433,12 +441,16 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
     }
     const nextCursor: CommentCursor = { schemaVersion: 1, pageUrl: list.toString(), lastCommentKey: lastKey ?? cursor.lastCommentKey, newestPostedAt: newestPostedAt ?? cursor.newestPostedAt, updatedAt: nowIso };
     if (!scanComplete) {
-      const nextRunAt = new Date(now.getTime() + nextCommentBackoffSeconds(0) * 1000).toISOString();
+      const normalBatchCheckpoint = batchLimitReached;
+      const backoffSeconds = normalBatchCheckpoint ? 0 : nextCommentBackoffSeconds(0);
+      const nextRunAt = new Date(now.getTime() + (normalBatchCheckpoint ? 60 : backoffSeconds) * 1000).toISOString();
       await env.DB.batch([
-        env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error='comment_page_budget_exceeded',backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(nextCursor), nextCommentBackoffSeconds(0), nextRunAt, nowIso, sourceId, columnId),
-        env.DB.prepare(`UPDATE comment_sync_runs SET status='partial',pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error='comment_page_budget_exceeded',finished_at=? WHERE run_id=?`).bind(pagesScanned, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, nowIso, runId),
+        env.DB.prepare(`UPDATE comment_sync_state SET status='backoff',cursor_json=?,last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?`).bind(JSON.stringify(nextCursor), normalBatchCheckpoint ? null : 'comment_page_budget_exceeded', backoffSeconds, nextRunAt, nowIso, sourceId, columnId),
+        env.DB.prepare(`UPDATE comment_sync_runs SET status='partial',pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=?,last_error=?,finished_at=? WHERE run_id=?`).bind(pagesScanned, discovered, inserted, updated, imageDiscovered, imageUploaded, imageFailed, normalBatchCheckpoint ? null : 'comment_page_budget_exceeded', nowIso, runId),
       ]);
-      return { status: 'partial', runId, pagesScanned, discovered, inserted, updated, deduplicated, visibleTotal, error: 'comment_page_budget_exceeded' };
+      return normalBatchCheckpoint
+        ? { status: 'partial', runId, pagesScanned, discovered, inserted, updated, deduplicated, visibleTotal }
+        : { status: 'partial', runId, pagesScanned, discovered, inserted, updated, deduplicated, visibleTotal, error: 'comment_page_budget_exceeded' };
     }
     if (imageFailed > 0) {
       const backoffSeconds = nextCommentBackoffSeconds(0);

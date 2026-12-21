@@ -176,9 +176,10 @@ describe('Jinniu comment image publication', () => {
 
     const first = await syncJinniuComments(env, sourceId, columnId, { currentIssue: 346, maxPages: 1, maxComments: 1 });
     expect(first.status).toBe('partial');
-    expect(first.error).toBe('comment_batch_budget_exceeded');
+    expect(first.error).toBeUndefined();
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_comments').first<number>('count')).toBe(1);
     expect(await env.DB.prepare('SELECT status FROM comment_sync_state').first<string>('status')).toBe('backoff');
+    expect(await env.DB.prepare('SELECT last_error FROM comment_sync_state').first<string | null>('last_error')).toBeNull();
 
     fetchMock
       .mockResolvedValueOnce(new Response(pageHtml(), { status: 200 }))
