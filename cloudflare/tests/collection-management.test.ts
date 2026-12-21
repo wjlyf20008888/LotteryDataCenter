@@ -787,13 +787,14 @@ describe('dynamic collection management and collector contract', () => {
     expect(upload.status, await upload.clone().text()).toBe(200);
     const complete = await request(grant.completeUrl, { method: 'POST', headers: { 'x-image-grant': grant.uploadToken } });
     expect(complete.status).toBe(200);
-    const contentHash = await sha256Hex(JSON.stringify({ title: '测试文章', body: '<p>正文</p>', publishedAt: null, imageHashes: [sha] }));
+    const contentHash = await sha256Hex(JSON.stringify({ title: '测试文章', body: '正文', bodyHtml: '<p style="color:red">正文</p>', publishedAt: null, imageHashes: [sha] }));
     const ingestIdempotencyKey = await sha256Hex(`article-v1\0example\0news\0${origin}/article/1\0${contentHash}`);
-    const article = { articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '<p>正文</p>', contentHash, ingestIdempotencyKey, images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }] };
+    const article = { articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '正文', bodyHtml: '<p style="color:red">正文</p>', contentHash, ingestIdempotencyKey, images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }] };
     const result = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', runId: 'run-1', articles: [article], statistics: { articleCount: 1 } }), headers: { 'content-type': 'application/json' } });
     expect(result.status).toBe(200);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_images').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT body_text AS bodyText,body_html AS bodyHtml FROM articles WHERE source_article_id=?').bind('a-1').first()).toEqual({ bodyText: '正文', bodyHtml: '<p style="color:red">正文</p>' });
 
     const secondTask = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,category_slug,rules_version,payload_json,status,progress,next_run_at,created_at,updated_at)
       VALUES('duplicate-task','listing','2026-12-05',?,?,?,?,?,'queued','queued',?,?,?) RETURNING id`).bind(sourceId, columnId, 'news', 1, JSON.stringify({ listUrl: `${origin}/list` }), new Date().toISOString(), new Date().toISOString(), new Date().toISOString()).first<{ id: number }>();

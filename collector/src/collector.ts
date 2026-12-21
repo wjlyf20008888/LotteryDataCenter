@@ -811,7 +811,8 @@ export class Collector {
     for (const candidate of acceptedCandidates) {
       validatedCandidates.push({ ...candidate, url: (await this.urlPolicy.validate(candidate.url, articleUrl)).href });
     }
-    if (known && known.title === parsed.title && known.body === parsed.body && known.publishedAt === parsed.publishedAt
+    if (known && known.bodyHtml !== undefined && known.title === parsed.title && known.body === parsed.body
+      && known.bodyHtml === (parsed.bodyHtml ?? '') && known.publishedAt === parsed.publishedAt
       && known.images.length === validatedCandidates.length
       && validatedCandidates.every((candidate, index) => known.images[index]?.sourceUrl === candidate.url)) {
       local.duplicateArticleCount += 1;
@@ -860,6 +861,7 @@ export class Collector {
       columnId: task.columnId,
       title: parsed.title,
       body: parsed.body,
+      bodyHtml: parsed.bodyHtml ?? '',
       publishedAt: parsed.publishedAt,
       issueNo: parsed.issueNo,
       sourceUrl: task.parsingRules.contentPolicy === 'current-lottery' ? finalArticleUrl : articleUrl,
@@ -867,6 +869,7 @@ export class Collector {
       contentHash: createHash('sha256').update(JSON.stringify({
         title: parsed.title,
         body: parsed.body,
+        bodyHtml: parsed.bodyHtml ?? '',
         publishedAt: parsed.publishedAt ?? null,
         imageHashes: images.map((image) => image.sha256),
       })).digest('hex'),

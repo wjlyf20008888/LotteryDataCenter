@@ -21,6 +21,17 @@ function detailSelector(selector: string, siteHost: string | undefined, fallback
   return [...new Set(selectors)].join(',');
 }
 
+function bodyContent(element: Cheerio<AnyNode>): { body: string; bodyHtml: string } {
+  // Preserve the source markup (tables, inline colour/highlight styles and
+  // images) while removing executable containers from the stored body.
+  const copy = element.clone();
+  copy.find('script,noscript,template').remove();
+  return {
+    body: normalizeText(copy.text()),
+    bodyHtml: copy.html() ?? '',
+  };
+}
+
 function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {
   const value = attribute ? $(element as never).attr(attribute) : $(element as never).attr('href');
   return value?.trim() || undefined;
@@ -108,7 +119,9 @@ export function hasHydratedArticleBody(html: string, selector: string | undefine
 function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: ParsingRules, index: number): { sourceUrl: string; article: ParsedArticle } | undefined {
   const block$ = load(elementHtml);
   const expectedHost = rules.siteHost?.toLowerCase().replace(/\.$/u, '');
-  block$('script,style,noscript').remove();
+  // Keep presentational markup (including inline style/highlight spans) in the
+  // stored body HTML. Only executable or non-content containers are removed.
+  block$('script,noscript,template').remove();
   block$('a[href]').each((_, element) => {
     const raw = block$(element).attr('href');
     try {
@@ -140,6 +153,7 @@ function parseInlineArticleBlock(elementHtml: string, baseUrl: string, rules: Pa
     article: {
       title,
       body,
+      bodyHtml: block$.html() ?? elementHtml,
       imageUrls,
       imageCandidates,
       issueNo: detectedIssue ?? resolveIssue(`${title}\n${body}`),
@@ -161,6 +175,7 @@ function parseImageOnlyBlock(elementHtml: string, baseUrl: string, rules: Parsin
     article: {
       title: currentIssue === undefined ? '图片资料' : `${currentIssue}期资料`,
       body: '',
+      bodyHtml: elementHtml,
       imageUrls: candidates.map((candidate) => candidate.url),
       imageCandidates: candidates,
       issueNo: currentIssue,
@@ -337,7 +352,8 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
     JINNIU_DETAIL_IMAGE_FALLBACK,
   );
   const bodyElement = $(bodySelector).first();
-  const body = normalizeText(bodyElement.text());
+  const content = bodyContent(bodyElement);
+  const body = content.body;
   let title = extractArticleTitle($, titleSelector);
   // Some static script-shell pages expose useful issue content in a body block
   // but have no article title node (their document title is only the site
@@ -379,5 +395,13 @@ export function parseArticlePage(html: string, baseUrl: string, rules: ParsingRu
       : selector ? parseArticleImageCandidates(html, baseUrl, selector) : [];
   const selectedIssueText = issueSelector ? normalizeText($(issueSelector).first().text()) : '';
   const issueText = selectedIssueText || issueContext($, bodyElement, titleSelector, body);
-  return { title, body, publishedAt, imageUrls, imageCandidates: candidates, issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo };
+  return {
+    title,
+    body,
+    bodyHtml: content.bodyHtml,
+    publishedAt,
+    imageUrls,
+    imageCandidates: candidates,
+    issueNo: resolveIssue(issueText) ?? candidates.find((candidate) => candidate.issueNo !== undefined)?.issueNo,
+  };
 }

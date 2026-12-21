@@ -119,6 +119,7 @@ interface CollectorArticleInput {
   sourceUrl: string;
   title: string;
   body: string;
+  bodyHtml?: string;
   publishedAt?: string;
   issueNo?: number;
   images?: Array<{
@@ -636,7 +637,8 @@ function validArticle(article: unknown): article is CollectorArticleInput {
   if (!article || typeof article !== 'object') return false;
   const value = article as CollectorArticleInput;
   return typeof value.articleKey === 'string' && value.articleKey.length > 0 && typeof value.sourceUrl === 'string'
-    && typeof value.title === 'string' && typeof value.body === 'string' && typeof value.contentHash === 'string' && /^[a-f0-9]{64}$/i.test(value.contentHash)
+    && typeof value.title === 'string' && typeof value.body === 'string' && (value.bodyHtml === undefined || typeof value.bodyHtml === 'string')
+    && typeof value.contentHash === 'string' && /^[a-f0-9]{64}$/i.test(value.contentHash)
     && typeof value.ingestIdempotencyKey === 'string' && /^[a-f0-9]{64}$/i.test(value.ingestIdempotencyKey)
     && (!value.images || Array.isArray(value.images));
 }
@@ -664,14 +666,29 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
     return !row || image.r2ObjectKey !== row.objectKey || image.r2ObjectKey !== expectedObjectKey
       || image.contentType.toLowerCase() !== row.contentType.toLowerCase() || image.byteLength !== row.byteSize;
   })) throw new Error('Article image metadata does not match the confirmed upload');
+  const bodyHtml = article.bodyHtml ?? '';
   const expectedContentHash = await sha256Hex(JSON.stringify({
+    title: article.title,
+    body: article.body,
+    bodyHtml,
+    publishedAt: article.publishedAt ?? null,
+    imageHashes: images.map((image) => image.sha256),
+  }));
+  // Accept the pre-HTML hash only for legacy collectors. New collectors must
+  // include bodyHtml so a restored detail page is an observable content update.
+  const legacyContentHash = await sha256Hex(JSON.stringify({
     title: article.title,
     body: article.body,
     publishedAt: article.publishedAt ?? null,
     imageHashes: images.map((image) => image.sha256),
   }));
-  if (article.contentHash.toLowerCase() !== expectedContentHash) throw new Error('Article content hash does not match the submitted content');
-  const expectedIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.sourceUrl}\0${expectedContentHash}`);
+  const matchedContentHash = article.contentHash.toLowerCase() === expectedContentHash
+    ? expectedContentHash
+    : article.contentHash.toLowerCase() === legacyContentHash
+      ? legacyContentHash
+      : undefined;
+  if (!matchedContentHash) throw new Error('Article content hash does not match the submitted content');
+  const expectedIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.sourceUrl}\0${matchedContentHash}`);
   if (article.ingestIdempotencyKey.toLowerCase() !== expectedIngestKey) throw new Error('Article idempotency key does not match the submitted content');
   const archiveDate = article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null;
   const ledgerExisting = await env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?').bind(article.ingestIdempotencyKey).first<{ status: string }>();
@@ -695,9 +712,9 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
       .bind(article.ingestIdempotencyKey, task.taskId, task.sourceId, task.columnId, article.articleKey, article.contentHash, now, now, ...guardArgs),
     env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction,issue_no)
       SELECT 'new_macau_mark_six',?,? ,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE ${guard}
-      ON CONFLICT(source_id,source_article_id) DO UPDATE SET source_column_id=excluded.source_column_id,category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
+      ON CONFLICT(source_id,source_article_id) DO UPDATE SET source_column_id=excluded.source_column_id,category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_html=excluded.body_html,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
         WHERE articles.issue_no IS NULL OR excluded.issue_no IS NULL OR articles.issue_no=excluded.issue_no`)
-      .bind(task.sourceId, task.columnId, task.columnKey, archiveDate, article.articleKey, article.title, '', article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, ...guardArgs),
+      .bind(task.sourceId, task.columnId, task.columnKey, archiveDate, article.articleKey, article.title, bodyHtml, article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, ...guardArgs),
     env.DB.prepare('INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,changes()=1)'),
     env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'),
     env.DB.prepare('DELETE FROM article_images WHERE article_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)').bind(task.sourceId, article.articleKey),

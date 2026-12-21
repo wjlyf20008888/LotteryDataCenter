@@ -363,7 +363,7 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
   }
 }
 
-export async function handleAdminPage(request: Request, env: Env, url: URL): Promise<Response> {
+export async function handleAdminPage(request: Request, env: Env, url: URL, executionContext?: ExecutionContext): Promise<Response> {
   const path = url.pathname.replace(/\/$/, '');
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
@@ -392,12 +392,21 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
-    const result = await runManualCommentSync(env, { commentColumn: form.get('commentColumn') ?? '', currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined });
+    const syncBody = { commentColumn: form.get('commentColumn') ?? '', currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined };
+    // Return quickly after one durable batch and continue in waitUntil. Each
+    // continuation creates its own run and reclaims the persisted cursor, so a
+    // single authenticated click can drain all available incremental pages
+    // without enabling the long-running scheduler.
+    const result = await runManualCommentSync(env, syncBody, { maxBatches: 1 });
+    if (result.status === 'partial' && executionContext) {
+      executionContext.waitUntil(runManualCommentSync(env, syncBody, { maxBatches: 32 }));
+    }
     const params = new URLSearchParams({ sync: result.status });
     if (result.runId) params.set('runId', result.runId);
     params.set('inserted', String(result.inserted));
     params.set('updated', String(result.updated));
     params.set('deduplicated', String(result.deduplicated));
+    params.set('continuations', String(result.continuations ?? 0));
     if (result.error) params.set('error', result.error);
     if (form.get('commentColumn')) params.set('commentColumn', form.get('commentColumn')!);
     return redirect(`/admin/comments?${params.toString()}`);

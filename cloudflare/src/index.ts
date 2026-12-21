@@ -24,7 +24,7 @@ function requireClientToken(request: Request, env: Env): Response | undefined {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, executionContext?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     try {
       if (url.pathname === '/health') return jsonResponse({ ok: true, lotteryId: LOTTERY_ID, time: new Date().toISOString() });
@@ -42,7 +42,7 @@ export default {
           },
         });
       }
-      if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await handleAdminPage(request, env, url);
+      if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await handleAdminPage(request, env, url, executionContext);
       if (url.pathname.startsWith('/api/admin/')) return privateResponse(await handleAdminApi(request, env, url.pathname));
       if (url.pathname.startsWith('/api/collector/')) return privateResponse(await handleCollectorApi(request, env, url));
       if (url.pathname.startsWith('/api/client/v1/')) return await handleClientApi(request, env, url.pathname);

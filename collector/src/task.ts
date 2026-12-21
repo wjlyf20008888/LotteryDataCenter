@@ -60,7 +60,14 @@ function parseKnownArticles(value: unknown): KnownArticleSnapshot[] | undefined 
       }
       return value as unknown as ImageMetadata;
     });
-    return { articleKey: raw.articleKey, title: raw.title, body: raw.body, publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : undefined, images };
+    return {
+      articleKey: raw.articleKey,
+      title: raw.title,
+      body: raw.body,
+      bodyHtml: typeof raw.bodyHtml === 'string' ? raw.bodyHtml : undefined,
+      publishedAt: typeof raw.publishedAt === 'string' ? raw.publishedAt : undefined,
+      images,
+    };
   });
 }
 function parseRules(value: unknown): ParsingRules {
