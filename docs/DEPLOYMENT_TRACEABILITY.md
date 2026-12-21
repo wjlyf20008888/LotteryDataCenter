@@ -36,6 +36,7 @@ Preview Worker 的统一部署入口是 `cloudflare/scripts/deploy-preview-prote
 - `CLIENT_READ_TOKEN` 为 `plain_text`、缺失或类型变化时，部署在上传前阻断；不得自动删除、转换或打印其值。
 - 通过 Wrangler `--keep-vars` 保留用户在后台添加的普通变量；Wrangler 的 Secret 增量语义保留已有 Secret。
 - 部署后再次读取绑定名称和类型，任何原有绑定丢失或类型变化都判定为失败。
+- 部署前记录已有 Worker Version；部署后必须发现不同的新 Worker Version，并从 `wrangler deployments list --json` 找到对应 Deployment ID；未产生新版本、部署被取消或无法关联 Deployment 时，发布直接判定失败，不生成成功验收证据。
 - 该入口固定 `wrangler.admin-preview.toml` 和 `lottery-data-center-preview`，不允许切换 Production。
 
 部署脚本需要 `CLOUDFLARE_API_TOKEN` 仅用于绑定预检和部署后的绑定复核；脚本不会把该值或任何 Secret 写入报告。绑定回归测试使用名称/类型夹具，覆盖后台新增普通变量、新增 Secret、绑定删除和类型变化场景。

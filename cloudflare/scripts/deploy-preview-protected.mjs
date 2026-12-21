@@ -96,7 +96,7 @@ function bindingReport(bindings) {
 }
 
 function runWrangler() {
-  const wranglerPath = join(cloudflareRoot, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+  const wranglerPath = getWranglerPath();
   if (!existsSync(wranglerPath)) throw new Error(`缺少项目 Wrangler：${wranglerPath}`);
   const args = ['deploy', '--config', configFile, '--keep-vars'];
   if (isDryRun()) {
@@ -107,7 +107,36 @@ function runWrangler() {
   if (result.status !== 0) throw new Error(`Wrangler 部署命令失败，退出码 ${result.status ?? 'unknown'}。`);
 }
 
-function writeReport(before, after, dryRun) {
+function getWranglerPath() {
+  return join(cloudflareRoot, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+}
+
+function readWranglerJson(command, args) {
+  const output = execFileSync(process.execPath, [getWranglerPath(), command, ...args, '--config', configFile, '--json'], {
+    cwd: cloudflareRoot,
+    encoding: 'utf8',
+    env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return JSON.parse(output);
+}
+
+function readLatestVersionId() {
+  const versions = readWranglerJson('versions', ['list']);
+  return [...versions]
+    .sort((a, b) => Number(b.number ?? 0) - Number(a.number ?? 0))
+    .find((version) => typeof version.id === 'string')?.id;
+}
+
+function readDeploymentForVersion(versionId) {
+  const deployments = readWranglerJson('deployments', ['list']);
+  return deployments
+    .filter((deployment) => Array.isArray(deployment.versions)
+      && deployment.versions.some((version) => version.version_id === versionId))
+    .sort((a, b) => String(b.created_on ?? '').localeCompare(String(a.created_on ?? '')))[0];
+}
+
+function writeReport(before, after, dryRun, evidence = {}) {
   const reportPath = process.env.DEPLOYMENT_REPORT_PATH;
   if (!reportPath) return;
   const commit = git('rev-parse', 'HEAD');
@@ -122,8 +151,10 @@ function writeReport(before, after, dryRun) {
     keepVars: true,
     preBindings: before,
     postBindings: after,
+    workerVersionId: evidence.workerVersionId ?? null,
+    deploymentId: evidence.deploymentId ?? null,
     createdAt: new Date().toISOString(),
-    missingEvidence: dryRun ? ['workerVersionId', 'deploymentId'] : ['workerVersionId', 'deploymentId'],
+    missingEvidence: dryRun ? ['workerVersionId', 'deploymentId'] : [],
   };
   mkdirSync(dirname(resolve(reportPath)), { recursive: true });
   writeFileSync(resolve(reportPath), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
@@ -145,18 +176,26 @@ export async function main() {
   console.log(`部署前绑定检查通过：${before.length} 个绑定，仅输出名称和类型。`);
   console.log(`绑定摘要：${bindingReport(before)}`);
   console.log('部署保护：Wrangler --keep-vars；已有 Secret 按 Wrangler 规则保留；目标固定为 Preview。');
+  const previousVersionId = isDryRun() ? undefined : readLatestVersionId();
   runWrangler();
   if (isDryRun()) {
     console.log('dry-run 完成，未上传 Worker。');
     return;
   }
 
+  const workerVersionId = readLatestVersionId();
+  if (!workerVersionId || workerVersionId === previousVersionId) {
+    throw new Error('Wrangler 未产生新的 Worker Version；本次发布未完成，可能在配置差异提示处选择了取消。');
+  }
+  const deployment = readDeploymentForVersion(workerVersionId);
+  if (!deployment?.id) throw new Error('新 Worker Version 未找到对应 Deployment；本次发布证据不完整，已阻止验收。');
   const after = await readBindings();
   assertPreservedBindings(before, after);
   const postErrors = validateRequiredBindings(after);
   if (postErrors.length) throw new Error(`部署后必要绑定检查失败：${postErrors.join('；')}`);
   console.log(`部署后绑定检查通过：${after.length} 个绑定，已有绑定名称和类型均保持不变。`);
-  writeReport(before, after, false);
+  console.log(`部署证据：Worker Version ${workerVersionId}；Deployment ${deployment.id}。`);
+  writeReport(before, after, false, { workerVersionId, deploymentId: deployment.id });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
