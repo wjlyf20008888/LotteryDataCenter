@@ -114,9 +114,11 @@ describe('dynamic collection management and collector contract', () => {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId, excludedColumnId] }),
     }), env, '/api/admin/columns/manual-run-batch');
     expect(first?.status).toBe(201);
-    const firstBody = await first?.json() as { submittedCount: number; skippedCount: number; created: Array<Record<string, unknown>> };
+    const firstBody = await first?.json() as { submittedCount: number; skippedCount: number; manualBatchId: string; created: Array<Record<string, unknown>> };
     expect(firstBody.submittedCount).toBe(2);
     expect(firstBody.skippedCount).toBe(1);
+    expect(firstBody.manualBatchId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM collection_tasks WHERE json_extract(payload_json,'$.manualBatchId')=?").bind(firstBody.manualBatchId).first<number>('count')).toBe(2);
     const second = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/manual-run-batch', {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId] }),
     }), env, '/api/admin/columns/manual-run-batch');

@@ -401,6 +401,9 @@ async function manualRun(env: Env, columnId: number, request: Request, dispatchN
   const articleLimit = optionalInteger(body, 'articleLimit', 1, 100);
   const imageLimit = optionalInteger(body, 'imageLimit', 0, 100);
   const maxRetries = optionalInteger(body, 'maxRetries', 0, 10);
+  const manualBatchId = typeof body?.manualBatchId === 'string' && /^[a-z0-9-]{1,80}$/i.test(body.manualBatchId)
+    ? body.manualBatchId
+    : undefined;
   const row = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.schedule_json AS scheduleJson,c.rules_version AS rulesVersion,
     c.article_limit AS articleLimit,c.image_limit AS imageLimit,c.article_limit_mode AS articleLimitMode,c.image_limit_mode AS imageLimitMode,
     (SELECT MAX(a.issue_no) FROM articles a WHERE a.source_id=c.source_id AND a.is_deleted=0) AS currentIssue,
@@ -444,6 +447,7 @@ async function manualRun(env: Env, columnId: number, request: Request, dispatchN
       ...(autoImage ? { imageLimitMode: 'auto' } : { imageLimit: imageLimit ?? row.imageLimit, imageLimitMode: 'fixed' }),
       maxRequests: schedule.maxRequests, timeBudgetSeconds: schedule.timeBudgetSeconds,
       maxImages: schedule.maxImages, maxArticles: schedule.maxArticles,
+      ...(manualBatchId ? { manualBatchId } : {}),
       ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, issueEpoch: issueBinding?.issueEpoch, requireCurrentIssue: true, currentIssueResolution: issueBinding ?? issueResolution }),
       parsingRules: { ...parsingRules, maxPages: effectiveMaxPages }, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
@@ -517,6 +521,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
       if (sourceIds.size !== 1) return bad('一次批量采集只能选择同一来源下的栏目。');
       const skipped: Array<{ columnId: number; name: string; reason: string }> = [];
       const created: Array<Record<string, unknown>> = [];
+      const manualBatchId = crypto.randomUUID();
       for (const row of selected) {
         if (Number(row.isEnabled) !== 1 || Number(row.sourceEnabled) !== 1 || row.licenseStatus !== 'approved') {
           skipped.push({ columnId: row.id, name: row.name, reason: '栏目或来源未启用，或来源许可未批准' });
@@ -533,7 +538,11 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
           created.push({ columnId: row.id, name: row.name, taskId: Number(active.id), duplicate: true, status: active.status, progress: active.progress });
           continue;
         }
-        const runResponse = await manualRun(env, row.id, new Request('https://admin.internal/api', { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': '2' }, body: '{}' }), false);
+        const runResponse = await manualRun(env, row.id, new Request('https://admin.internal/api', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ manualBatchId }),
+        }), false);
         const payload = await runResponse.json() as Record<string, unknown>;
         if (!runResponse.ok) {
           skipped.push({ columnId: row.id, name: row.name, reason: String(payload.error ?? `HTTP ${runResponse.status}`) });
@@ -580,7 +589,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
           item.dispatchStatus = batchDispatch?.status === 'failed' ? 'failed' : 'queued';
         }
       }
-      return response({ ok: true, created, skipped, submittedCount: created.length, skippedCount: skipped.length,
+      return response({ ok: true, manualBatchId, created, skipped, submittedCount: created.length, skippedCount: skipped.length,
         dispatch: batchDispatch, dispatchFailure, dispatchedCount: dispatched.size, queuedCount: Math.max(0, dispatchTaskIds.length - dispatched.size) }, 201);
     }
 

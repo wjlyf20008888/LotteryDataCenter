@@ -2,7 +2,7 @@ import { digestToHex, IncrementalSha256 } from './incremental-sha256';
 import { handleFixtureAuthProbe } from './fixture-auth';
 import { claimTask, finalizeCollectorRunAfterRunnerStatus, recoverExpiredDynamicTasks, type ClaimedTask, type ExecutionMode } from './collection-tasks';
 import { nowIso, sha256Hex, type CollectorParsingRules, type CollectorResumeState, type Env } from './domain';
-import { dispatchStaleSeconds } from './github-dispatch';
+import { dispatchDueCollectorBatch, dispatchStaleSeconds } from './github-dispatch';
 import { normalizeCollectorListUrl, normalizeCollectorRules } from './collection-config';
 import { persistCurrentIssueState, resolveCurrentIssue, type CurrentIssueBinding } from './current-issue';
 
@@ -493,7 +493,28 @@ async function finishCollectorRun(request: Request, env: Env, executionMode: Exe
   if (updated.meta.changes !== 1) return error('分发运行租约已失效或已完成。', 409);
   const dispatch = await env.DB.prepare('SELECT task_ids_json AS taskIdsJson FROM collector_dispatches WHERE dispatch_key=? AND execution_mode=?')
     .bind(dispatchKey, executionMode).first<{ taskIdsJson: string }>();
-  if (dispatch) await finalizeCollectorRunAfterRunnerStatus(env, parseDispatchTaskIds(dispatch.taskIdsJson), status, new Date(now), executionMode);
+  if (dispatch) {
+    const taskIds = parseDispatchTaskIds(dispatch.taskIdsJson);
+    await finalizeCollectorRunAfterRunnerStatus(env, taskIds, status, new Date(now), executionMode);
+    if (status === 'completed' && executionMode === 'normal' && taskIds.length) {
+      const batch = await env.DB.prepare(`SELECT json_extract(payload_json,'$.manualBatchId') AS manualBatchId
+        FROM collection_tasks WHERE id IN (${taskIds.map(() => '?').join(',')})
+        ORDER BY id LIMIT 1`).bind(...taskIds).first<{ manualBatchId: string | null }>();
+      if (batch?.manualBatchId) {
+        const queued = await env.DB.prepare(`SELECT id FROM collection_tasks
+          WHERE status='queued' AND cancel_requested=0
+            AND json_extract(payload_json,'$.manualBatchId')=?
+          ORDER BY id`).bind(batch.manualBatchId).all<{ id: number }>();
+        if ((queued.results ?? []).length) {
+          try {
+            await dispatchDueCollectorBatch(env, new Date(now), fetch, undefined, undefined, (queued.results ?? []).map((row) => Number(row.id)));
+          } catch (error) {
+            console.error('manual batch continuation dispatch failed', error);
+          }
+        }
+      }
+    }
+  }
   return ok({ ok: true, dispatchKey, runId, status, dispatchState });
 }
 
