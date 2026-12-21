@@ -7,6 +7,7 @@ import { parseForumPostPage } from './forum-parser.js';
 import { extractArticleTitle, normalizeText } from './title-parser.js';
 import { parsePublishedAt } from './published-date.js';
 import { JINNIU_HOST } from './jinniu-rules.js';
+import { extractReadableBodyContent } from './body-content.js';
 
 const JINNIU_DETAIL_TITLE_FALLBACK = '.title:not(.topbar .title)';
 const JINNIU_DETAIL_BODY_FALLBACK = '.topic-content';
@@ -22,14 +23,7 @@ function detailSelector(selector: string, siteHost: string | undefined, fallback
 }
 
 function bodyContent(element: Cheerio<AnyNode>): { body: string; bodyHtml: string } {
-  // Preserve the source markup (tables, inline colour/highlight styles and
-  // images) while removing executable containers from the stored body.
-  const copy = element.clone();
-  copy.find('script,noscript,template').remove();
-  return {
-    body: normalizeText(copy.text()),
-    bodyHtml: copy.html() ?? '',
-  };
+  return extractReadableBodyContent(element);
 }
 
 function readAttribute($: CheerioAPI, element: unknown, selector: string, attribute: string | undefined): string | undefined {

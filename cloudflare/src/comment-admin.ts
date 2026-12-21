@@ -1,5 +1,5 @@
 import type { Env } from './domain';
-import { nowIso, jsonResponse, errorResponse } from './domain';
+import { addDays, beijingDate, beijingDayUtcRange, nowIso, jsonResponse, errorResponse } from './domain';
 import { syncJinniuComments, type CommentSyncResult } from './jinniu-comment-sync';
 
 export interface CommentListQuery {
@@ -23,6 +23,158 @@ export interface CommentListQuery {
 export interface ManualCommentSyncOptions {
   /** Number of persisted batches to drive in this invocation. */
   maxBatches?: number;
+}
+
+export interface CommentRetentionSettings {
+  enabled: boolean;
+  retentionDays: number;
+}
+
+export interface CommentCleanupResult {
+  cleanupId: string;
+  status: string;
+  startDate: string;
+  endDate: string;
+  commentCount: number;
+  imageCount: number;
+  deletedCount: number;
+  imageDeletedCount: number;
+  imageFailedCount: number;
+  error?: string;
+}
+
+function validDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+export async function getCommentRetentionSettings(env: Env): Promise<CommentRetentionSettings> {
+  const rows = await env.DB.prepare(`SELECT setting_key AS key,setting_value AS value FROM comment_retention_settings`).all<{ key: string; value: string }>();
+  const map = new Map((rows.results ?? []).map((row) => [row.key, row.value]));
+  const retentionDays = Math.max(1, Math.min(3650, Number(map.get('retention_days') ?? 4) || 4));
+  return { enabled: map.get('enabled') === '1', retentionDays };
+}
+
+export async function setCommentRetentionSettings(env: Env, actor: string, settings: Partial<CommentRetentionSettings>): Promise<CommentRetentionSettings> {
+  const current = await getCommentRetentionSettings(env);
+  const next = {
+    enabled: settings.enabled ?? current.enabled,
+    retentionDays: Math.max(1, Math.min(3650, Math.floor(settings.retentionDays ?? current.retentionDays))),
+  };
+  const at = nowIso();
+  await env.DB.batch([
+    env.DB.prepare(`UPDATE comment_retention_settings SET setting_value=?,updated_at=?,updated_by=? WHERE setting_key='enabled'`).bind(next.enabled ? '1' : '0', at, actor),
+    env.DB.prepare(`UPDATE comment_retention_settings SET setting_value=?,updated_at=?,updated_by=? WHERE setting_key='retention_days'`).bind(String(next.retentionDays), at, actor),
+  ]);
+  return next;
+}
+
+export async function getCommentCleanupRun(env: Env, cleanupId: string): Promise<CommentCleanupResult | undefined> {
+  const row = await env.DB.prepare(`SELECT cleanup_id AS cleanupId,status,start_date AS startDate,end_date AS endDate,comment_count AS commentCount,image_count AS imageCount,deleted_count AS deletedCount,image_deleted_count AS imageDeletedCount,image_failed_count AS imageFailedCount,last_error AS error FROM comment_cleanup_runs WHERE cleanup_id=?`).bind(cleanupId).first<Record<string, unknown>>();
+  if (!row) return undefined;
+  return {
+    cleanupId: String(row.cleanupId), status: String(row.status), startDate: String(row.startDate), endDate: String(row.endDate),
+    commentCount: Number(row.commentCount ?? 0), imageCount: Number(row.imageCount ?? 0), deletedCount: Number(row.deletedCount ?? 0),
+    imageDeletedCount: Number(row.imageDeletedCount ?? 0), imageFailedCount: Number(row.imageFailedCount ?? 0),
+    ...(row.error ? { error: String(row.error) } : {}),
+  };
+}
+
+export async function previewCommentCleanup(env: Env, startDate: string, endDate: string, actor: string, reason: string): Promise<CommentCleanupResult> {
+  if (!validDate(startDate) || !validDate(endDate) || startDate > endDate) throw new Error('请选择有效的北京时间起止日期。');
+  if (!reason.trim() || reason.length > 500) throw new Error('请填写清理原因。');
+  const start = beijingDayUtcRange(startDate).start;
+  const end = beijingDayUtcRange(endDate).end;
+  const comments = await env.DB.prepare(`SELECT c.id FROM collection_comments c
+    WHERE COALESCE(NULLIF(c.posted_at,''),c.created_at)>=? AND COALESCE(NULLIF(c.posted_at,''),c.created_at)<? ORDER BY c.id`).bind(start, end).all<{ id: number }>();
+  const commentIds = (comments.results ?? []).map((row) => Number(row.id)).filter(Number.isSafeInteger);
+  const images = commentIds.length ? await env.DB.prepare(`SELECT DISTINCT ci.image_id AS imageId,i.object_key AS objectKey
+    FROM comment_images ci JOIN images i ON i.id=ci.image_id
+    WHERE ci.comment_id IN (${commentIds.map(() => '?').join(',')})`).bind(...commentIds).all<{ imageId: number; objectKey: string }>() : { results: [] as Array<{ imageId: number; objectKey: string }> };
+  const imageRows = (images.results ?? []).filter((row) => Number.isSafeInteger(Number(row.imageId)) && row.objectKey);
+  const cleanupId = crypto.randomUUID();
+  const at = nowIso();
+  await env.DB.prepare(`INSERT INTO comment_cleanup_runs(cleanup_id,start_date,end_date,reason,actor,status,comment_count,image_count,created_at)
+    VALUES(?,?,?,?,?,'preview',?,?,?)`).bind(cleanupId, startDate, endDate, reason.trim(), actor, commentIds.length, imageRows.length, at).run();
+  for (const group of chunks(commentIds, 80)) {
+    if (!group.length) continue;
+    await env.DB.batch(group.map((commentId) => env.DB.prepare(`INSERT OR IGNORE INTO comment_cleanup_comments(cleanup_id,comment_id,status) VALUES(?,?,?)`).bind(cleanupId, commentId, 'pending')));
+  }
+  for (const group of chunks(imageRows, 80)) {
+    if (!group.length) continue;
+    await env.DB.batch(group.map((row) => env.DB.prepare(`INSERT OR IGNORE INTO comment_cleanup_images(cleanup_id,image_id,object_key,status) VALUES(?,?,?,'pending')`).bind(cleanupId, Number(row.imageId), row.objectKey)));
+  }
+  return { cleanupId, status: 'preview', startDate, endDate, commentCount: commentIds.length, imageCount: imageRows.length, deletedCount: 0, imageDeletedCount: 0, imageFailedCount: 0 };
+}
+
+function chunks<T>(items: T[], size: number): T[][] {
+  const result: T[][] = [];
+  for (let index = 0; index < items.length; index += size) result.push(items.slice(index, index + size));
+  return result;
+}
+
+export async function executeCommentCleanup(env: Env, cleanupId: string, actor: string): Promise<CommentCleanupResult> {
+  const task = await getCommentCleanupRun(env, cleanupId);
+  if (!task) throw new Error('评论清理预览不存在。');
+  if (!['preview', 'partial', 'failed'].includes(task.status)) return task;
+  await env.DB.prepare(`UPDATE comment_cleanup_runs SET status='running',actor=?,started_at=?,last_error=NULL WHERE cleanup_id=?`).bind(actor, nowIso(), cleanupId).run();
+  const ids = await env.DB.prepare(`SELECT comment_id AS id FROM comment_cleanup_comments WHERE cleanup_id=? AND status='pending' ORDER BY comment_id`).bind(cleanupId).all<{ id: number }>();
+  const commentIds = (ids.results ?? []).map((row) => Number(row.id)).filter(Number.isSafeInteger);
+  for (const group of chunks(commentIds, 80)) {
+    if (!group.length) continue;
+    await env.DB.batch([
+      env.DB.prepare(`DELETE FROM collection_comments WHERE id IN (${group.map(() => '?').join(',')})`).bind(...group),
+      env.DB.prepare(`UPDATE comment_cleanup_comments SET status='deleted' WHERE cleanup_id=? AND comment_id IN (${group.map(() => '?').join(',')})`).bind(cleanupId, ...group),
+    ]);
+  }
+  let imageDeletedCount = 0;
+  let imageFailedCount = 0;
+  let lastError: string | undefined;
+  const imageRows = await env.DB.prepare(`SELECT image_id AS imageId,object_key AS objectKey FROM comment_cleanup_images WHERE cleanup_id=? AND status IN ('pending','failed') ORDER BY image_id`).bind(cleanupId).all<{ imageId: number; objectKey: string }>();
+  for (const row of imageRows.results ?? []) {
+    const imageId = Number(row.imageId);
+    const objectKey = String(row.objectKey);
+    const referenced = await env.DB.prepare(`SELECT 1 FROM article_images WHERE image_id=? UNION ALL SELECT 1 FROM comment_images WHERE image_id=? LIMIT 1`).bind(imageId, imageId).first();
+    if (referenced) {
+      await env.DB.prepare(`UPDATE comment_cleanup_images SET status='protected',last_error=NULL WHERE cleanup_id=? AND image_id=?`).bind(cleanupId, imageId).run();
+      continue;
+    }
+    const image = await env.DB.prepare(`SELECT id FROM images WHERE id=? AND is_deleted=0`).bind(imageId).first<{ id: number }>();
+    if (!image) {
+      await env.DB.prepare(`UPDATE comment_cleanup_images SET status='deleted',last_error=NULL WHERE cleanup_id=? AND image_id=?`).bind(cleanupId, imageId).run();
+      continue;
+    }
+    try {
+      await env.IMAGES_BUCKET.delete(objectKey);
+      await env.DB.prepare('DELETE FROM images WHERE id=?').bind(imageId).run();
+      await env.DB.prepare(`UPDATE comment_cleanup_images SET status='deleted',last_error=NULL WHERE cleanup_id=? AND image_id=?`).bind(cleanupId, imageId).run();
+      imageDeletedCount += 1;
+    } catch (error) {
+      imageFailedCount += 1;
+      lastError = error instanceof Error ? error.message : String(error);
+      await env.DB.prepare(`UPDATE comment_cleanup_images SET status='failed',last_error=? WHERE cleanup_id=? AND image_id=?`).bind(lastError, cleanupId, imageId).run();
+    }
+  }
+  const deletedCountRow = await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_cleanup_comments WHERE cleanup_id=? AND status='deleted'`).bind(cleanupId).first<{ count: number }>();
+  const failedCountRow = await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_cleanup_images WHERE cleanup_id=? AND status='failed'`).bind(cleanupId).first<{ count: number }>();
+  const imageDeletedRow = await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_cleanup_images WHERE cleanup_id=? AND status='deleted'`).bind(cleanupId).first<{ count: number }>();
+  imageDeletedCount = Number(imageDeletedRow?.count ?? 0);
+  imageFailedCount = Number(failedCountRow?.count ?? 0);
+  const status = imageFailedCount ? 'partial' : 'completed';
+  await env.DB.prepare(`UPDATE comment_cleanup_runs SET status=?,deleted_count=?,image_deleted_count=?,image_failed_count=?,finished_at=?,last_error=? WHERE cleanup_id=?`).bind(status, Number(deletedCountRow?.count ?? 0), imageDeletedCount, imageFailedCount, nowIso(), lastError ?? null, cleanupId).run();
+  const result = await getCommentCleanupRun(env, cleanupId);
+  if (!result) throw new Error('评论清理结果丢失。');
+  return result;
+}
+
+export async function cleanupExpiredComments(env: Env, now = new Date()): Promise<CommentCleanupResult | undefined> {
+  const settings = await getCommentRetentionSettings(env);
+  if (!settings.enabled) return undefined;
+  const today = beijingDate(now);
+  const cutoff = addDays(today, -(settings.retentionDays - 1));
+  const preview = await previewCommentCleanup(env, '1970-01-01', addDays(cutoff, -1), 'scheduler', `自动保留${settings.retentionDays}天清理`);
+  return executeCommentCleanup(env, preview.cleanupId, 'scheduler');
 }
 
 export function parseCommentListQuery(params: URLSearchParams): CommentListQuery {

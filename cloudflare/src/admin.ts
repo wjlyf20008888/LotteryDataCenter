@@ -12,7 +12,7 @@ import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCo
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
-import { listAdminComments, listCommentAdminColumns, parseCommentListQuery, runManualCommentSync, triggerCommentSync, updateCommentRules } from './comment-admin';
+import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
@@ -386,6 +386,35 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/comments/cleanup/preview') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const result = await previewCommentCleanup(env, form.get('startDate') ?? '', form.get('endDate') ?? '', session.username, form.get('reason') ?? '');
+    return redirect(`/admin/comments?cleanupId=${encodeURIComponent(result.cleanupId)}`);
+  }
+  if (path === '/admin/comments/cleanup/execute') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    if (form.get('confirmed') !== 'yes') return errorResponse('请确认物理删除评论。', 400);
+    const cleanupId = form.get('cleanupId') ?? '';
+    const result = await executeCommentCleanup(env, cleanupId, session.username);
+    return redirect(`/admin/comments?cleanupId=${encodeURIComponent(result.cleanupId)}&cleanupDone=1`);
+  }
+  if (path === '/admin/comments/retention') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    await setCommentRetentionSettings(env, session.username, { enabled: form.get('enabled') === '1', retentionDays: Number(form.get('retentionDays') ?? 4) });
+    return redirect('/admin/comments?retentionSaved=1');
+  }
   if (path === '/admin/comments/sync') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -507,9 +536,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
     }
     case '/admin/comments': {
       const commentQuery = parseCommentListQuery(url.searchParams);
+      const cleanupId = url.searchParams.get('cleanupId');
       content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
         columns: await listCommentAdminColumns(env),
         autoEnabled: env.COMMENT_SYNC_ENABLED === 'true',
+        retention: await getCommentRetentionSettings(env),
+        cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });
       break;
     }
@@ -621,6 +653,23 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     const input = await smallBody(request, 'application/json');
     if (!input) return errorResponse('请求 JSON 无效。');
     try { return await triggerCommentSync(env, JSON.parse(input) as Record<string, unknown>); } catch { return errorResponse('请求 JSON 无效。'); }
+  }
+  if (path === '/api/admin/comment-cleanup/preview') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { startDate?: unknown; endDate?: unknown; reason?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。'); }
+    if (typeof body?.startDate !== 'string' || typeof body?.endDate !== 'string' || typeof body.reason !== 'string') return errorResponse('起止日期和清理原因无效。');
+    return jsonResponse(await previewCommentCleanup(env, body.startDate, body.endDate, session.username, body.reason), 201);
+  }
+  const commentCleanup = path.match(/^\/api\/admin\/comment-cleanup\/([a-f0-9-]+)\/execute$/i);
+  if (commentCleanup) {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { confirmed?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。'); }
+    if (body?.confirmed !== true) return errorResponse('必须明确确认物理删除评论。', 400);
+    return jsonResponse(await executeCommentCleanup(env, commentCleanup[1], session.username));
   }
   const imageContent = path.match(/^\/api\/admin\/images\/(\d+)\/content$/);
   if (imageContent) {

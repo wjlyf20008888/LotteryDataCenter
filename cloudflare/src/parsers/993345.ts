@@ -7,8 +7,14 @@ const normalize = (value: string): string => value
   .replace(/&gt;/gi, '>')
   .replace(/<script[\s\S]*?<\/script>/gi, '')
   .replace(/<style[\s\S]*?<\/style>/gi, '')
-  .replace(/<[^>]+>/g, ' ')
-  .replace(/\s+/g, ' ')
+  .replace(/<\s*br\s*\/?>/gi, '\n')
+  .replace(/<\s*\/\s*(?:p|div|section|article|li|tr|table|ul|ol|blockquote|h[1-6])\s*>/gi, '\n')
+  .replace(/<\s*(?:td|th)\b[^>]*>/gi, ' ')
+  .replace(/<[^>]+>/g, '')
+  .replace(/\r/g, '')
+  .replace(/[ \t]+/g, ' ')
+  .replace(/\s*\n\s*/g, '\n')
+  .replace(/\n{3,}/g, '\n\n')
   .trim();
 
 const decodeHtml = (value: string): string => value
@@ -53,21 +59,22 @@ export function parseArticle(html: string, articleId: string, baseUrl: string, c
   const titleMatch = html.match(/<div[^>]*class=["'][^"']*big-tit[^"']*["'][^>]*>[\s\S]*?<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const blockMatch = html.match(/<div[^>]*class=["'][^"']*big-con[^"']*["'][^>]*>([\s\S]*?)<div[^>]*class=["'][^"']*next-prev/i);
   const bodyHtml = (blockMatch?.[1] ?? html).replace(/<div[^>]*class=["'][^"']*big-tit[^"']*["'][\s\S]*?<\/div>/i, '').trim();
+  const cleanedBodyHtml = bodyHtml.replace(/<div[^>]*class=["'][^"']*(?:next-prev|prev-next|pagination|pager)[^"']*[\s\S]*?<\/div>/gi, '');
   const title = normalize(decodeHtml(titleMatch?.[1] ?? '')) || `来源文章 ${articleId}`;
-  const bodyText = normalize(decodeHtml(bodyHtml));
+  const bodyText = normalize(decodeHtml(cleanedBodyHtml));
   const sourceUrl = `${baseUrl.replace(/\/$/, '')}/article.aspx?id=${articleId}`;
   const context = `${title} ${bodyText}`;
   const classification = classifyLottery(context);
   const imageUrls: string[] = [];
   const imagePattern = /<img\b[^>]*src=["']([^"']+)["'][^>]*>/gi;
-  for (const match of bodyHtml.matchAll(imagePattern)) {
+  for (const match of cleanedBodyHtml.matchAll(imagePattern)) {
     const absolute = resolve(baseUrl, match[1]);
     if (/^https:\/\//i.test(absolute) && !imageUrls.includes(absolute)) imageUrls.push(absolute);
   }
   return {
     sourceArticleId: articleId,
     title,
-    bodyHtml,
+    bodyHtml: cleanedBodyHtml,
     bodyText,
     sourceUrl,
     issueNo: extractIssueNo(context),

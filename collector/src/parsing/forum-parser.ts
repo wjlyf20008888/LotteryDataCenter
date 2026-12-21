@@ -4,14 +4,15 @@ import { resolveIssue, resolveLatestIssue } from '../current-issue.js';
 import { parseArticleImageCandidates, parseCarouselImageCandidates, parseGalleryImageCandidates } from './image-parsers.js';
 import { extractArticleTitle, normalizeText } from './title-parser.js';
 import { parsePublishedAt } from './published-date.js';
+import { extractReadableBodyContent } from './body-content.js';
 
 export function parseForumPostPage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
   const $ = load(html);
   const title = extractArticleTitle($, rules.titleSelector);
   const bodyElement = $(rules.bodySelector).first();
-  bodyElement.find('script,noscript,template').remove();
-  const body = normalizeText(bodyElement.text());
-  const bodyHtml = bodyElement.html() ?? '';
+  const content = extractReadableBodyContent(bodyElement);
+  const body = content.body;
+  const bodyHtml = content.bodyHtml;
   if (!title) throw new Error(`Forum post title not found with selector: ${rules.titleSelector}`);
   if (!body) throw new Error(`Forum post body not found with selector: ${rules.bodySelector}`);
   const publishedAt = rules.dateSelector ? parsePublishedAt(normalizeText($(rules.dateSelector).first().text())) : undefined;

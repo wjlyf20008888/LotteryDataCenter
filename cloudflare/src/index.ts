@@ -1,4 +1,4 @@
-import { Env, errorResponse, jsonResponse, LOTTERY_ID, retentionWindow } from './domain';
+import { beijingHourMinute, Env, errorResponse, jsonResponse, LOTTERY_ID, retentionWindow } from './domain';
 import { getArchive, listCalendar, listChanges } from './db';
 import { handleAdminApi, handleAdminPage } from './admin';
 import { runScheduled } from './scheduler';
@@ -7,6 +7,7 @@ import { handleCollectorApi } from './collector-api';
 import { isControlEffective } from './collection-control';
 import { runJinniuCommentScheduler } from './comment-scheduler';
 import { handleClientApi } from './client-api';
+import { cleanupExpiredComments } from './comment-admin';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -129,6 +130,10 @@ export default {
     const now = new Date(controller.scheduledTime);
     if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);
     if (env.COMMENT_SYNC_ENABLED === 'true') await runJinniuCommentScheduler(env, now);
+    // Comment retention is an independent 02:00 Beijing job.  Do not query
+    // the retention table on every unrelated cron tick or when the migration
+    // has not been applied to a local test database.
+    if (beijingHourMinute(now) === '02:00') await cleanupExpiredComments(env, now);
   },
 
   async queue(batch: MessageBatch<{ taskId: number }>, env: Env): Promise<void> {

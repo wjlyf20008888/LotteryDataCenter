@@ -4,7 +4,7 @@ import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting } from './collection-control';
-import type { CommentAdminColumn, CommentListQuery } from './comment-admin';
+import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
@@ -44,7 +44,7 @@ function documentHtml(title: string, body: string): string {
 
 const securityHeaders = {
   'cache-control': 'private, no-store',
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   'referrer-policy': 'same-origin',
   'x-content-type-options': 'nosniff',
 };
@@ -188,7 +188,12 @@ export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): 
   return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;
 }
 
-export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; autoEnabled: boolean }): string {
+function commentCleanupPanel(csrf: string, retention: CommentRetentionSettings, cleanup?: CommentCleanupResult): string {
+  const preview = cleanup ? `<section class="panel"><strong>评论清理预估：${escapeHtml(cleanup.startDate)} 至 ${escapeHtml(cleanup.endDate)}</strong><p class="muted">将删除 ${cleanup.commentCount} 条评论，涉及 ${cleanup.imageCount} 张评论图片；共享图片不会删除。</p>${cleanup.status === 'preview' ? `<form class="config-form" method="post" action="/admin/comments/cleanup/execute"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="cleanupId" value="${escapeHtml(cleanup.cleanupId)}"><input type="hidden" name="confirmed" value="yes"><button type="submit"${cleanup.commentCount ? '' : ' disabled'}>确认物理删除这些评论</button></form>` : `<p class="muted">状态：${escapeHtml(cleanup.status)}；已删除评论 ${cleanup.deletedCount}，图片 ${cleanup.imageDeletedCount}，图片失败 ${cleanup.imageFailedCount}${cleanup.error ? `；错误：${escapeHtml(cleanup.error)}` : ''}</p>`}</section>` : '';
+  return `<section class="panel"><h2>评论保留与物理清理</h2><p class="muted">评论独立于文章资料保留；按北京时间评论发布时间清理，缺少发布时间时使用首次采集时间。默认保留 4 天，自动清理默认关闭。</p><form class="config-form" method="post" action="/admin/comments/retention"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>保留天数<input name="retentionDays" type="number" min="1" max="3650" value="${retention.retentionDays}" required></label><label><input type="checkbox" name="enabled" value="1"${retention.enabled ? ' checked' : ''}> 启用每天北京时间 02:00 自动清理</label></div><button type="submit">保存评论清理设置</button></form><form class="config-form" method="post" action="/admin/comments/cleanup/preview"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>起始日期<input name="startDate" type="date" required></label><label>结束日期<input name="endDate" type="date" required></label><label>清理原因<input name="reason" maxlength="500" required placeholder="例如：手动删除过期评论"></label></div><button type="submit">预估待删除评论</button></form>${preview}</section>`;
+}
+
+export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; autoEnabled: boolean; retention: CommentRetentionSettings; cleanup?: CommentCleanupResult }): string {
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/comments?offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
   const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/comments?offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
   const cards = result.items.length ? result.items.map((item) => `<article class="comment-card"><header><strong>${escapeHtml(item.author)}</strong><span class="muted">${escapeHtml(formatBeijingDateTime(String(item.postedAt ?? '')))}</span><span class="dispatch-badge">${escapeHtml(adminLabel(commentCategoryLabels, item.category))}</span></header><p>${escapeHtml(item.bodyText)}</p><footer><span class="muted">${escapeHtml(String(item.sourceName ?? ''))} / ${escapeHtml(String(item.columnName ?? ''))} · ${item.issueNo ?? '期号未知'} · ${escapeHtml(adminLabel(commentFilterStateLabels, item.filterState))}</span><a href="${escapeHtml(String(item.sourceUrl ?? '#'))}" rel="noreferrer noopener">原文</a></footer></article>`).join('') : '<p class="muted">暂无评论记录；请先创建绑定多说评论入口的来源栏目。</p>';
@@ -208,7 +213,7 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
     return `<article class="panel"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>最近运行：</strong>${escapeHtml(runLabels[column.lastRunStatus ?? ''] ?? column.lastRunStatus ?? '—')} ${escapeHtml(formatBeijingDateTime(column.lastRunFinishedAt ?? column.lastRunStartedAt))}；<strong>新增：</strong>${column.lastRunInserted}；<strong>更新：</strong>${column.lastRunUpdated}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}</article>`;
   }).join('') : '<section class="panel"><p class="muted">没有启用且已批准的“多说评论”来源栏目。</p></section>';
   const autoText = data.autoEnabled ? '自动评论调度已开启；手动采集仍使用独立入口。' : '自动评论调度已关闭；管理员仍可执行一次手动增量采集。';
-  return `${syncNotice}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 不创建 GitHub Actions 任务，使用持久化游标续采，只有真实 Run 结束后才显示完成。</p><form class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集</button></form></section>${statusCards}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>`;
+  return `${syncNotice}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 不创建 GitHub Actions 任务，使用持久化游标续采，只有真实 Run 结束后才显示完成。</p><form class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集</button></form></section>${statusCards}${commentCleanupPanel(csrf, data.retention, data.cleanup)}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>`;
 }
 
 function adminDate(value: string | null | undefined): string {
@@ -224,10 +229,60 @@ function safeExternalHref(value: string): string {
   }
 }
 
+const richTextTags = new Set(['a', 'b', 'strong', 'i', 'em', 'u', 's', 'span', 'font', 'br', 'p', 'div', 'section', 'article', 'blockquote', 'pre', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tfoot', 'tr', 'th', 'td', 'img', 'hr']);
+const richTextAttrs = new Set(['href', 'src', 'alt', 'title', 'style', 'class', 'colspan', 'rowspan', 'align', 'valign', 'width', 'height', 'border', 'cellpadding', 'cellspacing']);
+const richTextStyleProperties = new Set(['color', 'background', 'background-color', 'font-weight', 'font-style', 'text-decoration', 'text-align', 'font-size', 'line-height', 'width', 'height', 'border', 'border-color', 'border-width', 'border-style']);
+
+function safeRichTextStyle(value: string): string {
+  if (/url\s*\(|expression\s*\(|javascript\s*:|@import/i.test(value)) return '';
+  return value.split(';').map((rule) => {
+    const separator = rule.indexOf(':');
+    if (separator < 1) return '';
+    const property = rule.slice(0, separator).trim().toLowerCase();
+    const valuePart = rule.slice(separator + 1).trim();
+    return richTextStyleProperties.has(property) && valuePart ? `${property}:${valuePart}` : '';
+  }).filter(Boolean).join(';');
+}
+
+function safeRichTextUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value, 'https://lottery-data-center-preview.invalid');
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined;
+    return value;
+  } catch {
+    return undefined;
+  }
+}
+
+function sanitizeRichText(value: string): string {
+  return value.replace(/<!--[\s\S]*?-->/g, '').replace(/<\/?([a-z0-9]+)([^>]*)>/gi, (full, rawTag: string, rawAttrs: string) => {
+    const tag = rawTag.toLowerCase();
+    if (!richTextTags.has(tag)) return '';
+    if (full.startsWith('</')) return `</${tag}>`;
+    let attrs = '';
+    for (const match of rawAttrs.matchAll(/([:\w-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/gu)) {
+      const name = match[1].toLowerCase();
+      if (!richTextAttrs.has(name)) continue;
+      const rawValue = match[2] ?? match[3] ?? match[4] ?? '';
+      if (name === 'style') {
+        const style = safeRichTextStyle(rawValue);
+        if (style) attrs += ` style="${escapeHtml(style)}"`;
+      } else if (name === 'href' || name === 'src') {
+        const url = safeRichTextUrl(rawValue);
+        if (url) attrs += ` ${name}="${escapeHtml(url)}"`;
+      } else {
+        attrs += ` ${name}="${escapeHtml(rawValue)}"`;
+      }
+    }
+    return `<${tag}${attrs}>`;
+  });
+}
+
 function htmlToText(value: string): string {
   return value
     .replace(/<\s*br\s*\/?>/gi, '\n')
-    .replace(/<\s*\/p\s*>/gi, '\n')
+    .replace(/<\s*\/\s*(?:p|div|section|article|li|tr|table|ul|ol|blockquote|h[1-6])\s*>/gi, '\n')
+    .replace(/<\s*(?:td|th)\b[^>]*>/gi, ' ')
     .replace(/<[^>]*>/g, '')
     .replace(/&nbsp;/gi, ' ')
     .replace(/&amp;/gi, '&')
@@ -236,7 +291,11 @@ function htmlToText(value: string): string {
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/&#(\d+);/g, (_match, code: string) => String.fromCodePoint(Number(code)))
-    .replace(/&#x([\da-f]+);/gi, (_match, code: string) => String.fromCodePoint(Number.parseInt(code, 16)));
+    .replace(/&#x([\da-f]+);/gi, (_match, code: string) => String.fromCodePoint(Number.parseInt(code, 16)))
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\s*\n\s*/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }
 
 function articleQueryString(query: Partial<ArticleListQuery>, offset: number): string {
@@ -380,7 +439,7 @@ export function imageGalleryContent(result: AdminImageListResult, query: ImageLi
 
 export function articleDetailContent(article: AdminArticleDetail): string {
   const bodyText = article.bodyText || htmlToText(article.bodyHtml);
-  const body = bodyText.split(/\r?\n/).map((line) => escapeHtml(line)).join('<br>') || '<span class="muted">暂无正文</span>';
+  const body = article.bodyHtml ? sanitizeRichText(article.bodyHtml) : bodyText.split(/\r?\n/).map((line) => escapeHtml(line)).join('<br>');
   const images = article.images.length ? `<div class="article-images">${article.images.map((image) =>
     `<figure><a href="${escapeHtml(image.url)}"><img src="${escapeHtml(image.url)}" alt="文章图片 ${image.sortOrder + 1}" loading="lazy"></a><figcaption>${escapeHtml(image.contentType)} · ${image.byteSize} bytes · SHA-256 ${escapeHtml(image.sha256)}</figcaption></figure>`).join('')}</div>` : '<p class="muted">本文没有图片。</p>';
   const sourceUrl = safeExternalHref(article.sourceUrl);
@@ -395,7 +454,7 @@ export function articleDetailContent(article: AdminArticleDetail): string {
       <dt>原始文章</dt><dd><a href="${escapeHtml(sourceUrl)}" rel="noreferrer noopener">${escapeHtml(article.sourceUrl)}</a></dd>
     </dl>
     <h2>${escapeHtml(article.title)}</h2>
-    <div class="article-body">${body}</div>
+    <div class="article-body rich-article-body">${body || '<span class="muted">暂无正文</span>'}</div>
   </section>
   <section class="panel"><h2>图片资源</h2>${images}</section>
   <p class="actions"><a class="secondary button-link" href="/admin/articles">返回文章列表</a></p>`;
@@ -954,7 +1013,11 @@ export function adminStylesheet(): Response {
     .article-meta { display: grid; grid-template-columns: minmax(7rem, 10rem) minmax(0, 1fr); gap: .45rem 1rem; margin-bottom: 1.1rem; }
     .article-meta dt { color: var(--muted); }
     .article-meta dd { overflow-wrap: anywhere; }
-    .article-body { background: #fbfcfd; border: 1px solid var(--line); border-radius: .45rem; padding: 1rem; line-height: 1.85; overflow-wrap: anywhere; }
+    .article-body { background: #fbfcfd; border: 1px solid var(--line); border-radius: .45rem; padding: 1rem; line-height: 1.85; overflow-wrap: anywhere; max-width: 100%; overflow-x: auto; }
+    .rich-article-body p, .rich-article-body div, .rich-article-body section { margin: .55rem 0; }
+    .rich-article-body img { display: inline-block; max-width: 100%; height: auto; vertical-align: middle; }
+    .rich-article-body table { width: auto; max-width: 100%; border-collapse: collapse; table-layout: auto; }
+    .rich-article-body th, .rich-article-body td { white-space: normal; word-break: break-word; }
     .article-images { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 1rem; }
     .article-images figure { margin: 0; }
     .article-images img { display: block; width: 100%; max-height: 260px; object-fit: contain; background: #f3f6fa; border: 1px solid var(--line); border-radius: .35rem; }

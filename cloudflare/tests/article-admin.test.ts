@@ -125,9 +125,9 @@ describe('admin article center', () => {
     const page = await request('/admin/articles/2');
     const html = await page.text();
     expect(page.status).toBe(200);
-    expect(html).toContain('第一行<br>第二行');
+    expect(html).toContain('<p>第一行</p><p>第二行</p>');
     expect(html).toContain('/api/admin/articles/2/images/1');
-    expect(html).not.toContain('<p>第一行</p>');
+    expect(html).not.toContain('第一行<br>第二行');
 
     const secondPage = await request('/api/admin/articles?limit=1&offset=1');
     expect(await secondPage.json()).toMatchObject({ total: 2, offset: 1, items: [expect.objectContaining({ id: 1 })] });

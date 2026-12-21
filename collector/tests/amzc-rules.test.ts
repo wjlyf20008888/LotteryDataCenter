@@ -54,3 +54,21 @@ test('current issue filtering keeps historical records inside a current article'
   assert.match(result.body, /354期 葡京赌侠平特四肖/);
   assert.match(result.body, /353期 葡京赌侠历史内容/);
 });
+
+test('AMZC article body keeps block structure and removes only navigation', () => {
+  const rules = AMZC_COLUMNS[0].parsingRules;
+  const article = parseArticlePage(`
+    <div class="box">
+      <table><tr><td><b>355期: 飞刀杀庄</b></td></tr></table>
+      <p style="color:red"><span style="background:yellow">355期 记录：鼠 开 ?? 准</span></p>
+      <p><strong>352期</strong> 记录：兔 开 兔 准</p>
+      <table><tr><td>号码</td><td><b>23</b></td></tr></table>
+      <div class="next-prev"><ul><li>上一篇：不应进入正文</li><li>下一篇：也不应进入正文</li></ul></div>
+    </div>`,
+  'https://b.amzc.cc/article.aspx?id=15250', rules);
+  assert.match(article.body, /355期 记录：鼠 开 \?\? 准\n352期 记录：兔 开 兔 准/);
+  assert.doesNotMatch(article.body, /上一篇|下一篇/);
+  assert.match(article.bodyHtml ?? '', /background:yellow/i);
+  assert.match(article.bodyHtml ?? '', /<table>/i);
+  assert.doesNotMatch(article.bodyHtml ?? '', /next-prev|上一篇|下一篇/i);
+});
