@@ -240,6 +240,10 @@ export interface CommentAdminColumn {
   lastRunFinishedAt: string | null;
   lastRunInserted: number;
   lastRunUpdated: number;
+  lastRunPagesScanned: number;
+  lastRunDiscovered: number;
+  stateUpdatedAt: string | null;
+  cursorKey: string | null;
   commentCount: number;
 }
 
@@ -249,13 +253,15 @@ export async function listCommentAdminColumns(env: Env): Promise<CommentAdminCol
       c.column_key AS columnKey,c.name AS columnName,c.list_url AS listUrl,
       COALESCE(st.status,'idle') AS status,st.last_success_at AS lastSuccessAt,
       st.next_run_at AS nextRunAt,COALESCE(st.backoff_seconds,0) AS backoffSeconds,
-      st.last_error AS lastError,
+      st.last_error AS lastError,st.updated_at AS stateUpdatedAt,st.cursor_json AS cursorJson,
       (SELECT r.run_id FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunId,
       (SELECT r.status FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunStatus,
       (SELECT r.started_at FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunStartedAt,
       (SELECT r.finished_at FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunFinishedAt,
       COALESCE((SELECT r.inserted_count FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunInserted,
       COALESCE((SELECT r.updated_count FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunUpdated,
+      COALESCE((SELECT r.pages_scanned FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunPagesScanned,
+      COALESCE((SELECT r.discovered_count FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunDiscovered,
       (SELECT COUNT(*) FROM collection_comments cc WHERE cc.source_id=c.source_id AND cc.column_id=c.id) AS commentCount
     FROM source_columns c
     JOIN sources s ON s.id=c.source_id
@@ -269,7 +275,11 @@ export async function listCommentAdminColumns(env: Env): Promise<CommentAdminCol
     backoffSeconds: Number(row.backoffSeconds ?? 0), lastError: row.lastError == null ? null : String(row.lastError),
     lastRunId: row.lastRunId == null ? null : String(row.lastRunId), lastRunStatus: row.lastRunStatus == null ? null : String(row.lastRunStatus),
     lastRunStartedAt: row.lastRunStartedAt == null ? null : String(row.lastRunStartedAt), lastRunFinishedAt: row.lastRunFinishedAt == null ? null : String(row.lastRunFinishedAt),
-    lastRunInserted: Number(row.lastRunInserted ?? 0), lastRunUpdated: Number(row.lastRunUpdated ?? 0), commentCount: Number(row.commentCount ?? 0),
+    lastRunInserted: Number(row.lastRunInserted ?? 0), lastRunUpdated: Number(row.lastRunUpdated ?? 0),
+    lastRunPagesScanned: Number(row.lastRunPagesScanned ?? 0), lastRunDiscovered: Number(row.lastRunDiscovered ?? 0),
+    stateUpdatedAt: row.stateUpdatedAt == null ? null : String(row.stateUpdatedAt),
+    cursorKey: (() => { try { const value = JSON.parse(String(row.cursorJson ?? '{}')) as { lastCommentKey?: unknown }; return typeof value.lastCommentKey === 'string' ? value.lastCommentKey : null; } catch { return null; } })(),
+    commentCount: Number(row.commentCount ?? 0),
   }));
 }
 
@@ -382,6 +392,9 @@ export async function runManualCommentSync(env: Env, body: Record<string, unknow
 }
 
 export async function triggerCommentSync(env: Env, body: Record<string, unknown>): Promise<Response> {
-  const result = await runManualCommentSync(env, body, { maxBatches: 8 });
+  // Keep each authenticated API request short. The admin page drives the
+  // persisted cursor one batch at a time, so a Worker interruption cannot
+  // leave a long waitUntil chain looking like a permanently running sync.
+  const result = await runManualCommentSync(env, body, { maxBatches: 1 });
   return jsonResponse(result, result.status === 'failed' ? 502 : result.status === 'busy' ? 409 : 200);
 }

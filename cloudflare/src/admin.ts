@@ -370,7 +370,7 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
   }
 }
 
-export async function handleAdminPage(request: Request, env: Env, url: URL, executionContext?: ExecutionContext): Promise<Response> {
+export async function handleAdminPage(request: Request, env: Env, url: URL): Promise<Response> {
   const path = url.pathname.replace(/\/$/, '');
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
@@ -429,14 +429,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     const syncBody = { commentColumn: form.get('commentColumn') ?? '', currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined };
-    // Return quickly after one durable batch and continue in waitUntil. Each
-    // continuation creates its own run and reclaims the persisted cursor, so a
-    // single authenticated click can drain all available incremental pages
-    // without enabling the long-running scheduler.
+    // Keep the request to one durable batch. The admin page continues through
+    // the persisted cursor with separate authenticated requests; a single
+    // long-lived waitUntil chain must not be used as the completion mechanism.
     const result = await runManualCommentSync(env, syncBody, { maxBatches: 1 });
-    if (result.status === 'partial' && executionContext) {
-      executionContext.waitUntil(runManualCommentSync(env, syncBody, { maxBatches: 32 }));
-    }
     const params = new URLSearchParams({ sync: result.status });
     if (result.runId) params.set('runId', result.runId);
     params.set('inserted', String(result.inserted));
@@ -562,7 +558,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
       const commentScheduler = await getCommentSchedulerControl(env);
       content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
         columns: await listCommentAdminColumns(env),
-        autoEnabled: commentScheduler.effective,
+        commentScheduler,
         retention: await getCommentRetentionSettings(env),
         cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });
