@@ -1,5 +1,6 @@
 import { storeImage } from './collector';
 import type { Env } from './domain';
+import { readEffectiveCurrentIssue } from './current-issue';
 
 export interface JinniuCommentProfile {
   rootSelector: string;
@@ -80,15 +81,34 @@ function imageUrlsFromHtml(value: string, sourceUrl: string): string[] {
 }
 
 function issueFrom(text: string): number | undefined {
-  const match = text.match(/(?:第\s*)?(\d{1,4})\s*期/);
+  const match = /(?:第\s*)?(\d{1,4})\s*期/gu.exec(text);
   return match ? Number(match[1]) : undefined;
 }
 
 function categoryFor(body: string, issueNo: number | undefined, currentIssue?: number): CommentCategory {
-  if (/投注|返水|代理|开户链接|下载|扫码|联系我|点击.*(网址|链接)/i.test(body)) return 'advertisement';
+  if (/https?:\/\/|投注|返水|代理|开户链接|下载|扫码|联系我|点击.*(网址|链接)|推广|广告|备用网址/i.test(body)) return 'advertisement';
+  if (currentIssue === undefined) return issueNo === undefined && /号码|生肖|开奖|特码|图库|资料/.test(body) ? 'conversation' : 'unknown';
   if (currentIssue !== undefined && issueNo === currentIssue) return 'current-lottery';
-  if (issueNo !== undefined) return 'historical';
+  if (issueNo !== undefined && issueNo < currentIssue) return 'historical';
+  if (issueNo !== undefined) return 'unknown';
   return /号码|生肖|开奖|特码|图库|资料/.test(body) ? 'conversation' : 'unknown';
+}
+
+export function classifyCommentCategory(body: string, issueNo: number | undefined, currentIssue?: number): CommentCategory {
+  return categoryFor(body, issueNo, currentIssue);
+}
+
+export async function reclassifyStoredComments(env: Env, currentIssue: number): Promise<number> {
+  const rows = await env.DB.prepare('SELECT id,body_text AS bodyText FROM collection_comments ORDER BY id').all<{ id: number; bodyText: string }>();
+  const statements = (rows.results ?? []).map((row) => {
+    const body = String(row.bodyText ?? '');
+    const issueNo = issueFrom(body);
+    const category = categoryFor(body, issueNo, currentIssue);
+    return env.DB.prepare('UPDATE collection_comments SET issue_no=?,category=?,updated_at=? WHERE id=?')
+      .bind(issueNo ?? null, category, new Date().toISOString(), Number(row.id));
+  });
+  for (let index = 0; index < statements.length; index += 80) await env.DB.batch(statements.slice(index, index + 80));
+  return statements.length;
 }
 
 async function sha256Hex(value: string): Promise<string> {
@@ -312,6 +332,8 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
   if ((options.trigger ?? 'scheduled') === 'scheduled' && env.COMMENT_SYNC_ENABLED !== 'true') {
     return { status: 'disabled', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0, deduplicated: 0 };
   }
+  const effectiveCurrentIssue = options.currentIssue ?? await readEffectiveCurrentIssue(env, options.now ?? new Date());
+  if (effectiveCurrentIssue !== undefined) await reclassifyStoredComments(env, effectiveCurrentIssue);
   const source = await env.DB.prepare('SELECT base_url AS baseUrl FROM sources WHERE id=? AND is_enabled=1').bind(sourceId).first<{ baseUrl: string }>();
   const column = await env.DB.prepare('SELECT list_url AS listUrl FROM source_columns WHERE id=? AND source_id=? AND is_enabled=1').bind(columnId, sourceId).first<{ listUrl: string }>();
   if (!source || !column) return { status: 'failed', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0, deduplicated: 0, error: 'source_or_column_missing' };
@@ -376,7 +398,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       if (page > 1) { url.searchParams.set('page', String(page)); if (lastId) url.searchParams.set('lastid', lastId); if (lastTop !== undefined) url.searchParams.set('last_top', String(lastTop)); }
       const result = await fetchCommentSource(url.toString(), { redirect: 'manual', headers: sourceRequestHeaders(list.toString()) });
       if (!result.response.ok) throw errorWithRetryAfter(`comment_record_${result.response.status}`, retryAfterSeconds(result.response.headers.get('retry-after'), now));
-      const parsed = parseJinniuRecordJsonp(result.text, url.toString(), options.currentIssue);
+      const parsed = parseJinniuRecordJsonp(result.text, url.toString(), effectiveCurrentIssue);
       visibleTotal = parsed.visibleTotal ?? visibleTotal;
       pagesScanned = page;
       if (!parsed.comments.length) { scanComplete = true; break; }

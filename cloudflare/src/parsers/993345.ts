@@ -22,6 +22,12 @@ const decodeHtml = (value: string): string => value
   .replace(/&#39;|&apos;/gi, "'")
   .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
 
+function stripArticleNavigation(value: string): string {
+  let result = value;
+  result = result.replace(/<([a-z][a-z0-9]*)\b[^>]*(?:class|id)\s*=\s*["'][^"']*(?:next[-_]prev|prev[-_]next|pagination|pager|previous|next)[^"']*["'][^>]*>[\s\S]*?<\/\1>/gi, '');
+  return result.replace(/<(?:li|a)\b[^>]*>[\s\S]*?(?:上一篇|下一篇|上一页|下一页|返回列表)[\s\S]*?<\/(?:li|a)>/gi, '');
+}
+
 function resolve(baseUrl: string, raw: string): string {
   return new URL(decodeHtml(raw), baseUrl).toString();
 }
@@ -59,7 +65,7 @@ export function parseArticle(html: string, articleId: string, baseUrl: string, c
   const titleMatch = html.match(/<div[^>]*class=["'][^"']*big-tit[^"']*["'][^>]*>[\s\S]*?<h1[^>]*>([\s\S]*?)<\/h1>/i);
   const blockMatch = html.match(/<div[^>]*class=["'][^"']*big-con[^"']*["'][^>]*>([\s\S]*?)<div[^>]*class=["'][^"']*next-prev/i);
   const bodyHtml = (blockMatch?.[1] ?? html).replace(/<div[^>]*class=["'][^"']*big-tit[^"']*["'][\s\S]*?<\/div>/i, '').trim();
-  const cleanedBodyHtml = bodyHtml.replace(/<div[^>]*class=["'][^"']*(?:next-prev|prev-next|pagination|pager)[^"']*[\s\S]*?<\/div>/gi, '');
+  const cleanedBodyHtml = stripArticleNavigation(bodyHtml).trim();
   const title = normalize(decodeHtml(titleMatch?.[1] ?? '')) || `来源文章 ${articleId}`;
   const bodyText = normalize(decodeHtml(cleanedBodyHtml));
   const sourceUrl = `${baseUrl.replace(/\/$/, '')}/article.aspx?id=${articleId}`;

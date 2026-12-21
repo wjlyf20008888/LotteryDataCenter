@@ -1,6 +1,7 @@
 import type { Env } from './domain';
 import { addDays, beijingDate, beijingDayUtcRange, nowIso, jsonResponse, errorResponse } from './domain';
-import { syncJinniuComments, type CommentSyncResult } from './jinniu-comment-sync';
+import { reclassifyStoredComments, syncJinniuComments, type CommentSyncResult } from './jinniu-comment-sync';
+import { readEffectiveCurrentIssue } from './current-issue';
 
 export interface CommentListQuery {
   q: string;
@@ -309,7 +310,11 @@ export async function updateCommentRules(env: Env, body: Record<string, unknown>
 export async function runManualCommentSync(env: Env, body: Record<string, unknown>, options: ManualCommentSyncOptions = {}): Promise<CommentSyncResult> {
   const ids = await resolveCommentColumn(env, body);
   if (!ids) return { status: 'failed', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0, deduplicated: 0, error: 'source_or_column_missing' };
-  const currentIssue = body.currentIssue === undefined || body.currentIssue === '' ? undefined : positiveInteger(body.currentIssue);
+  const currentIssue = body.currentIssue === undefined || body.currentIssue === ''
+    ? await readEffectiveCurrentIssue(env)
+    : positiveInteger(body.currentIssue);
+  if (currentIssue === undefined) return { status: 'failed', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0, deduplicated: 0, error: 'current_issue_unavailable' };
+  await reclassifyStoredComments(env, currentIssue);
   const maxBatches = Math.max(1, Math.min(32, Math.floor(options.maxBatches ?? 1)));
   let pagesScanned = 0;
   let discovered = 0;

@@ -308,3 +308,13 @@ test('comment filters support nickname, watchlist, blocklist and keyword selecti
   assert.equal(parsed.comments.length, 1);
   assert.equal(parsed.comments[0].author, '名单用户');
 });
+
+test('comment categories distinguish current, prior and future issues', () => {
+  const html = `<div id="lgyPl_v2_id">
+    <div class="ecomment"><span class="ecommentauthor">本期</span><span class="ecommenttime">现在</span><div class="ecommentcontent">355期 特码 12</div></div>
+    <div class="ecomment"><span class="ecommentauthor">往期</span><span class="ecommenttime">现在</span><div class="ecommentcontent">350期 特码 12</div></div>
+    <div class="ecomment"><span class="ecommentauthor">未来</span><span class="ecommenttime">现在</span><div class="ecommentcontent">356期 特码 12</div></div>
+  </div>`;
+  const parsed = parseJinniuCommentPage(html, `${JINNIU_BASE_URL}pinglun.html`, JINNIU_COMMENT_PROFILE, { currentIssue: 355 });
+  assert.deepEqual(parsed.comments.map((item) => item.category), ['current-lottery']);
+});

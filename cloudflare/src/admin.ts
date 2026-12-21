@@ -13,6 +13,8 @@ import { listAdminImages, listImageCollectionDates, parseImageListQuery } from '
 import { getCollectionControls, setCollectionControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
 import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
+import { readEffectiveCurrentIssue } from './current-issue';
+import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
@@ -537,6 +539,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
     case '/admin/comments': {
       const commentQuery = parseCommentListQuery(url.searchParams);
       const cleanupId = url.searchParams.get('cleanupId');
+      const currentIssue = await readEffectiveCurrentIssue(env);
+      if (currentIssue !== undefined) await reclassifyStoredComments(env, currentIssue);
       content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
         columns: await listCommentAdminColumns(env),
         autoEnabled: env.COMMENT_SYNC_ENABLED === 'true',

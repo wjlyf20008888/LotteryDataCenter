@@ -92,7 +92,7 @@ export async function resolveCurrentIssue(
  * A lower observation never moves the state backwards. The epoch advances
  * only when a strictly newer issue becomes effective.
  */
-export async function persistCurrentIssueState(env: Env, resolution: CurrentIssueResolution): Promise<CurrentIssueBinding> {
+export async function persistCurrentIssueState(env: Pick<Env, 'DB'>, resolution: CurrentIssueResolution): Promise<CurrentIssueBinding> {
   const observedAt = resolution.resolvedAt || new Date().toISOString();
   const payloadHash = await sha256Hex(JSON.stringify(resolution));
   await env.DB.prepare(`
@@ -131,6 +131,23 @@ export async function persistCurrentIssueState(env: Env, resolution: CurrentIssu
     source: state.source,
     issueEpoch: Number(state.issueEpoch),
   };
+}
+
+/**
+ * Read the effective issue through the same control-plane resolver used by
+ * collection tasks. A failed upstream lookup falls back only to a confirmed
+ * persisted state; it never invents an issue number.
+ */
+export async function readEffectiveCurrentIssue(
+  env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>,
+  clock = new Date(),
+): Promise<number | undefined> {
+  const resolved = await resolveCurrentIssue(env, clock);
+  if (resolved) return (await persistCurrentIssueState(env, resolved)).targetIssue;
+  const row = await env.DB.prepare(`SELECT issue_no AS issueNo,status FROM collection_issue_state WHERE lottery_id=?`)
+    .bind(lotteryId).first<{ issueNo: number; status: string }>();
+  const issueNo = Number(row?.issueNo);
+  return row?.status === 'confirmed' && Number.isSafeInteger(issueNo) && issueNo > 0 ? issueNo : undefined;
 }
 
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { jinniuCommentIntervalSeconds } from '../src/comment-scheduler';
-import { filterComment, nextCommentBackoffSeconds, parseJinniuRecordJsonp } from '../src/jinniu-comment-sync';
+import { classifyCommentCategory, filterComment, nextCommentBackoffSeconds, parseJinniuRecordJsonp } from '../src/jinniu-comment-sync';
 
 describe('Jinniu comment candidate intervals', () => {
   it.each([
@@ -22,6 +22,13 @@ it('parses the observed record.html JSONP contract and preserves native comment 
   expect(parsed.comments[0]).toMatchObject({ sourceCommentId: '35365978', identityKind: 'native-id', issueNo: 349, likeCount: 3, category: 'current-lottery' });
   expect(parsed.comments[0].imageUrls).toEqual(['https://img.example.test/a.jpg']);
   expect(parsed.comments[1]).toMatchObject({ sourceCommentId: '35365977', replyToSourceCommentId: '35365978', identityKind: 'native-id' });
+});
+
+it('classifies comments against the effective issue without treating future or unknown issues as historical', () => {
+  expect(classifyCommentCategory('355期 特码', 355, 355)).toBe('current-lottery');
+  expect(classifyCommentCategory('350期 特码', 350, 355)).toBe('historical');
+  expect(classifyCommentCategory('356期 特码', 356, 355)).toBe('unknown');
+  expect(classifyCommentCategory('普通交流', undefined, 355)).toBe('unknown');
 });
 
 it('applies include/exclude regular expressions without turning invalid rules into accepted comments', () => {

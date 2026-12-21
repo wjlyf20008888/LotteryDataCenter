@@ -55,9 +55,10 @@ function hasAny(value: string, list: readonly string[] | undefined): boolean {
 
 function category(body: string, issueNo: number | undefined, currentIssue: number | undefined, ad: boolean): CommentCategory {
   if (ad) return 'advertisement';
-  if (currentIssue !== undefined && issueNo !== undefined && issueNo !== currentIssue) return 'historical';
-  if (currentIssue !== undefined && issueNo === currentIssue) return 'current-lottery';
-  if (issueNo !== undefined) return 'historical';
+  if (currentIssue === undefined) return issueNo === undefined && body.length < 8 ? 'conversation' : 'unknown';
+  if (issueNo === currentIssue) return 'current-lottery';
+  if (issueNo !== undefined && issueNo < currentIssue) return 'historical';
+  if (issueNo !== undefined) return 'unknown';
   if (body.length < 8) return 'conversation';
   return 'unknown';
 }
