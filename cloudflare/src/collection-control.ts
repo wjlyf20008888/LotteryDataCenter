@@ -3,6 +3,16 @@ import { nowIso, type Env } from './domain';
 export const controlKeys = ['auto_scheduler', 'github_dispatch', 'preview_collector', 'auto_retry', 'fixture'] as const;
 export type ControlKey = typeof controlKeys[number];
 
+export interface CommentSchedulerControlSetting {
+  key: 'comment_scheduler';
+  enabled: boolean;
+  effective: boolean;
+  updatedAt: string;
+  updatedBy: string;
+  lastResult: string;
+  lastError: string | null;
+}
+
 export interface CollectionControlSetting {
   key: ControlKey;
   enabled: boolean;
@@ -102,4 +112,58 @@ export async function setCollectionControl(env: Env, key: string, enabled: boole
         updated_by=excluded.updated_by,last_result=excluded.last_result,last_error=excluded.last_error`)
     .bind(normalized, enabled ? 1 : 0, now, actor, result, error).run();
   return { ...(await getCollectionControl(env, normalized)), effective };
+}
+
+function commentSchedulerFallbackEnabled(env: Env): boolean {
+  return isTrue(env.COMMENT_SYNC_ENABLED);
+}
+
+export async function getCommentSchedulerControl(env: Env): Promise<CommentSchedulerControlSetting> {
+  try {
+    const row = await env.DB.prepare(`SELECT enabled,updated_at AS updatedAt,updated_by AS updatedBy,
+        last_result AS lastResult,last_error AS lastError FROM comment_scheduler_control WHERE id=1`)
+      .first<{ enabled: number; updatedAt: string; updatedBy: string; lastResult: string; lastError: string | null }>();
+    const deploymentGate = commentSchedulerFallbackEnabled(env);
+    if (!row) {
+      return {
+        key: 'comment_scheduler', enabled: deploymentGate, effective: deploymentGate,
+        updatedAt: nowIso(), updatedBy: 'environment', lastResult: 'migration_required',
+        lastError: 'comment_scheduler_control 表尚未迁移',
+      };
+    }
+    const explicit = row.updatedBy !== 'system';
+    const requested = explicit ? row.enabled === 1 : deploymentGate;
+    return {
+      key: 'comment_scheduler', enabled: requested, effective: explicit ? requested && deploymentGate : requested,
+      updatedAt: row.updatedAt, updatedBy: row.updatedBy, lastResult: row.lastResult, lastError: row.lastError,
+    };
+  } catch {
+    const fallback = commentSchedulerFallbackEnabled(env);
+    return {
+      key: 'comment_scheduler', enabled: fallback, effective: fallback,
+      updatedAt: nowIso(), updatedBy: 'environment', lastResult: 'migration_required',
+      lastError: 'comment_scheduler_control 表尚未迁移',
+    };
+  }
+}
+
+export async function isCommentSchedulerEffective(env: Env): Promise<boolean> {
+  return (await getCommentSchedulerControl(env)).effective;
+}
+
+export async function setCommentSchedulerControl(env: Env, enabled: boolean, updatedBy: string): Promise<CommentSchedulerControlSetting> {
+  if (typeof enabled !== 'boolean') throw new Error('enabled 必须是布尔值。');
+  const actor = updatedBy.trim().slice(0, 120);
+  if (!actor) throw new Error('修改人不能为空。');
+  const now = nowIso();
+  const deploymentGate = commentSchedulerFallbackEnabled(env);
+  const effective = enabled && deploymentGate;
+  const result = enabled && !deploymentGate ? 'blocked_by_environment' : 'applied';
+  const error = enabled && !deploymentGate ? '环境门禁 COMMENT_SYNC_ENABLED=false' : null;
+  await env.DB.prepare(`INSERT INTO comment_scheduler_control(id,enabled,updated_at,updated_by,last_result,last_error)
+      VALUES(1,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,updated_at=excluded.updated_at,
+        updated_by=excluded.updated_by,last_result=excluded.last_result,last_error=excluded.last_error`)
+    .bind(enabled ? 1 : 0, now, actor, result, error).run();
+  return await getCommentSchedulerControl(env);
 }

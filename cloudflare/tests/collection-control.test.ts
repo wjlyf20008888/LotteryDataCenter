@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
-import { getCollectionControls, setCollectionControl } from '../src/collection-control';
+import { getCollectionControls, getCommentSchedulerControl, setCollectionControl, setCommentSchedulerControl } from '../src/collection-control';
 import type { Env } from '../src/domain';
 
 describe('durable collection control center', () => {
@@ -40,5 +40,19 @@ describe('durable collection control center', () => {
     expect(fixture.enabled).toBe(false);
     expect((await getCollectionControls(enabledEnv)).find((item) => item.key === 'github_dispatch')?.effective).toBe(true);
     expect((await getCollectionControls(enabledEnv)).find((item) => item.key === 'auto_scheduler')?.enabled).toBe(false);
+  });
+
+  it('keeps the comment scheduler as one independent switch', async () => {
+    const initiallyClosed = await getCommentSchedulerControl(env);
+    expect(initiallyClosed).toMatchObject({ key: 'comment_scheduler', enabled: false, effective: false });
+
+    const blocked = await setCommentSchedulerControl(env, true, 'tester');
+    expect(blocked).toMatchObject({ enabled: true, effective: false, lastResult: 'blocked_by_environment' });
+    expect(blocked.lastError).toContain('COMMENT_SYNC_ENABLED=false');
+
+    const enabledEnv = { ...env, COMMENT_SYNC_ENABLED: 'true' } as Env;
+    const enabled = await setCommentSchedulerControl(enabledEnv, true, 'tester');
+    expect(enabled).toMatchObject({ key: 'comment_scheduler', enabled: true, effective: true, updatedBy: 'tester' });
+    expect((await getCommentSchedulerControl(enabledEnv)).effective).toBe(true);
   });
 });

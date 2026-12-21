@@ -10,7 +10,7 @@ import { getDispatchDetailData, handleCollectionAdminApi } from './collection-ad
 import { createColumn, createColumns, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCollectionDates, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
-import { getCollectionControls, setCollectionControl } from './collection-control';
+import { getCollectionControls, getCommentSchedulerControl, setCollectionControl, setCommentSchedulerControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
 import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { readEffectiveCurrentIssue } from './current-issue';
@@ -289,7 +289,7 @@ function bulkColumnInput(value: unknown): ColumnInput {
 
 async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
   if (request.method !== 'POST' || !session) return null;
-  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|columns\/bulk-create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
+  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/schedule/comment-control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|columns\/bulk-create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
   if (!isCollectionAction) return null;
   if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
   const form = await pageForm(request, path.endsWith('/columns/bulk-create') ? 65536 : bodyLimit);
@@ -299,6 +299,11 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
       const key = form.get('key') ?? '';
       const enabled = form.get('enabled') === '1';
       await setCollectionControl(env, key, enabled, session.username);
+      return redirect('/admin/schedule');
+    }
+    if (path === '/admin/schedule/comment-control') {
+      const enabled = form.get('enabled') === '1';
+      await setCommentSchedulerControl(env, enabled, session.username);
       return redirect('/admin/schedule');
     }
     if (path === '/admin/sources/create') {
@@ -534,7 +539,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
       cleanupId: url.searchParams.get('cleanupId') ?? undefined,
     } : undefined); break;
     case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf, Number(url.searchParams.get('bulkCreated') ?? 0)); break;
-    case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), csrf); break;
+    case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), await getCommentSchedulerControl(env), csrf); break;
     case '/admin/collection': {
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
         t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
@@ -554,9 +559,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
       const cleanupId = url.searchParams.get('cleanupId');
       const currentIssue = await readEffectiveCurrentIssue(env);
       if (currentIssue !== undefined) await reclassifyStoredComments(env, currentIssue);
+      const commentScheduler = await getCommentSchedulerControl(env);
       content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
         columns: await listCommentAdminColumns(env),
-        autoEnabled: env.COMMENT_SYNC_ENABLED === 'true',
+        autoEnabled: commentScheduler.effective,
         retention: await getCommentRetentionSettings(env),
         cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });

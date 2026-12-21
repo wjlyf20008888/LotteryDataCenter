@@ -1,6 +1,7 @@
 import { storeImage } from './collector';
 import type { Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
+import { isCommentSchedulerEffective } from './collection-control';
 
 export interface JinniuCommentProfile {
   rootSelector: string;
@@ -326,10 +327,10 @@ async function loadRules(env: Env, sourceId: number, columnId: number): Promise<
 }
 
 export async function syncJinniuComments(env: Env, sourceId: number, columnId: number, options: { currentIssue?: number; maxPages?: number; maxComments?: number; now?: Date; trigger?: 'manual' | 'scheduled' } = {}): Promise<CommentSyncResult> {
-  // COMMENT_SYNC_ENABLED controls only the scheduled trigger.  A manual admin
-  // invocation is an explicit, authenticated operation and must remain
-  // available while automatic comment polling is disabled.
-  if ((options.trigger ?? 'scheduled') === 'scheduled' && env.COMMENT_SYNC_ENABLED !== 'true') {
+  // The independent comment switch controls only the scheduled trigger. A
+  // manual admin invocation is an explicit, authenticated operation and must
+  // remain available while automatic comment polling is disabled.
+  if ((options.trigger ?? 'scheduled') === 'scheduled' && !await isCommentSchedulerEffective(env)) {
     return { status: 'disabled', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0, deduplicated: 0 };
   }
   const effectiveCurrentIssue = options.currentIssue ?? await readEffectiveCurrentIssue(env, options.now ?? new Date());

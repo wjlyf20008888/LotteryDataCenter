@@ -3,7 +3,7 @@ import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, 
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
-import type { CollectionControlSetting } from './collection-control';
+import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
@@ -514,7 +514,8 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
         <label>标题选择器<input name="titleSelector" required></label>
         <label>正文选择器<input name="bodySelector" required></label>
       </div>
-      <label><input type="checkbox" name="autoScheduleEnabled" value="1" checked> 启用自动调度</label>
+      <label><input type="checkbox" name="autoScheduleEnabled" value="1" checked> 启用自动调度（文章/图片栏目）</label>
+      <p class="muted">多说评论不使用此栏目开关；评论自动调度请到“采集调度”页使用独立开关。</p>
       <button type="submit">新增栏目</button>
     </form>
     <form class="config-form compact" action="/admin/sources/${source.id}/columns/bulk-create" method="post">
@@ -528,6 +529,7 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
 
 function columnEditForm(column: SourceOverview['columns'][number], csrf: string): string {
   const schedule = column.schedule;
+  const isCommentColumn = column.columnKey === '多说评论';
   return `<details class="column-card"><summary>${escapeHtml(column.name)}（${escapeHtml(column.columnKey)}） · ${column.isEnabled === 1 ? '启用' : '停用'}</summary>
     <form class="config-form compact" action="/admin/columns/${column.id}/edit" method="post">
       ${csrfField(csrf)}
@@ -552,7 +554,7 @@ function columnEditForm(column: SourceOverview['columns'][number], csrf: string)
         <label>正文选择器<input name="bodySelector" value="${escapeHtml(column.rules.bodySelector)}" required></label>
       </div>
       <label><input type="checkbox" name="isEnabled" value="1"${checked(column.isEnabled === 1)}> 启用栏目</label>
-      <label><input type="checkbox" name="autoScheduleEnabled" value="1"${checked(column.autoScheduleEnabled === 1)}> 启用自动调度</label>
+      ${isCommentColumn ? '<p class="muted">评论栏目不使用本栏目的“自动调度”字段；评论自动调度由“采集调度”页的独立开关统一控制。</p>' : `<label><input type="checkbox" name="autoScheduleEnabled" value="1"${checked(column.autoScheduleEnabled === 1)}> 启用自动调度</label>`}
       <div class="muted">当前模式：文章 ${escapeHtml(column.articleLimitMode)} / 图片 ${escapeHtml(column.imageLimitMode)} · 当前调度：${escapeHtml(column.lastRunAt ?? '尚未运行')} · 下次运行：${escapeHtml(column.nextRunAt ?? '待计算')}</div>
       <div class="actions"><button type="submit">保存栏目</button>
         <button formaction="/admin/columns/${column.id}/delete" type="submit" class="secondary">删除栏目</button>
@@ -602,9 +604,9 @@ export function collectionContent(rows: Array<Record<string, unknown>>, csrf: st
   <script src="/admin/app.js" defer></script>`;
 }
 
-export function collectionControlContent(settings: CollectionControlSetting[], csrf: string): string {
+export function collectionControlContent(settings: CollectionControlSetting[], commentScheduler: CommentSchedulerControlSetting, csrf: string): string {
   const names: Record<string, string> = {
-    auto_scheduler: '自动调度', github_dispatch: 'GitHub 自动分发',
+    auto_scheduler: '文章/图片自动调度', github_dispatch: 'GitHub 自动分发',
     preview_collector: 'Preview Collector 执行授权', auto_retry: '自动失败重试', fixture: 'Fixture 测试',
   };
   const rows = settings.map((setting) => `<tr>
@@ -614,10 +616,22 @@ export function collectionControlContent(settings: CollectionControlSetting[], c
     <td>${escapeHtml(setting.lastResult)}${setting.lastError ? `<br><small>${escapeHtml(setting.lastError)}</small>` : ''}</td>
     <td><form class="inline-form" action="/admin/schedule/control" method="post">${csrfField(csrf)}<input type="hidden" name="key" value="${escapeHtml(setting.key)}"><input type="hidden" name="enabled" value="${setting.enabled ? '0' : '1'}"><button type="submit">${setting.enabled ? '关闭' : '开启'}</button></form></td>
   </tr>`).join('');
-  return `<section class="panel"><h2>全局运行控制</h2>
-    <p class="muted">设置持久化到 Preview D1。部署环境变量是安全上限；若环境门禁为 false，开启意图会记录为受阻，不会伪造已生效。</p>
+  const commentResult = commentScheduler.lastError ? `${escapeHtml(commentScheduler.lastResult)}<br><small>${escapeHtml(commentScheduler.lastError)}</small>` : escapeHtml(commentScheduler.lastResult);
+  return `<section class="panel"><h2>文章 / 图片总调度</h2>
+    <p class="muted">这里的“文章/图片自动调度”只控制普通图文采集及其任务分发链路。设置持久化到 Preview D1；部署环境变量是安全上限，开启意图被环境阻断时不会伪造已生效。</p>
     <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></section>
-    <section class="panel"><h2>启动顺序</h2><ol><li>自动调度</li><li>GitHub 自动分发</li><li>Preview Collector 执行授权</li></ol><p class="muted">暂停自动调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
+    <section class="panel"><h2>评论自动调度（独立开关）</h2>
+      <p class="muted">此处只有一个评论自动调度开关，仅控制“多说评论”的定时同步。管理员手动点击“立即采集”不受此开关影响，也不创建 GitHub Actions 任务。栏目本身仍需保持启用，部署环境变量 COMMENT_SYNC_ENABLED 仍是安全上限。</p>
+      <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody><tr>
+        <td>评论自动调度</td>
+        <td><span class="dispatch-badge dispatch-${commentScheduler.effective ? 'succeeded' : commentScheduler.enabled ? 'disabled' : 'disabled'}">${commentScheduler.effective ? '已生效' : commentScheduler.enabled ? '受环境门禁阻断' : '已关闭'}</span></td>
+        <td>${commentScheduler.enabled ? '开启意图' : '关闭意图'}</td><td>${adminDate(commentScheduler.updatedAt)} · ${escapeHtml(commentScheduler.updatedBy)}</td>
+        <td>${commentResult}</td>
+        <td><form class="inline-form" action="/admin/schedule/comment-control" method="post">${csrfField(csrf)}<input type="hidden" name="enabled" value="${commentScheduler.enabled ? '0' : '1'}"><button type="submit">${commentScheduler.enabled ? '关闭' : '开启'}</button></form></td>
+      </tr></tbody></table>
+      <p class="muted">总调度开关、GitHub 自动分发和 Preview Collector 执行授权不会控制评论；评论也不经过 GitHub Actions。</p>
+    </section>
+    <section class="panel"><h2>执行关系</h2><ol><li>文章 / 图片：文章/图片自动调度 → GitHub 自动分发 → Preview Collector 执行授权</li><li>评论：评论自动调度独立运行；手动采集使用评论管理页面的独立入口</li></ol><p class="muted">暂停文章/图片总调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
 }
 
 export function dispatchDetailContent(detail: Record<string, unknown>): string {

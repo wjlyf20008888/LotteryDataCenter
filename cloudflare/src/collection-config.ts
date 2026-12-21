@@ -385,7 +385,10 @@ export function validateColumnInput(input: ColumnInput, options: UrlValidationOp
   if (imageLimitMode !== 'fixed' && imageLimitMode !== 'auto') throw new Error('imageLimitMode is invalid');
   const articleLimit = boundedInt(input.articleLimit ?? schedule.articleLimit, 'articleLimit', 1, 1, 100);
   const imageLimit = boundedInt(input.imageLimit ?? schedule.imageLimit, 'imageLimit', 1, 0, 100);
-  const autoScheduleEnabled = input.autoScheduleEnabled ?? schedule.autoScheduleEnabled;
+  // Comment synchronization has its own global operator switch. Keep the
+  // legacy per-column field disabled for this special column so there is only
+  // one comment scheduling switch in the admin UI and scheduler semantics.
+  const autoScheduleEnabled = normalizedColumnKey === '多说评论' ? false : input.autoScheduleEnabled ?? schedule.autoScheduleEnabled;
   const normalizedSchedule = { ...schedule, articleLimit, imageLimit, articleLimitMode, imageLimitMode, autoScheduleEnabled };
   return {
     columnKey: normalizedColumnKey,
