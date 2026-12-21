@@ -1,7 +1,7 @@
 import { beijingDate, jsonResponse, nowIso, type CollectorParsingRules, type Env } from './domain';
 import { createColumn, createSource, deleteColumn, deleteSource, listSourceOverviews, normalizeCollectorListUrl, normalizeCollectorRules, setColumnEnabled, setSourceEnabled, updateColumn, updateSource, validateSchedule, type ColumnInput, type SourceInput } from './collection-config';
 import { enqueueTask } from './collection-tasks';
-import { dispatchCollectorTask, dispatchDueCollectorBatch } from './github-dispatch';
+import { dispatchCollectorTask, dispatchDueCollectorBatch, type CollectorDispatchResult } from './github-dispatch';
 import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-status';
 import { collectorRunStatusLabels } from './admin-labels';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
@@ -545,9 +545,25 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
         .filter((item) => item.duplicate !== true)
         .map((item) => Number(item.taskId))
         .filter((taskId) => Number.isSafeInteger(taskId) && taskId > 0);
-      const batchDispatch = dispatchTaskIds.length && await isControlEffective(env, 'github_dispatch')
-        ? await dispatchDueCollectorBatch(env, new Date(), fetch, undefined, undefined, dispatchTaskIds)
-        : null;
+      // Task creation is durable and must not be reported as a generic 500 if
+      // the optional GitHub dispatch step fails. In particular, a malformed
+      // or temporarily unavailable App configuration used to throw here after
+      // all selected tasks had already been inserted, leaving the operator
+      // with no usable task IDs and no explanation. Keep the tasks queued and
+      // return a redacted, actionable dispatch diagnostic instead.
+      let batchDispatch: CollectorDispatchResult | null = null;
+      let dispatchFailure: string | null = null;
+      if (dispatchTaskIds.length && await isControlEffective(env, 'github_dispatch')) {
+        try {
+          // dispatchDueCollectorBatch intentionally caps one GitHub runner at
+          // eight tasks. Remaining tasks stay queued for the next controlled
+          // dispatch and are never launched as an unbounded fan-out.
+          batchDispatch = await dispatchDueCollectorBatch(env, new Date(), fetch, undefined, undefined, dispatchTaskIds);
+        } catch (error) {
+          console.error('manual batch dispatch failed', error);
+          dispatchFailure = safeDiagnostic(error);
+        }
+      }
       const dispatched = new Set(batchDispatch?.status === 'accepted' ? (batchDispatch.taskIds ?? []) : []);
       for (const item of created) {
         const taskId = Number(item.taskId);
@@ -561,7 +577,7 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
         }
       }
       return response({ ok: true, created, skipped, submittedCount: created.length, skippedCount: skipped.length,
-        dispatch: batchDispatch, dispatchedCount: dispatched.size, queuedCount: Math.max(0, dispatchTaskIds.length - dispatched.size) }, 201);
+        dispatch: batchDispatch, dispatchFailure, dispatchedCount: dispatched.size, queuedCount: Math.max(0, dispatchTaskIds.length - dispatched.size) }, 201);
     }
 
     const sourceId = idFrom(path, '/api/admin/sources');

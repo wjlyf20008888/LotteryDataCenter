@@ -125,6 +125,22 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(columnId, secondColumnId).first<number>('count')).toBe(2);
   });
 
+  it('keeps created tasks when batch GitHub dispatch configuration throws', async () => {
+    const secondColumnId = await createColumn(env, sourceId, {
+      columnKey: 'news-second', name: '第二文章栏目', listUrl: `${origin}/list.aspx?id=2`,
+      parsingRules: { articleLinkSelector: 'a.article', titleSelector: 'h1', bodySelector: '.body' },
+    });
+    env.GITHUB_ACTIONS_DISPATCH_ENABLED = 'true';
+    const response = await handleCollectionAdminApi(new Request('https://worker.example.test/api/admin/columns/manual-run-batch', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ columnIds: [columnId, secondColumnId] }),
+    }), env, '/api/admin/columns/manual-run-batch');
+    expect(response?.status).toBe(201);
+    const body = await response?.json() as { ok: boolean; submittedCount: number; dispatchFailure: string | null; queuedCount: number };
+    expect(body).toMatchObject({ ok: true, submittedCount: 2, queuedCount: 2 });
+    expect(body.dispatchFailure).toContain('GitHub');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM collection_tasks WHERE column_id IN (?,?)').bind(columnId, secondColumnId).first<number>('count')).toBe(2);
+  });
+
   it('propagates the manual one-article limit to the collector task contract', async () => {
     const originalFetch = globalThis.fetch;
     vi.stubGlobal('fetch', async () => new Response(null, { status: 503 }));
@@ -787,13 +803,14 @@ describe('dynamic collection management and collector contract', () => {
     expect(upload.status, await upload.clone().text()).toBe(200);
     const complete = await request(grant.completeUrl, { method: 'POST', headers: { 'x-image-grant': grant.uploadToken } });
     expect(complete.status).toBe(200);
-    const contentHash = await sha256Hex(JSON.stringify({ title: '测试文章', body: '<p>正文</p>', publishedAt: null, imageHashes: [sha] }));
+    const contentHash = await sha256Hex(JSON.stringify({ title: '测试文章', body: '正文', bodyHtml: '<p style="color:red">正文</p>', publishedAt: null, imageHashes: [sha] }));
     const ingestIdempotencyKey = await sha256Hex(`article-v1\0example\0news\0${origin}/article/1\0${contentHash}`);
-    const article = { articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '<p>正文</p>', contentHash, ingestIdempotencyKey, images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }] };
+    const article = { articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '正文', bodyHtml: '<p style="color:red">正文</p>', contentHash, ingestIdempotencyKey, images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }] };
     const result = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({ leaseToken: task.leaseToken, status: 'completed', runId: 'run-1', articles: [article], statistics: { articleCount: 1 } }), headers: { 'content-type': 'application/json' } });
     expect(result.status).toBe(200);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_images').first<number>('count')).toBe(1);
+    expect(await env.DB.prepare('SELECT body_text AS bodyText,body_html AS bodyHtml FROM articles WHERE source_article_id=?').bind('a-1').first()).toEqual({ bodyText: '正文', bodyHtml: '<p style="color:red">正文</p>' });
 
     const secondTask = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,category_slug,rules_version,payload_json,status,progress,next_run_at,created_at,updated_at)
       VALUES('duplicate-task','listing','2026-12-05',?,?,?,?,?,'queued','queued',?,?,?) RETURNING id`).bind(sourceId, columnId, 'news', 1, JSON.stringify({ listUrl: `${origin}/list` }), new Date().toISOString(), new Date().toISOString(), new Date().toISOString()).first<{ id: number }>();

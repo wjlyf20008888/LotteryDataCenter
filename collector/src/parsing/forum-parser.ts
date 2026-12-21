@@ -8,7 +8,10 @@ import { parsePublishedAt } from './published-date.js';
 export function parseForumPostPage(html: string, baseUrl: string, rules: ParsingRules): ParsedArticle {
   const $ = load(html);
   const title = extractArticleTitle($, rules.titleSelector);
-  const body = normalizeText($(rules.bodySelector).first().text());
+  const bodyElement = $(rules.bodySelector).first();
+  bodyElement.find('script,noscript,template').remove();
+  const body = normalizeText(bodyElement.text());
+  const bodyHtml = bodyElement.html() ?? '';
   if (!title) throw new Error(`Forum post title not found with selector: ${rules.titleSelector}`);
   if (!body) throw new Error(`Forum post body not found with selector: ${rules.bodySelector}`);
   const publishedAt = rules.dateSelector ? parsePublishedAt(normalizeText($(rules.dateSelector).first().text())) : undefined;
@@ -25,5 +28,5 @@ export function parseForumPostPage(html: string, baseUrl: string, rules: Parsing
   const issueNo = rules.forumPageMode === 'single'
     ? resolveLatestIssue(issueText)
     : resolveIssue(rules.issueSelector ? issueText : title);
-  return { title, body, publishedAt, imageUrls: candidates.map((candidate) => candidate.url), imageCandidates: candidates, issueNo };
+  return { title, body, bodyHtml, publishedAt, imageUrls: candidates.map((candidate) => candidate.url), imageCandidates: candidates, issueNo };
 }

@@ -199,7 +199,7 @@ test('Jinniu detail issue detection falls back to parent context when legacy sel
   assert.match(parsed.body, /351期看图找特/);
 });
 
-test('current issue filter extracts only the requested issue and rejects placeholders', () => {
+test('current issue filter preserves historical records and rejects placeholders', () => {
   const accepted = filterCurrentLotteryContent({
     title: '349期挂牌解析',
     body: '349期\n本期特码 12，生肖牛\n348期历史结果 08',
@@ -212,7 +212,7 @@ test('current issue filter extracts only the requested issue and rejects placeho
   });
   assert.equal(accepted.accepted, true);
   assert.match(accepted.body, /349期/);
-  assert.doesNotMatch(accepted.body, /348期/);
+  assert.match(accepted.body, /348期历史结果 08/);
 
   const placeholder = filterCurrentLotteryContent({
     title: '349期正版玄机',

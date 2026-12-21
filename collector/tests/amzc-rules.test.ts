@@ -22,6 +22,7 @@ test('AMZC list and image-led detail parse only the primary block', () => {
   assert.deepEqual(listing.articleUrls, ['https://b.amzc.cc/article.aspx?id=1569']);
   const article = parseArticlePage(`
     <div class="box"><table><tr><td><b>353期开心特码</b></td></tr></table>
+      <p style="color:red"><span style="background:yellow">353期往期记录 352期验证内容</span></p>
       <span><img src="http://xamtu.49tu.vip/UploadFiles/pic/2/3763.jpg"></span>
     </div>
     <div class="box"><div class="list-title">生肖属性</div><img src="https://gg.3gx.cc/sx/sxsx1.jpg"></div>
@@ -30,9 +31,14 @@ test('AMZC list and image-led detail parse only the primary block', () => {
   assert.equal(article.title, '353期开心特码');
   assert.equal(article.issueNo, 353);
   assert.deepEqual(article.imageUrls, ['http://xamtu.49tu.vip/UploadFiles/pic/2/3763.jpg']);
+  assert.match(article.body, /353期往期记录 352期验证内容/);
+  assert.match(article.bodyHtml ?? '', /<table>/i);
+  assert.match(article.bodyHtml ?? '', /color:red/i);
+  assert.match(article.bodyHtml ?? '', /background:yellow/i);
+  assert.match(article.bodyHtml ?? '', /3763\.jpg/);
 });
 
-test('current issue filtering keeps the article body when the heading repeats the same issue marker', () => {
+test('current issue filtering keeps historical records inside a current article', () => {
   const result = filterCurrentLotteryContent({
     title: '354期：葡京赌侠',
     body: '354期：葡京赌侠\n354期 葡京赌侠平特四肖：鼠鸡猴狗 开准\n上一篇：354期：葡京赌侠平特四尾\n353期 葡京赌侠历史内容',
@@ -46,5 +52,5 @@ test('current issue filtering keeps the article body when the heading repeats th
 
   assert.equal(result.accepted, true);
   assert.match(result.body, /354期 葡京赌侠平特四肖/);
-  assert.doesNotMatch(result.body, /353期 葡京赌侠历史内容/);
+  assert.match(result.body, /353期 葡京赌侠历史内容/);
 });

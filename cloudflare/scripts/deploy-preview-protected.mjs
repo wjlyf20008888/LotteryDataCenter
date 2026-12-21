@@ -98,13 +98,31 @@ function bindingReport(bindings) {
 function runWrangler() {
   const wranglerPath = getWranglerPath();
   if (!existsSync(wranglerPath)) throw new Error(`缺少项目 Wrangler：${wranglerPath}`);
-  const args = ['deploy', '--config', configFile, '--keep-vars'];
+  const args = ['deploy', '--config', configFile, '--name', workerName, '--keep-vars'];
   if (isDryRun()) {
     const outDir = join(cloudflareRoot, `.wrangler-protected-dry-run-${Date.now()}`);
     args.push('--dry-run', '--outdir', outDir);
   }
-  const result = spawnSync(process.execPath, [wranglerPath, ...args], { cwd: cloudflareRoot, env: process.env, stdio: 'inherit' });
-  if (result.status !== 0) throw new Error(`Wrangler 部署命令失败，退出码 ${result.status ?? 'unknown'}。`);
+  // CLOUDFLARE_ENV is a guard variable for this script, but Wrangler treats it
+  // as an environment selector and would turn the fixed Worker name into
+  // lottery-data-center-preview-preview. Never pass it to the child process.
+  const childEnv = { ...process.env };
+  delete childEnv.CLOUDFLARE_ENV;
+  const result = spawnSync(process.execPath, [wranglerPath, ...args], {
+    cwd: cloudflareRoot, env: childEnv, encoding: 'utf8', stdio: ['inherit', 'pipe', 'pipe'],
+  });
+  process.stdout.write(result.stdout ?? '');
+  process.stderr.write(result.stderr ?? '');
+  if (result.status !== 0) {
+    const output = `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+    // Cloudflare Free currently refuses a schedule PUT after the version has
+    // uploaded when the account-wide five-cron limit is already reached. If
+    // the protected pre/post schedule comparison is unchanged, the code
+    // deployment is still safe; any schedule drift remains a hard failure.
+    if (/reached the Workers Free limit of 5 cron triggers/iu.test(output)) return { cronLimitOnly: true };
+    throw new Error(`Wrangler 部署命令失败，退出码 ${result.status ?? 'unknown'}。`);
+  }
+  return { cronLimitOnly: false };
 }
 
 function getWranglerPath() {
@@ -112,7 +130,7 @@ function getWranglerPath() {
 }
 
 function readWranglerJson(command, args) {
-  const output = execFileSync(process.execPath, [getWranglerPath(), command, ...args, '--config', configFile, '--json'], {
+  const output = execFileSync(process.execPath, [getWranglerPath(), command, ...args, '--config', configFile, '--name', workerName, '--json'], {
     cwd: cloudflareRoot,
     encoding: 'utf8',
     env: { ...process.env, WRANGLER_HIDE_BANNER: 'true' },
@@ -134,6 +152,13 @@ function readDeploymentForVersion(versionId) {
     .filter((deployment) => Array.isArray(deployment.versions)
       && deployment.versions.some((version) => version.version_id === versionId))
     .sort((a, b) => String(b.created_on ?? '').localeCompare(String(a.created_on ?? '')))[0];
+}
+
+async function readCronSchedules() {
+  const body = await cloudflareRequest(`/accounts/${accountId}/workers/scripts/${workerName}/schedules`);
+  const result = body?.result;
+  const rows = Array.isArray(result) ? result : Array.isArray(result?.schedules) ? result.schedules : [];
+  return rows.map((row) => String(row.cron ?? row.schedule ?? '')).filter(Boolean).sort();
 }
 
 function writeReport(before, after, dryRun, evidence = {}) {
@@ -176,8 +201,9 @@ export async function main() {
   console.log(`部署前绑定检查通过：${before.length} 个绑定，仅输出名称和类型。`);
   console.log(`绑定摘要：${bindingReport(before)}`);
   console.log('部署保护：Wrangler --keep-vars；已有 Secret 按 Wrangler 规则保留；目标固定为 Preview。');
+  const schedulesBefore = await readCronSchedules();
   const previousVersionId = isDryRun() ? undefined : readLatestVersionId();
-  runWrangler();
+  const deployResult = runWrangler();
   if (isDryRun()) {
     console.log('dry-run 完成，未上传 Worker。');
     return;
@@ -193,6 +219,11 @@ export async function main() {
   assertPreservedBindings(before, after);
   const postErrors = validateRequiredBindings(after);
   if (postErrors.length) throw new Error(`部署后必要绑定检查失败：${postErrors.join('；')}`);
+  const schedulesAfter = await readCronSchedules();
+  if (JSON.stringify(schedulesBefore) !== JSON.stringify(schedulesAfter)) {
+    throw new Error(`部署后 Cron 规则发生变化，已阻止验收：${schedulesBefore.join(',')} -> ${schedulesAfter.join(',')}`);
+  }
+  if (deployResult.cronLimitOnly) console.warn('注意：版本已上传且现有 Cron 规则保持不变；账户免费计划拒绝了无变化的 Cron 更新，本次按保护规则继续完成绑定与版本验收。');
   console.log(`部署后绑定检查通过：${after.length} 个绑定，已有绑定名称和类型均保持不变。`);
   console.log(`部署证据：Worker Version ${workerVersionId}；Deployment ${deployment.id}。`);
   writeReport(before, after, false, { workerVersionId, deploymentId: deployment.id });

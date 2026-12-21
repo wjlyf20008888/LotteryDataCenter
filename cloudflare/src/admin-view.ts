@@ -202,7 +202,7 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
   }).join('');
   const stateLabels: Record<string, string> = { idle: '空闲', running: '采集中', backoff: '退避等待续采', paused: '已暂停', error: '错误' };
   const runLabels: Record<string, string> = { completed: '已完成', partial: '部分完成', failed: '失败', running: '执行中' };
-  const syncNotice = query.syncStatus ? `<section class="panel"><strong>本次手动采集：${escapeHtml(runLabels[query.syncStatus] ?? query.syncStatus)}</strong><p class="muted">Run：${escapeHtml(query.syncRunId ?? '未生成')}${query.syncInserted === undefined ? '' : `；新增 ${query.syncInserted} 条`}${query.syncUpdated === undefined ? '' : `；更新 ${query.syncUpdated} 条`}${query.syncDeduplicated === undefined ? '' : `；去重 ${query.syncDeduplicated} 条`}${query.syncError ? `；错误：${escapeHtml(query.syncError)}` : ''}</p></section>` : '';
+  const syncNotice = query.syncStatus ? `<section class="panel"><strong>本次手动采集：${escapeHtml(runLabels[query.syncStatus] ?? query.syncStatus)}</strong><p class="muted">Run：${escapeHtml(query.syncRunId ?? '未生成')}${query.syncInserted === undefined ? '' : `；新增 ${query.syncInserted} 条`}${query.syncUpdated === undefined ? '' : `；更新 ${query.syncUpdated} 条`}${query.syncDeduplicated === undefined ? '' : `；去重 ${query.syncDeduplicated} 条`}${query.syncContinuations === undefined ? '' : `；已续采 ${query.syncContinuations} 批`}${query.syncError ? `；错误：${escapeHtml(query.syncError)}` : ''}</p></section>` : '';
   const statusCards = data.columns.length ? data.columns.map((column) => {
     const stateLabel = column.status === 'backoff' && !column.lastError && column.backoffSeconds === 0 ? '部分完成，等待续采' : (stateLabels[column.status] ?? column.status);
     return `<article class="panel"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>最近运行：</strong>${escapeHtml(runLabels[column.lastRunStatus ?? ''] ?? column.lastRunStatus ?? '—')} ${escapeHtml(formatBeijingDateTime(column.lastRunFinishedAt ?? column.lastRunStartedAt))}；<strong>新增：</strong>${column.lastRunInserted}；<strong>更新：</strong>${column.lastRunUpdated}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}</article>`;
@@ -713,7 +713,8 @@ export function adminScript(): Response {
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
         const dispatchText = data.dispatchedCount === undefined ? '' : '，已进入分发 ' + data.dispatchedCount + ' 个，队列中 ' + (data.queuedCount || 0) + ' 个';
-        if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个' + dispatchText + '；任务状态请到采集任务查看。';
+        const failureText = data.dispatchFailure ? '；分发未完成：' + data.dispatchFailure + '，任务已保留在队列中' : '';
+        if (result) result.textContent = '已提交 ' + (data.submittedCount || 0) + ' 个栏目，跳过 ' + (data.skippedCount || 0) + ' 个' + dispatchText + failureText + '；任务状态请到采集任务查看。';
       } catch (error) {
         if (result) result.textContent = '提交失败：' + (error instanceof Error ? error.message : String(error));
       }

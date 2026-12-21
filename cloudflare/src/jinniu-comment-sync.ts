@@ -54,6 +54,7 @@ export interface CommentSyncResult {
   inserted: number;
   updated: number;
   deduplicated: number;
+  continuations?: number;
   visibleTotal?: number;
   error?: string;
 }

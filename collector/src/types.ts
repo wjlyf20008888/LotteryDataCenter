@@ -67,6 +67,8 @@ export interface KnownArticleSnapshot {
   articleKey: string;
   title: string;
   body: string;
+  /** Optional for snapshots created before HTML preservation was enabled. */
+  bodyHtml?: string;
   publishedAt?: string;
   images: ImageMetadata[];
 }
@@ -93,6 +95,8 @@ export interface ArticleRecord {
   columnId: string;
   title: string;
   body: string;
+  /** Original detail-body markup, including tables, inline styles and images. */
+  bodyHtml?: string;
   publishedAt?: string;
   issueNo?: number;
   sourceUrl: string;
@@ -169,6 +173,8 @@ export interface ListPage {
 export interface ParsedArticle {
   title: string;
   body: string;
+  /** Original body markup; current-issue filtering never truncates this field. */
+  bodyHtml?: string;
   publishedAt?: string;
   imageUrls: string[];
   issueNo?: number;

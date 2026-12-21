@@ -16,7 +16,13 @@ export interface CommentListQuery {
   syncInserted?: number;
   syncUpdated?: number;
   syncDeduplicated?: number;
+  syncContinuations?: number;
   syncError?: string;
+}
+
+export interface ManualCommentSyncOptions {
+  /** Number of persisted batches to drive in this invocation. */
+  maxBatches?: number;
 }
 
 export function parseCommentListQuery(params: URLSearchParams): CommentListQuery {
@@ -40,6 +46,7 @@ export function parseCommentListQuery(params: URLSearchParams): CommentListQuery
     syncInserted: integer('inserted'),
     syncUpdated: integer('updated'),
     syncDeduplicated: integer('deduplicated'),
+    syncContinuations: integer('continuations'),
     syncError: (params.get('error') ?? '').trim().slice(0, 200) || undefined,
   };
 }
@@ -147,14 +154,46 @@ export async function updateCommentRules(env: Env, body: Record<string, unknown>
   return jsonResponse({ ok: true, sourceId, columnId });
 }
 
-export async function runManualCommentSync(env: Env, body: Record<string, unknown>): Promise<CommentSyncResult> {
+export async function runManualCommentSync(env: Env, body: Record<string, unknown>, options: ManualCommentSyncOptions = {}): Promise<CommentSyncResult> {
   const ids = await resolveCommentColumn(env, body);
   if (!ids) return { status: 'failed', pagesScanned: 0, discovered: 0, inserted: 0, updated: 0, deduplicated: 0, error: 'source_or_column_missing' };
   const currentIssue = body.currentIssue === undefined || body.currentIssue === '' ? undefined : positiveInteger(body.currentIssue);
-  return syncJinniuComments(env, ids.sourceId, ids.columnId, { currentIssue, trigger: 'manual' });
+  const maxBatches = Math.max(1, Math.min(32, Math.floor(options.maxBatches ?? 1)));
+  let pagesScanned = 0;
+  let discovered = 0;
+  let inserted = 0;
+  let updated = 0;
+  let deduplicated = 0;
+  let visibleTotal: number | undefined;
+  let runId: string | undefined;
+  let lastError: string | undefined;
+  let status: CommentSyncResult['status'] = 'partial';
+  let continuations = 0;
+  for (let batch = 0; batch < maxBatches; batch += 1) {
+    const result = await syncJinniuComments(env, ids.sourceId, ids.columnId, {
+      currentIssue,
+      trigger: 'manual',
+      maxPages: 4,
+      maxComments: 50,
+    });
+    pagesScanned += result.pagesScanned;
+    discovered += result.discovered;
+    inserted += result.inserted;
+    updated += result.updated;
+    deduplicated += result.deduplicated;
+    visibleTotal = result.visibleTotal ?? visibleTotal;
+    runId = result.runId ?? runId;
+    status = result.status;
+    lastError = result.error;
+    if (result.status !== 'partial') break;
+    if (result.error && !['comment_page_budget_exceeded', 'comment_batch_budget_exceeded', 'comment_sync_time_budget_exceeded'].includes(result.error)) break;
+    continuations += 1;
+  }
+  if (status === 'partial' && maxBatches > 1 && continuations >= maxBatches) lastError = 'manual_continuation_limit';
+  return { status, runId, pagesScanned, discovered, inserted, updated, deduplicated, visibleTotal, continuations, ...(lastError ? { error: lastError } : {}) };
 }
 
 export async function triggerCommentSync(env: Env, body: Record<string, unknown>): Promise<Response> {
-  const result = await runManualCommentSync(env, body);
+  const result = await runManualCommentSync(env, body, { maxBatches: 8 });
   return jsonResponse(result, result.status === 'failed' ? 502 : result.status === 'busy' ? 409 : 200);
 }
