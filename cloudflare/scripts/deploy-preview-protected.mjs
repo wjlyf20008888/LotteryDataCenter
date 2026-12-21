@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -48,11 +49,38 @@ export function assertPreservedBindings(before, after) {
   if (changed.length) throw new Error(`部署后发现已有绑定丢失或类型变化：${changed.join(', ')}`);
 }
 
+function readWranglerOAuthToken() {
+  const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
+  const xdgConfig = process.env.XDG_CONFIG_HOME || join(appData, 'xdg.config');
+  const candidates = [
+    process.env.WRANGLER_CONFIG_FILE,
+    join(xdgConfig, '.wrangler', 'config', 'default.toml'),
+    join(homedir(), '.wrangler', 'config', 'default.toml'),
+  ].filter(Boolean);
+  for (const file of [...new Set(candidates)]) {
+    try {
+      const content = readFileSync(file, 'utf8');
+      const match = content.match(/^\s*oauth_token\s*=\s*["']([^"']+)["']\s*$/mu);
+      if (match?.[1]) return match[1];
+    } catch {
+      // A missing or unreadable local auth file is equivalent to no fallback.
+    }
+  }
+  return undefined;
+}
+
+function deploymentAuthToken() {
+  return process.env.CLOUDFLARE_API_TOKEN?.trim() || readWranglerOAuthToken();
+}
+
 async function cloudflareRequest(path) {
-  const token = process.env.CLOUDFLARE_API_TOKEN;
-  if (!token) throw new Error('缺少 CLOUDFLARE_API_TOKEN，无法读取部署前绑定；禁止在未完成绑定预检时部署。');
+  const token = deploymentAuthToken();
+  if (!token) throw new Error('缺少部署认证：请设置 CLOUDFLARE_API_TOKEN 或先完成本机 Wrangler login；禁止在未完成绑定预检时部署。');
   const response = await fetch(`${apiBaseUrl}${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
-  if (!response.ok) throw new Error(`Cloudflare 绑定预检失败，HTTP ${response.status}。`);
+  if (!response.ok) {
+    const hint = response.status === 401 ? '；本机 Wrangler 登录可能已过期，请重新登录' : '';
+    throw new Error(`Cloudflare 绑定预检失败，HTTP ${response.status}${hint}。`);
+  }
   const body = await response.json();
   if (!body?.success) throw new Error('Cloudflare 绑定预检返回失败。');
   return body;
