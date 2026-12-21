@@ -8,7 +8,9 @@
     "test": "node scripts/test-files-isolated.mjs",
     "dev": "wrangler dev",
     "dev:admin": "node scripts/admin-local.mjs dev",
-    "deploy": "wrangler deploy"
+    "deploy": "node scripts/deploy-preview-protected.mjs",
+    "deploy:preview": "node scripts/deploy-preview-protected.mjs",
+    "test:deploy-protection": "node scripts/test-deploy-protection.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.12.0",

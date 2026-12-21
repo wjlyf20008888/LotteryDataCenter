@@ -1,0 +1,139 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const cloudflareRoot = join(repositoryRoot, 'cloudflare');
+const workerName = 'lottery-data-center-preview';
+const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || '3e0ba8165b1c80d43e80eb7bf397ca22';
+const configFile = 'wrangler.admin-preview.toml';
+const apiBaseUrl = process.env.CLOUDFLARE_API_BASE_URL || 'https://api.cloudflare.com/client/v4';
+const requiredBindings = [
+  ['CLIENT_READ_TOKEN', 'secret_text'],
+  ['DB', 'd1'],
+  ['IMAGES_BUCKET', 'r2_bucket'],
+];
+
+function git(...args) {
+  return execFileSync('git', args, { cwd: repositoryRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function isDryRun() {
+  return process.argv.includes('--dry-run');
+}
+
+function asBindingList(settings) {
+  const bindings = settings?.result?.bindings;
+  if (!Array.isArray(bindings)) throw new Error('Cloudflare settings 未返回 bindings 数组，已阻止部署。');
+  return bindings.map((binding) => ({ name: String(binding.name), type: String(binding.type) })).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function validateRequiredBindings(bindings) {
+  const map = new Map(bindings.map((binding) => [binding.name, binding.type]));
+  const errors = [];
+  for (const [name, expectedType] of requiredBindings) {
+    const actualType = map.get(name);
+    if (!actualType) errors.push(`${name} 缺失`);
+    else if (actualType !== expectedType) errors.push(`${name} 类型为 ${actualType}，要求 ${expectedType}`);
+  }
+  return errors;
+}
+
+export function assertPreservedBindings(before, after) {
+  const afterMap = new Map(after.map((binding) => [binding.name, binding.type]));
+  const changed = before
+    .filter((binding) => afterMap.get(binding.name) !== binding.type)
+    .map((binding) => `${binding.name}:${binding.type}->${afterMap.get(binding.name) ?? 'missing'}`);
+  if (changed.length) throw new Error(`部署后发现已有绑定丢失或类型变化：${changed.join(', ')}`);
+}
+
+async function cloudflareRequest(path) {
+  const token = process.env.CLOUDFLARE_API_TOKEN;
+  if (!token) throw new Error('缺少 CLOUDFLARE_API_TOKEN，无法读取部署前绑定；禁止在未完成绑定预检时部署。');
+  const response = await fetch(`${apiBaseUrl}${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
+  if (!response.ok) throw new Error(`Cloudflare 绑定预检失败，HTTP ${response.status}。`);
+  const body = await response.json();
+  if (!body?.success) throw new Error('Cloudflare 绑定预检返回失败。');
+  return body;
+}
+
+async function readBindings() {
+  const settings = await cloudflareRequest(`/accounts/${accountId}/workers/scripts/${workerName}/settings`);
+  return asBindingList(settings);
+}
+
+function bindingReport(bindings) {
+  return bindings.map(({ name, type }) => `${name}:${type}`).join(', ');
+}
+
+function runWrangler() {
+  const wranglerPath = join(cloudflareRoot, 'node_modules', 'wrangler', 'bin', 'wrangler.js');
+  if (!existsSync(wranglerPath)) throw new Error(`缺少项目 Wrangler：${wranglerPath}`);
+  const args = ['deploy', '--config', configFile, '--keep-vars'];
+  if (isDryRun()) {
+    const outDir = join(cloudflareRoot, `.wrangler-protected-dry-run-${Date.now()}`);
+    args.push('--dry-run', '--outdir', outDir);
+  }
+  const result = spawnSync(process.execPath, [wranglerPath, ...args], { cwd: cloudflareRoot, env: process.env, stdio: 'inherit' });
+  if (result.status !== 0) throw new Error(`Wrangler 部署命令失败，退出码 ${result.status ?? 'unknown'}。`);
+}
+
+function writeReport(before, after, dryRun) {
+  const reportPath = process.env.DEPLOYMENT_REPORT_PATH;
+  if (!reportPath) return;
+  const commit = git('rev-parse', 'HEAD');
+  const tree = git('rev-parse', 'HEAD^{tree}');
+  const report = {
+    schemaVersion: 1,
+    environment: 'preview',
+    workerName,
+    gitCommit: commit,
+    gitTreeSha: tree,
+    deploymentMode: dryRun ? 'dry-run' : 'deploy',
+    keepVars: true,
+    preBindings: before,
+    postBindings: after,
+    createdAt: new Date().toISOString(),
+    missingEvidence: dryRun ? ['workerVersionId', 'deploymentId'] : ['workerVersionId', 'deploymentId'],
+  };
+  mkdirSync(dirname(resolve(reportPath)), { recursive: true });
+  writeFileSync(resolve(reportPath), `${JSON.stringify(report, null, 2)}\n`, 'utf8');
+}
+
+export async function main() {
+  if (process.env.WORKER_NAME && process.env.WORKER_NAME !== workerName) throw new Error(`只允许部署 ${workerName}，拒绝目标 ${process.env.WORKER_NAME}。`);
+  if (process.env.CLOUDFLARE_ENV && process.env.CLOUDFLARE_ENV !== 'preview') throw new Error('仅允许 Preview 环境。');
+
+  const before = await readBindings();
+  const requiredErrors = validateRequiredBindings(before);
+  if (requiredErrors.length) {
+    if (requiredErrors.some((error) => error.startsWith('CLIENT_READ_TOKEN 类型为'))) {
+      throw new Error(`${requiredErrors.join('；')}。请先在 Preview 将 CLIENT_READ_TOKEN 转换为 Workers Secret（secret_text），不要删除或发送其值；转换前禁止线上部署验收。`);
+    }
+    throw new Error(`部署前必要绑定检查失败：${requiredErrors.join('；')}`);
+  }
+
+  console.log(`部署前绑定检查通过：${before.length} 个绑定，仅输出名称和类型。`);
+  console.log(`绑定摘要：${bindingReport(before)}`);
+  console.log('部署保护：Wrangler --keep-vars；已有 Secret 按 Wrangler 规则保留；目标固定为 Preview。');
+  runWrangler();
+  if (isDryRun()) {
+    console.log('dry-run 完成，未上传 Worker。');
+    return;
+  }
+
+  const after = await readBindings();
+  assertPreservedBindings(before, after);
+  const postErrors = validateRequiredBindings(after);
+  if (postErrors.length) throw new Error(`部署后必要绑定检查失败：${postErrors.join('；')}`);
+  console.log(`部署后绑定检查通过：${after.length} 个绑定，已有绑定名称和类型均保持不变。`);
+  writeReport(before, after, false);
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(error instanceof Error ? error.message : '部署保护脚本失败。');
+    process.exitCode = 1;
+  });
+}
