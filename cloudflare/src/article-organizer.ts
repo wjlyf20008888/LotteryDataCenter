@@ -301,12 +301,12 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
 }
 
 async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
-  const rows = await env.DB.prepare(`SELECT rule_type AS ruleType,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 ORDER BY sort_order,id`).all<Record<string, unknown>>();
+  const rows = await withD1Retry(() => env.DB.prepare(`SELECT rule_type AS ruleType,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 ORDER BY sort_order,id`).all<Record<string, unknown>>());
   return (rows.results ?? []).map((row) => ({ ruleType: String(row.ruleType) as OrganizerRule['ruleType'], pattern: String(row.pattern), replacement: String(row.replacement), gameplay: row.gameplay == null ? undefined : String(row.gameplay) }));
 }
 
 async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number): Promise<OrganizerArticle[]> {
-  const rows = await env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+  const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
       COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1)) AS columnId,
       sc.name AS columnName,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.content_hash AS contentHash
     FROM articles a
@@ -316,7 +316,7 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number): Promise
     WHERE a.is_deleted=0 AND COALESCE(a.lottery_id,s.lottery_id)=? AND a.issue_no IS NOT NULL AND a.issue_no<=?
       AND length(trim(a.body_text))>0 AND (cat.kind IS NULL OR cat.kind='article')
       AND lower(sc.column_key) NOT LIKE '%comment%' AND sc.name NOT LIKE '%评论%'
-    ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, currentIssue).all<Record<string, unknown>>();
+    ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, currentIssue).all<Record<string, unknown>>());
   return (rows.results ?? []).flatMap((row) => {
     const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
     if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
@@ -325,14 +325,14 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number): Promise
 }
 
 async function readDraws(env: Pick<Env, 'DB'>, currentIssue: number): Promise<Map<number, number[]>> {
-  const rows = await env.DB.prepare(`SELECT issue_no AS issueNo,numbers_json AS numbersJson FROM issues WHERE lottery_id=? AND issue_no BETWEEN ? AND ? AND status='confirmed'`).bind(LOTTERY_ID, currentIssue - 9, currentIssue - 1).all<Record<string, unknown>>();
+  const rows = await withD1Retry(() => env.DB.prepare(`SELECT issue_no AS issueNo,numbers_json AS numbersJson FROM issues WHERE lottery_id=? AND issue_no BETWEEN ? AND ? AND status='confirmed'`).bind(LOTTERY_ID, currentIssue - 9, currentIssue - 1).all<Record<string, unknown>>());
   return new Map((rows.results ?? []).map((row) => [Number(row.issueNo), parseDrawNumbers(row.numbersJson)]));
 }
 
 async function readCollectionStatuses(env: Pick<Env, 'DB'>, currentIssue: number): Promise<Map<string, OrganizerCollectionStatus>> {
   try {
-    const rows = await env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,status,json_extract(payload_json,'$.currentIssue') AS issueNo
-      FROM collection_tasks WHERE column_id IS NOT NULL AND json_extract(payload_json,'$.currentIssue') BETWEEN ? AND ? ORDER BY updated_at DESC`).bind(currentIssue - 9, currentIssue).all<Record<string, unknown>>();
+    const rows = await withD1Retry(() => env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,status,json_extract(payload_json,'$.currentIssue') AS issueNo
+      FROM collection_tasks WHERE column_id IS NOT NULL AND json_extract(payload_json,'$.currentIssue') BETWEEN ? AND ? ORDER BY updated_at DESC`).bind(currentIssue - 9, currentIssue).all<Record<string, unknown>>());
     const statuses = new Map<string, OrganizerCollectionStatus>();
     for (const row of rows.results ?? []) {
       const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
@@ -352,21 +352,54 @@ function id(): string {
 
 type OrganizerBatchResult = { meta?: { last_row_id?: number } };
 
-async function runOrganizerBatches(db: Env['DB'], statements: D1PreparedStatement[], chunkSize = 1000): Promise<OrganizerBatchResult[]> {
+function isD1Overloaded(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /D1(?:_ERROR)?:?\s*D1 DB is overloaded|Too many resources consumed within a 10 second window/i.test(message);
+}
+
+async function waitForD1Recovery(milliseconds: number): Promise<void> {
+  await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
+}
+
+async function withD1Retry<T>(operation: () => Promise<T>, attempts = 5): Promise<T> {
+  let delay = 250;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!isD1Overloaded(error) || attempt === attempts) throw error;
+      await waitForD1Recovery(delay);
+      delay = Math.min(delay * 2, 4000);
+    }
+  }
+  throw new Error('d1_retry_exhausted');
+}
+
+async function runOrganizerBatches(db: Env['DB'], statements: D1PreparedStatement[], chunkSize = 500): Promise<OrganizerBatchResult[]> {
   const results: OrganizerBatchResult[] = [];
   for (let offset = 0; offset < statements.length; offset += chunkSize) {
-    results.push(...await db.batch(statements.slice(offset, offset + chunkSize)));
+    results.push(...await withD1Retry(() => db.batch(statements.slice(offset, offset + chunkSize))));
+    if (offset + chunkSize < statements.length) await waitForD1Recovery(100);
   }
   return results;
 }
 
+async function deleteOrganizerTableInChunks(db: Env['DB'], table: 'article_organizer_evidence' | 'article_organizer_records' | 'article_organizer_series'): Promise<void> {
+  // Whole-table DELETE cascades can trip D1's ten-second resource guard when a
+  // previous run produced several thousand records. Delete bounded slices and
+  // let the retry/backoff path yield between slices.
+  for (;;) {
+    const result = await withD1Retry(() => db.prepare(`DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} LIMIT 500)`).run());
+    if (Number(result.meta.changes ?? 0) === 0) return;
+    await waitForD1Recovery(100);
+  }
+}
+
 async function persistResults(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number): Promise<void> {
   const now = nowIso();
-  await env.DB.batch([
-    env.DB.prepare('DELETE FROM article_organizer_evidence'),
-    env.DB.prepare('DELETE FROM article_organizer_records'),
-    env.DB.prepare('DELETE FROM article_organizer_series'),
-  ]);
+  await deleteOrganizerTableInChunks(env.DB, 'article_organizer_evidence');
+  await deleteOrganizerTableInChunks(env.DB, 'article_organizer_records');
+  await deleteOrganizerTableInChunks(env.DB, 'article_organizer_series');
 
   const seriesStatements = results.map((result) => env.DB.prepare(`INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,reason,current_article_id,first_issue,last_issue,window_span,real_count,gap_count,is_ready,frequency_json,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(result.sourceId,result.columnId,result.seriesKey,result.rawTitle,result.normalizedTitle,result.gameplay,result.subPlay,result.direction,result.recognitionStatus,result.reason ?? null,result.currentArticleId ?? null,result.records.length ? Math.min(...result.records.map((record) => record.issueNo)) : null,result.records.length ? Math.max(...result.records.map((record) => record.issueNo)) : null,result.windowSpan,result.realCount,result.gapCount,result.ready ? 1 : 0,JSON.stringify(result.frequency),now));
@@ -385,30 +418,43 @@ async function persistResults(env: Pick<Env, 'DB'>, runId: string, results: Orga
     for (const record of result.records) recordStatements.push(env.DB.prepare(`INSERT INTO article_organizer_records(series_id,issue_no,article_id,mark,missing_kind,numbers_json,pick_text,source_label,verification_status,verified_hit_count,evidence_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).bind(seriesId,record.issueNo,record.articleId ?? null,record.mark,record.missingKind ?? null,JSON.stringify(record.numbers),record.pickText,record.sourceLabel,record.verificationStatus,record.verifiedHitCount ?? null,JSON.stringify({ evidenceArticleIds: record.evidenceArticleIds }),now));
   }
   await runOrganizerBatches(env.DB, recordStatements);
-  await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_evidence(record_id,article_id,raw_title,pick_text,numbers_json,direction,evidence_hash,created_at)
+  await withD1Retry(() => env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_evidence(record_id,article_id,raw_title,pick_text,numbers_json,direction,evidence_hash,created_at)
     SELECT r.id,CAST(e.value AS INTEGER),a.title,r.pick_text,r.numbers_json,s.direction,a.content_hash,?
     FROM article_organizer_records r
     JOIN article_organizer_series s ON s.id=r.series_id
     JOIN json_each(json_extract(r.evidence_json,'$.evidenceArticleIds')) e
     JOIN articles a ON a.id=CAST(e.value AS INTEGER)
-    WHERE a.is_deleted=0`).bind(now).run();
-  await env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL WHERE run_id=?`).bind(currentIssue,results.reduce((sum, result) => sum + result.records.filter((record) => record.articleId).length, 0),results.length,now,runId).run();
+    WHERE a.is_deleted=0`).bind(now).run());
+  await withD1Retry(() => env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL WHERE run_id=?`).bind(currentIssue,results.reduce((sum, result) => sum + result.records.filter((record) => record.articleId).length, 0),results.length,now,runId).run());
 }
 
 export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
   const currentIssue = await readEffectiveCurrentIssue(env);
   if (currentIssue === undefined) throw new Error('current_issue_unavailable');
   const runId = id(); const startedAt = nowIso();
-  await env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,mode,'running',currentIssue,startedAt).run();
+  await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,mode,'running',currentIssue,startedAt).run());
+  let stage = 'read';
   try {
-    const [articles, rules, draws, collectionStatuses] = await Promise.all([readArticles(env, currentIssue), readRules(env), readDraws(env, currentIssue), readCollectionStatuses(env, currentIssue)]);
+    // Keep the four source reads sequential. They are small, but running them
+    // concurrently adds avoidable pressure to the same Preview D1 database.
+    const articles = await readArticles(env, currentIssue);
+    const rules = await readRules(env);
+    const draws = await readDraws(env, currentIssue);
+    const collectionStatuses = await readCollectionStatuses(env, currentIssue);
+    stage = 'organize';
     const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses);
+    stage = 'persist';
     await persistResults(env, runId, results, currentIssue);
     return { runId, currentIssue, articleCount: articles.length, seriesCount: results.length, completed: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    await env.DB.prepare(`UPDATE article_organizer_runs SET status='failed',finished_at=?,error=? WHERE run_id=?`).bind(nowIso(),message.slice(0,1000),runId).run();
-    return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false, error: message };
+    const failure = `${stage}: ${message}`.slice(0, 1000);
+    try {
+      await withD1Retry(() => env.DB.prepare(`UPDATE article_organizer_runs SET status='failed',finished_at=?,error=? WHERE run_id=?`).bind(nowIso(),failure,runId).run());
+    } catch (statusError) {
+      console.error('article_organizer_failure_status_update_failed', statusError);
+    }
+    return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false, error: failure };
   }
 }
 
