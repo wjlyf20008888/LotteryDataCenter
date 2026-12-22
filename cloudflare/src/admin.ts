@@ -16,9 +16,10 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule } from './article-organizer';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
-  commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
+  articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -393,6 +394,41 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/automatic') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    try {
+      if (path === '/admin/article-organizer/run') {
+        const mode = form.get('mode') === 'reprocess' ? 'reprocess' : 'manual';
+        const result = await organizeArticles(env, mode);
+        const params = new URLSearchParams({ tab: 'overview', run: result.completed ? 'completed' : 'failed' });
+        if (result.error) params.set('error', result.error);
+        return redirect(`/admin/article-organizer?${params.toString()}`);
+      }
+      if (path === '/admin/article-organizer/clear') {
+        if (form.get('confirmed') !== 'yes') return errorResponse('请确认清空整理数据。', 400);
+        await clearOrganizerData(env, session.username);
+        return redirect('/admin/article-organizer?tab=overview&cleared=1');
+      }
+      if (path === '/admin/article-organizer/delete') {
+        const ids = form.getAll('seriesId').map((value) => Number(value)).filter((value) => Number.isSafeInteger(value) && value > 0);
+        const deleted = await deleteOrganizerSeries(env, ids, session.username);
+        return redirect(`/admin/article-organizer?tab=overview&deleted=${deleted}`);
+      }
+      if (path === '/admin/article-organizer/automatic') {
+        await setOrganizerAutomaticSetting(env, form.get('enabled') === '1', session.username);
+        return redirect('/admin/article-organizer?tab=settings&automaticSaved=1');
+      }
+      const ruleType = form.get('ruleType') === 'title_alias' ? 'title_alias' : 'gameplay_alias';
+      await upsertOrganizerRule(env, { ruleType, pattern: form.get('pattern') ?? '', replacement: form.get('replacement') ?? '', gameplay: form.get('gameplay') ?? undefined });
+      return redirect('/admin/article-organizer?tab=settings&rule=saved');
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : String(error), 400);
+    }
+  }
   if (path === '/admin/comments/cleanup/preview') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -562,6 +598,17 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         retention: await getCommentRetentionSettings(env),
         cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });
+      break;
+    }
+    case '/admin/article-organizer': {
+      const data = await getArticleOrganizerData(env, url.searchParams);
+      const notice = url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
+        : url.searchParams.has('deleted') ? `已物理删除 ${Number(url.searchParams.get('deleted') ?? 0)} 个整理系列，原始文章没有修改。`
+        : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'
+        : url.searchParams.get('rule') === 'saved' ? '整理规则已保存，下次整理时生效。'
+        : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
+        : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}` : '';
+      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice);
       break;
     }
     case '/admin/articles': {

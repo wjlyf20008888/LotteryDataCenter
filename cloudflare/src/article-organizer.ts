@@ -1,0 +1,476 @@
+import { LOTTERY_ID, nowIso, type Env } from './domain';
+import { readEffectiveCurrentIssue } from './current-issue';
+
+const ANIMALS = '马蛇龙兔虎牛鼠猪狗鸡猴羊';
+const NUMBERS = Array.from({ length: 49 }, (_, index) => index + 1);
+const CHINESE_DIGITS = '零一二三四五六七八九';
+
+export type OrganizerDirection = '正选' | '排除' | '不中' | '待核';
+export type OrganizerRecognitionStatus = 'recognized' | 'pending_review' | 'conflict';
+
+export interface OrganizerArticle {
+  id: number;
+  sourceId: number;
+  columnId: number;
+  columnName: string;
+  issueNo: number;
+  title: string;
+  bodyText: string;
+  contentHash: string;
+}
+
+export interface OrganizerRule {
+  ruleType: 'gameplay_alias' | 'title_alias';
+  pattern: string;
+  replacement: string;
+  gameplay?: string;
+}
+
+export interface OrganizerIssueRecord {
+  issueNo: number;
+  articleId?: number;
+  mark: 'prediction' | 'observed' | 'missing' | 'unverified' | 'conflict';
+  missingKind?: 'not_collected' | 'collection_failure' | 'source_omission';
+  pickText: string;
+  numbers: number[];
+  sourceLabel: string;
+  verificationStatus: 'not_applicable' | 'verified_hit' | 'verified_miss' | 'unverified' | 'conflict';
+  verifiedHitCount?: number;
+  evidenceArticleIds: number[];
+}
+
+export interface OrganizerSeriesResult {
+  sourceId: number;
+  columnId: number;
+  columnName: string;
+  seriesKey: string;
+  rawTitle: string;
+  normalizedTitle: string;
+  gameplay: string;
+  subPlay: string;
+  direction: OrganizerDirection;
+  recognitionStatus: OrganizerRecognitionStatus;
+  reason?: string;
+  currentArticleId?: number;
+  windowSpan: number;
+  realCount: number;
+  gapCount: number;
+  ready: boolean;
+  frequency: Array<{ number: number; count: number }>;
+  records: OrganizerIssueRecord[];
+}
+
+export interface OrganizerRunResult {
+  runId: string;
+  currentIssue: number;
+  articleCount: number;
+  seriesCount: number;
+  completed: boolean;
+  error?: string;
+}
+
+export type OrganizerCollectionStatus = 'queued' | 'running' | 'partial' | 'failed' | 'completed' | 'succeeded' | 'no_update' | 'cancelled' | 'retry_wait' | 'unknown';
+
+export interface OrganizerData {
+  currentIssue: number | undefined;
+  lastRun: Record<string, unknown> | null;
+  series: Array<Record<string, unknown>>;
+  records: Array<Record<string, unknown>>;
+  frequency: Array<Record<string, unknown>>;
+  rules: Array<Record<string, unknown>>;
+  query?: { q: string; sourceId: string; number?: string; seriesId?: string };
+  automaticEnabled: boolean;
+  message?: string;
+}
+
+function clean(value: string): string {
+  return value.normalize('NFKC')
+    .replace(/[碼玛瑪]/g, '码').replace(/殺/g, '杀').replace(/俏/g, '肖')
+    .replace(/頭/g, '头').replace(/單/g, '单').replace(/雙/g, '双')
+    .replace(/[龍馬雞豬]/g, (char) => '龙马鸡猪'['龍馬雞豬'.indexOf(char)] ?? char)
+    .replace(/\s+/g, '');
+}
+
+function flat(value: string): string {
+  return clean(value).replace(/[\p{P}\p{S}㊣]/gu, '');
+}
+
+export function normalizeOrganizerTitle(title: string, rules: ReadonlyArray<OrganizerRule> = []): string {
+  let result = title.normalize('NFKC').trim();
+  for (const rule of rules.filter((item) => item.ruleType === 'title_alias')) {
+    if (!rule.pattern) continue;
+    try { result = result.replace(new RegExp(rule.pattern, 'giu'), rule.replacement); } catch { /* invalid rules stay visible in settings */ }
+  }
+  return result
+    .replace(/^\s*(?:20\d{2}年)?第?\s*\d+\s*期\s*[：:]?/u, '')
+    .replace(/[【(（]?(?:已免费公开|已更新|已公开|已上料|已发表)[】)）]?[!！]*$/u, '')
+    .trim();
+}
+
+interface BodyBlock { issueNo: number; label: string; lines: string[] }
+
+function getIssueBlocks(article: OrganizerArticle): BodyBlock[] {
+  const blocks: BodyBlock[] = [];
+  let current: BodyBlock | undefined;
+  const lines = article.bodyText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (/^(上一篇|下一篇|上篇|下篇)\s*[：:]/u.test(line)) break;
+    if (line === article.title.trim()) continue;
+    const match = line.match(/^(?:第\s*)?(\d{1,4})\s*期/u);
+    if (match) {
+      current = { issueNo: Number(match[1]), label: line, lines: [] };
+      blocks.push(current);
+    } else if (current) {
+      current.lines.push(line);
+    }
+  }
+  return blocks.filter((block) => block.issueNo > 0 && block.issueNo <= article.issueNo);
+}
+
+function extractPrediction(block: BodyBlock | undefined): { pickText: string; label: string; mark: 'observed' | 'unverified' } | undefined {
+  if (!block) return undefined;
+  const multi = block.lines.filter((line) => /^[一二三四五六七八九0-9]+肖中特\s*[：:]/u.test(line));
+  if (multi.length) return { pickText: multi.join(' / '), label: block.label, mark: 'unverified' };
+  const line = [block.label, ...block.lines].find((candidate) => /【[^【】]+】\s*[=＝]*\s*[开開]/u.test(candidate));
+  if (!line) return undefined;
+  const match = line.match(/【([^【】]+)】\s*[=＝]*\s*[开開](.*)$/u);
+  if (!match) return undefined;
+  return { pickText: match[1].trim(), label: line.slice(0, match.index ?? 0), mark: /[?？]/u.test(match[2]) ? 'unverified' : 'observed' };
+}
+
+function numberWords(value: number): string {
+  if (value < 10) return CHINESE_DIGITS[value];
+  return value >= 20 ? `${CHINESE_DIGITS[Math.floor(value / 10)]}十${value % 10 ? CHINESE_DIGITS[value % 10] : ''}` : `十${value % 10 ? CHINESE_DIGITS[value % 10] : ''}`;
+}
+
+function parseNumbers(value: string): number[] {
+  const numbers = [...value.matchAll(/\d{1,2}/g)].map((match) => Number(match[0]));
+  return [...new Set(numbers)].sort((a, b) => a - b);
+}
+
+interface ClassifiedPrediction {
+  gameplay: string;
+  subPlay: string;
+  direction: OrganizerDirection;
+  numbers: number[];
+  reason?: string;
+}
+
+export function classifyOrganizerPrediction(pickText: string, label: string, title: string, rules: ReadonlyArray<OrganizerRule> = []): ClassifiedPrediction {
+  const sourceText = flat(`${title} ${label}`);
+  let text = sourceText;
+  for (const rule of rules.filter((item) => item.ruleType === 'gameplay_alias')) {
+    if (!rule.pattern) continue;
+    try { text = text.replace(new RegExp(rule.pattern, 'giu'), rule.replacement); } catch { /* keep invalid rule pending */ }
+  }
+  const value = clean(pickText).replace(/[，,、.·\-\/]/g, '');
+  const excluded = /杀|不出|绝灭|禁|剔除|排除|干掉|只砍/u.test(text);
+  let direction: OrganizerDirection = excluded ? '排除' : '正选';
+  let gameplay = '';
+  let subPlay = '';
+  let numbers: number[] = [];
+  let reason: string | undefined;
+  const digitNumbers = parseNumbers(value);
+
+  if (/^\d+$/.test(value)) {
+    numbers = digitNumbers;
+    if (!numbers.length || numbers.some((number) => number < 1 || number > 49) || numbers.length !== digitNumbers.length) reason = '号码为空、越界或重复';
+    const group = text.match(/(二中二|三中三|二中一|三中二|一中一)/u)?.[1];
+    if (text.includes('不中')) {
+      direction = '不中'; gameplay = '不中'; subPlay = `${numberWords(numbers.length)}不中`;
+    } else if (group) {
+      gameplay = '平码组合'; subPlay = group;
+    } else if (excluded) {
+      gameplay = '杀码'; subPlay = `杀${numberWords(numbers.length)}码`;
+    } else if (/平码|仲平|中平|独平|平特/u.test(text)) {
+      gameplay = '平码直列'; subPlay = `平码·${numberWords(numbers.length)}码`;
+    } else {
+      gameplay = '号码直列'; subPlay = `${numberWords(numbers.length)}码`;
+    }
+  } else if (/^[鼠牛虎兔龙蛇马羊猴鸡狗猪]+$/u.test(value)) {
+    gameplay = excluded ? '杀肖' : /平特|平肖|平码肖|仲特平/u.test(text) ? '平特肖' : '生肖';
+    subPlay = `${gameplay}·${numberWords(value.length)}肖`;
+    numbers = NUMBERS.filter((number) => value.includes(ANIMALS[(number - 1) % 12]));
+  } else if (/^(\d尾)+$/u.test(value)) {
+    gameplay = excluded ? '杀尾' : /平特|平尾|平码|中平|仲平|特平/u.test(text) ? '平特尾' : '尾数';
+    subPlay = `${gameplay}·${numberWords(digitNumbers.length)}尾`;
+    numbers = NUMBERS.filter((number) => digitNumbers.includes(number % 10));
+  } else if (/^[单双]$/u.test(value)) {
+    gameplay = excluded ? '杀单双' : '单双'; subPlay = value; numbers = NUMBERS.filter((number) => value === (number % 2 ? '单' : '双'));
+  } else if (/^(大|小)$/u.test(value)) {
+    gameplay = excluded ? '杀大小' : '大小'; subPlay = value; numbers = NUMBERS.filter((number) => value === (number >= 25 ? '大' : '小'));
+  } else if (/^[红蓝绿](波|单|双)$/u.test(value)) {
+    gameplay = excluded ? '杀码波色' : '波色'; subPlay = value; reason = '波色表需要独立规则核对';
+  } else if (/^(家禽|野兽)$/u.test(value)) {
+    gameplay = excluded ? '杀家禽野兽' : '家禽野兽'; subPlay = value; numbers = NUMBERS.filter((number) => '牛马羊鸡狗猪'.includes(ANIMALS[(number - 1) % 12]) === (value === '家禽'));
+  } else {
+    gameplay = '待识别'; subPlay = '待识别'; direction = '待核'; reason = '未识别为受支持的玩法';
+  }
+  if (numbers.some((number) => number < 1 || number > 49)) reason = reason ?? '号码超出01至49范围';
+  return { gameplay, subPlay: subPlay || gameplay, direction, numbers: reason ? [] : numbers, reason };
+}
+
+function parseDrawNumbers(value: unknown): number[] {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    const values = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' && Array.isArray((parsed as { numbers?: unknown }).numbers) ? (parsed as { numbers: unknown[] }).numbers : [];
+    return [...new Set(values.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))].sort((a, b) => a - b);
+  } catch { return []; }
+}
+
+function stableGroupKey(article: OrganizerArticle, normalizedTitle: string): string {
+  return `${article.sourceId}|${article.columnId}|${flat(normalizedTitle)}`;
+}
+
+function verifyRecord(record: OrganizerIssueRecord, drawNumbers: number[]): OrganizerIssueRecord {
+  if (record.mark === 'prediction' || record.mark === 'missing') return record;
+  if (!drawNumbers.length || !record.numbers.length) return { ...record, verificationStatus: 'unverified' };
+  const hitCount = record.numbers.filter((number) => drawNumbers.includes(number)).length;
+  const expectedHit = record.mark === 'observed' ? hitCount > 0 : hitCount === 0;
+  return { ...record, verificationStatus: expectedHit ? 'verified_hit' : 'verified_miss', verifiedHitCount: hitCount };
+}
+
+export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>, currentIssue: number, rules: ReadonlyArray<OrganizerRule> = [], draws: ReadonlyMap<number, number[]> = new Map(), collectionStatuses: ReadonlyMap<string, OrganizerCollectionStatus> = new Map()): OrganizerSeriesResult[] {
+  if (!Number.isSafeInteger(currentIssue) || currentIssue <= 0) throw new Error('current_issue_unavailable');
+  const deduped = new Map<string, OrganizerArticle>();
+  for (const article of articles) {
+    if (article.issueNo > currentIssue || article.issueNo <= 0 || !article.bodyText.trim()) continue;
+    deduped.set(`${article.sourceId}|${article.columnId}|${article.issueNo}|${article.id}`, article);
+  }
+  const groups = new Map<string, OrganizerArticle[]>();
+  for (const article of deduped.values()) {
+    const key = stableGroupKey(article, normalizeOrganizerTitle(article.title, rules));
+    const list = groups.get(key) ?? [];
+    list.push(article);
+    groups.set(key, list);
+  }
+  const output: OrganizerSeriesResult[] = [];
+  for (const [seriesKey, group] of groups) {
+    const current = group.filter((article) => article.issueNo === currentIssue).sort((a, b) => b.id - a.id)[0];
+    if (!current) continue;
+    const normalizedTitle = normalizeOrganizerTitle(current.title, rules);
+    const currentBlock = getIssueBlocks(current).find((block) => block.issueNo === currentIssue);
+    const currentPrediction = extractPrediction(currentBlock);
+    const classification = currentPrediction ? classifyOrganizerPrediction(currentPrediction.pickText, currentPrediction.label, normalizedTitle, rules) : { gameplay: '待识别', subPlay: '待识别', direction: '待核' as const, numbers: [], reason: '当期文章没有可识别预测行' };
+    const byIssue = new Map<number, { record: OrganizerIssueRecord; article: OrganizerArticle }>();
+    let earliestEvidenceIssue: number | undefined;
+    for (const article of group.sort((a, b) => a.issueNo - b.issueNo || a.id - b.id)) {
+      for (const block of getIssueBlocks(article)) {
+        if (block.issueNo > currentIssue) continue;
+        const extracted = extractPrediction(block);
+        if (!extracted) continue;
+        const typed = classifyOrganizerPrediction(extracted.pickText, extracted.label, normalizedTitle, rules);
+        if (typed.gameplay !== classification.gameplay || typed.subPlay !== classification.subPlay || typed.direction !== classification.direction) continue;
+        earliestEvidenceIssue = earliestEvidenceIssue === undefined ? block.issueNo : Math.min(earliestEvidenceIssue, block.issueNo);
+        if (block.issueNo < currentIssue - 9) continue;
+        const existing = byIssue.get(block.issueNo);
+        const record: OrganizerIssueRecord = {
+          issueNo: block.issueNo, articleId: article.id, mark: block.issueNo === currentIssue ? 'prediction' : extracted.mark,
+          pickText: extracted.pickText, numbers: typed.numbers, sourceLabel: extracted.label,
+          verificationStatus: block.issueNo === currentIssue ? 'not_applicable' : 'unverified', evidenceArticleIds: [article.id],
+        };
+        if (!existing) byIssue.set(block.issueNo, { record, article });
+        else if (clean(existing.record.pickText) !== clean(record.pickText)) byIssue.set(block.issueNo, { record: { ...existing.record, mark: 'conflict', verificationStatus: 'conflict', evidenceArticleIds: [...new Set([...existing.record.evidenceArticleIds, article.id])] }, article: existing.article });
+        else existing.record.evidenceArticleIds.push(article.id);
+      }
+    }
+    const records: OrganizerIssueRecord[] = [];
+    const windowSpan = earliestEvidenceIssue === undefined ? 0 : Math.min(10, currentIssue - earliestEvidenceIssue + 1);
+    for (let offset = 0; offset < windowSpan; offset += 1) {
+      const issue = currentIssue - offset;
+      const existing = byIssue.get(issue);
+      if (existing) records.push({ ...verifyRecord(existing.record, draws.get(issue) ?? []), evidenceArticleIds: [...new Set(existing.record.evidenceArticleIds)] });
+      else if (issue === currentIssue) records.push({ issueNo: issue, mark: 'unverified', pickText: '', numbers: [], sourceLabel: '', verificationStatus: 'unverified', evidenceArticleIds: [] });
+      else if (issue < currentIssue) {
+        const collectionStatus = collectionStatuses.get(`${current.sourceId}|${current.columnId}|${issue}`) ?? 'unknown';
+        const missingKind = collectionStatus === 'completed' || collectionStatus === 'succeeded' || collectionStatus === 'no_update' ? 'source_omission'
+          : collectionStatus === 'failed' || collectionStatus === 'partial' || collectionStatus === 'queued' || collectionStatus === 'running' || collectionStatus === 'cancelled' || collectionStatus === 'retry_wait' ? 'collection_failure'
+          : 'not_collected';
+        records.push({ issueNo: issue, mark: 'missing', missingKind, pickText: '', numbers: [], sourceLabel: '', verificationStatus: 'unverified', evidenceArticleIds: [] });
+      }
+    }
+    const realCount = records.filter((record) => record.mark !== 'missing').length;
+    const gapCount = records.filter((record) => record.mark === 'missing').length;
+    const frequency = NUMBERS.map((number) => ({ number, count: records.filter((record) => record.mark !== 'missing' && record.numbers.includes(number)).length }))
+      .sort((a, b) => b.count - a.count || a.number - b.number);
+    const reason = classification.reason || (records.some((record) => record.mark === 'conflict') ? '同一期文章内容冲突' : undefined);
+    output.push({ sourceId: current.sourceId, columnId: current.columnId, columnName: current.columnName, seriesKey, rawTitle: current.title, normalizedTitle, gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, recognitionStatus: reason || classification.direction === '待核' ? 'pending_review' : 'recognized', reason, currentArticleId: current.id, windowSpan, realCount, gapCount, ready: windowSpan === 10 && !reason && classification.numbers.length > 0, frequency, records });
+  }
+  return output.sort((a, b) => a.columnId - b.columnId || a.normalizedTitle.localeCompare(b.normalizedTitle, 'zh-Hans'));
+}
+
+async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
+  const rows = await env.DB.prepare(`SELECT rule_type AS ruleType,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 ORDER BY sort_order,id`).all<Record<string, unknown>>();
+  return (rows.results ?? []).map((row) => ({ ruleType: String(row.ruleType) as OrganizerRule['ruleType'], pattern: String(row.pattern), replacement: String(row.replacement), gameplay: row.gameplay == null ? undefined : String(row.gameplay) }));
+}
+
+async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number): Promise<OrganizerArticle[]> {
+  const rows = await env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+      COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1)) AS columnId,
+      sc.name AS columnName,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.content_hash AS contentHash
+    FROM articles a
+    JOIN sources s ON s.id=a.source_id
+    JOIN source_columns sc ON sc.id=COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1))
+    LEFT JOIN categories cat ON cat.id=a.category_id
+    WHERE a.is_deleted=0 AND COALESCE(a.lottery_id,s.lottery_id)=? AND a.issue_no IS NOT NULL AND a.issue_no<=?
+      AND length(trim(a.body_text))>0 AND (cat.kind IS NULL OR cat.kind='article')
+      AND lower(sc.column_key) NOT LIKE '%comment%' AND sc.name NOT LIKE '%评论%'
+    ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, currentIssue).all<Record<string, unknown>>();
+  return (rows.results ?? []).flatMap((row) => {
+    const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
+    if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
+    return [{ id: Number(row.id), sourceId, columnId, columnName: String(row.columnName ?? ''), issueNo, title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), contentHash: String(row.contentHash ?? '') }];
+  });
+}
+
+async function readDraws(env: Pick<Env, 'DB'>, currentIssue: number): Promise<Map<number, number[]>> {
+  const rows = await env.DB.prepare(`SELECT issue_no AS issueNo,numbers_json AS numbersJson FROM issues WHERE lottery_id=? AND issue_no BETWEEN ? AND ? AND status='confirmed'`).bind(LOTTERY_ID, currentIssue - 9, currentIssue - 1).all<Record<string, unknown>>();
+  return new Map((rows.results ?? []).map((row) => [Number(row.issueNo), parseDrawNumbers(row.numbersJson)]));
+}
+
+async function readCollectionStatuses(env: Pick<Env, 'DB'>, currentIssue: number): Promise<Map<string, OrganizerCollectionStatus>> {
+  try {
+    const rows = await env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,status,json_extract(payload_json,'$.currentIssue') AS issueNo
+      FROM collection_tasks WHERE column_id IS NOT NULL AND json_extract(payload_json,'$.currentIssue') BETWEEN ? AND ? ORDER BY updated_at DESC`).bind(currentIssue - 9, currentIssue).all<Record<string, unknown>>();
+    const statuses = new Map<string, OrganizerCollectionStatus>();
+    for (const row of rows.results ?? []) {
+      const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
+      if (!Number.isSafeInteger(sourceId) || !Number.isSafeInteger(columnId) || !Number.isSafeInteger(issueNo) || statuses.has(`${sourceId}|${columnId}|${issueNo}`)) continue;
+      const status = String(row.status) as OrganizerCollectionStatus;
+      statuses.set(`${sourceId}|${columnId}|${issueNo}`, ['queued','running','partial','failed','completed','succeeded','no_update','cancelled','retry_wait'].includes(status) ? status : 'unknown');
+    }
+    return statuses;
+  } catch {
+    return new Map();
+  }
+}
+
+function id(): string {
+  return crypto.randomUUID();
+}
+
+type OrganizerBatchResult = { meta?: { last_row_id?: number } };
+
+async function runOrganizerBatches(db: Env['DB'], statements: D1PreparedStatement[], chunkSize = 1000): Promise<OrganizerBatchResult[]> {
+  const results: OrganizerBatchResult[] = [];
+  for (let offset = 0; offset < statements.length; offset += chunkSize) {
+    results.push(...await db.batch(statements.slice(offset, offset + chunkSize)));
+  }
+  return results;
+}
+
+async function persistResults(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number): Promise<void> {
+  const now = nowIso();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM article_organizer_evidence'),
+    env.DB.prepare('DELETE FROM article_organizer_records'),
+    env.DB.prepare('DELETE FROM article_organizer_series'),
+  ]);
+
+  const seriesStatements = results.map((result) => env.DB.prepare(`INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,reason,current_article_id,first_issue,last_issue,window_span,real_count,gap_count,is_ready,frequency_json,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(result.sourceId,result.columnId,result.seriesKey,result.rawTitle,result.normalizedTitle,result.gameplay,result.subPlay,result.direction,result.recognitionStatus,result.reason ?? null,result.currentArticleId ?? null,result.records.length ? Math.min(...result.records.map((record) => record.issueNo)) : null,result.records.length ? Math.max(...result.records.map((record) => record.issueNo)) : null,result.windowSpan,result.realCount,result.gapCount,result.ready ? 1 : 0,JSON.stringify(result.frequency),now));
+  const seriesInsertResults = await runOrganizerBatches(env.DB, seriesStatements);
+  const seriesIds = new Map<string, number>();
+  for (let index = 0; index < results.length; index += 1) {
+    const seriesId = Number(seriesInsertResults[index]?.meta?.last_row_id);
+    if (!Number.isSafeInteger(seriesId) || seriesId <= 0) throw new Error('article_organizer_series_insert_failed');
+    seriesIds.set(results[index].seriesKey, seriesId);
+  }
+
+  const recordStatements: D1PreparedStatement[] = [];
+  for (const result of results) {
+    const seriesId = seriesIds.get(result.seriesKey);
+    if (!seriesId) throw new Error('article_organizer_series_reference_failed');
+    for (const record of result.records) recordStatements.push(env.DB.prepare(`INSERT INTO article_organizer_records(series_id,issue_no,article_id,mark,missing_kind,numbers_json,pick_text,source_label,verification_status,verified_hit_count,evidence_json,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`).bind(seriesId,record.issueNo,record.articleId ?? null,record.mark,record.missingKind ?? null,JSON.stringify(record.numbers),record.pickText,record.sourceLabel,record.verificationStatus,record.verifiedHitCount ?? null,JSON.stringify({ evidenceArticleIds: record.evidenceArticleIds }),now));
+  }
+  await runOrganizerBatches(env.DB, recordStatements);
+  await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_evidence(record_id,article_id,raw_title,pick_text,numbers_json,direction,evidence_hash,created_at)
+    SELECT r.id,CAST(e.value AS INTEGER),a.title,r.pick_text,r.numbers_json,s.direction,a.content_hash,?
+    FROM article_organizer_records r
+    JOIN article_organizer_series s ON s.id=r.series_id
+    JOIN json_each(json_extract(r.evidence_json,'$.evidenceArticleIds')) e
+    JOIN articles a ON a.id=CAST(e.value AS INTEGER)
+    WHERE a.is_deleted=0`).bind(now).run();
+  await env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL WHERE run_id=?`).bind(currentIssue,results.reduce((sum, result) => sum + result.records.filter((record) => record.articleId).length, 0),results.length,now,runId).run();
+}
+
+export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
+  const currentIssue = await readEffectiveCurrentIssue(env);
+  if (currentIssue === undefined) throw new Error('current_issue_unavailable');
+  const runId = id(); const startedAt = nowIso();
+  await env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,mode,'running',currentIssue,startedAt).run();
+  try {
+    const [articles, rules, draws, collectionStatuses] = await Promise.all([readArticles(env, currentIssue), readRules(env), readDraws(env, currentIssue), readCollectionStatuses(env, currentIssue)]);
+    const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses);
+    await persistResults(env, runId, results, currentIssue);
+    return { runId, currentIssue, articleCount: articles.length, seriesCount: results.length, completed: true };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await env.DB.prepare(`UPDATE article_organizer_runs SET status='failed',finished_at=?,error=? WHERE run_id=?`).bind(nowIso(),message.slice(0,1000),runId).run();
+    return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false, error: message };
+  }
+}
+
+export async function clearOrganizerData(env: Pick<Env, 'DB'>, actor: string): Promise<void> {
+  const now = nowIso();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM article_organizer_evidence'),
+    env.DB.prepare('DELETE FROM article_organizer_records'),
+    env.DB.prepare('DELETE FROM article_organizer_series'),
+    env.DB.prepare(`INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at) VALUES('article_organizer_clear',?,'article_organizer','all','{}',?)`).bind(actor, now),
+  ]);
+}
+
+export async function deleteOrganizerSeries(env: Pick<Env, 'DB'>, ids: number[], actor: string): Promise<number> {
+  const uniqueIds = [...new Set(ids.filter((value) => Number.isSafeInteger(value) && value > 0))];
+  if (!uniqueIds.length) throw new Error('请选择要删除的整理系列。');
+  const statements = uniqueIds.map((value) => env.DB.prepare('DELETE FROM article_organizer_series WHERE id=?').bind(value));
+  const results = await env.DB.batch(statements);
+  const deleted = results.reduce((sum, result) => sum + Number(result.meta.changes ?? 0), 0);
+  await env.DB.prepare(`INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at) VALUES('article_organizer_delete',?,'article_organizer','batch',?,?)`).bind(actor, JSON.stringify({ ids: uniqueIds, deleted }), nowIso()).run();
+  return deleted;
+}
+
+export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: OrganizerRule): Promise<void> {
+  if (!input.pattern.trim() || input.pattern.length > 200 || input.replacement.length > 200) throw new Error('整理规则内容无效。');
+  const now = nowIso();
+  await env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now).run();
+}
+
+export async function getOrganizerAutomaticSetting(env: Pick<Env, 'DB'>): Promise<boolean> {
+  try {
+    const row = await env.DB.prepare('SELECT auto_enabled AS autoEnabled FROM article_organizer_settings WHERE id=1').first<{ autoEnabled: number }>();
+    return Number(row?.autoEnabled ?? 0) === 1;
+  } catch {
+    return false;
+  }
+}
+
+export async function setOrganizerAutomaticSetting(env: Pick<Env, 'DB'>, enabled: boolean, actor: string): Promise<void> {
+  await env.DB.prepare(`INSERT INTO article_organizer_settings(id,auto_enabled,updated_at,updated_by,last_result,last_error) VALUES(1,?,?,?,?,NULL)
+    ON CONFLICT(id) DO UPDATE SET auto_enabled=excluded.auto_enabled,updated_at=excluded.updated_at,updated_by=excluded.updated_by`).bind(enabled ? 1 : 0, nowIso(), actor, enabled ? 'enabled' : 'disabled').run();
+}
+
+export async function runAutomaticOrganizerIfDue(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, clock = new Date()): Promise<OrganizerRunResult | undefined> {
+  if (!await getOrganizerAutomaticSetting(env)) return undefined;
+  const minute = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Shanghai', minute: '2-digit' }).format(clock));
+  if (minute % 30 !== 0) return undefined;
+  const recent = new Date(clock.getTime() - 20 * 60 * 1000).toISOString();
+  const row = await env.DB.prepare(`SELECT run_id FROM article_organizer_runs WHERE mode='automatic' AND started_at>=? LIMIT 1`).bind(recent).first();
+  if (row) return undefined;
+  return organizeArticles(env, 'automatic');
+}
+
+export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, search: URLSearchParams): Promise<OrganizerData> {
+  const currentIssue = await readEffectiveCurrentIssue(env);
+  const [lastRun, series, records, frequency, rules, automaticEnabled] = await Promise.all([
+    env.DB.prepare('SELECT run_id AS runId,mode,status,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,error,started_at AS startedAt,finished_at AS finishedAt FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1').first<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT s.id,s.source_id AS sourceId,s.column_id AS columnId,src.name AS sourceName,c.name AS columnName,s.current_article_id AS currentArticleId,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,s.recognition_status AS recognitionStatus,s.reason,s.window_span AS windowSpan,s.real_count AS realCount,s.gap_count AS gapCount,s.is_ready AS isReady,s.frequency_json AS frequencyJson FROM article_organizer_series s JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id WHERE (?='' OR s.gameplay LIKE ? OR s.normalized_title LIKE ?) AND (?='' OR s.source_id=?) ORDER BY s.is_ready DESC,s.updated_at DESC`).bind(search.get('q') ?? '',`%${search.get('q') ?? ''}%`,`%${search.get('q') ?? ''}%`,search.get('sourceId') ?? '',search.get('sourceId') ?? '').all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT r.id,r.issue_no AS issueNo,r.mark,r.missing_kind AS missingKind,r.pick_text AS pickText,r.source_label AS sourceLabel,r.verification_status AS verificationStatus,r.verified_hit_count AS verifiedHitCount,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,c.name AS columnName,src.name AS sourceName FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id WHERE (?='' OR s.id=?) AND (?='' OR EXISTS (SELECT 1 FROM json_each(r.numbers_json) n WHERE CAST(n.value AS INTEGER)=?)) ORDER BY r.issue_no DESC,r.id DESC LIMIT 500`).bind(search.get('seriesId') ?? '',search.get('seriesId') ?? '',search.get('number') ?? '',search.get('number') ?? '').all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT s.gameplay,s.sub_play AS subPlay,s.direction,json_each.value->>'number' AS number,json_each.value->>'count' AS count FROM article_organizer_series s,json_each(s.frequency_json) ORDER BY s.gameplay,s.sub_play,CAST(json_each.value->>'count' AS INTEGER) DESC,CAST(json_each.value->>'number' AS INTEGER)`).all<Record<string, unknown>>(),
+    env.DB.prepare('SELECT id,rule_type AS ruleType,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_type,sort_order,id').all<Record<string, unknown>>(),
+    getOrganizerAutomaticSetting(env),
+  ]);
+  return { currentIssue, lastRun, series: series.results ?? [], records: records.results ?? [], frequency: frequency.results ?? [], rules: rules.results ?? [], automaticEnabled, query: { q: search.get('q') ?? '', sourceId: search.get('sourceId') ?? '', number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '' } };
+}

@@ -5,12 +5,14 @@ import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
+import type { OrganizerData } from './article-organizer';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
   { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
   { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及当前来源下的采集分栏目。' },
+  { path: '/admin/article-organizer', title: '文章整理', group: '资料管理', description: '按真实文章正文识别玩法、归集标题并核对十期资料。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
   { path: '/admin/schedule', title: '采集调度', group: '采集管理', description: '统一控制自动调度、GitHub 分发和 Preview Collector 执行授权。' },
@@ -969,6 +971,56 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
   </section>`;
 }
 
+function organizerFrequency(value: unknown): Array<{ number: number; count: number }> {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const number = Number((item as { number?: unknown }).number);
+      const count = Number((item as { count?: unknown }).count);
+      return Number.isInteger(number) && Number.isInteger(count) ? [{ number, count }] : [];
+    }) : [];
+  } catch { return []; }
+}
+
+function organizerStatus(value: unknown): string {
+  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失计入未中', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', unverified: '待核验', verified_hit: '核对命中', verified_miss: '核对未中' };
+  return labels[String(value ?? '')] ?? String(value ?? '—');
+}
+
+export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = ''): string {
+  const tabs = [
+    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['records', '十期记录'], ['history', '历史核对'], ['frequency', '号码次数'], ['settings', '整理设置'],
+  ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
+  const lastRun = data.lastRun;
+  const runSummary = lastRun ? `最近整理：${organizerStatus(lastRun.status)}，${escapeHtml(lastRun.mode ?? '')}，文章 ${Number(lastRun.articleCount ?? 0)} 篇，系列 ${Number(lastRun.seriesCount ?? 0)} 个，开始 ${adminDate(lastRun.startedAt == null ? null : String(lastRun.startedAt))}` : '尚未执行整理。';
+  const runError = lastRun?.error ? `<p class="notice" role="alert">最近运行错误：${escapeHtml(lastRun.error)}</p>` : '';
+  const summary = `<section class="panel organizer-summary"><div class="metrics"><div class="metric panel"><span>当前有效期</span><strong>${data.currentIssue ?? '未确认'}</strong></div><div class="metric panel"><span>整理系列</span><strong>${data.series.length}</strong></div><div class="metric panel"><span>十期可统计</span><strong>${data.series.filter((row) => Number(row.isReady ?? 0) === 1).length}</strong></div><div class="metric panel"><span>待核对</span><strong>${data.series.filter((row) => String(row.recognitionStatus) !== 'recognized').length}</strong></div></div><p class="muted">${runSummary}</p>${runError}</section>`;
+  const actions = `<section class="panel"><div class="actions"><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button type="submit">立即整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理结果？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form></div><p class="muted">整理结果独立存储。原始文章、图片、评论和采集任务不会被修改。当前预测只进入十期记录，不计入历史核对。</p></section>`;
+  let body = '';
+  if (tab === 'settings') {
+    const rules = data.rules.map((row) => `<tr><td>${escapeHtml(row.ruleType)}</td><td>${escapeHtml(row.pattern)}</td><td>${escapeHtml(row.replacement)}</td><td>${escapeHtml(row.gameplay ?? '—')}</td><td>${Number(row.isEnabled ?? 0) ? '启用' : '停用'}</td><td>${adminDate(row.updatedAt == null ? null : String(row.updatedAt))}</td></tr>`).join('');
+    body = `<section class="panel"><h2>自动整理</h2><p class="muted">自动整理与文章/图片采集调度、评论调度独立。开启后在已有 Cron 触发的北京时间半点检查新文章，默认关闭，不会启动采集任务。</p><form class="inline-form" method="post" action="/admin/article-organizer/automatic">${csrfField(csrf)}<input type="hidden" name="enabled" value="${data.automaticEnabled ? '0' : '1'}"><button type="submit">${data.automaticEnabled ? '关闭自动整理' : '开启自动整理'}</button><span class="muted">当前：${data.automaticEnabled ? '已开启' : '已关闭'}</span></form></section><section class="panel"><h2>新增或修改识别规则</h2><p class="muted">规则保存后下次整理生效。正则表达式只用于标题归集或玩法同义词替换，无法解析的规则不会影响原始文章。</p><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}<div class="form-grid"><label>规则类型<select name="ruleType"><option value="gameplay_alias">玩法同义词</option><option value="title_alias">标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200"></label><label>替换内容<input name="replacement" required maxlength="200"></label><label>玩法标识<input name="gameplay" maxlength="100"></label></div><button type="submit">保存规则</button></form></section><section class="panel table-wrap"><h2>已配置规则</h2><table><thead><tr><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>状态</th><th>更新时间</th></tr></thead><tbody>${rules || '<tr><td colspan="6">暂无自定义规则。</td></tr>'}</tbody></table></section>`;
+  } else if (tab === 'records' || tab === 'history') {
+    const records = data.records.filter((row) => tab === 'history' ? String(row.verificationStatus) !== 'not_applicable' : true);
+    const rows = records.map((row) => `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${row.issueNo ?? '—'}</td><td>${organizerStatus(row.mark)}${row.missingKind ? ` / ${organizerStatus(row.missingKind)}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}</td><td>${organizerStatus(row.verificationStatus)}</td><td>${row.verifiedHitCount ?? '—'}</td></tr>`).join('');
+    const detailNotice = data.query?.number ? `<p class="notice success">正在查看号码 ${String(data.query.number).padStart(2, '0')} 的文章证据。</p>` : '';
+    body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
+  } else if (tab === 'frequency') {
+    const rows = data.series.filter((row) => Number(row.isReady ?? 0) === 1).flatMap((series) => organizerFrequency(series.frequencyJson).map((item) => `<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)}</td><td><a href="/admin/article-organizer?tab=records&seriesId=${Number(series.id ?? 0)}&number=${item.number}">${item.number.toString().padStart(2, '0')}</a></td><td>${item.count}</td><td><a href="/admin/articles/${Number(series.currentArticleId ?? 0)}">查看当期依据</a></td></tr>`));
+    body = `<section class="panel table-wrap"><h2>十期号码次数排序</h2><p class="muted">只显示已进入十期窗口且玩法已识别的系列。正选、排除和不中分开统计，号码次数不等同于未来概率。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>号码</th><th>次数</th><th>依据</th></tr></thead><tbody>${rows.join('') || '<tr><td colspan="7">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section>`;
+  } else {
+    const query = data.query?.q ?? '';
+    const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';
+    const selectionRows = tab === 'overview' ? (row: Record<string, unknown>) => `<td><input type="checkbox" name="seriesId" value="${Number(row.id ?? 0)}" form="organizer-delete-form" aria-label="选择整理系列"></td>` : () => '';
+    const rows = data.series.map((row) => `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`).join('');
+    const deletePanel = tab === 'overview' ? `<form id="organizer-delete-form" class="inline-form" method="post" action="/admin/article-organizer/delete" onsubmit="return confirm('确认删除所选整理系列？原始文章不会删除。')">${csrfField(csrf)}<button class="danger" type="submit">物理删除选中系列</button></form>` : '';
+    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(data.query?.sourceId ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>方向</th><th>窗口</th><th>实录</th><th>缺失</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 11 : 10}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
+  }
+  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${body}`;
+}
+
 export function settingsContent(session: AdminSession): string {
   const expiry = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
@@ -1026,6 +1078,7 @@ export function adminStylesheet(): Response {
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #ad6c19; }
     .dot[data-enabled="true"] { background: #218455; }
     .secondary { background: #fff; color: var(--primary); }
+    .danger { background: #9b342b; border-color: #9b342b; }
     .content { width: 100%; max-width: none; min-width: 0; padding: clamp(1rem, 3vw, 2.2rem); }
     .intro { margin: .45rem 0 1.35rem; }
     .article-center-nav { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 1rem; padding: .7rem; background: #eef5f4; border-radius: .55rem; }
