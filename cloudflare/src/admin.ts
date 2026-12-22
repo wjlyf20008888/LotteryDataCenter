@@ -16,7 +16,7 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
@@ -601,7 +601,14 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       break;
     }
     case '/admin/article-organizer': {
-      const data = await getArticleOrganizerData(env, url.searchParams);
+      let data: OrganizerData;
+      try {
+        data = await getArticleOrganizerData(env, url.searchParams);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('article_organizer_page_failed', error);
+        return errorResponse(`文章整理读取失败：${message}`, 503);
+      }
       const notice = url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
         : url.searchParams.has('deleted') ? `已物理删除 ${Number(url.searchParams.get('deleted') ?? 0)} 个整理系列，原始文章没有修改。`
         : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'
