@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifyOrganizerPrediction, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle } from '../src/article-organizer';
+import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle } from '../src/article-organizer';
 
 function article(id: number, issueNo: number, entries: Array<[number, string]>, columnId = 39, title = '【样例】平特一尾'): OrganizerArticle {
   const body = [
@@ -69,5 +69,39 @@ describe('article organizer rules', () => {
     const [result] = organizeArticleRecords([current], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(1);
+  });
+
+  it('excludes a pure image article using column metadata and title-only body text', () => {
+    const image: OrganizerArticle = {
+      id: 10, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89',
+      issueNo: 356, title: '356期特码王', bodyText: '356期特码王', bodyHtml: '<p>356期特码王</p><img src="image.jpg">', contentHash: 'image',
+    };
+    expect(hasEffectiveOrganizerText(image)).toBe(false);
+    expect(isEligibleOrganizerArticle(image)).toBe(false);
+  });
+
+  it('keeps mixed image/text material when the body has valid gameplay text', () => {
+    const mixed: OrganizerArticle = {
+      id: 11, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89',
+      issueNo: 356, title: '356期资料', bodyText: '356期资料\n平特一尾：【3尾】开 ??', bodyHtml: '<p>平特一尾：【3尾】</p><img src="image.jpg">', contentHash: 'mixed',
+    };
+    expect(hasEffectiveOrganizerText(mixed)).toBe(true);
+    expect(isEligibleOrganizerArticle(mixed)).toBe(true);
+  });
+
+  it('does not count pure image or comment rows as pending recognition', () => {
+    const image: OrganizerArticle = {
+      id: 12, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89', issueNo: 356,
+      title: '356期图片', bodyText: '356期图片', contentHash: 'image-2',
+    };
+    const comment: OrganizerArticle = {
+      id: 13, sourceId: 3, columnId: 22, columnName: '多说评论', columnKey: '多说评论', categoryKind: 'comment', issueNo: 356,
+      title: '评论', bodyText: '评论正文', contentHash: 'comment',
+    };
+    const stats = buildOrganizerScopeStats([image, comment], [{ gameplay: '待识别', isReady: 0, windowSpan: 1 }]);
+    expect(stats.rawMaterials).toBe(1);
+    expect(stats.validTextMaterials).toBe(0);
+    expect(stats.excludedImageMaterials).toBe(1);
+    expect(stats.pendingRecognitionSeriesCount).toBe(1);
   });
 });

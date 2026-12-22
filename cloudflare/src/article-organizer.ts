@@ -13,9 +13,12 @@ export interface OrganizerArticle {
   sourceId: number;
   columnId: number;
   columnName: string;
+  columnKey?: string;
+  categoryKind?: string;
   issueNo: number;
   title: string;
   bodyText: string;
+  bodyHtml?: string;
   contentHash: string;
 }
 
@@ -80,7 +83,20 @@ export interface OrganizerData {
   rules: Array<Record<string, unknown>>;
   query?: { q: string; sourceId: string; number?: string; seriesId?: string };
   automaticEnabled: boolean;
+  scopeStats: OrganizerScopeStats;
   message?: string;
+}
+
+export interface OrganizerScopeStats {
+  rawMaterials: number;
+  validTextMaterials: number;
+  excludedImageMaterials: number;
+  excludedCommentMaterials: number;
+  recognizedGameplayCount: number;
+  seriesCount: number;
+  readySeriesCount: number;
+  insufficientSeriesCount: number;
+  pendingRecognitionSeriesCount: number;
 }
 
 function clean(value: string): string {
@@ -93,6 +109,56 @@ function clean(value: string): string {
 
 function flat(value: string): string {
   return clean(value).replace(/[\p{P}\p{S}㊣]/gu, '');
+}
+
+const COMMENT_COLUMN_PATTERN = /评论|comment|ecomment/i;
+const IMAGE_COLUMN_PATTERN = /gallery|image|图库|彩图|刊图|黑白图|漫画|看图|图解|图片|图集/u;
+const EFFECTIVE_GAMEPLAY_TEXT_PATTERN = /(?:【[^】]{1,160}】|\d{1,3}\s*(?:码|肖|尾)|[一二三四五六七八九十百两]+\s*(?:码|肖|尾)|平码|特肖|特尾|杀肖|杀码|杀尾|杀大小|不中|单双|大小|家禽|野兽|[红蓝绿](?:波|单|双)|开\s*0?\d{1,2})/u;
+
+export function isOrganizerCommentArticle(article: Pick<OrganizerArticle, 'columnKey' | 'columnName' | 'categoryKind'>): boolean {
+  return article.categoryKind === 'comment' || COMMENT_COLUMN_PATTERN.test(`${article.columnKey ?? ''} ${article.columnName}`);
+}
+
+function isImageColumn(article: Pick<OrganizerArticle, 'columnKey' | 'columnName' | 'categoryKind'>): boolean {
+  return article.categoryKind === 'image' || IMAGE_COLUMN_PATTERN.test(`${article.columnKey ?? ''} ${article.columnName}`);
+}
+
+export function hasEffectiveOrganizerText(article: Pick<OrganizerArticle, 'title' | 'bodyText'>): boolean {
+  const body = article.bodyText.normalize('NFKC').trim();
+  if (!body) return false;
+  const withoutTitle = article.title.trim() ? body.split(article.title.trim()).join(' ').trim() : body;
+  if (!withoutTitle) return false;
+  return EFFECTIVE_GAMEPLAY_TEXT_PATTERN.test(withoutTitle);
+}
+
+export function isPureImageOrganizerArticle(article: OrganizerArticle): boolean {
+  return isImageColumn(article) && !hasEffectiveOrganizerText(article);
+}
+
+export function isEligibleOrganizerArticle(article: OrganizerArticle): boolean {
+  if (isOrganizerCommentArticle(article) || !article.bodyText.trim()) return false;
+  if (article.categoryKind && !['article', 'image'].includes(article.categoryKind)) return false;
+  // Image columns are allowed only when the body contains real gameplay text;
+  // a title plus an attached image is not an article for the organizer.
+  return !isPureImageOrganizerArticle(article);
+}
+
+export function buildOrganizerScopeStats(articles: ReadonlyArray<OrganizerArticle>, series: ReadonlyArray<Record<string, unknown>>): OrganizerScopeStats {
+  const nonComments = articles.filter((article) => !isOrganizerCommentArticle(article));
+  const eligible = nonComments.filter(isEligibleOrganizerArticle);
+  const imageMaterials = nonComments.filter(isPureImageOrganizerArticle);
+  const gameplayNames = new Set(series.map((row) => String(row.gameplay ?? '')).filter((value) => value && value !== '待识别'));
+  return {
+    rawMaterials: nonComments.length,
+    validTextMaterials: eligible.length,
+    excludedImageMaterials: imageMaterials.length,
+    excludedCommentMaterials: articles.length - nonComments.length,
+    recognizedGameplayCount: gameplayNames.size,
+    seriesCount: series.length,
+    readySeriesCount: series.filter((row) => Number(row.isReady ?? 0) === 1).length,
+    insufficientSeriesCount: series.filter((row) => Number(row.windowSpan ?? 0) < 10).length,
+    pendingRecognitionSeriesCount: series.filter((row) => String(row.gameplay ?? '') === '待识别').length,
+  };
 }
 
 export function normalizeOrganizerTitle(title: string, rules: ReadonlyArray<OrganizerRule> = []): string {
@@ -308,19 +374,19 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
 async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number): Promise<OrganizerArticle[]> {
   const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
       COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1)) AS columnId,
-      sc.name AS columnName,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.content_hash AS contentHash
+      sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
+      cat.kind AS categoryKind,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash
     FROM articles a
     JOIN sources s ON s.id=a.source_id
     JOIN source_columns sc ON sc.id=COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1))
     LEFT JOIN categories cat ON cat.id=a.category_id
     WHERE a.is_deleted=0 AND COALESCE(a.lottery_id,s.lottery_id)=? AND a.issue_no IS NOT NULL AND a.issue_no<=?
-      AND length(trim(a.body_text))>0 AND (cat.kind IS NULL OR cat.kind='article')
-      AND lower(sc.column_key) NOT LIKE '%comment%' AND sc.name NOT LIKE '%评论%'
+      AND a.issue_no>0
     ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, currentIssue).all<Record<string, unknown>>());
   return (rows.results ?? []).flatMap((row) => {
     const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
     if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
-    return [{ id: Number(row.id), sourceId, columnId, columnName: String(row.columnName ?? ''), issueNo, title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), contentHash: String(row.contentHash ?? '') }];
+    return [{ id: Number(row.id), sourceId, columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo, title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? '') }];
   });
 }
 
@@ -441,7 +507,8 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
   try {
     // Keep the four source reads sequential. They are small, but running them
     // concurrently adds avoidable pressure to the same Preview D1 database.
-    const articles = await readArticles(env, currentIssue);
+    const candidates = await readArticles(env, currentIssue);
+    const articles = candidates.filter(isEligibleOrganizerArticle);
     const rules = await readRules(env);
     const draws = await readDraws(env, currentIssue);
     const collectionStatuses = await readCollectionStatuses(env, currentIssue);
@@ -514,6 +581,7 @@ export async function runAutomaticOrganizerIfDue(env: Pick<Env, 'DB' | 'CURRENT_
 
 export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, search: URLSearchParams): Promise<OrganizerData> {
   const currentIssue = await readEffectiveCurrentIssue(env);
+  const candidates = currentIssue === undefined ? [] : await readArticles(env, currentIssue);
   const [lastRun, series, records, frequency, rules, automaticEnabled] = await Promise.all([
     env.DB.prepare('SELECT run_id AS runId,mode,status,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,error,started_at AS startedAt,finished_at AS finishedAt FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1').first<Record<string, unknown>>(),
     env.DB.prepare(`SELECT s.id,s.source_id AS sourceId,s.column_id AS columnId,src.name AS sourceName,c.name AS columnName,s.current_article_id AS currentArticleId,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,s.recognition_status AS recognitionStatus,s.reason,s.window_span AS windowSpan,s.real_count AS realCount,s.gap_count AS gapCount,s.is_ready AS isReady,s.frequency_json AS frequencyJson FROM article_organizer_series s JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id WHERE (?='' OR s.gameplay LIKE ? OR s.normalized_title LIKE ?) AND (?='' OR s.source_id=?) ORDER BY s.is_ready DESC,s.updated_at DESC`).bind(search.get('q') ?? '',`%${search.get('q') ?? ''}%`,`%${search.get('q') ?? ''}%`,search.get('sourceId') ?? '',search.get('sourceId') ?? '').all<Record<string, unknown>>(),
@@ -522,5 +590,6 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     env.DB.prepare('SELECT id,rule_type AS ruleType,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_type,sort_order,id').all<Record<string, unknown>>(),
     getOrganizerAutomaticSetting(env),
   ]);
-  return { currentIssue, lastRun, series: series.results ?? [], records: records.results ?? [], frequency: frequency.results ?? [], rules: rules.results ?? [], automaticEnabled, query: { q: search.get('q') ?? '', sourceId: search.get('sourceId') ?? '', number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '' } };
+  const seriesRows = series.results ?? [];
+  return { currentIssue, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequency.results ?? [], rules: rules.results ?? [], automaticEnabled, scopeStats: buildOrganizerScopeStats(candidates, seriesRows), query: { q: search.get('q') ?? '', sourceId: search.get('sourceId') ?? '', number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '' } };
 }

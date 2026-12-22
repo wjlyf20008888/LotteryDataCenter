@@ -996,7 +996,17 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   const lastRun = data.lastRun;
   const runSummary = lastRun ? `最近整理：${organizerStatus(lastRun.status)}，${escapeHtml(lastRun.mode ?? '')}，文章 ${Number(lastRun.articleCount ?? 0)} 篇，系列 ${Number(lastRun.seriesCount ?? 0)} 个，开始 ${adminDate(lastRun.startedAt == null ? null : String(lastRun.startedAt))}` : '尚未执行整理。';
   const runError = lastRun?.error ? `<p class="notice" role="alert">最近运行错误：${escapeHtml(lastRun.error)}</p>` : '';
-  const summary = `<section class="panel organizer-summary"><div class="metrics"><div class="metric panel"><span>当前有效期</span><strong>${data.currentIssue ?? '未确认'}</strong></div><div class="metric panel"><span>整理系列</span><strong>${data.series.length}</strong></div><div class="metric panel"><span>十期可统计</span><strong>${data.series.filter((row) => Number(row.isReady ?? 0) === 1).length}</strong></div><div class="metric panel"><span>待核对</span><strong>${data.series.filter((row) => String(row.recognitionStatus) !== 'recognized').length}</strong></div></div><p class="muted">${runSummary}</p>${runError}</section>`;
+  const scope = data.scopeStats;
+  const summary = `<section class="panel organizer-summary"><div class="metrics">${[
+    ['原始采集资料总数', scope.rawMaterials],
+    ['有效文字资料数量', scope.validTextMaterials],
+    ['已排除图片资料数量', scope.excludedImageMaterials],
+    ['已识别玩法数量', scope.recognizedGameplayCount],
+    ['归集系列数量', scope.seriesCount],
+    ['满十期系列数量', scope.readySeriesCount],
+    ['不足十期系列数量', scope.insufficientSeriesCount],
+    ['真正待识别系列数量', scope.pendingRecognitionSeriesCount],
+  ].map(([label, value]) => `<div class="metric panel"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><p class="muted">当前有效期：${escapeHtml(data.currentIssue ?? '未确认')}；评论资料不参与整理${scope.excludedCommentMaterials ? `，已排除 ${scope.excludedCommentMaterials} 条误入文章表的评论记录` : ''}。纯图片仅在栏目属性显示为图片类且正文没有有效玩法文字时排除；图文混合资料保留有效正文。</p><p class="muted">${runSummary}</p>${runError}</section>`;
   const actions = `<section class="panel"><div class="actions"><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button type="submit">立即整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理结果？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form></div><p class="muted">整理结果独立存储。原始文章、图片、评论和采集任务不会被修改。当前预测只进入十期记录，不计入历史核对。</p></section>`;
   let body = '';
   if (tab === 'settings') {
