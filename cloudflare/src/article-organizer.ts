@@ -361,15 +361,19 @@ async function waitForD1Recovery(milliseconds: number): Promise<void> {
   await new Promise<void>((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function withD1Retry<T>(operation: () => Promise<T>, attempts = 5): Promise<T> {
-  let delay = 250;
+async function withD1Retry<T>(operation: () => Promise<T>, attempts = 4): Promise<T> {
+  // D1 overload protection is a rolling ten-second window. A sub-second
+  // retry loop only repeats the same failure inside that window, so the first
+  // retry deliberately yields for longer than a normal transient network
+  // backoff.
+  let delay = 1500;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try {
       return await operation();
     } catch (error) {
       if (!isD1Overloaded(error) || attempt === attempts) throw error;
       await waitForD1Recovery(delay);
-      delay = Math.min(delay * 2, 4000);
+      delay = Math.min(delay * 2, 12000);
     }
   }
   throw new Error('d1_retry_exhausted');
@@ -379,7 +383,7 @@ async function runOrganizerBatches(db: Env['DB'], statements: D1PreparedStatemen
   const results: OrganizerBatchResult[] = [];
   for (let offset = 0; offset < statements.length; offset += chunkSize) {
     results.push(...await withD1Retry(() => db.batch(statements.slice(offset, offset + chunkSize))));
-    if (offset + chunkSize < statements.length) await waitForD1Recovery(100);
+    if (offset + chunkSize < statements.length) await waitForD1Recovery(500);
   }
   return results;
 }
@@ -391,7 +395,7 @@ async function deleteOrganizerTableInChunks(db: Env['DB'], table: 'article_organ
   for (;;) {
     const result = await withD1Retry(() => db.prepare(`DELETE FROM ${table} WHERE id IN (SELECT id FROM ${table} LIMIT 500)`).run());
     if (Number(result.meta.changes ?? 0) === 0) return;
-    await waitForD1Recovery(100);
+    await waitForD1Recovery(500);
   }
 }
 
