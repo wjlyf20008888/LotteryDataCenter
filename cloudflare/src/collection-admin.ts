@@ -167,48 +167,61 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
     FROM collection_tasks t LEFT JOIN sources s ON s.id=t.source_id LEFT JOIN source_columns c ON c.id=t.column_id
     WHERE t.id=?`).bind(taskId).first<Record<string, unknown>>();
   if (!task) return null;
-  const row = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,dispatch_state AS dispatchState,
-      runner_status AS runnerStatus,task_ids_json AS taskIdsJson,attempt_count AS attemptCount,
-      next_attempt_at AS nextAttemptAt,external_run_id AS externalRunId,runner_id AS runnerId,last_error AS lastError,
-      created_at AS createdAt,updated_at AS updatedAt,dispatch_requested_at AS dispatchRequestedAt,
-      dispatching_at AS dispatchingAt,github_accepted_at AS githubAcceptedAt,actions_queued_at AS actionsQueuedAt,
-      runner_started_at AS runnerStartedAt,collector_claimed_at AS collectorClaimedAt,
-      collector_completed_at AS collectorCompletedAt,github_run_url AS githubRunUrl,github_status AS githubStatus,
-      github_conclusion AS githubConclusion,last_http_status AS lastHttpStatus,last_error_code AS lastErrorCode
+    const row = await env.DB.prepare(`SELECT d.dispatch_key AS dispatchKey,d.status,d.dispatch_state AS dispatchState,
+      d.runner_status AS runnerStatus,d.task_ids_json AS taskIdsJson,d.attempt_count AS attemptCount,
+      d.next_attempt_at AS nextAttemptAt,d.external_run_id AS externalRunId,d.runner_id AS runnerId,d.last_error AS lastError,
+      d.created_at AS createdAt,d.updated_at AS updatedAt,d.dispatch_requested_at AS dispatchRequestedAt,
+      d.dispatching_at AS dispatchingAt,d.github_accepted_at AS githubAcceptedAt,d.actions_queued_at AS actionsQueuedAt,
+      d.runner_started_at AS runnerStartedAt,d.collector_claimed_at AS collectorClaimedAt,
+      d.collector_completed_at AS collectorCompletedAt,d.github_run_url AS githubRunUrl,d.github_status AS githubStatus,
+      d.github_conclusion AS githubConclusion,d.last_http_status AS lastHttpStatus,d.last_error_code AS lastErrorCode
     FROM collector_dispatches d
-    WHERE json_valid(d.task_ids_json)=1
+    JOIN dispatch_task_links l ON l.dispatch_key=d.dispatch_key
+    WHERE l.task_id=?
+    ORDER BY d.created_at DESC LIMIT 1`).bind(taskId).first<DispatchDetailRow>();
+  const legacyRow = row ?? await env.DB.prepare(`SELECT d.dispatch_key AS dispatchKey,d.status,d.dispatch_state AS dispatchState,
+      d.runner_status AS runnerStatus,d.task_ids_json AS taskIdsJson,d.attempt_count AS attemptCount,
+      d.next_attempt_at AS nextAttemptAt,d.external_run_id AS externalRunId,d.runner_id AS runnerId,d.last_error AS lastError,
+      d.created_at AS createdAt,d.updated_at AS updatedAt,d.dispatch_requested_at AS dispatchRequestedAt,
+      d.dispatching_at AS dispatchingAt,d.github_accepted_at AS githubAcceptedAt,d.actions_queued_at AS actionsQueuedAt,
+      d.runner_started_at AS runnerStartedAt,d.collector_claimed_at AS collectorClaimedAt,
+      d.collector_completed_at AS collectorCompletedAt,d.github_run_url AS githubRunUrl,d.github_status AS githubStatus,
+      d.github_conclusion AS githubConclusion,d.last_http_status AS lastHttpStatus,d.last_error_code AS lastErrorCode
+    FROM collector_dispatches d
+    WHERE NOT EXISTS (SELECT 1 FROM dispatch_task_links l WHERE l.dispatch_key=d.dispatch_key)
+      AND json_valid(d.task_ids_json)=1
       AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=?)
     ORDER BY d.created_at DESC LIMIT 1`).bind(taskId).first<DispatchDetailRow>();
-  if (!row) return { task, dispatch: null };
+  if (!legacyRow) return { task, dispatch: null };
   const activeRunId = typeof task.activeRunId === 'string' ? task.activeRunId : null;
   type CollectorRunDetail = { runId: string; status: string; statisticsJson: string; resumeState: string | null; error: string | null; createdAt: string };
   const runRows = await env.DB.prepare(`SELECT run_id AS runId,status,statistics_json AS statisticsJson,resume_state_json AS resumeState,error,created_at AS createdAt
       FROM collector_runs WHERE task_id=? ORDER BY created_at DESC LIMIT 20`).bind(taskId).all<CollectorRunDetail>();
-  const run = activeRunId
+    const run = activeRunId
     ? (runRows.results ?? []).find((candidate) => candidate.runId === activeRunId)
     : (() => {
       const candidates = (runRows.results ?? []).filter((candidate) => ['completed', 'partial', 'failed', 'rejected'].includes(candidate.status));
       const pool = candidates.length ? candidates : (runRows.results ?? []);
-      const dispatchTime = Date.parse(row.collectorClaimedAt ?? row.createdAt);
+      const dispatchTime = Date.parse(legacyRow.collectorClaimedAt ?? legacyRow.createdAt);
       return pool.sort((left, right) => {
         const leftDistance = Math.abs(Date.parse(left.createdAt) - dispatchTime);
         const rightDistance = Math.abs(Date.parse(right.createdAt) - dispatchTime);
         return leftDistance - rightDistance;
       })[0];
     })();
-  const state = asDispatchState(row.dispatchState);
+  const state = asDispatchState(legacyRow.dispatchState);
   const outcome = collectionOutcome(task.status, task.progress, state);
   const runStatistics = parseStatistics(run?.statisticsJson);
   const sourceUpdateStatus = sourceUpdateDiagnostic(task, runStatistics);
   const dispatch = {
-    ...row,
-    taskIds: parseTaskIds(row.taskIdsJson),
+    ...legacyRow,
+    taskIds: parseTaskIds(legacyRow.taskIdsJson),
     dispatchState: state,
-    dispatchLabel: dispatchDisplayLabel(row, state),
+    dispatchLabel: dispatchDisplayLabel(legacyRow, state),
     collectorStatus: run?.status ?? null,
     collectorStatusLabel: run ? (collectorRunStatusLabels[run.status] ?? run.status) : null,
     collectorRunId: run?.runId ?? null,
-    attempt: Number(row.attemptCount ?? 0),
+    attempt: Number(legacyRow.attemptCount ?? 0),
     issueEpoch: task.issueEpoch ?? null,
     runStatistics,
     runResumeState: run?.resumeState ?? null,
@@ -216,12 +229,12 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
     collectionOutcome: sourceUpdateStatus ? 'source_waiting_update' : outcome.code,
     collectionOutcomeLabel: sourceUpdateStatus ?? outcome.label,
     sourceUpdateStatus,
-    actionsRunId: row.externalRunId,
+    actionsRunId: legacyRow.externalRunId,
     durations: {
-      dispatchMs: durationMs(row.dispatchRequestedAt ?? row.createdAt, row.githubAcceptedAt ?? undefined),
-      queueMs: durationMs(row.actionsQueuedAt ?? row.githubAcceptedAt ?? undefined, row.runnerStartedAt ?? undefined),
-      collectionMs: durationMs(row.collectorClaimedAt ?? row.runnerStartedAt ?? undefined, row.collectorCompletedAt ?? undefined),
-      totalMs: durationMs(row.dispatchRequestedAt ?? row.createdAt, row.collectorCompletedAt ?? undefined),
+      dispatchMs: durationMs(legacyRow.dispatchRequestedAt ?? legacyRow.createdAt, legacyRow.githubAcceptedAt ?? undefined),
+      queueMs: durationMs(legacyRow.actionsQueuedAt ?? legacyRow.githubAcceptedAt ?? undefined, legacyRow.runnerStartedAt ?? undefined),
+      collectionMs: durationMs(legacyRow.collectorClaimedAt ?? legacyRow.runnerStartedAt ?? undefined, legacyRow.collectorCompletedAt ?? undefined),
+      totalMs: durationMs(legacyRow.dispatchRequestedAt ?? legacyRow.createdAt, legacyRow.collectorCompletedAt ?? undefined),
     },
   };
   return { task, dispatch };
@@ -246,11 +259,8 @@ export async function getCollectionQueueSummary(env: Env): Promise<Record<string
   const waiting = await env.DB.prepare(`SELECT COUNT(*) AS count
     FROM collection_tasks t
     WHERE t.status='queued'
-      AND NOT EXISTS (
-        SELECT 1 FROM collector_dispatches d
-        WHERE json_valid(d.task_ids_json)=1
-          AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=t.id)
-      )`).first<{ count: number }>();
+      AND NOT EXISTS (SELECT 1 FROM dispatch_task_links l WHERE l.task_id=t.id)
+    `).first<{ count: number }>();
   const dispatchCounts = await env.DB.prepare(`SELECT
       SUM(CASE WHEN dispatch_state IN ('pending','dispatching','accepted','queued','starting') THEN 1 ELSE 0 END) AS githubQueued,
       SUM(CASE WHEN dispatch_state='running' THEN 1 ELSE 0 END) AS githubRunning,
@@ -290,8 +300,9 @@ export async function deleteCollectionTasks(env: Env, rawTaskIds: number[]): Pro
         (SELECT COUNT(*) FROM collector_ingest_ledger l WHERE l.task_id=t.id) AS ledgerCount,
         (SELECT COUNT(*) FROM collection_article_stage s WHERE s.task_id=t.id) AS stageCount,
         (SELECT COUNT(*) FROM image_upload_grants g WHERE g.task_id=t.id) AS grantCount,
-        (SELECT COUNT(*) FROM collector_dispatches d WHERE json_valid(d.task_ids_json)=1
-          AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=t.id)) AS dispatchCount
+        (SELECT COUNT(*) FROM dispatch_task_links l WHERE l.task_id=t.id)
+          + (SELECT COUNT(*) FROM collector_dispatches d WHERE NOT EXISTS (SELECT 1 FROM dispatch_task_links l WHERE l.dispatch_key=d.dispatch_key)
+             AND json_valid(d.task_ids_json)=1 AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=t.id)) AS dispatchCount
       FROM collection_tasks t WHERE t.id=?`).bind(taskId).first<{
         id: number; status: string; runCount: number; ledgerCount: number; stageCount: number; grantCount: number; dispatchCount: number;
       }>();
@@ -325,11 +336,8 @@ export async function deleteCollectionTasks(env: Env, rawTaskIds: number[]): Pro
         AND NOT EXISTS (SELECT 1 FROM collector_ingest_ledger l WHERE l.task_id=collection_tasks.id)
         AND NOT EXISTS (SELECT 1 FROM collection_article_stage s WHERE s.task_id=collection_tasks.id)
         AND NOT EXISTS (SELECT 1 FROM image_upload_grants g WHERE g.task_id=collection_tasks.id)
-        AND NOT EXISTS (
-          SELECT 1 FROM collector_dispatches d
-          WHERE json_valid(d.task_ids_json)=1
-            AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER)=collection_tasks.id)
-        )`).bind(taskId).run();
+        AND NOT EXISTS (SELECT 1 FROM dispatch_task_links l WHERE l.task_id=collection_tasks.id)
+        `).bind(taskId).run();
     if (deletedRow.meta.changes === 1) deleted.push(taskId);
     else skipped.push({ id: taskId, reason: '任务状态或关联记录已变化，未删除' });
   }
@@ -348,10 +356,6 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
       id: number; taskKey: string; columnId: number | null; status: string; leaseToken: string | null; leaseExpiresAt: string | null;
     }>();
   const byId = new Map((rows.results ?? []).map((row) => [row.id, row]));
-  const dispatchRows = await env.DB.prepare(`SELECT dispatch_key AS dispatchKey,status,runner_status AS runnerStatus,task_ids_json AS taskIdsJson,
-      next_attempt_at AS nextAttemptAt,created_at AS createdAt
-    FROM collector_dispatches`).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string; nextAttemptAt: string | null; createdAt: string }>();
-  const dispatches = dispatchRows.results ?? [];
   const eligible = taskIds.filter((taskId) => {
     if (!byId.has(taskId)) {
       skipped.push({ id: taskId, reason: '任务不存在' });
@@ -360,6 +364,18 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
     return true;
   });
   if (!eligible.length) return { deleted, skipped };
+  const dispatchRows = await env.DB.prepare(`SELECT DISTINCT d.dispatch_key AS dispatchKey,d.status,d.runner_status AS runnerStatus,d.task_ids_json AS taskIdsJson,
+      d.next_attempt_at AS nextAttemptAt,d.created_at AS createdAt
+    FROM collector_dispatches d JOIN dispatch_task_links l ON l.dispatch_key=d.dispatch_key
+    WHERE l.task_id IN (${eligible.map(() => '?').join(',')})`).bind(...eligible).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string; nextAttemptAt: string | null; createdAt: string }>();
+  const linkedDispatches = dispatchRows.results ?? [];
+  const legacyDispatchRows = await env.DB.prepare(`SELECT DISTINCT d.dispatch_key AS dispatchKey,d.status,d.runner_status AS runnerStatus,d.task_ids_json AS taskIdsJson,
+      d.next_attempt_at AS nextAttemptAt,d.created_at AS createdAt
+    FROM collector_dispatches d
+    WHERE NOT EXISTS (SELECT 1 FROM dispatch_task_links l WHERE l.dispatch_key=d.dispatch_key)
+      AND json_valid(d.task_ids_json)=1
+      AND EXISTS (SELECT 1 FROM json_each(d.task_ids_json) j WHERE CAST(j.value AS INTEGER) IN (${eligible.map(() => '?').join(',')}))`).bind(...eligible).all<{ dispatchKey: string; status: string; runnerStatus: string; taskIdsJson: string; nextAttemptAt: string | null; createdAt: string }>();
+  const dispatches = [...linkedDispatches, ...(legacyDispatchRows.results ?? [])];
   const eligibleSet = new Set(eligible);
   const statements: D1PreparedStatement[] = [];
   for (const dispatch of dispatches) {
@@ -369,6 +385,8 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
     if (remaining.length) {
       statements.push(env.DB.prepare('UPDATE collector_dispatches SET task_ids_json=?,updated_at=? WHERE dispatch_key=?')
         .bind(JSON.stringify(remaining), now, dispatch.dispatchKey));
+      const removedIds = ids.filter((id) => eligibleSet.has(id));
+      if (removedIds.length) statements.push(env.DB.prepare(`DELETE FROM dispatch_task_links WHERE dispatch_key=? AND task_id IN (${removedIds.map(() => '?').join(',')})`).bind(dispatch.dispatchKey, ...removedIds));
     } else {
       statements.push(env.DB.prepare('DELETE FROM collector_dispatches WHERE dispatch_key=?').bind(dispatch.dispatchKey));
     }

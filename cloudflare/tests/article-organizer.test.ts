@@ -1,0 +1,107 @@
+import { describe, expect, it } from 'vitest';
+import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle } from '../src/article-organizer';
+
+function article(id: number, issueNo: number, entries: Array<[number, string]>, columnId = 39, title = '【样例】平特一尾'): OrganizerArticle {
+  const body = [
+    `${issueNo}期：${title}`,
+    ...entries.map(([entryIssue, pick]) => `${entryIssue}期 ${title}：【${pick}】开 ${entryIssue === issueNo ? '??' : '07'} 准`),
+    '上一篇：无关导航内容',
+    '下一篇：不应进入正文',
+  ].join('\n');
+  return { id, sourceId: 4, columnId, columnName: `栏目${columnId}`, issueNo, title: `${issueNo}期：${title}`, bodyText: body, contentHash: `hash-${id}` };
+}
+
+describe('article organizer rules', () => {
+  it('normalizes issue prefixes without changing the meaningful title', () => {
+    expect(normalizeOrganizerTitle('2026年第356期：平特一尾【已更新】')).toBe('平特一尾');
+  });
+
+  it('recognizes selected, excluded and pending gameplay separately', () => {
+    expect(classifyOrganizerPrediction('3尾', '平特一尾', '标题').direction).toBe('正选');
+    expect(classifyOrganizerPrediction('4尾', '绝杀一尾', '绝杀一尾').direction).toBe('排除');
+    expect(classifyOrganizerPrediction('01,02,03', '五不中', '五不中').direction).toBe('不中');
+    expect(classifyOrganizerPrediction('春夏', '混合属性', '混合属性').direction).toBe('待核');
+  });
+
+  it('keeps a ten-issue window, records missing periods, and excludes the current prediction from verification', () => {
+    const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
+    const prior = article(2, 355, [[355, '7尾'], [353, '4尾'], [346, '9尾']]);
+    const [result] = organizeArticleRecords([current, prior, current, prior], 356);
+    expect(result.windowSpan).toBe(10);
+    expect(result.realCount).toBe(3);
+    expect(result.gapCount).toBe(7);
+    expect(result.ready).toBe(true);
+    expect(result.records[0].mark).toBe('prediction');
+    expect(result.records[0].verificationStatus).toBe('not_applicable');
+    expect(result.records[2].mark).toBe('missing');
+    expect(result.records[2].missingKind).toBe('not_collected');
+    expect(result.records[0].numbers).toEqual([3, 13, 23, 33, 43]);
+  });
+
+  it('does not backfill periods before a series first appears', () => {
+    const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
+    const [result] = organizeArticleRecords([current], 356);
+    expect(result.windowSpan).toBe(2);
+    expect(result.records.map((record) => record.issueNo)).toEqual([356, 355]);
+    expect(result.records.every((record) => record.mark !== 'missing')).toBe(true);
+  });
+
+  it('keeps collection failure and source omission as different missing evidence', () => {
+    const current = article(1, 356, [[356, '3尾'], [355, '7尾'], [346, '9尾']]);
+    const statuses = new Map<string, 'failed' | 'completed'>([
+      ['4|39|354', 'failed'],
+      ['4|39|353', 'completed'],
+    ]);
+    const [result] = organizeArticleRecords([current], 356, [], new Map(), statuses);
+    expect(result.records[2].missingKind).toBe('collection_failure');
+    expect(result.records[3].missingKind).toBe('source_omission');
+  });
+
+  it('does not merge same titles from different source columns', () => {
+    const first = article(1, 356, [[356, '3尾']], 39);
+    const second = article(2, 356, [[356, '3尾']], 40);
+    expect(organizeArticleRecords([first, second], 356)).toHaveLength(2);
+  });
+
+  it('marks historical records against confirmed draw numbers', () => {
+    const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
+    const draws = new Map([[355, [7, 18, 22, 31, 40, 45, 49]]]);
+    const [result] = organizeArticleRecords([current], 356, [], draws);
+    expect(result.records[1].verificationStatus).toBe('verified_hit');
+    expect(result.records[1].verifiedHitCount).toBe(1);
+  });
+
+  it('excludes a pure image article using column metadata and title-only body text', () => {
+    const image: OrganizerArticle = {
+      id: 10, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89',
+      issueNo: 356, title: '356期特码王', bodyText: '356期特码王', bodyHtml: '<p>356期特码王</p><img src="image.jpg">', contentHash: 'image',
+    };
+    expect(hasEffectiveOrganizerText(image)).toBe(false);
+    expect(isEligibleOrganizerArticle(image)).toBe(false);
+  });
+
+  it('keeps mixed image/text material when the body has valid gameplay text', () => {
+    const mixed: OrganizerArticle = {
+      id: 11, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89',
+      issueNo: 356, title: '356期资料', bodyText: '356期资料\n平特一尾：【3尾】开 ??', bodyHtml: '<p>平特一尾：【3尾】</p><img src="image.jpg">', contentHash: 'mixed',
+    };
+    expect(hasEffectiveOrganizerText(mixed)).toBe(true);
+    expect(isEligibleOrganizerArticle(mixed)).toBe(true);
+  });
+
+  it('does not count pure image or comment rows as pending recognition', () => {
+    const image: OrganizerArticle = {
+      id: 12, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89', issueNo: 356,
+      title: '356期图片', bodyText: '356期图片', contentHash: 'image-2',
+    };
+    const comment: OrganizerArticle = {
+      id: 13, sourceId: 3, columnId: 22, columnName: '多说评论', columnKey: '多说评论', categoryKind: 'comment', issueNo: 356,
+      title: '评论', bodyText: '评论正文', contentHash: 'comment',
+    };
+    const stats = buildOrganizerScopeStats([image, comment], [{ gameplay: '待识别', isReady: 0, windowSpan: 1 }]);
+    expect(stats.rawMaterials).toBe(1);
+    expect(stats.validTextMaterials).toBe(0);
+    expect(stats.excludedImageMaterials).toBe(1);
+    expect(stats.pendingRecognitionSeriesCount).toBe(1);
+  });
+});

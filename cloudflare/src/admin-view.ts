@@ -3,14 +3,17 @@ import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, 
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
-import type { CollectionControlSetting } from './collection-control';
+import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
+import type { OrganizerData } from './article-organizer';
+import type { ResourceUsageSnapshot } from './resource-monitor';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
   { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
   { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及当前来源下的采集分栏目。' },
+  { path: '/admin/article-organizer', title: '文章整理', group: '资料管理', description: '按真实文章正文识别玩法、归集标题并核对十期资料。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
   { path: '/admin/schedule', title: '采集调度', group: '采集管理', description: '统一控制自动调度、GitHub 分发和 Preview Collector 执行授权。' },
@@ -188,12 +191,58 @@ export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): 
   return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;
 }
 
+export function resourceMonitorContent(snapshot: ResourceUsageSnapshot): string {
+  const fmt = (value: number): string => value.toLocaleString('zh-CN');
+  const officialValue = (key: string): unknown => snapshot.official.latest?.[key];
+  const officialNumber = (key: string): number | null => {
+    const value = officialValue(key);
+    return value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
+  };
+  const officialMetric = (label: string, key: string, suffix = '') => {
+    const value = officialNumber(key);
+    return `<div><strong>${label}</strong><b>${value === null ? '—' : `${fmt(value)}${suffix}`}</b></div>`;
+  };
+  const quotaPercent = (usedKey: string, limitKey: string): number | null => {
+    const used = officialNumber(usedKey);
+    const limit = officialNumber(limitKey);
+    return used === null || limit === null || limit <= 0 ? null : (used / limit) * 100;
+  };
+  const quotaAlert = (label: string, usedKey: string, limitKey: string): string => {
+    const percent = quotaPercent(usedKey, limitKey);
+    if (percent === null) return '';
+    const level = percent >= 95 ? '95% 严重' : percent >= 80 ? '80% 警告' : percent >= 50 ? '50% 提醒' : '正常';
+    return `<li>${label}：${percent.toFixed(1)}%，${level}</li>`;
+  };
+  const daily = snapshot.recent.map((row) => `<tr><td>${escapeHtml(row.date)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const operations = snapshot.operations.map((row) => `<tr><td>${escapeHtml(row.operation)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const official = snapshot.official.latest;
+  const officialPanel = `<section class="panel"><h2>官方账户统计（独立导入）</h2><p class="muted">${escapeHtml(snapshot.official.message)}${official ? ` 来源：${escapeHtml(String(official.sourceLabel ?? '未标注'))}；统计区间：${escapeHtml(String(official.periodStart ?? '—'))} 至 ${escapeHtml(String(official.periodEnd ?? '—'))}；核验时间：${escapeHtml(String(official.verifiedAt ?? '—'))}` : ''}</p>${snapshot.official.available ? `<div class="stats-grid">${officialMetric('D1读取行', 'd1RowsRead')}${officialMetric('D1写入行', 'd1RowsWritten')}${officialMetric('Workers请求', 'workersRequests')}${officialMetric('Workers CPU（毫秒）', 'workersCpuMs')}${officialMetric('R2对象', 'r2Objects')}${officialMetric('R2容量（字节）', 'r2Bytes')}${officialMetric('R2读取请求', 'r2GetRequests')}${officialMetric('R2写入请求', 'r2PutRequests')}${officialMetric('GitHub运行次数', 'githubRuns')}${officialMetric('GitHub失败次数', 'githubFailedRuns')}</div><ul>${quotaAlert('D1读取', 'd1RowsRead', 'd1ReadLimit')}${quotaAlert('D1写入', 'd1RowsWritten', 'd1WriteLimit') || '<li>暂无可计算的配额告警</li>'}</ul>` : '<p class="notice">暂无已验证的官方账户统计。此处不会用 Worker 内部业务计数推算 D1、Workers、R2 或 GitHub 用量。</p>'}</section>`;
+  return `${officialPanel}<section class="panel"><h2>D1业务用量（低开销记录）</h2><p class="muted">${escapeHtml(snapshot.message ?? '')}</p>${snapshot.available ? `<div class="stats-grid"><div><strong>今日读取行</strong><b>${fmt(snapshot.today.rowsRead)}</b></div><div><strong>今日写入行</strong><b>${fmt(snapshot.today.rowsWritten)}</b></div><div><strong>今日查询次数</strong><b>${fmt(snapshot.today.queryCount)}</b></div></div>` : '<p class="notice">监控数据表尚未可用。</p>'}</section><section class="panel"><h2>近30天趋势</h2><div class="table-wrap"><table><thead><tr><th>日期</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${daily || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近7天业务操作排行</h2><div class="table-wrap"><table><thead><tr><th>操作</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${operations || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>统计边界</h2><p class="muted">该页面不读取 Secrets，不调用账户级 Analytics，不把监控查询冒充为完整套餐额度。官方账户统计必须通过已核验的外部导入写入独立表；Worker 内部 meta.rows_read/written 只用于业务操作归因。</p></section>`;
+}
+
 function commentCleanupPanel(csrf: string, retention: CommentRetentionSettings, cleanup?: CommentCleanupResult): string {
   const preview = cleanup ? `<section class="panel"><strong>评论清理预估：${escapeHtml(cleanup.startDate)} 至 ${escapeHtml(cleanup.endDate)}</strong><p class="muted">将删除 ${cleanup.commentCount} 条评论，涉及 ${cleanup.imageCount} 张评论图片；共享图片不会删除。</p>${cleanup.status === 'preview' ? `<form class="config-form" method="post" action="/admin/comments/cleanup/execute"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="cleanupId" value="${escapeHtml(cleanup.cleanupId)}"><input type="hidden" name="confirmed" value="yes"><button type="submit"${cleanup.commentCount ? '' : ' disabled'}>确认物理删除这些评论</button></form>` : `<p class="muted">状态：${escapeHtml(cleanup.status)}；已删除评论 ${cleanup.deletedCount}，图片 ${cleanup.imageDeletedCount}，图片失败 ${cleanup.imageFailedCount}${cleanup.error ? `；错误：${escapeHtml(cleanup.error)}` : ''}</p>`}</section>` : '';
   return `<section class="panel"><h2>评论保留与物理清理</h2><p class="muted">评论独立于文章资料保留；按北京时间评论发布时间清理，缺少发布时间时使用首次采集时间。默认保留 4 天，自动清理默认关闭。</p><form class="config-form" method="post" action="/admin/comments/retention"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>保留天数<input name="retentionDays" type="number" min="1" max="3650" value="${retention.retentionDays}" required></label><label><input type="checkbox" name="enabled" value="1"${retention.enabled ? ' checked' : ''}> 启用每天北京时间 02:00 自动清理</label></div><button type="submit">保存评论清理设置</button></form><form class="config-form" method="post" action="/admin/comments/cleanup/preview"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>起始日期<input name="startDate" type="date" required></label><label>结束日期<input name="endDate" type="date" required></label><label>清理原因<input name="reason" maxlength="500" required placeholder="例如：手动删除过期评论"></label></div><button type="submit">预估待删除评论</button></form>${preview}</section>`;
 }
 
-export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; autoEnabled: boolean; retention: CommentRetentionSettings; cleanup?: CommentCleanupResult }): string {
+function durationText(milliseconds: number | null): string {
+  if (milliseconds === null || !Number.isFinite(milliseconds) || milliseconds < 0) return '—';
+  const totalSeconds = Math.floor(milliseconds / 1000);
+  if (totalSeconds < 60) return `${totalSeconds}秒`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  if (minutes < 60) return `${minutes}分${seconds}秒`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}小时${minutes % 60}分`;
+}
+
+function elapsedSince(value: string | null): number | null {
+  if (!value) return null;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? Math.max(0, Date.now() - timestamp) : null;
+}
+
+export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; commentScheduler: CommentSchedulerControlSetting; retention: CommentRetentionSettings; cleanup?: CommentCleanupResult }): string {
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/comments?offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
   const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/comments?offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
   const cards = result.items.length ? result.items.map((item) => `<article class="comment-card"><header><strong>${escapeHtml(item.author)}</strong><span class="muted">${escapeHtml(formatBeijingDateTime(String(item.postedAt ?? '')))}</span><span class="dispatch-badge">${escapeHtml(adminLabel(commentCategoryLabels, item.category))}</span></header><p>${escapeHtml(item.bodyText)}</p><footer><span class="muted">${escapeHtml(String(item.sourceName ?? ''))} / ${escapeHtml(String(item.columnName ?? ''))} · ${item.issueNo ?? '期号未知'} · ${escapeHtml(adminLabel(commentFilterStateLabels, item.filterState))}</span><a href="${escapeHtml(String(item.sourceUrl ?? '#'))}" rel="noreferrer noopener">原文</a></footer></article>`).join('') : '<p class="muted">暂无评论记录；请先创建绑定多说评论入口的来源栏目。</p>';
@@ -210,11 +259,60 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
   const syncNotice = query.syncStatus ? `<section class="panel"><strong>本次手动采集：${escapeHtml(runLabels[query.syncStatus] ?? query.syncStatus)}</strong><p class="muted">Run：${escapeHtml(query.syncRunId ?? '未生成')}${query.syncInserted === undefined ? '' : `；新增 ${query.syncInserted} 条`}${query.syncUpdated === undefined ? '' : `；更新 ${query.syncUpdated} 条`}${query.syncDeduplicated === undefined ? '' : `；去重 ${query.syncDeduplicated} 条`}${query.syncContinuations === undefined ? '' : `；已续采 ${query.syncContinuations} 批`}${query.syncError ? `；错误：${escapeHtml(query.syncError)}` : ''}</p></section>` : '';
   const cursorResetNotice = query.cursorReset ? `<section class="panel"><strong>评论同步游标已重置</strong><p class="muted">栏目：${escapeHtml(query.cursorResetColumn ?? '已选栏目')}。现在请点击“立即采集”，系统才会从源站第一批开始重新扫描；重置本身不会自动采集。</p></section>` : '';
   const statusCards = data.columns.length ? data.columns.map((column) => {
-    const stateLabel = column.status === 'backoff' && !column.lastError && column.backoffSeconds === 0 ? '部分完成，等待续采' : (stateLabels[column.status] ?? column.status);
-    return `<article class="panel"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>最近运行：</strong>${escapeHtml(runLabels[column.lastRunStatus ?? ''] ?? column.lastRunStatus ?? '—')} ${escapeHtml(formatBeijingDateTime(column.lastRunFinishedAt ?? column.lastRunStartedAt))}；<strong>新增：</strong>${column.lastRunInserted}；<strong>更新：</strong>${column.lastRunUpdated}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}</article>`;
+    const heartbeatAge = elapsedSince(column.stateUpdatedAt);
+    const runAge = elapsedSince(column.lastRunStartedAt);
+    const stalled = column.status === 'running' && column.lastRunStatus === 'running' && heartbeatAge !== null && heartbeatAge >= 120_000;
+    const stateLabel = stalled ? `已卡住（${durationText(heartbeatAge)}无心跳）` : column.status === 'backoff' && !column.lastError && column.backoffSeconds === 0 ? '部分完成，等待续采' : (stateLabels[column.status] ?? column.status);
+    const phase = column.lastRunStatus === 'running'
+      ? (column.lastRunPagesScanned > 0 ? `正在处理第 ${column.lastRunPagesScanned} 页` : '正在发现评论服务或等待首个响应')
+      : column.lastRunStatus === 'partial' ? '已保存游标，等待下一批' : column.lastRunStatus === 'completed' ? '本轮扫描完成' : column.lastRunStatus === 'failed' ? '本轮失败，等待处理' : '尚未运行';
+    const runId = column.lastRunId ?? '未生成';
+    const action = stalled ? `<form class="inline-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="commentColumn" value="${escapeHtml(`${column.sourceId}:${column.columnId}`)}"><button type="submit">恢复卡住任务并继续</button></form>` : '';
+    return `<article class="panel" data-comment-status-card="${escapeHtml(`${column.sourceId}:${column.columnId}`)}" data-comment-running="${column.status === 'running' ? 'true' : 'false'}"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>当前阶段：</strong>${escapeHtml(phase)}；<strong>Run：</strong><code>${escapeHtml(runId)}</code></p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>运行时长：</strong>${escapeHtml(durationText(runAge))}；<strong>最后心跳：</strong>${escapeHtml(formatBeijingDateTime(column.stateUpdatedAt))}（${escapeHtml(durationText(heartbeatAge))}前）</p><p class="muted"><strong>本批：</strong>扫描 ${column.lastRunPagesScanned} 页、发现 ${column.lastRunDiscovered} 条、新增 ${column.lastRunInserted} 条、更新 ${column.lastRunUpdated} 条；<strong>游标：</strong>${escapeHtml(column.cursorKey ?? '—')}；<strong>下次续采：</strong>${escapeHtml(formatBeijingDateTime(column.nextRunAt))}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}${action}</article>`;
   }).join('') : '<section class="panel"><p class="muted">没有启用且已批准的“多说评论”来源栏目。</p></section>';
-  const autoText = data.autoEnabled ? '自动评论调度已开启；手动采集仍使用独立入口。' : '自动评论调度已关闭；管理员仍可执行一次手动增量采集。';
-  return `${syncNotice}${cursorResetNotice}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 不创建 GitHub Actions 任务，使用持久化游标续采，只有真实 Run 结束后才显示完成。</p><form class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集</button></form><form class="config-form" method="post" action="/admin/comments/sync/reset-cursor" onsubmit="return confirm('仅重置所选评论栏目的同步游标，不删除评论；下一次手动采集将从源站第一批开始扫描。确认继续？')"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>测试回采栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><button class="secondary" type="submit"${data.columns.length ? '' : ' disabled'}>重置游标（测试回采）</button><p class="muted">此操作不会自动采集，也不会开启自动调度。重置后请再点击“立即采集”。</p></form></section>${statusCards}${commentCleanupPanel(csrf, data.retention, data.cleanup)}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>`;
+  const commentControl = data.commentScheduler;
+  const autoText = commentControl.effective ? '评论自动调度已开启；手动采集仍使用独立入口。' : '评论自动调度已关闭；管理员仍可执行手动增量采集。';
+  const commentControlPanel = `<section class="panel"><h2>评论自动调度</h2><p class="muted">这是评论唯一的自动调度开关。文章/图片总调度、GitHub 分发和 Collector 授权不会控制评论；手动采集也不受此开关影响。${commentControl.lastError ? `当前结果：${escapeHtml(commentControl.lastResult)}；${escapeHtml(commentControl.lastError)}` : ''}</p><form class="inline-form" method="post" action="/admin/schedule/comment-control"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="enabled" value="${commentControl.enabled ? '0' : '1'}"><button type="submit">${commentControl.enabled ? '关闭评论自动调度' : '开启评论自动调度'}</button><span class="muted">当前：${commentControl.effective ? '已生效' : commentControl.enabled ? '受环境门禁阻断' : '已关闭'}</span></form></section>`;
+  const syncScript = `<script>
+(() => {
+  const form = document.getElementById('comment-sync-form');
+  const button = form && form.querySelector('button[type="submit"]');
+  const progress = document.getElementById('comment-sync-progress');
+  if (!form || !button || !progress) return;
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    button.disabled = true;
+    const csrf = form.querySelector('input[name="csrf"]').value;
+    const commentColumn = form.querySelector('select[name="commentColumn"]').value;
+    const currentIssue = form.querySelector('input[name="currentIssue"]').value;
+    const totals = { inserted: 0, updated: 0, deduplicated: 0 };
+    const deadline = Date.now() + 30 * 60 * 1000;
+    let batch = 0;
+    try {
+      while (Date.now() < deadline) {
+        batch += 1;
+        progress.textContent = '正在执行第 ' + batch + ' 批，等待真实 Run 返回…';
+        const response = await fetch('/api/admin/comment-sync', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ commentColumn, currentIssue: currentIssue ? Number(currentIssue) : undefined }) });
+        const result = await response.json();
+        totals.inserted += Number(result.inserted || 0); totals.updated += Number(result.updated || 0); totals.deduplicated += Number(result.deduplicated || 0);
+        progress.textContent = '第 ' + batch + ' 批：' + String(result.status || 'unknown') + '；新增 ' + totals.inserted + '；更新 ' + totals.updated + '；去重 ' + totals.deduplicated + '；Run ' + String(result.runId || '未生成');
+        if (result.status === 'completed') { progress.textContent += '；已完成全部可用增量。'; break; }
+        if (result.status === 'failed' || result.status === 'busy' || result.status === 'disabled' || !response.ok) { progress.textContent += '；错误：' + String(result.error || response.statusText || result.status); break; }
+        await sleep(800);
+      }
+      if (Date.now() >= deadline) progress.textContent += '；达到本次页面续采时间，游标已保存，可再次点击继续。';
+    } catch (error) {
+      progress.textContent = '请求异常，游标已保存：' + String(error && error.message ? error.message : error);
+    } finally {
+      button.disabled = false;
+      window.setTimeout(() => window.location.reload(), 1200);
+    }
+  });
+  if (document.querySelector('[data-comment-running="true"]')) window.setTimeout(() => window.location.reload(), 10000);
+})();
+</script>`;
+  return `${syncNotice}${cursorResetNotice}${commentControlPanel}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 不创建 GitHub Actions 任务；每批独立请求并实时显示 Run、阶段、游标和累计数量，直到完成或出现真实错误。</p><form id="comment-sync-form" class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集</button><p id="comment-sync-progress" class="muted" role="status"></p></form><form class="config-form" method="post" action="/admin/comments/sync/reset-cursor" onsubmit="return confirm('仅重置所选评论栏目的同步游标，不删除评论；下一次手动采集将从源站第一批开始扫描。确认继续？')"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>测试回采栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><button class="secondary" type="submit"${data.columns.length ? '' : ' disabled'}>重置游标（测试回采）</button><p class="muted">此操作不会自动采集，也不会开启自动调度。重置后请再点击“立即采集”。</p></form></section>${statusCards}${commentCleanupPanel(csrf, data.retention, data.cleanup)}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>${syncScript}`;
 }
 
 function adminDate(value: string | null | undefined): string {
@@ -514,7 +612,8 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
         <label>标题选择器<input name="titleSelector" required></label>
         <label>正文选择器<input name="bodySelector" required></label>
       </div>
-      <label><input type="checkbox" name="autoScheduleEnabled" value="1" checked> 启用自动调度</label>
+      <label><input type="checkbox" name="autoScheduleEnabled" value="1" checked> 启用自动调度（文章/图片栏目）</label>
+      <p class="muted">多说评论不使用此栏目开关；评论自动调度请到“采集调度”页使用独立开关。</p>
       <button type="submit">新增栏目</button>
     </form>
     <form class="config-form compact" action="/admin/sources/${source.id}/columns/bulk-create" method="post">
@@ -528,6 +627,7 @@ function sourceEditForm(source: SourceOverview, csrf: string): string {
 
 function columnEditForm(column: SourceOverview['columns'][number], csrf: string): string {
   const schedule = column.schedule;
+  const isCommentColumn = column.columnKey === '多说评论';
   return `<details class="column-card"><summary>${escapeHtml(column.name)}（${escapeHtml(column.columnKey)}） · ${column.isEnabled === 1 ? '启用' : '停用'}</summary>
     <form class="config-form compact" action="/admin/columns/${column.id}/edit" method="post">
       ${csrfField(csrf)}
@@ -552,7 +652,7 @@ function columnEditForm(column: SourceOverview['columns'][number], csrf: string)
         <label>正文选择器<input name="bodySelector" value="${escapeHtml(column.rules.bodySelector)}" required></label>
       </div>
       <label><input type="checkbox" name="isEnabled" value="1"${checked(column.isEnabled === 1)}> 启用栏目</label>
-      <label><input type="checkbox" name="autoScheduleEnabled" value="1"${checked(column.autoScheduleEnabled === 1)}> 启用自动调度</label>
+      ${isCommentColumn ? '<p class="muted">评论栏目不使用本栏目的“自动调度”字段；评论自动调度由“采集调度”页的独立开关统一控制。</p>' : `<label><input type="checkbox" name="autoScheduleEnabled" value="1"${checked(column.autoScheduleEnabled === 1)}> 启用自动调度</label>`}
       <div class="muted">当前模式：文章 ${escapeHtml(column.articleLimitMode)} / 图片 ${escapeHtml(column.imageLimitMode)} · 当前调度：${escapeHtml(column.lastRunAt ?? '尚未运行')} · 下次运行：${escapeHtml(column.nextRunAt ?? '待计算')}</div>
       <div class="actions"><button type="submit">保存栏目</button>
         <button formaction="/admin/columns/${column.id}/delete" type="submit" class="secondary">删除栏目</button>
@@ -602,9 +702,9 @@ export function collectionContent(rows: Array<Record<string, unknown>>, csrf: st
   <script src="/admin/app.js" defer></script>`;
 }
 
-export function collectionControlContent(settings: CollectionControlSetting[], csrf: string): string {
+export function collectionControlContent(settings: CollectionControlSetting[], commentScheduler: CommentSchedulerControlSetting, csrf: string): string {
   const names: Record<string, string> = {
-    auto_scheduler: '自动调度', github_dispatch: 'GitHub 自动分发',
+    auto_scheduler: '文章/图片自动调度', github_dispatch: 'GitHub 自动分发',
     preview_collector: 'Preview Collector 执行授权', auto_retry: '自动失败重试', fixture: 'Fixture 测试',
   };
   const rows = settings.map((setting) => `<tr>
@@ -614,10 +714,22 @@ export function collectionControlContent(settings: CollectionControlSetting[], c
     <td>${escapeHtml(setting.lastResult)}${setting.lastError ? `<br><small>${escapeHtml(setting.lastError)}</small>` : ''}</td>
     <td><form class="inline-form" action="/admin/schedule/control" method="post">${csrfField(csrf)}<input type="hidden" name="key" value="${escapeHtml(setting.key)}"><input type="hidden" name="enabled" value="${setting.enabled ? '0' : '1'}"><button type="submit">${setting.enabled ? '关闭' : '开启'}</button></form></td>
   </tr>`).join('');
-  return `<section class="panel"><h2>全局运行控制</h2>
-    <p class="muted">设置持久化到 Preview D1。部署环境变量是安全上限；若环境门禁为 false，开启意图会记录为受阻，不会伪造已生效。</p>
+  const commentResult = commentScheduler.lastError ? `${escapeHtml(commentScheduler.lastResult)}<br><small>${escapeHtml(commentScheduler.lastError)}</small>` : escapeHtml(commentScheduler.lastResult);
+  return `<section class="panel"><h2>文章 / 图片总调度</h2>
+    <p class="muted">这里的“文章/图片自动调度”只控制普通图文采集及其任务分发链路。设置持久化到 Preview D1；部署环境变量是安全上限，开启意图被环境阻断时不会伪造已生效。</p>
     <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></section>
-    <section class="panel"><h2>启动顺序</h2><ol><li>自动调度</li><li>GitHub 自动分发</li><li>Preview Collector 执行授权</li></ol><p class="muted">暂停自动调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
+    <section class="panel"><h2>评论自动调度（独立开关）</h2>
+      <p class="muted">此处只有一个评论自动调度开关，仅控制“多说评论”的定时同步。管理员手动点击“立即采集”不受此开关影响，也不创建 GitHub Actions 任务。栏目本身仍需保持启用，部署环境变量 COMMENT_SYNC_ENABLED 仍是安全上限。</p>
+      <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody><tr>
+        <td>评论自动调度</td>
+        <td><span class="dispatch-badge dispatch-${commentScheduler.effective ? 'succeeded' : commentScheduler.enabled ? 'disabled' : 'disabled'}">${commentScheduler.effective ? '已生效' : commentScheduler.enabled ? '受环境门禁阻断' : '已关闭'}</span></td>
+        <td>${commentScheduler.enabled ? '开启意图' : '关闭意图'}</td><td>${adminDate(commentScheduler.updatedAt)} · ${escapeHtml(commentScheduler.updatedBy)}</td>
+        <td>${commentResult}</td>
+        <td><form class="inline-form" action="/admin/schedule/comment-control" method="post">${csrfField(csrf)}<input type="hidden" name="enabled" value="${commentScheduler.enabled ? '0' : '1'}"><button type="submit">${commentScheduler.enabled ? '关闭' : '开启'}</button></form></td>
+      </tr></tbody></table>
+      <p class="muted">总调度开关、GitHub 自动分发和 Preview Collector 执行授权不会控制评论；评论也不经过 GitHub Actions。</p>
+    </section>
+    <section class="panel"><h2>执行关系</h2><ol><li>文章 / 图片：文章/图片自动调度 → GitHub 自动分发 → Preview Collector 执行授权</li><li>评论：评论自动调度独立运行；手动采集使用评论管理页面的独立入口</li></ol><p class="muted">暂停文章/图片总调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
 }
 
 export function dispatchDetailContent(detail: Record<string, unknown>): string {
@@ -889,6 +1001,66 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
   </section>`;
 }
 
+function organizerFrequency(value: unknown): Array<{ number: number; count: number }> {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed) ? parsed.flatMap((item) => {
+      if (!item || typeof item !== 'object') return [];
+      const number = Number((item as { number?: unknown }).number);
+      const count = Number((item as { count?: unknown }).count);
+      return Number.isInteger(number) && Number.isInteger(count) ? [{ number, count }] : [];
+    }) : [];
+  } catch { return []; }
+}
+
+function organizerStatus(value: unknown): string {
+  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失计入未中', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', unverified: '待核验', verified_hit: '核对命中', verified_miss: '核对未中' };
+  return labels[String(value ?? '')] ?? String(value ?? '—');
+}
+
+export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = ''): string {
+  const tabs = [
+    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['records', '十期记录'], ['history', '历史核对'], ['frequency', '号码次数'], ['settings', '整理设置'],
+  ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
+  const lastRun = data.lastRun;
+  const runSummary = lastRun ? `最近整理：${organizerStatus(lastRun.status)}，${escapeHtml(lastRun.mode ?? '')}，文章 ${Number(lastRun.articleCount ?? 0)} 篇，系列 ${Number(lastRun.seriesCount ?? 0)} 个，开始 ${adminDate(lastRun.startedAt == null ? null : String(lastRun.startedAt))}` : '尚未执行整理。';
+  const runError = lastRun?.error ? `<p class="notice" role="alert">最近运行错误：${escapeHtml(lastRun.error)}</p>` : '';
+  const scope = data.scopeStats;
+  const summary = `<section class="panel organizer-summary"><div class="metrics">${[
+    ['原始采集资料总数', scope.rawMaterials],
+    ['有效文字资料数量', scope.validTextMaterials],
+    ['已排除图片资料数量', scope.excludedImageMaterials],
+    ['已识别玩法数量', scope.recognizedGameplayCount],
+    ['归集系列数量', scope.seriesCount],
+    ['满十期系列数量', scope.readySeriesCount],
+    ['不足十期系列数量', scope.insufficientSeriesCount],
+    ['真正待识别系列数量', scope.pendingRecognitionSeriesCount],
+  ].map(([label, value]) => `<div class="metric panel"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><p class="muted">当前有效期：${escapeHtml(data.currentIssue ?? '未确认')}；评论资料不参与整理${scope.excludedCommentMaterials ? `，已排除 ${scope.excludedCommentMaterials} 条误入文章表的评论记录` : ''}。纯图片仅在栏目属性显示为图片类且正文没有有效玩法文字时排除；图文混合资料保留有效正文。</p><p class="muted">${runSummary}</p>${runError}</section>`;
+  const actions = `<section class="panel"><div class="actions"><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button type="submit">立即整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理结果？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form></div><p class="muted">整理结果独立存储。原始文章、图片、评论和采集任务不会被修改。当前预测只进入十期记录，不计入历史核对。</p></section>`;
+  let body = '';
+  if (tab === 'settings') {
+    const rules = data.rules.map((row) => `<tr><td>${escapeHtml(row.ruleType)}</td><td>${escapeHtml(row.pattern)}</td><td>${escapeHtml(row.replacement)}</td><td>${escapeHtml(row.gameplay ?? '—')}</td><td>${Number(row.isEnabled ?? 0) ? '启用' : '停用'}</td><td>${adminDate(row.updatedAt == null ? null : String(row.updatedAt))}</td></tr>`).join('');
+    body = `<section class="panel"><h2>自动整理</h2><p class="muted">自动整理与文章/图片采集调度、评论调度独立。开启后在已有 Cron 触发的北京时间半点检查新文章，默认关闭，不会启动采集任务。</p><form class="inline-form" method="post" action="/admin/article-organizer/automatic">${csrfField(csrf)}<input type="hidden" name="enabled" value="${data.automaticEnabled ? '0' : '1'}"><button type="submit">${data.automaticEnabled ? '关闭自动整理' : '开启自动整理'}</button><span class="muted">当前：${data.automaticEnabled ? '已开启' : '已关闭'}</span></form></section><section class="panel"><h2>新增或修改识别规则</h2><p class="muted">规则保存后下次整理生效。正则表达式只用于标题归集或玩法同义词替换，无法解析的规则不会影响原始文章。</p><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}<div class="form-grid"><label>规则类型<select name="ruleType"><option value="gameplay_alias">玩法同义词</option><option value="title_alias">标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200"></label><label>替换内容<input name="replacement" required maxlength="200"></label><label>玩法标识<input name="gameplay" maxlength="100"></label></div><button type="submit">保存规则</button></form></section><section class="panel table-wrap"><h2>已配置规则</h2><table><thead><tr><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>状态</th><th>更新时间</th></tr></thead><tbody>${rules || '<tr><td colspan="6">暂无自定义规则。</td></tr>'}</tbody></table></section>`;
+  } else if (tab === 'records' || tab === 'history') {
+    const records = data.records.filter((row) => tab === 'history' ? String(row.verificationStatus) !== 'not_applicable' : true);
+    const rows = records.map((row) => `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${row.issueNo ?? '—'}</td><td>${organizerStatus(row.mark)}${row.missingKind ? ` / ${organizerStatus(row.missingKind)}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}</td><td>${organizerStatus(row.verificationStatus)}</td><td>${row.verifiedHitCount ?? '—'}</td></tr>`).join('');
+    const detailNotice = data.query?.number ? `<p class="notice success">正在查看号码 ${String(data.query.number).padStart(2, '0')} 的文章证据。</p>` : '';
+    body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
+  } else if (tab === 'frequency') {
+    const rows = data.series.filter((row) => Number(row.isReady ?? 0) === 1).flatMap((series) => organizerFrequency(series.frequencyJson).map((item) => `<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)}</td><td><a href="/admin/article-organizer?tab=records&seriesId=${Number(series.id ?? 0)}&number=${item.number}">${item.number.toString().padStart(2, '0')}</a></td><td>${item.count}</td><td><a href="/admin/articles/${Number(series.currentArticleId ?? 0)}">查看当期依据</a></td></tr>`));
+    body = `<section class="panel table-wrap"><h2>十期号码次数排序</h2><p class="muted">只显示已进入十期窗口且玩法已识别的系列。正选、排除和不中分开统计，号码次数不等同于未来概率。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>号码</th><th>次数</th><th>依据</th></tr></thead><tbody>${rows.join('') || '<tr><td colspan="7">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section>`;
+  } else {
+    const query = data.query?.q ?? '';
+    const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';
+    const selectionRows = tab === 'overview' ? (row: Record<string, unknown>) => `<td><input type="checkbox" name="seriesId" value="${Number(row.id ?? 0)}" form="organizer-delete-form" aria-label="选择整理系列"></td>` : () => '';
+    const rows = data.series.map((row) => `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`).join('');
+    const deletePanel = tab === 'overview' ? `<form id="organizer-delete-form" class="inline-form" method="post" action="/admin/article-organizer/delete" onsubmit="return confirm('确认删除所选整理系列？原始文章不会删除。')">${csrfField(csrf)}<button class="danger" type="submit">物理删除选中系列</button></form>` : '';
+    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(data.query?.sourceId ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>方向</th><th>窗口</th><th>实录</th><th>缺失</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 11 : 10}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
+  }
+  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${body}`;
+}
+
 export function settingsContent(session: AdminSession): string {
   const expiry = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
@@ -946,6 +1118,7 @@ export function adminStylesheet(): Response {
     .dot { width: 9px; height: 9px; border-radius: 50%; background: #ad6c19; }
     .dot[data-enabled="true"] { background: #218455; }
     .secondary { background: #fff; color: var(--primary); }
+    .danger { background: #9b342b; border-color: #9b342b; }
     .content { width: 100%; max-width: none; min-width: 0; padding: clamp(1rem, 3vw, 2.2rem); }
     .intro { margin: .45rem 0 1.35rem; }
     .article-center-nav { display: flex; gap: .4rem; flex-wrap: wrap; margin: 0 0 1rem; padding: .7rem; background: #eef5f4; border-radius: .55rem; }

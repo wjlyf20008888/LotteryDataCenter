@@ -2,8 +2,9 @@ import type { Env } from './domain';
 import { beijingHourMinute, nowIso } from './domain';
 import { syncJinniuComments } from './jinniu-comment-sync';
 import { readEffectiveCurrentIssue } from './current-issue';
+import { isCommentSchedulerEffective } from './collection-control';
 
-/** Beijing-time candidate interval. The caller still requires COMMENT_SYNC_ENABLED. */
+/** Beijing-time candidate interval. The caller still requires the independent comment switch. */
 export function jinniuCommentIntervalSeconds(input = new Date()): number {
   const [hour, minute] = beijingHourMinute(input).split(':').map(Number);
   const total = hour * 60 + minute;
@@ -14,7 +15,7 @@ export function jinniuCommentIntervalSeconds(input = new Date()): number {
 }
 
 export async function runJinniuCommentScheduler(env: Env, now = new Date()): Promise<void> {
-  if (env.COMMENT_SYNC_ENABLED !== 'true') return;
+  if (!await isCommentSchedulerEffective(env)) return;
   const currentIssue = await readEffectiveCurrentIssue(env, now);
   if (currentIssue === undefined) return;
   const nowText = now.toISOString();

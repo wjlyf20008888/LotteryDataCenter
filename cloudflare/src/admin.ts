@@ -1,4 +1,4 @@
-import { beijingDate, beijingDayUtcRange, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
+import { beijingDate, beijingDayUtcRange, nowIso, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
 import { cleanupArchiveDate, cleanupExpiredArchives, forceWithdraw } from './lifecycle';
@@ -10,15 +10,17 @@ import { getDispatchDetailData, handleCollectionAdminApi } from './collection-ad
 import { createColumn, createColumns, createSource, listSourceOverviews, updateColumn, updateSource, type ColumnInput, type SourceInput } from './collection-config';
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCollectionDates, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
-import { getCollectionControls, setCollectionControl } from './collection-control';
+import { getCollectionControls, getCommentSchedulerControl, setCollectionControl, setCommentSchedulerControl } from './collection-control';
 import { runGitHubPreflight } from './github-app';
 import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
+import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
-  commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
+  articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -148,6 +150,32 @@ async function countDashboardR2Objects(env: Env): Promise<{ count: number; compl
 }
 
 async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
+  // The dashboard is opened/refreshed frequently. Keep a very short-lived
+  // aggregate snapshot so the same request burst does not rescan articles,
+  // images and links. The TTL is deliberately short so physical deletes and
+  // new collection data become visible without an explicit invalidation hook.
+  // The cheap version probe prevents an empty (or older) snapshot from being
+  // served after a fixture/import/collection changes the underlying data.
+  let cacheKey = '';
+  try {
+    const version = await env.DB.prepare(`
+      SELECT COALESCE((SELECT MAX(updated_at) FROM articles), '') || '|' ||
+             COALESCE((SELECT MAX(created_at) FROM images), '') AS cacheKey
+    `).first<{ cacheKey: string }>();
+    cacheKey = String(version?.cacheKey ?? '');
+  } catch { /* older local fixtures may not have the optimization tables */ }
+  try {
+    const cached = await env.DB.prepare('SELECT payload_json AS payloadJson FROM dashboard_metric_cache WHERE id=1 AND expires_at>? AND cache_key=?').bind(nowIso(), cacheKey).first<{ payloadJson: string }>();
+    if (cached?.payloadJson) {
+      const payload = JSON.parse(cached.payloadJson) as DashboardMetrics;
+      if (payload && Array.isArray(payload.sources)) return payload;
+    }
+  } catch {
+    // 0025 is not applied in an older local fixture. Do not let the monitoring
+    // cache break the existing dashboard contract there; the aggregate query
+    // below remains the source of truth.
+  }
+  const startedAt = nowIso();
   const today = beijingDayUtcRange(beijingDate());
   const metrics = await env.DB.prepare(`
     SELECT (SELECT COUNT(*) FROM archives) AS archives,
@@ -209,7 +237,7 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
     ORDER BY s.id
   `).bind(today.start, today.end).all<DashboardSourceMetric>();
   const r2 = await countDashboardR2Objects(env);
-  return {
+  const payload: DashboardMetrics = {
     archives: Number(metrics.archives ?? 0), articles: Number(metrics.articles ?? 0), images: Number(metrics.images ?? 0), failed: Number(metrics.failed ?? 0),
     activeIssue: metrics.activeIssue == null ? null : Number(metrics.activeIssue),
     collectedArticles: Number(metrics.collectedArticles ?? 0), currentArticles: Number(metrics.currentArticles ?? 0), todayArticles: Number(metrics.todayArticles ?? 0),
@@ -222,6 +250,12 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
       imageRecords: Number(row.imageRecords ?? 0), articleImageLinks: Number(row.articleImageLinks ?? 0), r2ObjectKeys: Number(row.r2ObjectKeys ?? 0),
     })),
   };
+  await recordResourceUsage(env, 'admin.dashboard', [metrics, sourceRows], startedAt, 'completed', { cacheTtlSeconds: 15 });
+  try {
+    const expiresAt = new Date(Date.now() + 15_000).toISOString();
+    await env.DB.prepare('INSERT INTO dashboard_metric_cache(id,cache_key,payload_json,generated_at,expires_at) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET cache_key=excluded.cache_key,payload_json=excluded.payload_json,generated_at=excluded.generated_at,expires_at=excluded.expires_at').bind(cacheKey, JSON.stringify(payload), nowIso(), expiresAt).run();
+  } catch { /* 0025 not applied in an older local fixture */ }
+  return payload;
 }
 
 async function pageForm(request: Request, maxBytes = bodyLimit): Promise<URLSearchParams | null> {
@@ -289,7 +323,7 @@ function bulkColumnInput(value: unknown): ColumnInput {
 
 async function collectionPageMutation(request: Request, env: Env, path: string, origin: string, session: Awaited<ReturnType<typeof getAdminSession>>): Promise<Response | null> {
   if (request.method !== 'POST' || !session) return null;
-  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|columns\/bulk-create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
+  const isCollectionAction = path === '/admin/sources/create' || path === '/admin/schedule/control' || path === '/admin/schedule/comment-control' || path === '/admin/tasks/delete' || /\/admin\/(sources|columns|tasks)\/\d+\/(edit|columns\/create|columns\/bulk-create|run|enabled|cancel|retry|dispatch|delete|force-delete)$/.test(path);
   if (!isCollectionAction) return null;
   if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
   const form = await pageForm(request, path.endsWith('/columns/bulk-create') ? 65536 : bodyLimit);
@@ -299,6 +333,11 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
       const key = form.get('key') ?? '';
       const enabled = form.get('enabled') === '1';
       await setCollectionControl(env, key, enabled, session.username);
+      return redirect('/admin/schedule');
+    }
+    if (path === '/admin/schedule/comment-control') {
+      const enabled = form.get('enabled') === '1';
+      await setCommentSchedulerControl(env, enabled, session.username);
       return redirect('/admin/schedule');
     }
     if (path === '/admin/sources/create') {
@@ -365,7 +404,7 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
   }
 }
 
-export async function handleAdminPage(request: Request, env: Env, url: URL, executionContext?: ExecutionContext): Promise<Response> {
+export async function handleAdminPage(request: Request, env: Env, url: URL): Promise<Response> {
   const path = url.pathname.replace(/\/$/, '');
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
@@ -388,6 +427,41 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/automatic') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    try {
+      if (path === '/admin/article-organizer/run') {
+        const mode = form.get('mode') === 'reprocess' ? 'reprocess' : 'manual';
+        const result = await organizeArticles(env, mode);
+        const params = new URLSearchParams({ tab: 'overview', run: result.completed ? 'completed' : 'failed' });
+        if (result.error) params.set('error', result.error);
+        return redirect(`/admin/article-organizer?${params.toString()}`);
+      }
+      if (path === '/admin/article-organizer/clear') {
+        if (form.get('confirmed') !== 'yes') return errorResponse('请确认清空整理数据。', 400);
+        await clearOrganizerData(env, session.username);
+        return redirect('/admin/article-organizer?tab=overview&cleared=1');
+      }
+      if (path === '/admin/article-organizer/delete') {
+        const ids = form.getAll('seriesId').map((value) => Number(value)).filter((value) => Number.isSafeInteger(value) && value > 0);
+        const deleted = await deleteOrganizerSeries(env, ids, session.username);
+        return redirect(`/admin/article-organizer?tab=overview&deleted=${deleted}`);
+      }
+      if (path === '/admin/article-organizer/automatic') {
+        await setOrganizerAutomaticSetting(env, form.get('enabled') === '1', session.username);
+        return redirect('/admin/article-organizer?tab=settings&automaticSaved=1');
+      }
+      const ruleType = form.get('ruleType') === 'title_alias' ? 'title_alias' : 'gameplay_alias';
+      await upsertOrganizerRule(env, { ruleType, pattern: form.get('pattern') ?? '', replacement: form.get('replacement') ?? '', gameplay: form.get('gameplay') ?? undefined });
+      return redirect('/admin/article-organizer?tab=settings&rule=saved');
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : String(error), 400);
+    }
+  }
   if (path === '/admin/comments/cleanup/preview') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -424,14 +498,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     const syncBody = { commentColumn: form.get('commentColumn') ?? '', currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined };
-    // Return quickly after one durable batch and continue in waitUntil. Each
-    // continuation creates its own run and reclaims the persisted cursor, so a
-    // single authenticated click can drain all available incremental pages
-    // without enabling the long-running scheduler.
+    // Keep the request to one durable batch. The admin page continues through
+    // the persisted cursor with separate authenticated requests; a single
+    // long-lived waitUntil chain must not be used as the completion mechanism.
     const result = await runManualCommentSync(env, syncBody, { maxBatches: 1 });
-    if (result.status === 'partial' && executionContext) {
-      executionContext.waitUntil(runManualCommentSync(env, syncBody, { maxBatches: 32 }));
-    }
     const params = new URLSearchParams({ sync: result.status });
     if (result.runId) params.set('runId', result.runId);
     params.set('inserted', String(result.inserted));
@@ -534,7 +604,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
       cleanupId: url.searchParams.get('cleanupId') ?? undefined,
     } : undefined); break;
     case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf, Number(url.searchParams.get('bulkCreated') ?? 0)); break;
-    case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), csrf); break;
+    case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), await getCommentSchedulerControl(env), csrf); break;
     case '/admin/collection': {
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
         t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,
@@ -554,12 +624,31 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
       const cleanupId = url.searchParams.get('cleanupId');
       const currentIssue = await readEffectiveCurrentIssue(env);
       if (currentIssue !== undefined) await reclassifyStoredComments(env, currentIssue);
+      const commentScheduler = await getCommentSchedulerControl(env);
       content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
         columns: await listCommentAdminColumns(env),
-        autoEnabled: env.COMMENT_SYNC_ENABLED === 'true',
+        commentScheduler,
         retention: await getCommentRetentionSettings(env),
         cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });
+      break;
+    }
+    case '/admin/article-organizer': {
+      let data: OrganizerData;
+      try {
+        data = await getArticleOrganizerData(env, url.searchParams);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error('article_organizer_page_failed', error);
+        return errorResponse(`文章整理读取失败：${message}`, 503);
+      }
+      const notice = url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
+        : url.searchParams.has('deleted') ? `已物理删除 ${Number(url.searchParams.get('deleted') ?? 0)} 个整理系列，原始文章没有修改。`
+        : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'
+        : url.searchParams.get('rule') === 'saved' ? '整理规则已保存，下次整理时生效。'
+        : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
+        : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}` : '';
+      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice);
       break;
     }
     case '/admin/articles': {
@@ -593,6 +682,14 @@ export async function handleAdminPage(request: Request, env: Env, url: URL, exec
         if (!query.collectionDate && !query.allDates && dates.length) query = { ...query, collectionDate: dates[0].date };
         content = articleListContent(await listAdminArticles(env, query), query, articleFilters, dates, csrf);
       }
+      break;
+    }
+    case '/admin/sync': {
+      const row = await env.DB.prepare(moduleStatus['/admin/sync'][0]).first();
+      // Keep the existing sync-record status contract while adding the
+      // low-overhead resource monitor to the same module.
+      content = moduleStatusContent(row !== null, moduleStatus['/admin/sync'][1])
+        + resourceMonitorContent(await getResourceUsageSnapshot(env));
       break;
     }
     case '/admin/settings': content = settingsContent(session); break;
