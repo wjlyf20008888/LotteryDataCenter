@@ -124,11 +124,13 @@ export async function enqueueDueDynamicColumns(env: Env, scheduledAt = new Date(
       c.column_key AS columnKey,c.list_url AS listUrl,c.rules_json AS rulesJson,c.schedule_json AS scheduleJson,
       c.article_limit AS articleLimit,c.image_limit AS imageLimit,c.article_limit_mode AS articleLimitMode,
       c.image_limit_mode AS imageLimitMode,c.auto_schedule_enabled AS autoScheduleEnabled,
-      (SELECT MAX(a.issue_no) FROM articles a WHERE a.source_id=c.source_id AND a.is_deleted=0) AS currentIssue,
-      (SELECT COUNT(*) FROM collector_ingest_ledger l WHERE l.source_id=c.source_id AND l.column_id=c.id AND l.status='committed') AS committedCount,
+      issue_stats.currentIssue,
+      COALESCE(ledger_stats.committedCount,0) AS committedCount,
       c.rules_version AS rulesVersion,s.request_timeout_ms AS requestTimeoutMs,
       s.concurrency_limit AS concurrencyLimit,s.retry_limit AS retryLimit
     FROM source_columns c JOIN sources s ON s.id=c.source_id
+    LEFT JOIN (SELECT source_id,MAX(issue_no) AS currentIssue FROM articles WHERE is_deleted=0 GROUP BY source_id) issue_stats ON issue_stats.source_id=c.source_id
+    LEFT JOIN (SELECT source_id,column_id,COUNT(*) AS committedCount FROM collector_ingest_ledger WHERE status='committed' GROUP BY source_id,column_id) ledger_stats ON ledger_stats.source_id=c.source_id AND ledger_stats.column_id=c.id
     WHERE c.is_enabled=1 AND c.auto_schedule_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'
     ORDER BY c.id
   `).all<ColumnScheduleRow>();

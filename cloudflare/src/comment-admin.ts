@@ -248,24 +248,27 @@ export interface CommentAdminColumn {
 }
 
 export async function listCommentAdminColumns(env: Env): Promise<CommentAdminColumn[]> {
-  const rows = await env.DB.prepare(`SELECT
+  const rows = await env.DB.prepare(`WITH latest_runs AS (
+      SELECT r.*,ROW_NUMBER() OVER (PARTITION BY r.source_id,r.column_id ORDER BY r.started_at DESC) AS rowNumber
+      FROM comment_sync_runs r
+    ), comment_counts AS (
+      SELECT source_id,column_id,COUNT(*) AS commentCount
+      FROM collection_comments GROUP BY source_id,column_id
+    ) SELECT
       c.source_id AS sourceId,c.id AS columnId,s.source_key AS sourceKey,s.name AS sourceName,
       c.column_key AS columnKey,c.name AS columnName,c.list_url AS listUrl,
       COALESCE(st.status,'idle') AS status,st.last_success_at AS lastSuccessAt,
       st.next_run_at AS nextRunAt,COALESCE(st.backoff_seconds,0) AS backoffSeconds,
       st.last_error AS lastError,st.updated_at AS stateUpdatedAt,st.cursor_json AS cursorJson,
-      (SELECT r.run_id FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunId,
-      (SELECT r.status FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunStatus,
-      (SELECT r.started_at FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunStartedAt,
-      (SELECT r.finished_at FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1) AS lastRunFinishedAt,
-      COALESCE((SELECT r.inserted_count FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunInserted,
-      COALESCE((SELECT r.updated_count FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunUpdated,
-      COALESCE((SELECT r.pages_scanned FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunPagesScanned,
-      COALESCE((SELECT r.discovered_count FROM comment_sync_runs r WHERE r.source_id=c.source_id AND r.column_id=c.id ORDER BY r.started_at DESC LIMIT 1),0) AS lastRunDiscovered,
-      (SELECT COUNT(*) FROM collection_comments cc WHERE cc.source_id=c.source_id AND cc.column_id=c.id) AS commentCount
+      lr.run_id AS lastRunId,lr.status AS lastRunStatus,lr.started_at AS lastRunStartedAt,lr.finished_at AS lastRunFinishedAt,
+      COALESCE(lr.inserted_count,0) AS lastRunInserted,COALESCE(lr.updated_count,0) AS lastRunUpdated,
+      COALESCE(lr.pages_scanned,0) AS lastRunPagesScanned,COALESCE(lr.discovered_count,0) AS lastRunDiscovered,
+      COALESCE(cc.commentCount,0) AS commentCount
     FROM source_columns c
     JOIN sources s ON s.id=c.source_id
     LEFT JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id
+    LEFT JOIN latest_runs lr ON lr.source_id=c.source_id AND lr.column_id=c.id AND lr.rowNumber=1
+    LEFT JOIN comment_counts cc ON cc.source_id=c.source_id AND cc.column_id=c.id
     WHERE c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'
     ORDER BY s.id,c.id`).all<Record<string, unknown>>();
   return (rows.results ?? []).map((row) => ({

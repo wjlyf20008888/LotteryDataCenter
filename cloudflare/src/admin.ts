@@ -1,4 +1,4 @@
-import { beijingDate, beijingDayUtcRange, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
+import { beijingDate, beijingDayUtcRange, nowIso, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
 import { cleanupArchiveDate, cleanupExpiredArchives, forceWithdraw } from './lifecycle';
@@ -17,9 +17,10 @@ import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
+import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, settingsContent, sourcesContent,
+  articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -149,6 +150,32 @@ async function countDashboardR2Objects(env: Env): Promise<{ count: number; compl
 }
 
 async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
+  // The dashboard is opened/refreshed frequently. Keep a very short-lived
+  // aggregate snapshot so the same request burst does not rescan articles,
+  // images and links. The TTL is deliberately short so physical deletes and
+  // new collection data become visible without an explicit invalidation hook.
+  // The cheap version probe prevents an empty (or older) snapshot from being
+  // served after a fixture/import/collection changes the underlying data.
+  let cacheKey = '';
+  try {
+    const version = await env.DB.prepare(`
+      SELECT COALESCE((SELECT MAX(updated_at) FROM articles), '') || '|' ||
+             COALESCE((SELECT MAX(created_at) FROM images), '') AS cacheKey
+    `).first<{ cacheKey: string }>();
+    cacheKey = String(version?.cacheKey ?? '');
+  } catch { /* older local fixtures may not have the optimization tables */ }
+  try {
+    const cached = await env.DB.prepare('SELECT payload_json AS payloadJson FROM dashboard_metric_cache WHERE id=1 AND expires_at>? AND cache_key=?').bind(nowIso(), cacheKey).first<{ payloadJson: string }>();
+    if (cached?.payloadJson) {
+      const payload = JSON.parse(cached.payloadJson) as DashboardMetrics;
+      if (payload && Array.isArray(payload.sources)) return payload;
+    }
+  } catch {
+    // 0025 is not applied in an older local fixture. Do not let the monitoring
+    // cache break the existing dashboard contract there; the aggregate query
+    // below remains the source of truth.
+  }
+  const startedAt = nowIso();
   const today = beijingDayUtcRange(beijingDate());
   const metrics = await env.DB.prepare(`
     SELECT (SELECT COUNT(*) FROM archives) AS archives,
@@ -210,7 +237,7 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
     ORDER BY s.id
   `).bind(today.start, today.end).all<DashboardSourceMetric>();
   const r2 = await countDashboardR2Objects(env);
-  return {
+  const payload: DashboardMetrics = {
     archives: Number(metrics.archives ?? 0), articles: Number(metrics.articles ?? 0), images: Number(metrics.images ?? 0), failed: Number(metrics.failed ?? 0),
     activeIssue: metrics.activeIssue == null ? null : Number(metrics.activeIssue),
     collectedArticles: Number(metrics.collectedArticles ?? 0), currentArticles: Number(metrics.currentArticles ?? 0), todayArticles: Number(metrics.todayArticles ?? 0),
@@ -223,6 +250,12 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
       imageRecords: Number(row.imageRecords ?? 0), articleImageLinks: Number(row.articleImageLinks ?? 0), r2ObjectKeys: Number(row.r2ObjectKeys ?? 0),
     })),
   };
+  await recordResourceUsage(env, 'admin.dashboard', [metrics, sourceRows], startedAt, 'completed', { cacheTtlSeconds: 15 });
+  try {
+    const expiresAt = new Date(Date.now() + 15_000).toISOString();
+    await env.DB.prepare('INSERT INTO dashboard_metric_cache(id,cache_key,payload_json,generated_at,expires_at) VALUES(1,?,?,?,?) ON CONFLICT(id) DO UPDATE SET cache_key=excluded.cache_key,payload_json=excluded.payload_json,generated_at=excluded.generated_at,expires_at=excluded.expires_at').bind(cacheKey, JSON.stringify(payload), nowIso(), expiresAt).run();
+  } catch { /* 0025 not applied in an older local fixture */ }
+  return payload;
 }
 
 async function pageForm(request: Request, maxBytes = bodyLimit): Promise<URLSearchParams | null> {
@@ -649,6 +682,14 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         if (!query.collectionDate && !query.allDates && dates.length) query = { ...query, collectionDate: dates[0].date };
         content = articleListContent(await listAdminArticles(env, query), query, articleFilters, dates, csrf);
       }
+      break;
+    }
+    case '/admin/sync': {
+      const row = await env.DB.prepare(moduleStatus['/admin/sync'][0]).first();
+      // Keep the existing sync-record status contract while adding the
+      // low-overhead resource monitor to the same module.
+      content = moduleStatusContent(row !== null, moduleStatus['/admin/sync'][1])
+        + resourceMonitorContent(await getResourceUsageSnapshot(env));
       break;
     }
     case '/admin/settings': content = settingsContent(session); break;

@@ -114,6 +114,14 @@ function attemptNumber(dispatchKey: string): number {
   return match ? Number(match[1]) : 1;
 }
 
+async function syncDispatchTaskLinks(env: Pick<Env, 'DB'>, dispatchKey: string, taskIds: readonly number[], createdAt: string): Promise<void> {
+  const uniqueTaskIds = [...new Set(taskIds.filter((taskId) => Number.isSafeInteger(taskId) && taskId > 0))];
+  if (!uniqueTaskIds.length) return;
+  // The JSON array remains the audit/source payload. This normalized side
+  // table is the indexed read path for queue/detail/delete operations.
+  await env.DB.batch(uniqueTaskIds.map((taskId) => env.DB.prepare('INSERT OR IGNORE INTO dispatch_task_links(dispatch_key,task_id,created_at) VALUES(?,?,?)').bind(dispatchKey, taskId, createdAt)));
+}
+
 async function dispatchHistory(env: Env, baseKey: string, taskIds: number[]): Promise<DispatchRow[]> {
   // Avoid a bound LIKE pattern here. D1/SQLite can reject sufficiently complex
   // LIKE/GLOB patterns even though the dispatch key itself is short; dispatch
@@ -230,6 +238,7 @@ export async function dispatchDueCollectorBatch(env: Env, clock = new Date(), fe
   const requestLeaseUntil = new Date(clock.getTime() + dispatchStartupSeconds(env) * 1000).toISOString();
   const created = await env.DB.prepare(`INSERT INTO collector_dispatches(dispatch_key,status,task_ids_json,attempt_count,next_attempt_at,created_at,updated_at,dispatch_state,dispatch_requested_at,dispatching_at)
     VALUES(?,'requested',?,0,?,?,?,'dispatching',?,?) ON CONFLICT(dispatch_key) DO NOTHING`).bind(dispatchKey, JSON.stringify(taskIds), requestLeaseUntil, now, now, now, now).run();
+  await syncDispatchTaskLinks(env, dispatchKey, taskIds, now);
   if (!created.meta.changes) {
     const takeover = await env.DB.prepare(`UPDATE collector_dispatches SET status='requested',runner_status='not_started',runner_id=NULL,external_run_id=NULL,
         runner_started_at=NULL,last_heartbeat_at=NULL,accepted_at=NULL,next_attempt_at=?,attempt_count=attempt_count+1,last_error=NULL,last_error_code=NULL,
@@ -321,5 +330,6 @@ async function recordDisabledCollectorTaskDispatch(env: Env, taskId: number, clo
       last_error_code='github_actions_dispatch_disabled',last_http_status=NULL,updated_at=?
       WHERE collector_dispatches.status='failed'`)
     .bind(dispatchKey, JSON.stringify([taskId]), now, now, now, now, now, now, now).run();
+  await syncDispatchTaskLinks(env, dispatchKey, [taskId], now);
   return { status: 'disabled', dispatchKey, taskIds: [taskId], error: 'github_actions_dispatch_disabled' };
 }

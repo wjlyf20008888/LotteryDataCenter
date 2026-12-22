@@ -6,6 +6,7 @@ import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
 import type { OrganizerData } from './article-organizer';
+import type { ResourceUsageSnapshot } from './resource-monitor';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
 export const adminModules = [
@@ -188,6 +189,35 @@ export function dashboardContent(metrics: DashboardMetrics): string {
 export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): string {
   const message = hasRecords ? '已有相关记录。此入口的详情与业务操作将在后续阶段提供。' : emptyMessage;
   return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;
+}
+
+export function resourceMonitorContent(snapshot: ResourceUsageSnapshot): string {
+  const fmt = (value: number): string => value.toLocaleString('zh-CN');
+  const officialValue = (key: string): unknown => snapshot.official.latest?.[key];
+  const officialNumber = (key: string): number | null => {
+    const value = officialValue(key);
+    return value === null || value === undefined || value === '' || !Number.isFinite(Number(value)) ? null : Number(value);
+  };
+  const officialMetric = (label: string, key: string, suffix = '') => {
+    const value = officialNumber(key);
+    return `<div><strong>${label}</strong><b>${value === null ? '—' : `${fmt(value)}${suffix}`}</b></div>`;
+  };
+  const quotaPercent = (usedKey: string, limitKey: string): number | null => {
+    const used = officialNumber(usedKey);
+    const limit = officialNumber(limitKey);
+    return used === null || limit === null || limit <= 0 ? null : (used / limit) * 100;
+  };
+  const quotaAlert = (label: string, usedKey: string, limitKey: string): string => {
+    const percent = quotaPercent(usedKey, limitKey);
+    if (percent === null) return '';
+    const level = percent >= 95 ? '95% 严重' : percent >= 80 ? '80% 警告' : percent >= 50 ? '50% 提醒' : '正常';
+    return `<li>${label}：${percent.toFixed(1)}%，${level}</li>`;
+  };
+  const daily = snapshot.recent.map((row) => `<tr><td>${escapeHtml(row.date)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const operations = snapshot.operations.map((row) => `<tr><td>${escapeHtml(row.operation)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const official = snapshot.official.latest;
+  const officialPanel = `<section class="panel"><h2>官方账户统计（独立导入）</h2><p class="muted">${escapeHtml(snapshot.official.message)}${official ? ` 来源：${escapeHtml(String(official.sourceLabel ?? '未标注'))}；统计区间：${escapeHtml(String(official.periodStart ?? '—'))} 至 ${escapeHtml(String(official.periodEnd ?? '—'))}；核验时间：${escapeHtml(String(official.verifiedAt ?? '—'))}` : ''}</p>${snapshot.official.available ? `<div class="stats-grid">${officialMetric('D1读取行', 'd1RowsRead')}${officialMetric('D1写入行', 'd1RowsWritten')}${officialMetric('Workers请求', 'workersRequests')}${officialMetric('Workers CPU（毫秒）', 'workersCpuMs')}${officialMetric('R2对象', 'r2Objects')}${officialMetric('R2容量（字节）', 'r2Bytes')}${officialMetric('R2读取请求', 'r2GetRequests')}${officialMetric('R2写入请求', 'r2PutRequests')}${officialMetric('GitHub运行次数', 'githubRuns')}${officialMetric('GitHub失败次数', 'githubFailedRuns')}</div><ul>${quotaAlert('D1读取', 'd1RowsRead', 'd1ReadLimit')}${quotaAlert('D1写入', 'd1RowsWritten', 'd1WriteLimit') || '<li>暂无可计算的配额告警</li>'}</ul>` : '<p class="notice">暂无已验证的官方账户统计。此处不会用 Worker 内部业务计数推算 D1、Workers、R2 或 GitHub 用量。</p>'}</section>`;
+  return `${officialPanel}<section class="panel"><h2>D1业务用量（低开销记录）</h2><p class="muted">${escapeHtml(snapshot.message ?? '')}</p>${snapshot.available ? `<div class="stats-grid"><div><strong>今日读取行</strong><b>${fmt(snapshot.today.rowsRead)}</b></div><div><strong>今日写入行</strong><b>${fmt(snapshot.today.rowsWritten)}</b></div><div><strong>今日查询次数</strong><b>${fmt(snapshot.today.queryCount)}</b></div></div>` : '<p class="notice">监控数据表尚未可用。</p>'}</section><section class="panel"><h2>近30天趋势</h2><div class="table-wrap"><table><thead><tr><th>日期</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${daily || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近7天业务操作排行</h2><div class="table-wrap"><table><thead><tr><th>操作</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${operations || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>统计边界</h2><p class="muted">该页面不读取 Secrets，不调用账户级 Analytics，不把监控查询冒充为完整套餐额度。官方账户统计必须通过已核验的外部导入写入独立表；Worker 内部 meta.rows_read/written 只用于业务操作归因。</p></section>`;
 }
 
 function commentCleanupPanel(csrf: string, retention: CommentRetentionSettings, cleanup?: CommentCleanupResult): string {

@@ -2,6 +2,7 @@ import { storeImage } from './collector';
 import type { Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { isCommentSchedulerEffective } from './collection-control';
+import { recordResourceUsage } from './resource-monitor';
 
 export interface JinniuCommentProfile {
   rootSelector: string;
@@ -100,15 +101,32 @@ export function classifyCommentCategory(body: string, issueNo: number | undefine
 }
 
 export async function reclassifyStoredComments(env: Env, currentIssue: number): Promise<number> {
-  const rows = await env.DB.prepare('SELECT id,body_text AS bodyText FROM collection_comments ORDER BY id').all<{ id: number; bodyText: string }>();
-  const statements = (rows.results ?? []).map((row) => {
+  try {
+    const checkpoint = await env.DB.prepare('SELECT current_issue AS currentIssue FROM comment_category_checkpoint WHERE id=1').first<{ currentIssue: number }>();
+    if (checkpoint && Number(checkpoint.currentIssue) === currentIssue) return 0;
+  } catch {
+    // 0025 is additive. A mixed-version Worker falls back to the old safe
+    // behavior until the checkpoint table is available.
+  }
+  const rows = await env.DB.prepare('SELECT id,body_text AS bodyText,issue_no AS issueNo,category FROM collection_comments ORDER BY id').all<{ id: number; bodyText: string; issueNo: number | null; category: string }>();
+  const now = new Date().toISOString();
+  const statements = (rows.results ?? []).flatMap((row) => {
     const body = String(row.bodyText ?? '');
     const issueNo = issueFrom(body);
     const category = categoryFor(body, issueNo, currentIssue);
-    return env.DB.prepare('UPDATE collection_comments SET issue_no=?,category=?,updated_at=? WHERE id=?')
-      .bind(issueNo ?? null, category, new Date().toISOString(), Number(row.id));
+    if ((row.issueNo == null ? null : Number(row.issueNo)) === (issueNo ?? null) && String(row.category ?? '') === category) return [];
+    return [env.DB.prepare('UPDATE collection_comments SET issue_no=?,category=?,updated_at=? WHERE id=?')
+      .bind(issueNo ?? null, category, now, Number(row.id))];
   });
-  for (let index = 0; index < statements.length; index += 80) await env.DB.batch(statements.slice(index, index + 80));
+  const startedAt = new Date().toISOString();
+  for (let index = 0; index < statements.length; index += 80) {
+    const results = await env.DB.batch(statements.slice(index, index + 80));
+    await recordResourceUsage(env, 'comments.reclassify', results, startedAt, 'completed', { updated: statements.slice(index, index + 80).length });
+  }
+  try {
+    await env.DB.prepare(`INSERT INTO comment_category_checkpoint(id,current_issue,updated_at) VALUES(1,?,?)
+      ON CONFLICT(id) DO UPDATE SET current_issue=excluded.current_issue,updated_at=excluded.updated_at`).bind(currentIssue, now).run();
+  } catch { /* 0025 not applied in an older local fixture */ }
   return statements.length;
 }
 
@@ -404,6 +422,7 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
       pagesScanned = page;
       if (!parsed.comments.length) { scanComplete = true; break; }
       let reachedCursor = false;
+      const pending: Array<{ draft: CommentDraft; key: string; decision: ReturnType<typeof filterComment>; contentHash: string }> = [];
       for (const draft of parsed.comments) {
         ensureWithinBudget();
         const key = draft.sourceCommentId ? `native:${draft.sourceCommentId}` : `fingerprint:${await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`)}`;
@@ -423,26 +442,37 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
         }
         const decision = filterComment(draft, rules);
         const contentHash = await sha256Hex(`${draft.author}\0${draft.postedAt}\0${draft.bodyText}`);
-        const existing = await env.DB.prepare('SELECT id,content_hash AS contentHash FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key=?')
-          .bind(sourceId, columnId, key).first<{ id: number; contentHash: string }>();
-        const result = await env.DB.prepare(`INSERT INTO collection_comments(source_id,column_id,source_comment_id,identity_kind,comment_key,author,posted_at,body_text,body_html,issue_no,category,filter_state,filter_reason,like_count,source_url,content_hash,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-          ON CONFLICT(source_id,column_id,comment_key) DO UPDATE SET author=excluded.author,posted_at=excluded.posted_at,body_text=excluded.body_text,body_html=excluded.body_html,issue_no=excluded.issue_no,category=excluded.category,filter_state=excluded.filter_state,filter_reason=excluded.filter_reason,like_count=excluded.like_count,content_hash=excluded.content_hash,updated_at=excluded.updated_at`).bind(sourceId, columnId, draft.sourceCommentId ?? null, draft.identityKind, key, draft.author, draft.postedAt, draft.bodyText, draft.bodyHtml ?? null, draft.issueNo ?? null, draft.category, decision.state, decision.reason ?? null, draft.likeCount ?? null, draft.sourceUrl, contentHash, nowIso, nowIso).run();
-        if (!existing) inserted += 1;
-        else if (existing.contentHash === contentHash) deduplicated += 1;
-        else updated += 1;
-        const comment = await env.DB.prepare('SELECT id FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key=?').bind(sourceId, columnId, key).first<{ id: number }>();
-        if (comment && draft.replyToSourceCommentId) {
-          const parent = await env.DB.prepare('SELECT id FROM collection_comments WHERE source_id=? AND column_id=? AND source_comment_id=?').bind(sourceId, columnId, draft.replyToSourceCommentId).first<{ id: number }>();
-          if (parent) await env.DB.prepare('UPDATE collection_comments SET reply_to_id=? WHERE id=?').bind(parent.id, comment.id).run();
+        // Collect one page/batch in memory. Existing rows are read once and
+        // unchanged rows are ignored by the conditional upsert below.
+        pending.push({ draft, key, decision, contentHash });
+        if (pending.length >= maxComments) { batchLimitReached = true; break; }
+      }
+      if (pending.length) {
+        const keys = pending.map((item) => item.key);
+        const existingRows = await env.DB.prepare(`SELECT id,comment_key AS commentKey,content_hash AS contentHash FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key IN (${keys.map(() => '?').join(',')})`).bind(sourceId, columnId, ...keys).all<{ id: number; commentKey: string; contentHash: string }>();
+        const existing = new Map((existingRows.results ?? []).map((row) => [String(row.commentKey), row]));
+        for (const item of pending) {
+          const previous = existing.get(item.key);
+          if (!previous) inserted += 1;
+          else if (previous.contentHash === item.contentHash) deduplicated += 1;
+          else updated += 1;
         }
-        // Advance the text/reply cursor immediately after the D1 comment
-        // upsert. Image storage is independently retryable and must not make
-        // a successfully persisted comment disappear from the cursor.
-        discovered += 1; lastKey = key; newestPostedAt = draft.postedAt;
-        await env.DB.prepare(`UPDATE comment_sync_state SET cursor_json=?,updated_at=? WHERE source_id=? AND column_id=? AND status='running'`)
-          .bind(JSON.stringify({ schemaVersion: 1, pageUrl: list.toString(), lastCommentKey: lastKey, newestPostedAt, updatedAt: nowIso }), nowIso, sourceId, columnId).run();
-        if (comment && decision.state !== 'blocked') for (const [sortOrder, imageUrl] of draft.imageUrls.entries()) {
+        const upserts = pending.map(({ draft, key, decision, contentHash }) => env.DB.prepare(`INSERT INTO collection_comments(source_id,column_id,source_comment_id,identity_kind,comment_key,author,posted_at,body_text,body_html,issue_no,category,filter_state,filter_reason,like_count,source_url,content_hash,created_at,updated_at)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(source_id,column_id,comment_key) DO UPDATE SET author=excluded.author,posted_at=excluded.posted_at,body_text=excluded.body_text,body_html=excluded.body_html,issue_no=excluded.issue_no,category=excluded.category,filter_state=excluded.filter_state,filter_reason=excluded.filter_reason,like_count=excluded.like_count,source_url=excluded.source_url,content_hash=excluded.content_hash,updated_at=excluded.updated_at
+          WHERE collection_comments.content_hash<>excluded.content_hash OR collection_comments.author<>excluded.author OR collection_comments.posted_at<>excluded.posted_at OR collection_comments.issue_no IS NOT excluded.issue_no OR collection_comments.category<>excluded.category OR collection_comments.filter_state<>excluded.filter_state OR collection_comments.filter_reason IS NOT excluded.filter_reason OR collection_comments.like_count IS NOT excluded.like_count OR collection_comments.body_html IS NOT excluded.body_html`).bind(sourceId, columnId, draft.sourceCommentId ?? null, draft.identityKind, key, draft.author, draft.postedAt, draft.bodyText, draft.bodyHtml ?? null, draft.issueNo ?? null, draft.category, decision.state, decision.reason ?? null, draft.likeCount ?? null, draft.sourceUrl, contentHash, nowIso, nowIso));
+        const upsertResults = await env.DB.batch(upserts);
+        await recordResourceUsage(env, 'comments.sync.upsert', upsertResults, nowIso, 'completed', { sourceId, columnId, batchSize: pending.length });
+        const savedRows = await env.DB.prepare(`SELECT id,comment_key AS commentKey,source_comment_id AS sourceCommentId FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key IN (${keys.map(() => '?').join(',')})`).bind(sourceId, columnId, ...keys).all<{ id: number; commentKey: string; sourceCommentId: string | null }>();
+        const saved = new Map((savedRows.results ?? []).map((row) => [String(row.commentKey), row]));
+        for (const item of pending) {
+          const comment = saved.get(item.key);
+          if (comment && item.draft.replyToSourceCommentId) {
+            const parent = await env.DB.prepare('SELECT id FROM collection_comments WHERE source_id=? AND column_id=? AND source_comment_id=?').bind(sourceId, columnId, item.draft.replyToSourceCommentId).first<{ id: number }>();
+            if (parent) await env.DB.prepare('UPDATE collection_comments SET reply_to_id=? WHERE id=? AND (reply_to_id IS NOT ? OR reply_to_id IS NULL)').bind(parent.id, comment.id, parent.id).run();
+          }
+          discovered += 1; lastKey = item.key; newestPostedAt = item.draft.postedAt;
+          if (comment && item.decision.state !== 'blocked') for (const [sortOrder, imageUrl] of item.draft.imageUrls.entries()) {
           if (!isCommentAttachmentUrl(imageUrl, env)) continue;
           imageDiscovered += 1;
           try {
@@ -453,7 +483,12 @@ export async function syncJinniuComments(env: Env, sourceId: number, columnId: n
             imageFailed += 1;
             imageLastError = error instanceof Error ? error.message : String(error);
           }
+          }
         }
+        // Advance the cursor only after the whole D1 comment batch has been
+        // committed. Images remain independently retryable.
+        await env.DB.prepare(`UPDATE comment_sync_state SET cursor_json=?,updated_at=? WHERE source_id=? AND column_id=? AND status='running'`)
+          .bind(JSON.stringify({ schemaVersion: 1, pageUrl: list.toString(), lastCommentKey: lastKey, newestPostedAt, updatedAt: nowIso }), nowIso, sourceId, columnId).run();
       }
       if (reachedCursor) { scanComplete = true; break; }
       if (batchLimitReached) break;
