@@ -399,7 +399,7 @@ async function deleteOrganizerTableInChunks(db: Env['DB'], table: 'article_organ
   }
 }
 
-async function persistResults(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number): Promise<void> {
+async function persistResults(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number, articleCount: number): Promise<void> {
   const now = nowIso();
   await deleteOrganizerTableInChunks(env.DB, 'article_organizer_evidence');
   await deleteOrganizerTableInChunks(env.DB, 'article_organizer_records');
@@ -429,7 +429,7 @@ async function persistResults(env: Pick<Env, 'DB'>, runId: string, results: Orga
     JOIN json_each(json_extract(r.evidence_json,'$.evidenceArticleIds')) e
     JOIN articles a ON a.id=CAST(e.value AS INTEGER)
     WHERE a.is_deleted=0`).bind(now).run());
-  await withD1Retry(() => env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL WHERE run_id=?`).bind(currentIssue,results.reduce((sum, result) => sum + result.records.filter((record) => record.articleId).length, 0),results.length,now,runId).run());
+  await withD1Retry(() => env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL WHERE run_id=?`).bind(currentIssue,articleCount,results.length,now,runId).run());
 }
 
 export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
@@ -448,7 +448,7 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
     stage = 'organize';
     const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses);
     stage = 'persist';
-    await persistResults(env, runId, results, currentIssue);
+    await persistResults(env, runId, results, currentIssue, articles.length);
     return { runId, currentIssue, articleCount: articles.length, seriesCount: results.length, completed: true };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
