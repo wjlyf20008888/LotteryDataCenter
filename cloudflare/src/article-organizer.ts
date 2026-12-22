@@ -372,18 +372,50 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
 }
 
 async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number): Promise<OrganizerArticle[]> {
-  const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
-      COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1)) AS columnId,
-      sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
+  // Most rows have source_column_id populated by the ingest ledger migration.
+  // Keep that path independent from the legacy fallback: a correlated ledger
+  // lookup in the main query causes D1 to rescan the ledger for every article
+  // and can exhaust the free-tier row-read budget before整理 starts.
+  const boundRows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+      a.source_column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
       cat.kind AS categoryKind,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash
     FROM articles a
     JOIN sources s ON s.id=a.source_id
-    JOIN source_columns sc ON sc.id=COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' ORDER BY l.updated_at DESC LIMIT 1))
+    JOIN source_columns sc ON sc.id=a.source_column_id
     LEFT JOIN categories cat ON cat.id=a.category_id
-    WHERE a.is_deleted=0 AND COALESCE(a.lottery_id,s.lottery_id)=? AND a.issue_no IS NOT NULL AND a.issue_no<=?
-      AND a.issue_no>0
-    ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, currentIssue).all<Record<string, unknown>>());
-  return (rows.results ?? []).flatMap((row) => {
+    WHERE a.source_column_id IS NOT NULL AND a.is_deleted=0
+      AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+      AND a.issue_no BETWEEN 1 AND ?
+    ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, LOTTERY_ID, currentIssue).all<Record<string, unknown>>());
+
+  // Only legacy rows without a materialized source-column link need the
+  // compatibility lookup. It is intentionally a separate, much smaller query.
+  const legacyRows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+      legacy.column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
+      cat.kind AS categoryKind,
+      a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash,
+      s.lottery_id AS lotteryId
+    FROM articles a
+    JOIN sources s ON s.id=a.source_id
+    JOIN (
+      SELECT source_id,source_article_id,column_id
+      FROM (
+        SELECT l.source_id,l.source_article_id,l.column_id,
+          ROW_NUMBER() OVER (PARTITION BY l.source_id,l.source_article_id
+            ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC) AS rowNumber
+        FROM collector_ingest_ledger l
+        WHERE l.status='committed' AND l.column_id IS NOT NULL
+      ) ranked
+      WHERE rowNumber=1
+    ) legacy ON legacy.source_id=a.source_id AND legacy.source_article_id=a.source_article_id
+    JOIN source_columns sc ON sc.id=legacy.column_id
+    LEFT JOIN categories cat ON cat.id=a.category_id
+    WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no BETWEEN 1 AND ?
+      AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+    ORDER BY a.issue_no,a.id`).bind(currentIssue, LOTTERY_ID, LOTTERY_ID).all<Record<string, unknown>>());
+
+  const rows = [...(boundRows.results ?? []), ...(legacyRows.results ?? [])];
+  return rows.flatMap((row) => {
     const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
     if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
     return [{ id: Number(row.id), sourceId, columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo, title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? '') }];
