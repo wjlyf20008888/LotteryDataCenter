@@ -321,6 +321,8 @@ describe('dynamic collection management and collector contract', () => {
     expect(lifecycleHtml).toContain('/admin/lifecycle/date-cleanup');
     expect(lifecycleHtml).toContain('name="date"');
     expect(lifecycleHtml).toContain('name="reason"');
+    expect(lifecycleHtml).toContain('id="storage-audit-button"');
+    expect(lifecycleHtml).toContain('<script src="/admin/app.js" defer></script>');
     expect(html).toContain('name="articleLimit"');
     expect(html).toContain('name="imageLimit"');
     expect(html).toContain('name="autoScheduleEnabled"');

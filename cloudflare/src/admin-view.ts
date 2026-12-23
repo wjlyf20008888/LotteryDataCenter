@@ -1023,7 +1023,8 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
       <button type="submit">创建清理预览</button>
     </form>
     <div id="storage-preview-result"></div>
-  </section>`;
+  </section>
+  <script src="/admin/app.js" defer></script>`;
 }
 
 function organizerFrequency(value: unknown): Array<{ number: number; count: number }> {
