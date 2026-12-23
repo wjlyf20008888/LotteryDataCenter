@@ -44,6 +44,11 @@ function methodNotAllowed(allowed: string): Response {
   });
 }
 
+function isD1ReadQuotaError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /(?:D1|row read|daily.*read|quota|7500|limit exceeded)/i.test(message);
+}
+
 async function smallBody(request: Request, type: string, maxBytes = bodyLimit): Promise<string | null> {
   const contentType = request.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
   if (contentType !== type || !request.body) return null;
@@ -76,27 +81,37 @@ async function showLogin(request: Request, env: Env, origin: string, message = '
 }
 
 async function handleLogin(request: Request, env: Env, origin: string): Promise<Response> {
-  if (request.method === 'GET') {
-    if (await getAdminSession(request, env)) return redirect('/admin', undefined, 302);
-    return showLogin(request, env, origin);
-  }
-  if (request.method !== 'POST') return methodNotAllowed('GET, POST');
-  if (!hasTrustedRequestSource(request, origin)) return loginPage(null, '登录请求来源无效。请重新打开登录页。', 403);
-  if (!isAdminPepper(env.ADMIN_PASSWORD_PEPPER)) return loginPage(null, '登录服务尚未配置。', 503);
-  const body = await smallBody(request, 'application/x-www-form-urlencoded');
-  if (body === null) return showLogin(request, env, origin, '登录表单无效。', 400);
-  const form = new URLSearchParams(body);
-  if (!await verifyLoginCsrf(request, env, origin, form.get('csrf') ?? '')) {
-    return showLogin(request, env, origin, '登录或校验令牌已失效。请重新提交表单。', 403);
-  }
-  if (await getAdminSession(request, env)) return redirect('/admin');
-  const username = normalizeAdminUsername(form.get('username') ?? '');
-  const result = await signInAdmin(request, env, username, form.get('password') ?? '');
-  switch (result.status) {
-    case 'ok': return redirect('/admin', result.cookie);
-    case 'limited': return showLogin(request, env, origin, '登录尝试过多，请稍后再试。', 429, { 'retry-after': '900' });
-    case 'unavailable': return loginPage(null, '登录服务尚未配置。', 503);
-    default: return showLogin(request, env, origin, '账号或密码不正确。', 401);
+  try {
+    if (request.method === 'GET') {
+      if (await getAdminSession(request, env)) return redirect('/admin', undefined, 302);
+      return showLogin(request, env, origin);
+    }
+    if (request.method !== 'POST') return methodNotAllowed('GET, POST');
+    if (!hasTrustedRequestSource(request, origin)) return loginPage(null, '登录请求来源无效。请重新打开登录页。', 403);
+    if (!isAdminPepper(env.ADMIN_PASSWORD_PEPPER)) return loginPage(null, '登录服务尚未配置。', 503);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    if (body === null) return showLogin(request, env, origin, '登录表单无效。', 400);
+    const form = new URLSearchParams(body);
+    if (!await verifyLoginCsrf(request, env, origin, form.get('csrf') ?? '')) {
+      return showLogin(request, env, origin, '登录或校验令牌已失效。请重新提交表单。', 403);
+    }
+    if (await getAdminSession(request, env)) return redirect('/admin');
+    const username = normalizeAdminUsername(form.get('username') ?? '');
+    const result = await signInAdmin(request, env, username, form.get('password') ?? '');
+    switch (result.status) {
+      case 'ok': return redirect('/admin', result.cookie);
+      case 'limited': return showLogin(request, env, origin, '登录尝试过多，请稍后再试。', 429, { 'retry-after': '900' });
+      case 'unavailable': return loginPage(null, '登录服务尚未配置。', 503);
+      default: return showLogin(request, env, origin, '账号或密码不正确。', 401);
+    }
+  } catch (error) {
+    // D1 account quota exhaustion used to escape to index.ts and appear as a
+    // generic JSON 500 response, making a valid login look broken. Keep the
+    // authentication boundary explicit and never expose the provider error.
+    console.error('admin_login_unavailable', error instanceof Error ? error.name : 'unknown');
+    return loginPage(null, isD1ReadQuotaError(error)
+      ? '后台认证暂时不可用：D1读取额度已达到上限，请额度恢复后再登录。'
+      : '登录服务暂时不可用，请稍后重试。', 503, { 'cache-control': 'no-store' });
   }
 }
 
