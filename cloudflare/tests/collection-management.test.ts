@@ -295,7 +295,7 @@ describe('dynamic collection management and collector contract', () => {
     expect(validateSourceInput({ sourceKey: 'unicode', name: 'Unicode', baseUrl: 'https://例子.测试' }).baseUrl).toMatch(/^https:\/\//);
   });
 
-  it('renders administrator controls for status management and dependency-safe deletion', () => {
+  it('renders administrator controls for status management and dependency-safe deletion', async () => {
     const html = sourcesContent([{
       id: 1, sourceKey: 'managed', name: '管理员来源', baseUrl: origin, homepageUrl: origin, lotteryId: null,
       licenseStatus: 'approved', accessStatus: 'unknown', isEnabled: 1, requestTimeoutMs: 15000,
@@ -322,6 +322,9 @@ describe('dynamic collection management and collector contract', () => {
     expect(lifecycleHtml).toContain('name="date"');
     expect(lifecycleHtml).toContain('name="reason"');
     expect(lifecycleHtml).toContain('id="storage-audit-button"');
+    expect(lifecycleHtml).toContain('id="unreferenced-image-preview-form"');
+    expect(lifecycleHtml).toContain('id="unreferenced-image-preview-reason"');
+    expect(await (await adminScript()).text()).toContain('/api/admin/storage-cleanup/unreferenced/preview');
     expect(lifecycleHtml).toContain('<script src="/admin/app.js" defer></script>');
     expect(html).toContain('name="articleLimit"');
     expect(html).toContain('name="imageLimit"');

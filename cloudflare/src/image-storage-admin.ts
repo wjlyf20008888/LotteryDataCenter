@@ -4,7 +4,7 @@ const maxR2Pages = 1000;
 const orphanMinimumAgeMs = 6 * 60 * 60 * 1000;
 
 type R2AuditObject = { key: string; size: number; uploaded: string; etag: string | null; sha256: string | null };
-type ImageRow = { id: number; objectKey: string; sha256: string; byteSize: number; deleted: number };
+type ImageRow = { id: number; objectKey: string; sha256: string; byteSize: number; deleted: number; createdAt: string };
 
 export type ImageStorageAudit = {
   generatedAt: string;
@@ -12,7 +12,7 @@ export type ImageStorageAudit = {
   d1: { imageRows: number; activeImageRows: number; activeBytes: number; articleImageLinks: number; commentImageLinks: number };
   orphanObjects: Array<R2AuditObject & { candidateType: 'r2_orphan' | 'deleted_image_residue' }>;
   missingObjects: Array<{ imageId: number; objectKey: string; sha256: string; byteSize: number; deleted: boolean }>;
-  unreferencedImageRows: Array<{ imageId: number; objectKey: string; sha256: string; byteSize: number }>;
+  unreferencedImageRows: Array<{ imageId: number; objectKey: string; sha256: string; byteSize: number; createdAt: string }>;
   protectedUploadObjects: Array<{ objectKey: string; sha256: string | null; status: string }>;
 };
 
@@ -48,7 +48,7 @@ function chunks<T>(values: T[], size: number): T[][] {
 export async function auditImageStorage(env: Env, at = nowIso()): Promise<ImageStorageAudit> {
   const [{ objects, complete }, imageRows, articleLinks, commentLinks, uploadRows] = await Promise.all([
     listAllObjects(env),
-    env.DB.prepare('SELECT id,object_key AS objectKey,sha256,byte_size AS byteSize,is_deleted AS deleted FROM images').all<ImageRow>(),
+    env.DB.prepare('SELECT id,object_key AS objectKey,sha256,byte_size AS byteSize,is_deleted AS deleted,created_at AS createdAt FROM images').all<ImageRow>(),
     env.DB.prepare('SELECT image_id AS imageId,COUNT(*) AS count FROM article_images GROUP BY image_id').all<{ imageId: number; count: number }>(),
     env.DB.prepare('SELECT image_id AS imageId,COUNT(*) AS count FROM comment_images GROUP BY image_id').all<{ imageId: number; count: number }>(),
     env.DB.prepare("SELECT object_key AS objectKey,sha256,status FROM image_uploads WHERE status='staged'").all<{ objectKey: string; sha256: string; status: string }>(),
@@ -76,7 +76,7 @@ export async function auditImageStorage(env: Env, at = nowIso()): Promise<ImageS
     imageId: row.id, objectKey: row.objectKey, sha256: row.sha256, byteSize: row.byteSize, deleted: row.deleted === 1,
   }));
   const unreferencedImageRows = rows.filter((row) => row.deleted === 0 && !articleRef.has(row.id) && !commentRef.has(row.id))
-    .map((row) => ({ imageId: row.id, objectKey: row.objectKey, sha256: row.sha256, byteSize: row.byteSize }));
+    .map((row) => ({ imageId: row.id, objectKey: row.objectKey, sha256: row.sha256, byteSize: row.byteSize, createdAt: row.createdAt }));
   const activeRows = rows.filter((row) => row.deleted === 0);
   const dates = objects.map((object) => object.uploaded).sort();
   return {
@@ -116,6 +116,91 @@ export async function createImageCleanupPreview(env: Env, actor: string, reason:
   }
   for (const group of chunks(statements, 90)) await env.DB.batch(group);
   return { cleanupId, audit, previewObjects: candidates };
+}
+
+type UnreferencedImageCandidate = ImageStorageAudit['unreferencedImageRows'][number] & { candidateType: 'unreferenced_image_row' };
+
+export async function createUnreferencedImageCleanupPreview(env: Env, actor: string, reason: string, at = nowIso()): Promise<{ cleanupId: string; audit: ImageStorageAudit; previewObjects: UnreferencedImageCandidate[] }> {
+  const audit = await auditImageStorage(env, at);
+  if (!audit.r2.complete) throw new Error('R2对象列表未完整扫描，不能创建未引用图片记录预览，请稍后重试。');
+  const cutoff = Date.parse(at) - orphanMinimumAgeMs;
+  const candidates = audit.unreferencedImageRows
+    .filter((row) => Date.parse(row.createdAt) <= cutoff)
+    .map((row) => ({ ...row, candidateType: 'unreferenced_image_row' as const }));
+  const cleanupId = crypto.randomUUID();
+  const statements: D1PreparedStatement[] = [env.DB.prepare(`INSERT INTO image_cleanup_tasks(cleanup_id,scope_type,scope_value,status,actor,reason,object_count,byte_count,created_at)
+    VALUES(?,'orphan_objects','unreferenced_image_rows','preview',?,?,?,?,?)`).bind(cleanupId, actor, reason, candidates.length, candidates.reduce((sum, row) => sum + row.byteSize, 0), at)];
+  for (const group of chunks(candidates, 80)) {
+    for (const row of group) statements.push(env.DB.prepare(`INSERT INTO image_cleanup_objects(cleanup_id,object_key,image_id,sha256,byte_size,candidate_type,status)
+      VALUES(?,?,?,?,?,'deleted_image_residue','pending')`).bind(cleanupId, row.objectKey, row.imageId, row.sha256, row.byteSize));
+  }
+  for (const group of chunks(statements, 90)) await env.DB.batch(group);
+  return { cleanupId, audit, previewObjects: candidates };
+}
+
+async function optionalImageTables(env: Env): Promise<Set<string>> {
+  const rows = await env.DB.prepare(`SELECT name FROM sqlite_master
+    WHERE type='table' AND name IN ('collection_stage_images','image_upload_grants','image_uploads')`).all<{ name: string }>();
+  return new Set((rows.results ?? []).map((row) => row.name));
+}
+
+async function findUnreferencedImage(env: Env, imageId: number, at: string, tables: Set<string>): Promise<{ id: number; objectKey: string; sha256: string; byteSize: number } | null> {
+  const stageGuard = tables.has('collection_stage_images')
+    ? 'AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)' : '';
+  const grantGuard = tables.has('image_upload_grants')
+    ? "AND NOT EXISTS (SELECT 1 FROM image_upload_grants g WHERE g.sha256=i.sha256 AND g.status IN ('issued','uploaded') AND g.expires_at>?)" : '';
+  const uploadGuard = tables.has('image_uploads')
+    ? "AND NOT EXISTS (SELECT 1 FROM image_uploads u WHERE u.sha256=i.sha256 AND u.status='staged')" : '';
+  const binds: unknown[] = [imageId];
+  if (tables.has('image_upload_grants')) binds.push(at);
+  return env.DB.prepare(`SELECT i.id,i.object_key AS objectKey,i.sha256,i.byte_size AS byteSize FROM images i
+    WHERE i.id=? AND i.is_deleted=0
+      AND NOT EXISTS (SELECT 1 FROM article_images ai WHERE ai.image_id=i.id)
+      AND NOT EXISTS (SELECT 1 FROM comment_images ci WHERE ci.image_id=i.id)
+      AND NOT EXISTS (SELECT 1 FROM images shared WHERE shared.id<>i.id AND shared.is_deleted=0 AND shared.object_key=i.object_key)
+      ${stageGuard}${grantGuard}${uploadGuard}`).bind(...binds).first<{ id: number; objectKey: string; sha256: string; byteSize: number }>();
+}
+
+export async function executeUnreferencedImageCleanup(env: Env, cleanupId: string, actor: string, at = nowIso()): Promise<Record<string, unknown>> {
+  const task = await env.DB.prepare("SELECT cleanup_id AS cleanupId,status,scope_value AS scopeValue FROM image_cleanup_tasks WHERE cleanup_id=?").bind(cleanupId).first<{ cleanupId: string; status: string; scopeValue: string }>();
+  if (!task || task.scopeValue !== 'unreferenced_image_rows') throw new Error('未引用图片清理预览不存在。');
+  if (!['preview', 'partial', 'failed'].includes(task.status)) throw new Error('未引用图片清理任务当前状态不允许执行。');
+  await env.DB.prepare("UPDATE image_cleanup_tasks SET status='running',started_at=?,last_error=NULL WHERE cleanup_id=?").bind(at, cleanupId).run();
+  const tables = await optionalImageTables(env);
+  const rows = await env.DB.prepare("SELECT object_key AS objectKey,image_id AS imageId,status FROM image_cleanup_objects WHERE cleanup_id=? AND status IN ('pending','failed')").bind(cleanupId).all<{ objectKey: string; imageId: number; status: string }>();
+  let deletedRows = 0;
+  let deletedObjects = 0;
+  let failed = 0;
+  for (const row of rows.results ?? []) {
+    const image = await findUnreferencedImage(env, row.imageId, at, tables);
+    if (!image) {
+      await env.DB.prepare("UPDATE image_cleanup_objects SET status='protected',error=? WHERE cleanup_id=? AND object_key=?").bind('图片已被重新引用、删除或仍处于上传保护期。', cleanupId, row.objectKey).run();
+      continue;
+    }
+    try {
+      const object = await env.IMAGES_BUCKET.head(image.objectKey);
+      if (object && Date.parse(object.uploaded.toISOString()) > Date.parse(at) - orphanMinimumAgeMs) {
+        await env.DB.prepare("UPDATE image_cleanup_objects SET status='protected',error=? WHERE cleanup_id=? AND object_key=?").bind('R2对象尚未达到安全等待时间。', cleanupId, row.objectKey).run();
+        continue;
+      }
+      if (object) {
+        await env.IMAGES_BUCKET.delete(image.objectKey);
+        deletedObjects += 1;
+      }
+      await env.DB.prepare('DELETE FROM images WHERE id=? AND is_deleted=0').bind(image.id).run();
+      await env.DB.prepare("UPDATE image_cleanup_objects SET status='deleted',error=NULL WHERE cleanup_id=? AND object_key=?").bind(cleanupId, row.objectKey).run();
+      deletedRows += 1;
+    } catch (error) {
+      failed += 1;
+      const message = (error instanceof Error ? error.message : String(error)).slice(0, 500);
+      await env.DB.prepare("UPDATE image_cleanup_objects SET status='failed',error=? WHERE cleanup_id=? AND object_key=?").bind(message, cleanupId, row.objectKey).run();
+    }
+  }
+  const pending = await env.DB.prepare("SELECT COUNT(*) AS count FROM image_cleanup_objects WHERE cleanup_id=? AND status IN ('pending','failed')").bind(cleanupId).first<{ count: number }>();
+  const status = Number(pending?.count ?? 0) === 0 && failed === 0 ? 'completed' : (deletedRows > 0 ? 'partial' : 'failed');
+  await env.DB.prepare("UPDATE image_cleanup_tasks SET status=?,deleted_count=?,failed_count=?,finished_at=?,last_error=? WHERE cleanup_id=?")
+    .bind(status, deletedRows, failed, at, failed ? '部分未引用图片记录清理失败，可重试。' : null, cleanupId).run();
+  return { cleanupId, status, deletedRows, deletedObjects, failedCount: failed, remaining: Number(pending?.count ?? 0), actor };
 }
 
 export async function executeImageCleanup(env: Env, cleanupId: string, actor: string, at = nowIso()): Promise<Record<string, unknown>> {

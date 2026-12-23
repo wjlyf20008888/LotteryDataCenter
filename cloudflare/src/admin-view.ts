@@ -964,6 +964,48 @@ export function adminScript(): Response {
         window.clearTimeout(timeout);
       }
     });
+    document.getElementById('unreferenced-image-preview-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const reason = String(document.getElementById('unreferenced-image-preview-reason')?.value || '').trim();
+      const resultBox = document.getElementById('unreferenced-image-preview-result');
+      if (!reason || !resultBox) return;
+      resultBox.textContent = '正在创建未引用 D1 图片记录预览…';
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45000);
+      try {
+        const response = await fetch('/api/admin/storage-cleanup/unreferenced/preview', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
+          body: JSON.stringify({ reason }), signal: controller.signal,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        const items = Array.isArray(data.previewObjects) ? data.previewObjects : [];
+        resultBox.innerHTML = '<p class="notice success">未引用 D1 图片记录预览已保存：' + data.cleanupId + '，可清理记录 ' + items.length + ' 条。</p>' + (items.length
+          ? '<button type="button" id="unreferenced-image-execute">确认清理未引用 D1 图片记录</button>'
+          : '<p class="muted">没有达到安全等待时间且仍未引用的 D1 图片记录。</p>');
+        document.getElementById('unreferenced-image-execute')?.addEventListener('click', async () => {
+          if (!window.confirm('确认物理删除预览中仍未被文章或评论引用的 D1 图片记录及对应 R2 对象？')) return;
+          const execute = await fetch('/api/admin/storage-cleanup/unreferenced/' + encodeURIComponent(data.cleanupId) + '/execute', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
+            body: JSON.stringify({ confirmed: true }),
+          });
+          const result = await execute.json();
+          resultBox.textContent = execute.ok
+            ? '清理结果：' + result.status + '，删除 D1 记录 ' + result.deletedRows + ' 条，R2 对象 ' + result.deletedObjects + ' 个，失败 ' + result.failedCount + ' 个。'
+            : '清理失败：' + (result.error || ('HTTP ' + execute.status));
+          await loadStorageAudit();
+        });
+      } catch (error) {
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? '扫描超过45秒，已安全停止；未创建清理预览，请稍后重试。'
+          : (error instanceof Error ? error.message : String(error));
+        resultBox.textContent = '创建未引用记录预览失败：' + message;
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    });
   }
   refresh();
   refreshQueueSummary();
@@ -1023,6 +1065,14 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
       <button type="submit">创建清理预览</button>
     </form>
     <div id="storage-preview-result"></div>
+    <hr>
+    <h3>未引用 D1 图片记录清理</h3>
+    <p class="muted">只处理没有文章图片关联、没有评论图片关联且已超过安全等待时间的图片记录；共享图片和近期上传会自动保护。</p>
+    <form id="unreferenced-image-preview-form" class="actions">
+      <input id="unreferenced-image-preview-reason" maxlength="500" placeholder="清理原因，例如：清理未引用的 D1 图片记录" required>
+      <button type="submit">创建未引用记录预览</button>
+    </form>
+    <div id="unreferenced-image-preview-result"></div>
   </section>
   <script src="/admin/app.js" defer></script>`;
 }
