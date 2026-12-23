@@ -313,10 +313,24 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
   }
   const output: OrganizerSeriesResult[] = [];
   for (const [seriesKey, group] of groups) {
-    const current = group.filter((article) => article.issueNo === currentIssue).sort((a, b) => b.id - a.id)[0];
+    // A new lottery issue can become effective before every source has
+    // published its article for that issue. Keep the series visible during
+    // that gap: use the newest article at or before the effective issue as
+    // the series anchor and let the record builder emit the current issue as
+    // a missing entry. Requiring an exact current-issue article here makes a
+    // normal issue rollover erase all previously materialized series.
+    const current = group
+      .filter((article) => article.issueNo === currentIssue)
+      .sort((a, b) => b.id - a.id)[0]
+      ?? group
+        .filter((article) => article.issueNo <= currentIssue)
+        .sort((a, b) => b.issueNo - a.issueNo || b.id - a.id)[0];
     if (!current) continue;
     const normalizedTitle = normalizeOrganizerTitle(current.title, rules);
-    const currentBlock = getIssueBlocks(current).find((block) => block.issueNo === currentIssue);
+    const currentBlock = getIssueBlocks(current).find((block) => block.issueNo === currentIssue)
+      ?? getIssueBlocks(current)
+        .filter((block) => block.issueNo <= currentIssue)
+        .sort((a, b) => b.issueNo - a.issueNo)[0];
     const currentPrediction = extractPrediction(currentBlock);
     const classification = currentPrediction ? classifyOrganizerPrediction(currentPrediction.pickText, currentPrediction.label, normalizedTitle, rules) : { gameplay: '待识别', subPlay: '待识别', direction: '待核' as const, numbers: [], reason: '当期文章没有可识别预测行' };
     const byIssue = new Map<number, { record: OrganizerIssueRecord; article: OrganizerArticle }>();
