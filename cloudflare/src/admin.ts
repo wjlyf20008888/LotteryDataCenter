@@ -439,7 +439,15 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (path === '/admin/style.css') return request.method === 'GET' ? adminStylesheet() : methodNotAllowed('GET');
   if (path === '/admin/app.js') return request.method === 'GET' ? adminScript() : methodNotAllowed('GET');
   if (path === '/admin/login') return handleLogin(request, env, origin);
-  const session = await getAdminSession(request, env);
+  let session: Awaited<ReturnType<typeof getAdminSession>>;
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error('admin_session_unavailable', error instanceof Error ? error.name : 'unknown');
+    return loginPage(null, isD1ReadQuotaError(error)
+      ? '后台会话暂时无法读取：D1读取额度已达到上限，请额度恢复后刷新。'
+      : '后台会话暂时无法读取，请稍后刷新。', 503, { 'cache-control': 'no-store' });
+  }
   if (path === '/admin/logout') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -745,7 +753,15 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
 export async function handleAdminApi(request: Request, env: Env, path: string): Promise<Response> {
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
-  const session = await getAdminSession(request, env);
+  let session: Awaited<ReturnType<typeof getAdminSession>>;
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error('admin_api_session_unavailable', error instanceof Error ? error.name : 'unknown');
+    return errorResponse(isD1ReadQuotaError(error)
+      ? '后台会话暂时无法读取：D1读取额度已达到上限，请额度恢复后重试。'
+      : '后台会话暂时无法读取，请稍后重试。', 503);
+  }
   if (!session) return errorResponse('请先登录。', 401);
   if (request.method !== 'GET') {
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
