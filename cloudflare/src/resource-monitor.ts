@@ -179,6 +179,14 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
     const recent = (daily.results as Array<Record<string, unknown>> ?? []).map((row) => ({ date: String(row.date), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) }));
     const hourlyRows = (hourly.results as Array<Record<string, unknown>> ?? []).map((row) => ({ hour: String(row.hour), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) }));
     const todayRow = recent.find((row) => row.date === today) ?? { date: today, rowsRead: 0, rowsWritten: 0, queryCount: 0 };
+    // The official table contains account, Preview-database and unrelated
+    // database scopes for the same import window. The account panel must not
+    // depend on insertion order (the USB row may be the newest row); prefer
+    // the explicit account scope, then the Preview database, then any row.
+    const latestOfficial = officialRows.find((row) => row.scope === 'account')
+      ?? officialRows.find((row) => String(row.scope ?? '').startsWith('database:preview:'))
+      ?? officialRows[0]
+      ?? null;
     return {
       available: true,
       today: { rowsRead: todayRow.rowsRead, rowsWritten: todayRow.rowsWritten, queryCount: todayRow.queryCount },
@@ -188,7 +196,7 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
       lastEvent: (lastEvent.results as Array<Record<string, unknown>> ?? [])[0] ?? null,
       official: {
         available: officialRows.length > 0,
-        latest: officialRows[0] ?? null,
+        latest: latestOfficial,
         history: officialRows,
         message: officialRows.length > 0
           ? '以下为已导入并标注来源的官方平台统计，与程序内部业务计数分开显示；官方区间由导入记录决定。'
