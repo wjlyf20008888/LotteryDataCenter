@@ -8,19 +8,91 @@ function metaOf(value: unknown): ResourceMeta | undefined {
   return meta && typeof meta === 'object' ? meta as ResourceMeta : undefined;
 }
 
+export interface D1UsageTracker {
+  db: D1Database;
+  results: unknown[];
+  calls: number;
+}
+
+/**
+ * Track one logical request/task without writing one monitoring row per SQL.
+ * D1 batch results are retained as a single observed call and their individual
+ * result metadata is flattened only when totals are calculated.
+ */
+export function createD1UsageTracker(db: D1Database, beforeCall?: () => void): D1UsageTracker {
+  const tracker: D1UsageTracker = { db: undefined as unknown as D1Database, results: [], calls: 0 };
+  const prepared = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+  const wrapStatement = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const wrapped = new Proxy(statement, {
+      get(target, key) {
+        if (key === 'bind') return (...values: unknown[]) => wrapStatement(target.bind(...values));
+        if (key === 'first' || key === 'all' || key === 'run' || key === 'raw') {
+          return async (...args: unknown[]) => {
+            beforeCall?.();
+            tracker.calls += 1;
+            const result = await Reflect.apply(target[key], target, args);
+            tracker.results.push(result);
+            return result;
+          };
+        }
+        return Reflect.get(target, key, target);
+      },
+    });
+    prepared.set(wrapped, statement);
+    return wrapped;
+  };
+  tracker.db = new Proxy(db, {
+    get(target, key) {
+      if (key === 'prepare') return (sql: string) => wrapStatement(target.prepare(sql));
+      if (key === 'batch') {
+        return async (statements: D1PreparedStatement[]) => {
+          beforeCall?.();
+          tracker.calls += 1;
+          const result = await target.batch(statements.map((statement) => prepared.get(statement) ?? statement));
+          tracker.results.push(result);
+          return result;
+        };
+      }
+      return Reflect.get(target, key, target);
+    },
+  }) as D1Database;
+  return tracker;
+}
+
+function usageTotals(value: unknown): { rowsRead: number; rowsWritten: number } {
+  if (Array.isArray(value)) return value.reduce((total, item) => {
+    const next = usageTotals(item);
+    return { rowsRead: total.rowsRead + next.rowsRead, rowsWritten: total.rowsWritten + next.rowsWritten };
+  }, { rowsRead: 0, rowsWritten: 0 });
+  const meta = metaOf(value);
+  return { rowsRead: Number(meta?.rows_read ?? 0), rowsWritten: Number(meta?.rows_written ?? 0) };
+}
+
 export type ResourceUsageSnapshot = {
   available: boolean;
   today: { rowsRead: number; rowsWritten: number; queryCount: number };
+  hourly: Array<{ hour: string; rowsRead: number; rowsWritten: number; queryCount: number }>;
   recent: Array<{ date: string; rowsRead: number; rowsWritten: number; queryCount: number }>;
   operations: Array<{ operation: string; rowsRead: number; rowsWritten: number; queryCount: number }>;
   lastEvent: Record<string, unknown> | null;
   official: {
     available: boolean;
     latest: Record<string, unknown> | null;
+    history: Array<Record<string, unknown>>;
     message: string;
   };
   message?: string;
 };
+
+/**
+ * Cloudflare D1's quota day is 08:00-08:00 in Asia/Shanghai.  Since the
+ * Worker stores timestamps as ISO UTC values, that boundary is the UTC date
+ * boundary.  Keep this helper explicit so the UI cannot silently drift back
+ * to a Beijing-calendar-midnight counter.
+ */
+export function resourceQuotaDate(now: Date): string {
+  return beijingDate(new Date(now.getTime() - 8 * 60 * 60 * 1000));
+}
 
 export type OfficialResourceSnapshotInput = {
   provider: 'cloudflare' | 'github';
@@ -68,9 +140,9 @@ export async function recordResourceUsage(
     let rowsRead = 0;
     let rowsWritten = 0;
     for (const result of results) {
-      const meta = metaOf(result);
-      rowsRead += Number(meta?.rows_read ?? 0);
-      rowsWritten += Number(meta?.rows_written ?? 0);
+      const totals = usageTotals(result);
+      rowsRead += totals.rowsRead;
+      rowsWritten += totals.rowsWritten;
     }
     await env.DB.prepare(`INSERT INTO resource_usage_events(operation,started_at,finished_at,rows_read,rows_written,query_count,status,detail_json)
       VALUES(?,?,?,?,?,?,?,?)`).bind(operation.slice(0, 120), startedAt, nowIso(), rowsRead, rowsWritten, results.length, status.slice(0, 40), JSON.stringify(detail)).run();
@@ -81,11 +153,13 @@ export async function recordResourceUsage(
 }
 
 export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new Date()): Promise<ResourceUsageSnapshot> {
-  const today = beijingDate(now);
+  const today = resourceQuotaDate(now);
   try {
-    const [daily, operations, lastEvent] = await env.DB.batch([
-      env.DB.prepare(`SELECT date(started_at,'+8 hours') AS date,SUM(rows_read) AS rowsRead,SUM(rows_written) AS rowsWritten,SUM(query_count) AS queryCount
-        FROM resource_usage_events WHERE started_at>=datetime('now','-30 day') GROUP BY date(started_at,'+8 hours') ORDER BY date DESC LIMIT 30`),
+    const [hourly, daily, operations, lastEvent] = await env.DB.batch([
+      env.DB.prepare(`SELECT strftime('%Y-%m-%d %H:00:00',started_at) AS hour,SUM(rows_read) AS rowsRead,SUM(rows_written) AS rowsWritten,SUM(query_count) AS queryCount
+        FROM resource_usage_events WHERE started_at>=datetime('now','-1 day') GROUP BY strftime('%Y-%m-%d %H:00:00',started_at) ORDER BY hour DESC LIMIT 24`),
+      env.DB.prepare(`SELECT date(started_at) AS date,SUM(rows_read) AS rowsRead,SUM(rows_written) AS rowsWritten,SUM(query_count) AS queryCount
+        FROM resource_usage_events WHERE started_at>=datetime('now','-30 day') GROUP BY date(started_at) ORDER BY date DESC LIMIT 30`),
       env.DB.prepare(`SELECT operation,SUM(rows_read) AS rowsRead,SUM(rows_written) AS rowsWritten,SUM(query_count) AS queryCount
         FROM resource_usage_events WHERE started_at>=datetime('now','-7 day') GROUP BY operation ORDER BY rowsRead DESC LIMIT 20`),
       env.DB.prepare('SELECT operation,started_at AS startedAt,finished_at AS finishedAt,rows_read AS rowsRead,rows_written AS rowsWritten,query_count AS queryCount,status,detail_json AS detailJson FROM resource_usage_events ORDER BY id DESC LIMIT 1'),
@@ -96,30 +170,33 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
           d1_read_limit AS d1ReadLimit,d1_write_limit AS d1WriteLimit,workers_requests AS workersRequests,workers_cpu_ms AS workersCpuMs,workers_errors AS workersErrors,
           r2_objects AS r2Objects,r2_bytes AS r2Bytes,r2_get_requests AS r2GetRequests,r2_put_requests AS r2PutRequests,
           github_runs AS githubRuns,github_failed_runs AS githubFailedRuns,github_duration_ms AS githubDurationMs,source_label AS sourceLabel,verified_at AS verifiedAt
-          FROM resource_official_snapshots ORDER BY period_end DESC,id DESC LIMIT 1`).all<Record<string, unknown>>();
+          FROM resource_official_snapshots ORDER BY period_end DESC,id DESC LIMIT 90`).all<Record<string, unknown>>();
       officialRows = official.results ?? [];
     } catch {
       // 0025 may not be present in an older local fixture. Internal usage is
       // still useful and must not disappear merely because official import is absent.
     }
     const recent = (daily.results as Array<Record<string, unknown>> ?? []).map((row) => ({ date: String(row.date), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) }));
+    const hourlyRows = (hourly.results as Array<Record<string, unknown>> ?? []).map((row) => ({ hour: String(row.hour), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) }));
     const todayRow = recent.find((row) => row.date === today) ?? { date: today, rowsRead: 0, rowsWritten: 0, queryCount: 0 };
     return {
       available: true,
       today: { rowsRead: todayRow.rowsRead, rowsWritten: todayRow.rowsWritten, queryCount: todayRow.queryCount },
+      hourly: hourlyRows,
       recent,
       operations: (operations.results as Array<Record<string, unknown>> ?? []).map((row) => ({ operation: String(row.operation), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) })),
       lastEvent: (lastEvent.results as Array<Record<string, unknown>> ?? [])[0] ?? null,
       official: {
         available: officialRows.length > 0,
         latest: officialRows[0] ?? null,
+        history: officialRows,
         message: officialRows.length > 0
-          ? '以下为已导入并标注来源的官方平台统计，与程序内部业务计数分开显示。'
+          ? '以下为已导入并标注来源的官方平台统计，与程序内部业务计数分开显示；官方区间由导入记录决定。'
           : '尚未导入 Cloudflare/GitHub 官方账户统计；当前页面不会用内部业务计数冒充官方额度。',
       },
-      message: '仅统计已接入 recordResourceUsage 的业务操作；账户级 D1/Workers/R2/GitHub Analytics 需在 Cloudflare 控制台核对。',
+      message: `内部业务计数按北京时间 08:00 至次日 08:00 统计，仅覆盖已接入 recordResourceUsage 的操作；账户级 D1/Workers/R2/GitHub Analytics 需通过官方导入记录核对。当前配额日：${today}`,
     };
   } catch {
-    return { available: false, today: { rowsRead: 0, rowsWritten: 0, queryCount: 0 }, recent: [], operations: [], lastEvent: null, official: { available: false, latest: null, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' }, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' };
+    return { available: false, today: { rowsRead: 0, rowsWritten: 0, queryCount: 0 }, hourly: [], recent: [], operations: [], lastEvent: null, official: { available: false, latest: null, history: [], message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' }, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' };
   }
 }

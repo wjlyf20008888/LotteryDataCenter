@@ -733,10 +733,11 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     }
     case '/admin/sync': {
       const row = await env.DB.prepare(moduleStatus['/admin/sync'][0]).first();
-      // Keep the existing sync-record status contract while adding the
-      // low-overhead resource monitor to the same module.
-      content = moduleStatusContent(row !== null, moduleStatus['/admin/sync'][1])
-        + resourceMonitorContent(await getResourceUsageSnapshot(env));
+      content = moduleStatusContent(row !== null, moduleStatus['/admin/sync'][1]);
+      break;
+    }
+    case '/admin/resources': {
+      content = resourceMonitorContent(await getResourceUsageSnapshot(env));
       break;
     }
     case '/admin/settings': content = settingsContent(session); break;

@@ -1,4 +1,5 @@
 import { LOTTERY_ID, errorResponse, jsonResponse, type Env } from './domain';
+import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 
 type ClientEnv = Pick<Env, 'DB' | 'IMAGES_BUCKET' | 'CLIENT_READ_TOKEN'>;
 
@@ -251,23 +252,37 @@ export async function handleClientApi(request: Request, env: ClientEnv, path: st
   if (!env.CLIENT_READ_TOKEN) return privateJson({ error: 'CLIENT_READ_TOKEN is not configured' }, 503);
   if (!authorized(request, env)) return privateJson({ error: 'client authorization required' }, 401);
   const url = new URL(request.url);
+  const startedAt = new Date().toISOString();
+  const tracker = createD1UsageTracker(env.DB);
+  const trackedEnv = { ...env, DB: tracker.db };
+  const operation = path === '/api/client/v1/sync/changes'
+    ? 'windows.sync.changes'
+    : path === '/api/client/v1/articles' || path.startsWith('/api/client/v1/articles/')
+      ? 'windows.sync.articles'
+      : path === '/api/client/v1/comments'
+        ? 'windows.sync.comments'
+        : 'windows.sync.metadata';
+  let status = 'completed';
   try {
     if (path === '/api/client/v1/health') return privateJson({ ok: true, lotteryId: LOTTERY_ID, time: new Date().toISOString() });
-    if (path === '/api/client/v1/configuration') return configuration(env);
+    if (path === '/api/client/v1/configuration') return configuration(trackedEnv);
     if (path === '/api/client/v1/issue') {
-      const state = await env.DB.prepare(`SELECT issue_no AS activeCollectionIssue,latest_draw_issue AS latestDrawnIssue,issue_epoch AS issueEpoch,status,updated_at AS updatedAt FROM collection_issue_state WHERE lottery_id=?`).bind(LOTTERY_ID).first();
+      const state = await trackedEnv.DB.prepare(`SELECT issue_no AS activeCollectionIssue,latest_draw_issue AS latestDrawnIssue,issue_epoch AS issueEpoch,status,updated_at AS updatedAt FROM collection_issue_state WHERE lottery_id=?`).bind(LOTTERY_ID).first();
       return privateJson(state ?? { activeCollectionIssue: null, latestDrawnIssue: null, issueEpoch: null, status: 'unknown' });
     }
-    if (path === '/api/client/v1/articles') return listArticles(env, url);
+    if (path === '/api/client/v1/articles') return listArticles(trackedEnv, url);
     const articleMatch = path.match(/^\/api\/client\/v1\/articles\/(\d+)$/);
-    if (articleMatch) return getArticle(env, Number(articleMatch[1]));
-    if (path === '/api/client/v1/sync/changes') return changes(env, url);
-    if (path === '/api/client/v1/comments') return comments(env, url);
+    if (articleMatch) return getArticle(trackedEnv, Number(articleMatch[1]));
+    if (path === '/api/client/v1/sync/changes') return changes(trackedEnv, url);
+    if (path === '/api/client/v1/comments') return comments(trackedEnv, url);
     const imageMatch = path.match(/^\/api\/client\/v1\/images\/(\d+)$/);
-    if (imageMatch) return image(env, Number(imageMatch[1]));
+    if (imageMatch) return image(trackedEnv, Number(imageMatch[1]));
     return privateJson({ error: 'client API route not found' }, 404);
   } catch (error) {
+    status = 'failed';
     console.error('Client API request failed', error);
     return errorResponse('client API internal error', 500);
+  } finally {
+    await recordResourceUsage(env, operation, tracker.results, startedAt, status, { path, status });
   }
 }
