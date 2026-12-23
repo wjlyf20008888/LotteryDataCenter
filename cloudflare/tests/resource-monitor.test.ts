@@ -55,4 +55,19 @@ describe('resource monitor accounting boundary', () => {
     const row = snapshot.operations.find((item) => item.operation === 'resource-monitor-batch-fixture');
     expect(row).toMatchObject({ rowsRead: 12, rowsWritten: 3, queryCount: 1 });
   });
+
+  it('uses the account scope for the official account panel instead of insertion order', async () => {
+    const periodStart = '2026-12-23T00:00:00Z';
+    const periodEnd = '2026-12-23T11:00:00Z';
+    await recordOfficialResourceSnapshot(env, {
+      provider: 'cloudflare', scope: 'account', periodStart, periodEnd,
+      sourceLabel: 'account-fixture', verifiedAt: nowIso(), d1RowsRead: 9000, d1RowsWritten: 90,
+    });
+    await recordOfficialResourceSnapshot(env, {
+      provider: 'cloudflare', scope: 'database:usb-license-db', periodStart, periodEnd,
+      sourceLabel: 'usb-fixture', verifiedAt: nowIso(), d1RowsRead: 272, d1RowsWritten: 0,
+    });
+    const snapshot = await getResourceUsageSnapshot(env, new Date('2026-12-23T12:00:00+08:00'));
+    expect(snapshot.official.latest).toMatchObject({ scope: 'account', d1RowsRead: 9000 });
+  });
 });
