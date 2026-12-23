@@ -187,6 +187,10 @@ export function dashboardContent(metrics: DashboardMetrics): string {
   </div></section>`;
 }
 
+export function dashboardUnavailableContent(message: string): string {
+  return `<section class="panel"><h2>后台已登录</h2><p class="notice">${escapeHtml(message)}</p><p class="muted">统计服务恢复后刷新本页即可重新读取数量；本次异常不会修改资料、任务或调度状态。</p><div class="actions"><a href="/admin/settings">系统设置</a><a href="/admin/articles">图文资料</a><a href="/admin/collection">采集任务</a></div></section>`;
+}
+
 export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): string {
   const message = hasRecords ? '已有相关记录。此入口的详情与业务操作将在后续阶段提供。' : emptyMessage;
   return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;

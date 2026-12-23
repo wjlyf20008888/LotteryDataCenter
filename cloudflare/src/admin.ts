@@ -19,7 +19,7 @@ import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } fro
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
-  adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
+  adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
@@ -603,7 +603,18 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   const date = beijingDate();
   let content: string;
   switch (page.path) {
-    case '/admin': content = dashboardContent(await dashboardMetrics(env)); break;
+    case '/admin': {
+      try {
+        content = dashboardContent(await dashboardMetrics(env));
+      } catch (error) {
+        // Authentication has already succeeded. Keep the admin shell usable
+        // when D1 rejects the optional aggregate reads at the account quota;
+        // never turn a quota incident into a misleading login failure.
+        console.error('dashboard_metrics_unavailable', error instanceof Error ? error.name : 'unknown');
+        content = dashboardUnavailableContent('首页统计暂时无法读取：D1读取额度已达到上限，请稍后刷新。');
+      }
+      break;
+    }
     case '/admin/calendar': {
       const { start, end } = retentionWindow(date);
       content = calendarContent(await listCalendar(env, start, end));
