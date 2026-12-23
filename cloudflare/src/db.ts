@@ -35,7 +35,7 @@ export async function upsertArticle(env: Env, sourceId: number, article: ParsedA
      ON CONFLICT(source_id, source_article_id) DO UPDATE SET
       lottery_id=excluded.lottery_id, source_column_id=excluded.source_column_id, category_id=excluded.category_id, archive_date=excluded.archive_date, issue_no=excluded.issue_no,
       title=excluded.title, body_html=excluded.body_html, body_text=excluded.body_text, source_url=excluded.source_url,
-      published_at=excluded.published_at, updated_at=excluded.updated_at, content_hash=excluded.content_hash,
+      published_at=excluded.published_at, collected_at=excluded.collected_at, updated_at=excluded.updated_at, content_hash=excluded.content_hash,
       review_status=excluded.review_status, is_prediction=excluded.is_prediction, is_deleted=0`,
   ).bind(
     article.lotteryId ?? null,

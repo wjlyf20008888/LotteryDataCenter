@@ -481,11 +481,12 @@ async function finishCollectorRun(request: Request, env: Env, executionMode: Exe
     return error('分发运行状态参数无效。');
   }
   const status = String(runnerStatus);
+  const runnerError = boundedString(body?.error, 1000);
   const now = nowIso();
   const retryAt = status === 'completed' ? null : new Date(Date.now() + 60_000).toISOString();
   const dispatchStatus = status === 'completed' ? 'accepted' : 'failed';
   const dispatchState = status === 'completed' ? 'succeeded' : status === 'partial' ? 'partial' : status === 'cancelled' ? 'cancelled' : status === 'timed_out' ? 'timeout' : 'failed';
-  const lastError = status === 'completed' ? null : `Runner reported ${status}`;
+  const lastError = status === 'completed' ? null : runnerError || `Runner reported ${status}`;
   const updated = await env.DB.prepare(`UPDATE collector_dispatches SET status=?,runner_status=?,dispatch_state=?,github_status='completed',github_conclusion=?,
     collector_completed_at=?,last_heartbeat_at=?,next_attempt_at=?,last_error=?,last_error_code=?,updated_at=?
     WHERE dispatch_key=? AND execution_mode=? AND external_run_id=? AND runner_status IN ('started','partial')`)
@@ -495,7 +496,7 @@ async function finishCollectorRun(request: Request, env: Env, executionMode: Exe
     .bind(dispatchKey, executionMode).first<{ taskIdsJson: string }>();
   if (dispatch) {
     const taskIds = parseDispatchTaskIds(dispatch.taskIdsJson);
-    await finalizeCollectorRunAfterRunnerStatus(env, taskIds, status, new Date(now), executionMode);
+    await finalizeCollectorRunAfterRunnerStatus(env, taskIds, status, new Date(now), executionMode, runnerError || undefined);
     if (status === 'completed' && executionMode === 'normal' && taskIds.length) {
       const batch = await env.DB.prepare(`SELECT json_extract(payload_json,'$.manualBatchId') AS manualBatchId
         FROM collection_tasks WHERE id IN (${taskIds.map(() => '?').join(',')})
@@ -645,12 +646,13 @@ async function confirmGrantedImage(request: Request, env: Env, grantId: string, 
     return error('R2 对象尚未完成或大小不匹配。', 409);
   }
   const now = nowIso();
-  const result = await env.DB.batch([
-    env.DB.prepare(`INSERT INTO images(sha256,object_key,content_type,byte_size,source_url,created_at)
-      VALUES(?,?,?,?,?,?) ON CONFLICT(sha256) DO UPDATE SET is_deleted=0,object_key=excluded.object_key,content_type=excluded.content_type,byte_size=excluded.byte_size`).bind(grant.sha256, grant.objectKey, grant.contentType, grant.byteSize, `collector:${grant.taskId}`, now),
-    env.DB.prepare("UPDATE image_upload_grants SET status='uploaded',updated_at=?,last_error=NULL WHERE grant_id=?").bind(now, grantId),
-  ]);
-  if (result[0].meta.changes < 1) return error('图片索引写入失败。', 500);
+  // Confirmation only proves that the R2 object is ready.  Do not create the
+  // durable image row here: the article result may still be rejected later
+  // (hash, issue, lease, or payload validation).  The image row is created in
+  // the same D1 batch as the article and article_images link below so a failed
+  // result cannot leave a gallery-visible orphan image.
+  const result = await env.DB.prepare("UPDATE image_upload_grants SET status='uploaded',updated_at=?,last_error=NULL WHERE grant_id=?").bind(now, grantId).run();
+  if (result.meta.changes !== 1) return error('图片上传确认状态保存失败。', 500);
   return ok({ ok: true, grantId, sha256: grant.sha256, objectKey: grant.objectKey, storageStatus: 'uploaded' });
 }
 
@@ -678,9 +680,24 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
   const currentIssue = typeof payload.currentIssue === 'number' ? payload.currentIssue : undefined;
   if (requiresIssue && (currentIssue === undefined || article.issueNo !== currentIssue || task.issueEpoch === null)) throw new Error('Article issue is not bound to the current issue epoch');
   if (images.some((image) => image.storageStatus !== 'uploaded' || !image.r2ObjectKey || !supportedImages.has(image.contentType))) throw new Error('Article contains images that are not confirmed uploaded');
-  const imageRows = images.length ? await env.DB.prepare(`SELECT id,sha256,object_key AS objectKey,content_type AS contentType,byte_size AS byteSize FROM images WHERE sha256 IN (${images.map(() => '?').join(',')}) AND is_deleted=0`).bind(...images.map((image) => image.sha256)).all<{ id: number; sha256: string; objectKey: string; contentType: string; byteSize: number }>() : { results: [] };
-  const byHash = new Map((imageRows.results ?? []).map((row) => [row.sha256, row]));
-  if (images.some((image) => !byHash.has(image.sha256))) throw new Error('Article image index is not confirmed');
+  const imageHashes = [...new Set(images.map((image) => image.sha256))];
+  const imageRows = imageHashes.length ? await env.DB.prepare(`
+    SELECT sha256,object_key AS objectKey,content_type AS contentType,byte_size AS byteSize,1 AS indexed
+      FROM images WHERE sha256 IN (${imageHashes.map(() => '?').join(',')}) AND is_deleted=0
+    UNION ALL
+    SELECT sha256,object_key AS objectKey,content_type AS contentType,byte_size AS byteSize,0 AS indexed
+      FROM image_upload_grants WHERE task_id=? AND lease_token=? AND status='uploaded'
+        AND sha256 IN (${imageHashes.map(() => '?').join(',')})`)
+    .bind(...imageHashes, task.taskId, task.leaseToken, ...imageHashes)
+    .all<{ sha256: string; objectKey: string; contentType: string; byteSize: number; indexed: number }>() : { results: [] };
+  const indexedByHash = new Map((imageRows.results ?? []).filter((row) => row.indexed === 1).map((row) => [row.sha256, row]));
+  const grantByHash = new Map((imageRows.results ?? []).filter((row) => row.indexed === 0).map((row) => [row.sha256, row]));
+  const byHash = new Map<string, { objectKey: string; contentType: string; byteSize: number }>();
+  for (const hash of imageHashes) {
+    const row = indexedByHash.get(hash) ?? grantByHash.get(hash);
+    if (row) byHash.set(hash, row);
+  }
+  if (images.some((image) => !byHash.has(image.sha256))) throw new Error('Article image upload is not confirmed for this task');
   if (images.some((image) => {
     const row = byHash.get(image.sha256);
     const expectedObjectKey = `images/${image.sha256.slice(0, 2)}/${image.sha256}`;
@@ -726,6 +743,15 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
     task.issueEpoch ?? 0, 'new_macau_mark_six', currentIssue ?? 0];
   const statements: D1PreparedStatement[] = [];
   if (archiveDate) statements.push(env.DB.prepare(`INSERT INTO archives(archive_date,lottery_id,expires_at,updated_at) VALUES(?,?,?,?) ON CONFLICT(archive_date) DO NOTHING`).bind(archiveDate, 'new_macau_mark_six', `${archiveDate}T23:59:59+08:00`, now));
+  for (const image of images) {
+    if (indexedByHash.has(image.sha256)) continue;
+    const grant = grantByHash.get(image.sha256);
+    if (!grant) throw new Error('Article image upload grant is not available');
+    statements.push(env.DB.prepare(`INSERT INTO images(sha256,object_key,content_type,byte_size,source_url,created_at)
+      SELECT ?,?,?,?,?,? WHERE ${guard}
+      ON CONFLICT(sha256) DO UPDATE SET is_deleted=0,object_key=excluded.object_key,content_type=excluded.content_type,byte_size=excluded.byte_size`)
+      .bind(image.sha256, grant.objectKey, grant.contentType, grant.byteSize, `collector:${task.taskId}`, now, ...guardArgs));
+  }
   statements.push(
     env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
       SELECT ?,?,?,?,?,?,'received',?,? WHERE ${guard}
@@ -733,19 +759,22 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
       .bind(article.ingestIdempotencyKey, task.taskId, task.sourceId, task.columnId, article.articleKey, article.contentHash, now, now, ...guardArgs),
     env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,category_id,archive_date,source_article_id,title,body_html,body_text,source_url,published_at,collected_at,updated_at,content_hash,review_status,is_prediction,issue_no)
       SELECT 'new_macau_mark_six',?,? ,(SELECT id FROM categories WHERE slug=?),?,?,?,?,?,?,?,?,?,?,'pending_review',1,? WHERE ${guard}
-      ON CONFLICT(source_id,source_article_id) DO UPDATE SET source_column_id=excluded.source_column_id,category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_html=excluded.body_html,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
+      ON CONFLICT(source_id,source_article_id) DO UPDATE SET source_column_id=excluded.source_column_id,category_id=excluded.category_id,archive_date=excluded.archive_date,title=excluded.title,body_html=excluded.body_html,body_text=excluded.body_text,source_url=excluded.source_url,published_at=excluded.published_at,collected_at=excluded.collected_at,updated_at=excluded.updated_at,content_hash=excluded.content_hash,is_deleted=0,issue_no=COALESCE(excluded.issue_no,articles.issue_no)
         WHERE articles.issue_no IS NULL OR excluded.issue_no IS NULL OR articles.issue_no=excluded.issue_no`)
       .bind(task.sourceId, task.columnId, task.columnKey, archiveDate, article.articleKey, article.title, bodyHtml, article.body, article.sourceUrl, article.publishedAt ?? null, now, now, article.contentHash, article.issueNo ?? null, ...guardArgs),
     env.DB.prepare('INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,changes()=1)'),
     env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'),
-    env.DB.prepare('DELETE FROM article_images WHERE article_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)').bind(task.sourceId, article.articleKey),
+    env.DB.prepare(`DELETE FROM article_images WHERE article_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?) AND ${guard}`).bind(task.sourceId, article.articleKey, ...guardArgs),
   );
-  for (let index = 0; index < images.length; index++) statements.push(env.DB.prepare('INSERT INTO article_images(article_id,image_id,sort_order) VALUES((SELECT id FROM articles WHERE source_id=? AND source_article_id=?),?,?)').bind(task.sourceId, article.articleKey, byHash.get(images[index].sha256)!.id, index));
+  for (let index = 0; index < images.length; index++) statements.push(env.DB.prepare(`INSERT INTO article_images(article_id,image_id,sort_order)
+    SELECT (SELECT id FROM articles WHERE source_id=? AND source_article_id=?), (SELECT id FROM images WHERE sha256=? AND is_deleted=0), ? WHERE ${guard}`)
+    .bind(task.sourceId, article.articleKey, images[index].sha256, index, ...guardArgs));
   statements.push(env.DB.prepare(`INSERT INTO sync_changes(entity_type,entity_id,archive_date,operation,payload_json,created_at,content_version)
-    SELECT 'article',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?),?,'upsert',?,?,? WHERE NOT EXISTS (
+      SELECT 'article',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?),?,'upsert',?,?,? WHERE ${guard} AND NOT EXISTS (
       SELECT 1 FROM sync_changes WHERE entity_id=(SELECT id FROM articles WHERE source_id=? AND source_article_id=?) AND entity_type='article' AND operation='upsert' AND content_version=?
-    )`).bind(task.sourceId, article.articleKey, archiveDate, JSON.stringify({ title: article.title }), now, article.contentHash, task.sourceId, article.articleKey, article.contentHash));
-  statements.push(env.DB.prepare("UPDATE collector_ingest_ledger SET status='committed',response_json=json_object('articleId',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)),updated_at=? WHERE ingest_idempotency_key=?").bind(task.sourceId, article.articleKey, now, article.ingestIdempotencyKey));
+    )`).bind(task.sourceId, article.articleKey, archiveDate, JSON.stringify({ title: article.title }), now, article.contentHash, ...guardArgs, task.sourceId, article.articleKey, article.contentHash));
+  statements.push(env.DB.prepare(`UPDATE collector_ingest_ledger SET status='committed',response_json=json_object('articleId',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)),updated_at=?
+    WHERE ingest_idempotency_key=? AND ${guard}`).bind(task.sourceId, article.articleKey, now, article.ingestIdempotencyKey, ...guardArgs));
   return { statements };
 }
 

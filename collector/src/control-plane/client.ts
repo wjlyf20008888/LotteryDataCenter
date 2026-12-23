@@ -324,7 +324,11 @@ export class CloudflareCollectorClient {
       if (started) {
         const status = settled.some((result) => result.status === 'failed' || result.status === 'rejected')
           ? 'failed' : settled.some((result) => result.status === 'partial') ? 'partial' : 'completed';
-        await this.reportRunStatus(status);
+        const failures = settled.filter((result) => result.status === 'failed' || result.status === 'rejected')
+          .map((result) => `task ${result.taskId}: ${result.error ?? result.result?.failures?.[0]?.message ?? 'collector task failed'}`)
+          .slice(0, 10)
+          .join('; ');
+        await this.reportRunStatus(status, failures || undefined);
       }
       return { tasks, results: settled };
     } catch (error) {
@@ -333,10 +337,10 @@ export class CloudflareCollectorClient {
     }
   }
 
-  private async reportRunStatus(status: 'partial' | 'completed' | 'failed'): Promise<void> {
+  private async reportRunStatus(status: 'partial' | 'completed' | 'failed', error?: string): Promise<void> {
     await this.request('/api/collector/runs/status', {
       method: 'POST',
-      body: JSON.stringify({ dispatchKey: this.dispatchKey, runId: this.runId, status }),
+      body: JSON.stringify({ dispatchKey: this.dispatchKey, runId: this.runId, status, ...(error ? { error: error.slice(0, 1000) } : {}) }),
     });
   }
 
