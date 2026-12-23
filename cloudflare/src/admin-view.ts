@@ -151,6 +151,7 @@ type DashboardMetrics = {
   r2ObjectCount: number;
   r2ObjectCountComplete: boolean;
   sources: DashboardSourceMetric[];
+  sourceMetricsWarning?: string;
 };
 
 export function dashboardContent(metrics: DashboardMetrics): string {
@@ -180,7 +181,7 @@ export function dashboardContent(metrics: DashboardMetrics): string {
     `<a class="panel metric" href="${path}"><span>${title}</span><strong>${escapeHtml(count)}</strong></a>`).join('')}</div>
   ${empty}
   <section class="panel dashboard-collected"><h2>实时采集统计</h2><p class="muted">以下数据直接来自当前有效资料、文章图片关联和 R2 对象列表；不要求资料先形成归档发布记录。控制面当前期：${escapeHtml(metrics.activeIssue ?? '未确认')}</p><div class="metrics collected-metrics">${collected.map(([title, count, path]) => `<a class="metric" href="${path}"><span>${escapeHtml(title)}</span><b>${escapeHtml(count)}</b></a>`).join('')}</div></section>
-  <section class="panel dashboard-source-stats"><h2>按来源采集统计</h2><div class="table-wrap"><table><thead><tr><th>来源</th><th>有效文章</th><th>当期文章</th><th>今日文章</th><th>图片记录</th><th>文章图片关联</th><th>R2对象键</th></tr></thead><tbody>${sourceRows}</tbody></table></div></section>
+  <section class="panel dashboard-source-stats"><h2>按来源采集统计</h2>${metrics.sourceMetricsWarning ? `<p class="notice">${escapeHtml(metrics.sourceMetricsWarning)}</p>` : ''}<div class="table-wrap"><table><thead><tr><th>来源</th><th>有效文章</th><th>当期文章</th><th>今日文章</th><th>图片记录</th><th>文章图片关联</th><th>R2对象键</th></tr></thead><tbody>${sourceRows}</tbody></table></div></section>
   <section class="panel quick"><h2>管理入口</h2><div class="actions">
     <a href="/admin/calendar">查看归档日历</a><a href="/admin/lifecycle">检查云端过期归档</a>
   </div></section>`;

@@ -132,6 +132,7 @@ type DashboardMetrics = {
   r2ObjectCount: number;
   r2ObjectCountComplete: boolean;
   sources: DashboardSourceMetric[];
+  sourceMetricsWarning?: string;
 };
 
 async function countDashboardR2Objects(env: Env): Promise<{ count: number; complete: boolean }> {
@@ -218,24 +219,35 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
   `).bind(today.start, today.end, today.start, today.end, today.start, today.end).first<Record<string, unknown>>();
   if (!metrics) throw new Error('D1 returned no dashboard aggregates');
 
-  const sourceRows = await env.DB.prepare(`
-    SELECT s.id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 THEN a.id END) AS collectedArticles,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
-        AND a.issue_no=(SELECT issue_no FROM collection_issue_state
-          WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
-          ORDER BY updated_at DESC LIMIT 1) THEN a.id END) AS currentArticles,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.collected_at>=? AND a.collected_at<? THEN a.id END) AS todayArticles,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.id END) AS imageRecords,
-      COUNT(CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN ai.image_id END) AS articleImageLinks,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.object_key END) AS r2ObjectKeys
-    FROM sources s
-    LEFT JOIN articles a ON a.source_id=s.id
-    LEFT JOIN article_images ai ON ai.article_id=a.id
-    LEFT JOIN images i ON i.id=ai.image_id
-    GROUP BY s.id,s.source_key,s.name
-    ORDER BY s.id
-  `).bind(today.start, today.end).all<DashboardSourceMetric>();
+  let sourceRows: { results?: DashboardSourceMetric[] } = { results: [] };
+  let sourceMetricsWarning: string | undefined;
+  try {
+    sourceRows = await env.DB.prepare(`
+      SELECT s.id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 THEN a.id END) AS collectedArticles,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
+          AND a.issue_no=(SELECT issue_no FROM collection_issue_state
+            WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+            ORDER BY updated_at DESC LIMIT 1) THEN a.id END) AS currentArticles,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.collected_at>=? AND a.collected_at<? THEN a.id END) AS todayArticles,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.id END) AS imageRecords,
+        COUNT(CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN ai.image_id END) AS articleImageLinks,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.object_key END) AS r2ObjectKeys
+      FROM sources s
+      LEFT JOIN articles a ON a.source_id=s.id
+      LEFT JOIN article_images ai ON ai.article_id=a.id
+      LEFT JOIN images i ON i.id=ai.image_id
+      GROUP BY s.id,s.source_key,s.name
+      ORDER BY s.id
+    `).bind(today.start, today.end).all<DashboardSourceMetric>();
+  } catch (error) {
+    // The source table is an optional dashboard panel. D1 can reject this
+    // aggregate when the account-level read quota is exhausted; that must not
+    // turn a valid admin session into a generic 500 response. Do not display
+    // fabricated zeroes: leave the panel empty and explain the limitation.
+    sourceMetricsWarning = '按来源统计暂时不可用：D1读取额度已达到上限，基础后台仍可使用；额度恢复后刷新即可重试。';
+    console.error('dashboard_source_metrics_unavailable', error instanceof Error ? error.name : 'unknown');
+  }
   const r2 = await countDashboardR2Objects(env);
   const payload: DashboardMetrics = {
     archives: Number(metrics.archives ?? 0), articles: Number(metrics.articles ?? 0), images: Number(metrics.images ?? 0), failed: Number(metrics.failed ?? 0),
@@ -244,6 +256,7 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
     imageRecords: Number(metrics.imageRecords ?? 0), currentImageRecords: Number(metrics.currentImageRecords ?? 0), todayImageRecords: Number(metrics.todayImageRecords ?? 0),
     articleImageLinks: Number(metrics.articleImageLinks ?? 0), currentArticleImageLinks: Number(metrics.currentArticleImageLinks ?? 0), todayArticleImageLinks: Number(metrics.todayArticleImageLinks ?? 0),
     r2ObjectCount: r2.count, r2ObjectCountComplete: r2.complete,
+    sourceMetricsWarning,
     sources: (sourceRows.results ?? []).map((row) => ({
       sourceId: Number(row.sourceId), sourceKey: String(row.sourceKey), sourceName: String(row.sourceName),
       collectedArticles: Number(row.collectedArticles ?? 0), currentArticles: Number(row.currentArticles ?? 0), todayArticles: Number(row.todayArticles ?? 0),
