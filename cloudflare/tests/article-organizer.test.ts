@@ -46,6 +46,15 @@ describe('article organizer rules', () => {
     expect(result.records.every((record) => record.mark !== 'missing')).toBe(true);
   });
 
+  it('keeps a series when the effective issue has not been published yet', () => {
+    const latestPublished = article(1, 356, [[356, '3尾'], [355, '7尾']]);
+    const [result] = organizeArticleRecords([latestPublished], 357);
+    expect(result).toBeTruthy();
+    expect(result.records[0]).toMatchObject({ issueNo: 357, mark: 'unverified' });
+    expect(result.records[1].issueNo).toBe(356);
+    expect(result.records[1].mark).not.toBe('prediction');
+  });
+
   it('keeps collection failure and source omission as different missing evidence', () => {
     const current = article(1, 356, [[356, '3尾'], [355, '7尾'], [346, '9尾']]);
     const statuses = new Map<string, 'failed' | 'completed'>([
