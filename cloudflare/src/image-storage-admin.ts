@@ -19,6 +19,7 @@ export type ImageStorageAudit = {
 async function listAllObjects(env: Env): Promise<{ objects: R2AuditObject[]; complete: boolean }> {
   const objects: R2AuditObject[] = [];
   let cursor: string | undefined;
+  const cursors = new Set<string>();
   for (let page = 0; page < maxR2Pages; page += 1) {
     const result = await env.IMAGES_BUCKET.list({ limit: 1000, ...(cursor ? { cursor } : {}) });
     objects.push(...result.objects.map((object) => ({
@@ -29,6 +30,10 @@ async function listAllObjects(env: Env): Promise<{ objects: R2AuditObject[]; com
       sha256: object.customMetadata?.sha256 ?? null,
     })));
     if (!result.truncated || !result.cursor) return { objects, complete: true };
+    // A repeated cursor means the provider did not advance the listing. Stop
+    // instead of spinning through the safety cap and leaving the UI waiting.
+    if (cursors.has(result.cursor)) return { objects, complete: false };
+    cursors.add(result.cursor);
     cursor = result.cursor;
   }
   return { objects, complete: false };
@@ -99,6 +104,7 @@ export async function auditImageStorage(env: Env, at = nowIso()): Promise<ImageS
 
 export async function createImageCleanupPreview(env: Env, actor: string, reason: string, at = nowIso()): Promise<{ cleanupId: string; audit: ImageStorageAudit; previewObjects: ImageStorageAudit['orphanObjects'] }> {
   const audit = await auditImageStorage(env, at);
+  if (!audit.r2.complete) throw new Error('R2对象列表未完整扫描，不能创建清理预览，请稍后重试。');
   const cutoff = Date.parse(at) - orphanMinimumAgeMs;
   const candidates = audit.orphanObjects.filter((object) => Date.parse(object.uploaded) <= cutoff);
   const cleanupId = crypto.randomUUID();
@@ -118,6 +124,11 @@ export async function executeImageCleanup(env: Env, cleanupId: string, actor: st
   if (!['preview', 'partial', 'failed'].includes(task.status)) throw new Error('清理任务当前状态不允许执行。');
   await env.DB.prepare("UPDATE image_cleanup_tasks SET status='running',started_at=?,last_error=NULL WHERE cleanup_id=?").bind(at, cleanupId).run();
   const audit = await auditImageStorage(env, at);
+  if (!audit.r2.complete) {
+    await env.DB.prepare("UPDATE image_cleanup_tasks SET status='partial',last_error=? WHERE cleanup_id=?")
+      .bind('R2对象列表未完整扫描，本次未执行删除。', cleanupId).run();
+    throw new Error('R2对象列表未完整扫描，本次未执行删除。');
+  }
   const current = new Map(audit.orphanObjects.map((object) => [object.key, object]));
   const rows = await env.DB.prepare("SELECT object_key AS objectKey FROM image_cleanup_objects WHERE cleanup_id=? AND status IN ('pending','failed')").bind(cleanupId).all<{ objectKey: string }>();
   let deleted = 0;

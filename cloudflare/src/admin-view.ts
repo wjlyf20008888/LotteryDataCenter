@@ -915,23 +915,35 @@ export function adminScript(): Response {
     };
     const loadStorageAudit = async () => {
       if (!auditBox) return;
+      auditBox.textContent = '正在读取实际 R2 对象列表…';
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45000);
       try {
-        const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store' });
+        const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        if (!data.r2?.complete) throw new Error('R2对象列表未完整扫描，未生成可用核对结果。');
         renderAudit(data);
       } catch (error) {
-        auditBox.textContent = '存储核对失败：' + (error instanceof Error ? error.message : String(error));
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? '扫描超过45秒，已安全停止；未执行删除，请稍后重试。'
+          : (error instanceof Error ? error.message : String(error));
+        auditBox.textContent = '存储核对失败：' + message;
         auditBox.classList.add('queue-warning');
+      } finally {
+        window.clearTimeout(timeout);
       }
     };
+    document.getElementById('storage-audit-button')?.addEventListener('click', () => { void loadStorageAudit(); });
     document.getElementById('storage-preview-form')?.addEventListener('submit', async (event) => {
       event.preventDefault();
       const reason = String(document.getElementById('storage-preview-reason')?.value || '').trim();
       if (!reason || !previewBox) return;
       previewBox.textContent = '正在创建只读清理预览…';
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45000);
       try {
-        const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }) });
+        const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }), signal: controller.signal });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
         const items = data.previewObjects || [];
@@ -944,10 +956,14 @@ export function adminScript(): Response {
           await loadStorageAudit();
         });
       } catch (error) {
-        previewBox.textContent = '创建预览失败：' + (error instanceof Error ? error.message : String(error));
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? '扫描超过45秒，已安全停止；未创建清理预览，请稍后重试。'
+          : (error instanceof Error ? error.message : String(error));
+        previewBox.textContent = '创建预览失败：' + message;
+      } finally {
+        window.clearTimeout(timeout);
       }
     });
-    loadStorageAudit();
   }
   refresh();
   refreshQueueSummary();
@@ -1000,7 +1016,8 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
   <section class="panel storage-audit-panel" data-csrf="${escapeHtml(csrf)}">
     <h2>R2 存储核对与孤立对象清理</h2>
     <p class="muted">先完整扫描 Preview R2 与 D1 引用关系。创建预览不会删除对象；只有再次确认且对象仍未被引用时才会物理删除。</p>
-    <div id="storage-audit-result" class="queue-reconciliation">正在读取实际 R2 对象列表…</div>
+    <div id="storage-audit-result" class="queue-reconciliation">尚未开始核对。为避免每次打开页面触发全量扫描，请点击“开始核对 R2”。</div>
+    <button type="button" id="storage-audit-button">开始核对 R2</button>
     <form id="storage-preview-form" class="actions">
       <input id="storage-preview-reason" maxlength="500" placeholder="清理原因，例如：清理已确认的孤立测试对象" required>
       <button type="submit">创建清理预览</button>
