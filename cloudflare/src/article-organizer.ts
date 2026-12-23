@@ -1,5 +1,6 @@
 import { LOTTERY_ID, nowIso, type Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
+import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 
 const ANIMALS = '马蛇龙兔虎牛鼠猪狗鸡猴羊';
 const NUMBERS = Array.from({ length: 49 }, (_, index) => index + 1);
@@ -826,7 +827,7 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
   return scope;
 }
 
-export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
+async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
   const currentIssue = await readEffectiveCurrentIssue(env);
   if (currentIssue === undefined) throw new Error('current_issue_unavailable');
   const runId = id(); const startedAt = nowIso();
@@ -890,6 +891,23 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
       console.error('article_organizer_failure_status_update_failed', statusError);
     }
     return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false, error: failure };
+  }
+}
+
+export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
+  const startedAt = nowIso();
+  const tracker = createD1UsageTracker(env.DB);
+  const trackedEnv = { ...env, DB: tracker.db };
+  let status = 'completed';
+  try {
+    const result = await organizeArticlesInternal(trackedEnv, mode);
+    status = result.completed ? 'completed' : 'failed';
+    return result;
+  } catch (error) {
+    status = 'failed';
+    throw error;
+  } finally {
+    await recordResourceUsage(env, 'article-organizer.run', tracker.results, startedAt, status, { mode, queryCalls: tracker.calls });
   }
 }
 

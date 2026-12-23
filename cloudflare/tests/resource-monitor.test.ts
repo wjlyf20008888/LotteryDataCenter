@@ -1,7 +1,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
-import { getResourceUsageSnapshot, recordOfficialResourceSnapshot, recordResourceUsage } from '../src/resource-monitor';
+import { getResourceUsageSnapshot, recordOfficialResourceSnapshot, recordResourceUsage, resourceQuotaDate } from '../src/resource-monitor';
 import { nowIso, type Env } from '../src/domain';
 
 describe('resource monitor accounting boundary', () => {
@@ -21,6 +21,11 @@ describe('resource monitor accounting boundary', () => {
 
   afterAll(async () => { await platform?.dispose(); });
 
+  it('uses 08:00 Asia/Shanghai as the quota-day boundary', () => {
+    expect(resourceQuotaDate(new Date('2026-12-23T07:59:59+08:00'))).toBe('2026-12-22');
+    expect(resourceQuotaDate(new Date('2026-12-23T08:00:00+08:00'))).toBe('2026-12-23');
+  });
+
   it('keeps internal business counters separate from imported official telemetry', async () => {
     const startedAt = nowIso();
     await recordResourceUsage(env, 'resource-monitor-fixture', [{ meta: { rows_read: 12, rows_written: 3 } }], startedAt);
@@ -31,10 +36,23 @@ describe('resource monitor accounting boundary', () => {
     });
     const snapshot = await getResourceUsageSnapshot(env, new Date('2026-12-22T12:00:00+08:00'));
     expect(snapshot.available).toBe(true);
+    expect(snapshot.hourly.length).toBeGreaterThanOrEqual(0);
     expect(snapshot.operations.find((row) => row.operation === 'resource-monitor-fixture')?.rowsRead).toBe(12);
     expect(snapshot.official.available).toBe(true);
     expect(snapshot.official.latest?.d1RowsRead).toBe(5000);
     expect(snapshot.official.latest?.sourceLabel).toBe('isolated-fixture');
+    expect(snapshot.official.history).toHaveLength(1);
     expect(snapshot.official.latest?.d1RowsRead).not.toBe(snapshot.operations.find((row) => row.operation === 'resource-monitor-fixture')?.rowsRead);
+  });
+
+  it('aggregates metadata from one D1 batch into one logical event', async () => {
+    const startedAt = nowIso();
+    await recordResourceUsage(env, 'resource-monitor-batch-fixture', [[
+      { meta: { rows_read: 7, rows_written: 2 } },
+      { meta: { rows_read: 5, rows_written: 1 } },
+    ]], startedAt);
+    const snapshot = await getResourceUsageSnapshot(env);
+    const row = snapshot.operations.find((item) => item.operation === 'resource-monitor-batch-fixture');
+    expect(row).toMatchObject({ rowsRead: 12, rowsWritten: 3, queryCount: 1 });
   });
 });

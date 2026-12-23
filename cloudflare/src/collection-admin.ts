@@ -6,6 +6,7 @@ import { dispatchStateLabels, durationMs, type DispatchState } from './dispatch-
 import { collectorRunStatusLabels } from './admin-labels';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
 import { persistCurrentIssueState, resolveCurrentIssue } from './current-issue';
+import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
@@ -495,7 +496,7 @@ async function manualRun(env: Env, columnId: number, request: Request, dispatchN
   }, 201);
 }
 
-export async function handleCollectionAdminApi(request: Request, env: Env, path: string): Promise<Response | undefined> {
+async function handleCollectionAdminApiInternal(request: Request, env: Env, path: string): Promise<Response | undefined> {
   try {
     if (path === '/api/admin/collection-controls') {
       if (request.method === 'GET') return response({ items: await getCollectionControls(env) });
@@ -753,5 +754,19 @@ export async function handleCollectionAdminApi(request: Request, env: Env, path:
     return undefined;
   } catch (e) {
     return failure(e);
+  }
+}
+
+export async function handleCollectionAdminApi(request: Request, env: Env, path: string): Promise<Response | undefined> {
+  const startedAt = nowIso();
+  const tracker = createD1UsageTracker(env.DB);
+  let status = 'completed';
+  try {
+    return await handleCollectionAdminApiInternal(request, { ...env, DB: tracker.db }, path);
+  } catch (error) {
+    status = 'failed';
+    throw error;
+  } finally {
+    await recordResourceUsage(env, 'admin.collection-api', tracker.results, startedAt, status, { path, method: request.method, queryCalls: tracker.calls });
   }
 }

@@ -19,7 +19,7 @@ import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } fro
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
-  adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dispatchDetailContent, imageGalleryContent,
+  adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
@@ -42,6 +42,11 @@ function methodNotAllowed(allowed: string): Response {
     status: 405,
     headers: { allow: allowed, 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' },
   });
+}
+
+function isD1ReadQuotaError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /(?:D1|row read|daily.*read|quota|7500|limit exceeded)/i.test(message);
 }
 
 async function smallBody(request: Request, type: string, maxBytes = bodyLimit): Promise<string | null> {
@@ -76,27 +81,37 @@ async function showLogin(request: Request, env: Env, origin: string, message = '
 }
 
 async function handleLogin(request: Request, env: Env, origin: string): Promise<Response> {
-  if (request.method === 'GET') {
-    if (await getAdminSession(request, env)) return redirect('/admin', undefined, 302);
-    return showLogin(request, env, origin);
-  }
-  if (request.method !== 'POST') return methodNotAllowed('GET, POST');
-  if (!hasTrustedRequestSource(request, origin)) return loginPage(null, '登录请求来源无效。请重新打开登录页。', 403);
-  if (!isAdminPepper(env.ADMIN_PASSWORD_PEPPER)) return loginPage(null, '登录服务尚未配置。', 503);
-  const body = await smallBody(request, 'application/x-www-form-urlencoded');
-  if (body === null) return showLogin(request, env, origin, '登录表单无效。', 400);
-  const form = new URLSearchParams(body);
-  if (!await verifyLoginCsrf(request, env, origin, form.get('csrf') ?? '')) {
-    return showLogin(request, env, origin, '登录或校验令牌已失效。请重新提交表单。', 403);
-  }
-  if (await getAdminSession(request, env)) return redirect('/admin');
-  const username = normalizeAdminUsername(form.get('username') ?? '');
-  const result = await signInAdmin(request, env, username, form.get('password') ?? '');
-  switch (result.status) {
-    case 'ok': return redirect('/admin', result.cookie);
-    case 'limited': return showLogin(request, env, origin, '登录尝试过多，请稍后再试。', 429, { 'retry-after': '900' });
-    case 'unavailable': return loginPage(null, '登录服务尚未配置。', 503);
-    default: return showLogin(request, env, origin, '账号或密码不正确。', 401);
+  try {
+    if (request.method === 'GET') {
+      if (await getAdminSession(request, env)) return redirect('/admin', undefined, 302);
+      return showLogin(request, env, origin);
+    }
+    if (request.method !== 'POST') return methodNotAllowed('GET, POST');
+    if (!hasTrustedRequestSource(request, origin)) return loginPage(null, '登录请求来源无效。请重新打开登录页。', 403);
+    if (!isAdminPepper(env.ADMIN_PASSWORD_PEPPER)) return loginPage(null, '登录服务尚未配置。', 503);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    if (body === null) return showLogin(request, env, origin, '登录表单无效。', 400);
+    const form = new URLSearchParams(body);
+    if (!await verifyLoginCsrf(request, env, origin, form.get('csrf') ?? '')) {
+      return showLogin(request, env, origin, '登录或校验令牌已失效。请重新提交表单。', 403);
+    }
+    if (await getAdminSession(request, env)) return redirect('/admin');
+    const username = normalizeAdminUsername(form.get('username') ?? '');
+    const result = await signInAdmin(request, env, username, form.get('password') ?? '');
+    switch (result.status) {
+      case 'ok': return redirect('/admin', result.cookie);
+      case 'limited': return showLogin(request, env, origin, '登录尝试过多，请稍后再试。', 429, { 'retry-after': '900' });
+      case 'unavailable': return loginPage(null, '登录服务尚未配置。', 503);
+      default: return showLogin(request, env, origin, '账号或密码不正确。', 401);
+    }
+  } catch (error) {
+    // D1 account quota exhaustion used to escape to index.ts and appear as a
+    // generic JSON 500 response, making a valid login look broken. Keep the
+    // authentication boundary explicit and never expose the provider error.
+    console.error('admin_login_unavailable', error instanceof Error ? error.name : 'unknown');
+    return loginPage(null, isD1ReadQuotaError(error)
+      ? '后台认证暂时不可用：D1读取额度已达到上限，请额度恢复后再登录。'
+      : '登录服务暂时不可用，请稍后重试。', 503, { 'cache-control': 'no-store' });
   }
 }
 
@@ -132,6 +147,7 @@ type DashboardMetrics = {
   r2ObjectCount: number;
   r2ObjectCountComplete: boolean;
   sources: DashboardSourceMetric[];
+  sourceMetricsWarning?: string;
 };
 
 async function countDashboardR2Objects(env: Env): Promise<{ count: number; complete: boolean }> {
@@ -218,24 +234,35 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
   `).bind(today.start, today.end, today.start, today.end, today.start, today.end).first<Record<string, unknown>>();
   if (!metrics) throw new Error('D1 returned no dashboard aggregates');
 
-  const sourceRows = await env.DB.prepare(`
-    SELECT s.id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 THEN a.id END) AS collectedArticles,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
-        AND a.issue_no=(SELECT issue_no FROM collection_issue_state
-          WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
-          ORDER BY updated_at DESC LIMIT 1) THEN a.id END) AS currentArticles,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.collected_at>=? AND a.collected_at<? THEN a.id END) AS todayArticles,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.id END) AS imageRecords,
-      COUNT(CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN ai.image_id END) AS articleImageLinks,
-      COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.object_key END) AS r2ObjectKeys
-    FROM sources s
-    LEFT JOIN articles a ON a.source_id=s.id
-    LEFT JOIN article_images ai ON ai.article_id=a.id
-    LEFT JOIN images i ON i.id=ai.image_id
-    GROUP BY s.id,s.source_key,s.name
-    ORDER BY s.id
-  `).bind(today.start, today.end).all<DashboardSourceMetric>();
+  let sourceRows: { results?: DashboardSourceMetric[] } = { results: [] };
+  let sourceMetricsWarning: string | undefined;
+  try {
+    sourceRows = await env.DB.prepare(`
+      SELECT s.id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 THEN a.id END) AS collectedArticles,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.lottery_id='new_macau_mark_six'
+          AND a.issue_no=(SELECT issue_no FROM collection_issue_state
+            WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+            ORDER BY updated_at DESC LIMIT 1) THEN a.id END) AS currentArticles,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND a.collected_at>=? AND a.collected_at<? THEN a.id END) AS todayArticles,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.id END) AS imageRecords,
+        COUNT(CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN ai.image_id END) AS articleImageLinks,
+        COUNT(DISTINCT CASE WHEN a.is_deleted=0 AND i.is_deleted=0 THEN i.object_key END) AS r2ObjectKeys
+      FROM sources s
+      LEFT JOIN articles a ON a.source_id=s.id
+      LEFT JOIN article_images ai ON ai.article_id=a.id
+      LEFT JOIN images i ON i.id=ai.image_id
+      GROUP BY s.id,s.source_key,s.name
+      ORDER BY s.id
+    `).bind(today.start, today.end).all<DashboardSourceMetric>();
+  } catch (error) {
+    // The source table is an optional dashboard panel. D1 can reject this
+    // aggregate when the account-level read quota is exhausted; that must not
+    // turn a valid admin session into a generic 500 response. Do not display
+    // fabricated zeroes: leave the panel empty and explain the limitation.
+    sourceMetricsWarning = '按来源统计暂时不可用：D1读取额度已达到上限，基础后台仍可使用；额度恢复后刷新即可重试。';
+    console.error('dashboard_source_metrics_unavailable', error instanceof Error ? error.name : 'unknown');
+  }
   const r2 = await countDashboardR2Objects(env);
   const payload: DashboardMetrics = {
     archives: Number(metrics.archives ?? 0), articles: Number(metrics.articles ?? 0), images: Number(metrics.images ?? 0), failed: Number(metrics.failed ?? 0),
@@ -244,6 +271,7 @@ async function dashboardMetrics(env: Env): Promise<DashboardMetrics> {
     imageRecords: Number(metrics.imageRecords ?? 0), currentImageRecords: Number(metrics.currentImageRecords ?? 0), todayImageRecords: Number(metrics.todayImageRecords ?? 0),
     articleImageLinks: Number(metrics.articleImageLinks ?? 0), currentArticleImageLinks: Number(metrics.currentArticleImageLinks ?? 0), todayArticleImageLinks: Number(metrics.todayArticleImageLinks ?? 0),
     r2ObjectCount: r2.count, r2ObjectCountComplete: r2.complete,
+    sourceMetricsWarning,
     sources: (sourceRows.results ?? []).map((row) => ({
       sourceId: Number(row.sourceId), sourceKey: String(row.sourceKey), sourceName: String(row.sourceName),
       collectedArticles: Number(row.collectedArticles ?? 0), currentArticles: Number(row.currentArticles ?? 0), todayArticles: Number(row.todayArticles ?? 0),
@@ -411,7 +439,15 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (path === '/admin/style.css') return request.method === 'GET' ? adminStylesheet() : methodNotAllowed('GET');
   if (path === '/admin/app.js') return request.method === 'GET' ? adminScript() : methodNotAllowed('GET');
   if (path === '/admin/login') return handleLogin(request, env, origin);
-  const session = await getAdminSession(request, env);
+  let session: Awaited<ReturnType<typeof getAdminSession>>;
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error('admin_session_unavailable', error instanceof Error ? error.name : 'unknown');
+    return loginPage(null, isD1ReadQuotaError(error)
+      ? '后台会话暂时无法读取：D1读取额度已达到上限，请额度恢复后刷新。'
+      : '后台会话暂时无法读取，请稍后刷新。', 503, { 'cache-control': 'no-store' });
+  }
   if (path === '/admin/logout') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -590,7 +626,18 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   const date = beijingDate();
   let content: string;
   switch (page.path) {
-    case '/admin': content = dashboardContent(await dashboardMetrics(env)); break;
+    case '/admin': {
+      try {
+        content = dashboardContent(await dashboardMetrics(env));
+      } catch (error) {
+        // Authentication has already succeeded. Keep the admin shell usable
+        // when D1 rejects the optional aggregate reads at the account quota;
+        // never turn a quota incident into a misleading login failure.
+        console.error('dashboard_metrics_unavailable', error instanceof Error ? error.name : 'unknown');
+        content = dashboardUnavailableContent('首页统计暂时无法读取：D1读取额度已达到上限，请稍后刷新。');
+      }
+      break;
+    }
     case '/admin/calendar': {
       const { start, end } = retentionWindow(date);
       content = calendarContent(await listCalendar(env, start, end));
@@ -686,10 +733,11 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     }
     case '/admin/sync': {
       const row = await env.DB.prepare(moduleStatus['/admin/sync'][0]).first();
-      // Keep the existing sync-record status contract while adding the
-      // low-overhead resource monitor to the same module.
-      content = moduleStatusContent(row !== null, moduleStatus['/admin/sync'][1])
-        + resourceMonitorContent(await getResourceUsageSnapshot(env));
+      content = moduleStatusContent(row !== null, moduleStatus['/admin/sync'][1]);
+      break;
+    }
+    case '/admin/resources': {
+      content = resourceMonitorContent(await getResourceUsageSnapshot(env));
       break;
     }
     case '/admin/settings': content = settingsContent(session); break;
@@ -706,7 +754,15 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
 export async function handleAdminApi(request: Request, env: Env, path: string): Promise<Response> {
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
-  const session = await getAdminSession(request, env);
+  let session: Awaited<ReturnType<typeof getAdminSession>>;
+  try {
+    session = await getAdminSession(request, env);
+  } catch (error) {
+    console.error('admin_api_session_unavailable', error instanceof Error ? error.name : 'unknown');
+    return errorResponse(isD1ReadQuotaError(error)
+      ? '后台会话暂时无法读取：D1读取额度已达到上限，请额度恢复后重试。'
+      : '后台会话暂时无法读取，请稍后重试。', 503);
+  }
   if (!session) return errorResponse('请先登录。', 401);
   if (request.method !== 'GET') {
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);

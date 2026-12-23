@@ -3,6 +3,7 @@ import { addDays, beijingDate, beijingDayUtcRange, nowIso, jsonResponse, errorRe
 import { logAudit } from './db';
 import { reclassifyStoredComments, syncJinniuComments, type CommentSyncResult } from './jinniu-comment-sync';
 import { readEffectiveCurrentIssue } from './current-issue';
+import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 
 export interface CommentListQuery {
   q: string;
@@ -85,7 +86,7 @@ export async function getCommentCleanupRun(env: Env, cleanupId: string): Promise
   };
 }
 
-export async function previewCommentCleanup(env: Env, startDate: string, endDate: string, actor: string, reason: string): Promise<CommentCleanupResult> {
+async function previewCommentCleanupInternal(env: Env, startDate: string, endDate: string, actor: string, reason: string): Promise<CommentCleanupResult> {
   if (!validDate(startDate) || !validDate(endDate) || startDate > endDate) throw new Error('请选择有效的北京时间起止日期。');
   if (!reason.trim() || reason.length > 500) throw new Error('请填写清理原因。');
   const start = beijingDayUtcRange(startDate).start;
@@ -124,13 +125,27 @@ export async function previewCommentCleanup(env: Env, startDate: string, endDate
   return { cleanupId, status: 'preview', startDate, endDate, commentCount: commentIds.length, imageCount: imageRows.length, deletedCount: 0, imageDeletedCount: 0, imageFailedCount: 0 };
 }
 
+export async function previewCommentCleanup(env: Env, startDate: string, endDate: string, actor: string, reason: string): Promise<CommentCleanupResult> {
+  const startedAt = nowIso();
+  const tracker = createD1UsageTracker(env.DB);
+  let status = 'completed';
+  try {
+    return await previewCommentCleanupInternal({ ...env, DB: tracker.db }, startDate, endDate, actor, reason);
+  } catch (error) {
+    status = 'failed';
+    throw error;
+  } finally {
+    await recordResourceUsage(env, 'comments.cleanup.preview', tracker.results, startedAt, status, { startDate, endDate, queryCalls: tracker.calls });
+  }
+}
+
 function chunks<T>(items: T[], size: number): T[][] {
   const result: T[][] = [];
   for (let index = 0; index < items.length; index += size) result.push(items.slice(index, index + size));
   return result;
 }
 
-export async function executeCommentCleanup(env: Env, cleanupId: string, actor: string): Promise<CommentCleanupResult> {
+async function executeCommentCleanupInternal(env: Env, cleanupId: string, actor: string): Promise<CommentCleanupResult> {
   const task = await getCommentCleanupRun(env, cleanupId);
   if (!task) throw new Error('评论清理预览不存在。');
   if (!['preview', 'partial', 'failed'].includes(task.status)) return task;
@@ -182,6 +197,20 @@ export async function executeCommentCleanup(env: Env, cleanupId: string, actor: 
   const result = await getCommentCleanupRun(env, cleanupId);
   if (!result) throw new Error('评论清理结果丢失。');
   return result;
+}
+
+export async function executeCommentCleanup(env: Env, cleanupId: string, actor: string): Promise<CommentCleanupResult> {
+  const startedAt = nowIso();
+  const tracker = createD1UsageTracker(env.DB);
+  let status = 'completed';
+  try {
+    return await executeCommentCleanupInternal({ ...env, DB: tracker.db }, cleanupId, actor);
+  } catch (error) {
+    status = 'failed';
+    throw error;
+  } finally {
+    await recordResourceUsage(env, 'comments.cleanup.execute', tracker.results, startedAt, status, { cleanupId, queryCalls: tracker.calls });
+  }
 }
 
 export async function cleanupExpiredComments(env: Env, now = new Date()): Promise<CommentCleanupResult | undefined> {

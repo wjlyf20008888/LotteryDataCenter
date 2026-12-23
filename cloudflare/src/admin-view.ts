@@ -20,7 +20,8 @@ export const adminModules = [
   { path: '/admin/collection', title: '采集任务', group: '采集管理', description: '任务队列、调度记录和失败重试入口。' },
   { path: '/admin/comments', title: '评论管理', group: '采集管理', description: '多说评论的增量资料、筛选规则和运行状态。' },
   { path: '/admin/lifecycle', title: '资料清理', group: '系统管理', description: '检查超过 14 天的云端归档并执行自然到期清理。' },
-  { path: '/admin/sync', title: '同步与用量', group: '系统管理', description: '增量同步、存储用量和监控入口。' },
+  { path: '/admin/sync', title: '同步记录', group: '系统管理', description: '查看增量同步记录状态。' },
+  { path: '/admin/resources', title: '资源监控', group: '系统管理', description: '查看官方账户用量、数据库明细和内部业务消耗。' },
   { path: '/admin/settings', title: '系统设置', group: '系统管理', description: '查看登录账号和会话状态。' },
 ] as const;
 
@@ -151,6 +152,7 @@ type DashboardMetrics = {
   r2ObjectCount: number;
   r2ObjectCountComplete: boolean;
   sources: DashboardSourceMetric[];
+  sourceMetricsWarning?: string;
 };
 
 export function dashboardContent(metrics: DashboardMetrics): string {
@@ -180,10 +182,14 @@ export function dashboardContent(metrics: DashboardMetrics): string {
     `<a class="panel metric" href="${path}"><span>${title}</span><strong>${escapeHtml(count)}</strong></a>`).join('')}</div>
   ${empty}
   <section class="panel dashboard-collected"><h2>实时采集统计</h2><p class="muted">以下数据直接来自当前有效资料、文章图片关联和 R2 对象列表；不要求资料先形成归档发布记录。控制面当前期：${escapeHtml(metrics.activeIssue ?? '未确认')}</p><div class="metrics collected-metrics">${collected.map(([title, count, path]) => `<a class="metric" href="${path}"><span>${escapeHtml(title)}</span><b>${escapeHtml(count)}</b></a>`).join('')}</div></section>
-  <section class="panel dashboard-source-stats"><h2>按来源采集统计</h2><div class="table-wrap"><table><thead><tr><th>来源</th><th>有效文章</th><th>当期文章</th><th>今日文章</th><th>图片记录</th><th>文章图片关联</th><th>R2对象键</th></tr></thead><tbody>${sourceRows}</tbody></table></div></section>
+  <section class="panel dashboard-source-stats"><h2>按来源采集统计</h2>${metrics.sourceMetricsWarning ? `<p class="notice">${escapeHtml(metrics.sourceMetricsWarning)}</p>` : ''}<div class="table-wrap"><table><thead><tr><th>来源</th><th>有效文章</th><th>当期文章</th><th>今日文章</th><th>图片记录</th><th>文章图片关联</th><th>R2对象键</th></tr></thead><tbody>${sourceRows}</tbody></table></div></section>
   <section class="panel quick"><h2>管理入口</h2><div class="actions">
     <a href="/admin/calendar">查看归档日历</a><a href="/admin/lifecycle">检查云端过期归档</a>
   </div></section>`;
+}
+
+export function dashboardUnavailableContent(message: string): string {
+  return `<section class="panel"><h2>后台已登录</h2><p class="notice">${escapeHtml(message)}</p><p class="muted">统计服务恢复后刷新本页即可重新读取数量；本次异常不会修改资料、任务或调度状态。</p><div class="actions"><a href="/admin/settings">系统设置</a><a href="/admin/articles">图文资料</a><a href="/admin/collection">采集任务</a></div></section>`;
 }
 
 export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): string {
@@ -214,10 +220,12 @@ export function resourceMonitorContent(snapshot: ResourceUsageSnapshot): string 
     return `<li>${label}：${percent.toFixed(1)}%，${level}</li>`;
   };
   const daily = snapshot.recent.map((row) => `<tr><td>${escapeHtml(row.date)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const hourly = snapshot.hourly.map((row) => `<tr><td>${escapeHtml(row.hour)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
   const operations = snapshot.operations.map((row) => `<tr><td>${escapeHtml(row.operation)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
   const official = snapshot.official.latest;
-  const officialPanel = `<section class="panel"><h2>官方账户统计（独立导入）</h2><p class="muted">${escapeHtml(snapshot.official.message)}${official ? ` 来源：${escapeHtml(String(official.sourceLabel ?? '未标注'))}；统计区间：${escapeHtml(String(official.periodStart ?? '—'))} 至 ${escapeHtml(String(official.periodEnd ?? '—'))}；核验时间：${escapeHtml(String(official.verifiedAt ?? '—'))}` : ''}</p>${snapshot.official.available ? `<div class="stats-grid">${officialMetric('D1读取行', 'd1RowsRead')}${officialMetric('D1写入行', 'd1RowsWritten')}${officialMetric('Workers请求', 'workersRequests')}${officialMetric('Workers CPU（毫秒）', 'workersCpuMs')}${officialMetric('R2对象', 'r2Objects')}${officialMetric('R2容量（字节）', 'r2Bytes')}${officialMetric('R2读取请求', 'r2GetRequests')}${officialMetric('R2写入请求', 'r2PutRequests')}${officialMetric('GitHub运行次数', 'githubRuns')}${officialMetric('GitHub失败次数', 'githubFailedRuns')}</div><ul>${quotaAlert('D1读取', 'd1RowsRead', 'd1ReadLimit')}${quotaAlert('D1写入', 'd1RowsWritten', 'd1WriteLimit') || '<li>暂无可计算的配额告警</li>'}</ul>` : '<p class="notice">暂无已验证的官方账户统计。此处不会用 Worker 内部业务计数推算 D1、Workers、R2 或 GitHub 用量。</p>'}</section>`;
-  return `${officialPanel}<section class="panel"><h2>D1业务用量（低开销记录）</h2><p class="muted">${escapeHtml(snapshot.message ?? '')}</p>${snapshot.available ? `<div class="stats-grid"><div><strong>今日读取行</strong><b>${fmt(snapshot.today.rowsRead)}</b></div><div><strong>今日写入行</strong><b>${fmt(snapshot.today.rowsWritten)}</b></div><div><strong>今日查询次数</strong><b>${fmt(snapshot.today.queryCount)}</b></div></div>` : '<p class="notice">监控数据表尚未可用。</p>'}</section><section class="panel"><h2>近30天趋势</h2><div class="table-wrap"><table><thead><tr><th>日期</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${daily || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近7天业务操作排行</h2><div class="table-wrap"><table><thead><tr><th>操作</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${operations || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>统计边界</h2><p class="muted">该页面不读取 Secrets，不调用账户级 Analytics，不把监控查询冒充为完整套餐额度。官方账户统计必须通过已核验的外部导入写入独立表；Worker 内部 meta.rows_read/written 只用于业务操作归因。</p></section>`;
+  const officialHistory = snapshot.official.history.map((row) => `<tr><td>${escapeHtml(String(row.provider ?? '—'))}</td><td>${escapeHtml(String(row.scope ?? '—'))}</td><td>${escapeHtml(String(row.periodStart ?? '—'))}</td><td>${escapeHtml(String(row.periodEnd ?? '—'))}</td><td>${row.d1RowsRead == null ? '—' : fmt(Number(row.d1RowsRead))}</td><td>${row.d1RowsWritten == null ? '—' : fmt(Number(row.d1RowsWritten))}</td><td>${escapeHtml(String(row.sourceLabel ?? '—'))}</td><td>${escapeHtml(String(row.verifiedAt ?? '—'))}</td></tr>`).join('');
+  const officialPanel = `<section class="panel"><h2>官方账户统计（独立导入）</h2><p class="muted">${escapeHtml(snapshot.official.message)}${official ? ` 来源：${escapeHtml(String(official.sourceLabel ?? '未标注'))}；统计区间：${escapeHtml(String(official.periodStart ?? '—'))} 至 ${escapeHtml(String(official.periodEnd ?? '—'))}；核验时间：${escapeHtml(String(official.verifiedAt ?? '—'))}` : ''}</p><div class="actions"><a class="secondary button-link" href="/admin/resources?refresh=1">重新读取已导入缓存</a></div><p class="muted">此按钮只重新读取已经核验写入 D1 的官方缓存，不会伪造账户用量，也不会在 Worker 内保存 API Token。需要从 Cloudflare 官方接口获取新数据时，请在受控管理机低频执行 <code>npm run resource:official-d1 -- --write-preview</code> 后再刷新本页。</p>${snapshot.official.available ? `<div class="stats-grid">${officialMetric('D1读取行', 'd1RowsRead')}${officialMetric('D1写入行', 'd1RowsWritten')}${officialMetric('Workers请求', 'workersRequests')}${officialMetric('Workers CPU（毫秒）', 'workersCpuMs')}${officialMetric('R2对象', 'r2Objects')}${officialMetric('R2容量（字节）', 'r2Bytes')}${officialMetric('R2读取请求', 'r2GetRequests')}${officialMetric('R2写入请求', 'r2PutRequests')}${officialMetric('GitHub运行次数', 'githubRuns')}${officialMetric('GitHub失败次数', 'githubFailedRuns')}</div><ul>${quotaAlert('D1读取', 'd1RowsRead', 'd1ReadLimit')}${quotaAlert('D1写入', 'd1RowsWritten', 'd1WriteLimit') || '<li>暂无可计算的配额告警</li>'}</ul><h3>官方导入历史（24小时/7天/30天由区间标签决定）</h3><div class="table-wrap"><table><thead><tr><th>提供方</th><th>范围</th><th>开始</th><th>结束</th><th>D1读取</th><th>D1写入</th><th>来源</th><th>核验时间</th></tr></thead><tbody>${officialHistory || '<tr><td colspan="8">暂无历史统计</td></tr>'}</tbody></table></div>` : '<p class="notice">暂无已验证的官方账户统计。此处不会用 Worker 内部业务计数推算 D1、Workers、R2 或 GitHub 用量；账户套餐和额度显示为未确认。</p>'}</section>`;
+  return `${officialPanel}<section class="panel"><h2>D1业务用量（低开销记录）</h2><p class="muted">${escapeHtml(snapshot.message ?? '')}</p>${snapshot.available ? `<div class="stats-grid"><div><strong>当前配额日读取行</strong><b>${fmt(snapshot.today.rowsRead)}</b></div><div><strong>当前配额日写入行</strong><b>${fmt(snapshot.today.rowsWritten)}</b></div><div><strong>当前配额日查询次数</strong><b>${fmt(snapshot.today.queryCount)}</b></div></div>` : '<p class="notice">监控数据表尚未可用。</p>'}</section><section class="panel"><h2>近24小时内部业务消耗（按小时）</h2><div class="table-wrap"><table><thead><tr><th>小时（UTC存储时间）</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${hourly || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近30个配额日趋势</h2><div class="table-wrap"><table><thead><tr><th>配额日（08:00至次日08:00）</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${daily || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近7天业务操作排行</h2><div class="table-wrap"><table><thead><tr><th>操作</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${operations || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>统计边界</h2><p class="muted">该页面不读取 Secrets，不把内部业务计数冒充为账户级额度。官方账户统计必须通过已核验的外部导入写入独立表；官方接口的滚动窗口、账户范围和延迟会原样保留在导入记录中。</p></section>`;
 }
 
 function commentCleanupPanel(csrf: string, retention: CommentRetentionSettings, cleanup?: CommentCleanupResult): string {
