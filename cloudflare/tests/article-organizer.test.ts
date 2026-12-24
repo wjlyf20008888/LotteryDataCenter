@@ -114,6 +114,16 @@ describe('article organizer rules', () => {
     expect(organizeArticleRecords([first, second], 356)).toHaveLength(2);
   });
 
+  it('uses stable source-column-title-gameplay grouping instead of prediction values', () => {
+    const first = article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '【同系列资料】');
+    const second = article(2, 355, [[355, '8尾'], [354, '4尾']], 39, '【同系列资料】');
+    const results = organizeArticleRecords([first, second], 356);
+    expect(results).toHaveLength(1);
+    expect(results[0].gameplay).toBe('尾数');
+    expect(results[0].records.find((record) => record.issueNo === 355)?.mark).toBe('conflict');
+    expect(results[0].records.find((record) => record.issueNo === 355)?.evidenceArticleIds).toEqual([1, 2]);
+  });
+
   it('marks historical records against confirmed draw numbers', () => {
     const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
     const draws = new Map([[355, [7, 18, 22, 31, 40, 45, 49]]]);
@@ -162,5 +172,26 @@ describe('article organizer rules', () => {
     expect(stats.validTextMaterials).toBe(0);
     expect(stats.excludedImageMaterials).toBe(1);
     expect(stats.pendingRecognitionSeriesCount).toBe(1);
+  });
+
+  it('renders rule categories and the complete organizer filter contract', () => {
+    const data = {
+      currentIssue: 356,
+      lastRun: null,
+      series: [{ id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, hitCount: 6, missCount: 3, hitRate: 66.7, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' }],
+      records: [], frequency: [], rules: [], currentPredictions: [], automaticEnabled: false,
+      availableColumns: [{ id: 39, name: '栏目' }],
+      query: { q: '', sourceId: '', columnId: '', completeness: '', hits: '', misses: '', gaps: '', hitRateMin: '', hitRateMax: '', currentIssue: '' },
+      scopeStats: { rawMaterials: 1, validTextMaterials: 1, excludedImageMaterials: 0, excludedCommentMaterials: 0, recognizedGameplayCount: 1, seriesCount: 1, readySeriesCount: 1, insufficientSeriesCount: 0, pendingRecognitionSeriesCount: 0 },
+    } as OrganizerData;
+    const rulesHtml = articleOrganizerContent(data, 'csrf-fixture', 'rules');
+    expect(rulesHtml).toContain('生肖及年份映射');
+    expect(rulesHtml).toContain('待核对（未配置）');
+    expect(rulesHtml).toContain('核验状态');
+    const overviewHtml = articleOrganizerContent(data, 'csrf-fixture', 'overview');
+    expect(overviewHtml).toContain('命中率下限');
+    expect(overviewHtml).toContain('完整度');
+    expect(overviewHtml).toContain('命中');
+    expect(overviewHtml).toContain('66.7%');
   });
 });
