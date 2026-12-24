@@ -80,6 +80,14 @@ describe('article organizer rules', () => {
     expect(result.records[1].verifiedHitCount).toBe(1);
   });
 
+  it('keeps current prediction numbers out of historical frequency counts', () => {
+    const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
+    const [result] = organizeArticleRecords([current], 356);
+    expect(result.records[0]).toMatchObject({ mark: 'prediction', numbers: [3, 13, 23, 33, 43] });
+    expect(result.frequency.find((item) => item.number === 3)).toMatchObject({ count: 0 });
+    expect(result.frequency.find((item) => item.number === 7)).toMatchObject({ count: 1 });
+  });
+
   it('excludes a pure image article using column metadata and title-only body text', () => {
     const image: OrganizerArticle = {
       id: 10, sourceId: 4, columnId: 108, columnName: '玄机图库', columnKey: 'amzc-gallery-89',

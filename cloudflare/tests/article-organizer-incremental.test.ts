@@ -75,7 +75,12 @@ describe('article organizer incremental persistence', () => {
     const changed = after.results?.find((row) => row.seriesKey.includes('增量系列'));
     expect(changed?.id).not.toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.id);
     const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列' AND f.number IN (5,13,3,7) ORDER BY f.number`).all<{ number: number; count: number }>();
-    expect(frequency.results?.some((row) => Number(row.number) === 5 && Number(row.count) > 0)).toBe(true);
+    // 5尾 belongs to the current prediction and must not inflate the
+    // historical frequency table; 7尾 is the historical evidence.
+    expect(frequency.results?.some((row) => Number(row.number) === 5)).toBe(false);
+    expect(frequency.results?.some((row) => Number(row.number) === 7 && Number(row.count) > 0)).toBe(true);
+    const current = await env.DB.prepare(`SELECT r.pick_text AS pickText,r.mark FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列' AND r.issue_no=356`).first<{ pickText: string; mark: string }>();
+    expect(current).toMatchObject({ pickText: '5尾', mark: 'prediction' });
   });
 
   it('removes a deleted article series without touching the other series', async () => {

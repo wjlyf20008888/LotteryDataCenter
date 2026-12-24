@@ -1090,6 +1090,16 @@ function organizerFrequency(value: unknown): Array<{ number: number; count: numb
   } catch { return []; }
 }
 
+function organizerNumbers(value: unknown): number[] {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? [...new Set(parsed.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))].sort((a, b) => a - b)
+      : [];
+  } catch { return []; }
+}
+
 function organizerStatus(value: unknown): string {
   const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失计入未中', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', unverified: '待核验', verified_hit: '核对命中', verified_miss: '核对未中' };
   return labels[String(value ?? '')] ?? String(value ?? '—');
@@ -1125,14 +1135,20 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
   } else if (tab === 'frequency') {
     const rows = data.series.filter((row) => Number(row.isReady ?? 0) === 1).flatMap((series) => organizerFrequency(series.frequencyJson).map((item) => `<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)}</td><td><a href="/admin/article-organizer?tab=records&seriesId=${Number(series.id ?? 0)}&number=${item.number}">${item.number.toString().padStart(2, '0')}</a></td><td>${item.count}</td><td><a href="/admin/articles/${Number(series.currentArticleId ?? 0)}">查看当期依据</a></td></tr>`));
-    body = `<section class="panel table-wrap"><h2>十期号码次数排序</h2><p class="muted">只显示已进入十期窗口且玩法已识别的系列。正选、排除和不中分开统计，号码次数不等同于未来概率。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>号码</th><th>次数</th><th>依据</th></tr></thead><tbody>${rows.join('') || '<tr><td colspan="7">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section>`;
+    body = `<section class="panel table-wrap"><h2>历史号码次数排序</h2><p class="muted">只统计已进入十期窗口的历史记录；当期预测单独显示在归集列表，不计入历史次数。正选、排除和不中按玩法方向分开统计，号码次数不等同于未来概率。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>号码</th><th>次数</th><th>依据</th></tr></thead><tbody>${rows.join('') || '<tr><td colspan="7">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section>`;
   } else {
     const query = data.query?.q ?? '';
     const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';
     const selectionRows = tab === 'overview' ? (row: Record<string, unknown>) => `<td><input type="checkbox" name="seriesId" value="${Number(row.id ?? 0)}" form="organizer-delete-form" aria-label="选择整理系列"></td>` : () => '';
-    const rows = data.series.map((row) => `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`).join('');
+    const currentBySeries = new Map(data.currentPredictions.map((row) => [Number(row.seriesId), row]));
+    const rows = data.series.map((row) => {
+      const current = currentBySeries.get(Number(row.id));
+      const currentNumbers = organizerNumbers(current?.numbersJson).map((number) => number.toString().padStart(2, '0')).join('、');
+      const currentContent = [current?.pickText ? String(current.pickText) : '', currentNumbers ? `号码：${currentNumbers}` : ''].filter(Boolean).join('；') || '—';
+      return `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(currentContent)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`;
+    }).join('');
     const deletePanel = tab === 'overview' ? `<form id="organizer-delete-form" class="inline-form" method="post" action="/admin/article-organizer/delete" onsubmit="return confirm('确认删除所选整理系列？原始文章不会删除。')">${csrfField(csrf)}<button class="danger" type="submit">物理删除选中系列</button></form>` : '';
-    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(data.query?.sourceId ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>方向</th><th>窗口</th><th>实录</th><th>缺失</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 11 : 10}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
+    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(data.query?.sourceId ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>当期内容 / 号码归集</th><th>方向</th><th>窗口</th><th>实录</th><th>缺失</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 12 : 11}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
   }
   return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${body}`;
 }
