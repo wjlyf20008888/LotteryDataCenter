@@ -27,7 +27,11 @@ function instrumentStatement(statement: unknown, counter: Counter, sql: string, 
   return new Proxy(statement as object, {
     get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver);
-      if (property === 'bind') return (...args: unknown[]) => instrumentStatement((value as (...values: unknown[]) => unknown)(...args), counter, sql, sqlByStatement);
+      if (property === 'bind') return (...args: unknown[]) => {
+        const bound = instrumentStatement((value as (...values: unknown[]) => unknown)(...args), counter, sql, sqlByStatement);
+        sqlByStatement.set(bound as object, sql);
+        return bound;
+      };
       if (property === 'run' || property === 'all' || property === 'first' || property === 'raw') {
         return async (...args: unknown[]) => {
           const result = await (value as (...values: unknown[]) => Promise<unknown>)(...args);
