@@ -74,12 +74,12 @@ describe('article organizer incremental persistence', () => {
     expect(preserved?.updatedAt).toBe(unaffected?.updatedAt);
     const changed = after.results?.find((row) => row.seriesKey.includes('增量系列'));
     expect(changed?.id).not.toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.id);
-    const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列' AND f.number IN (5,13,3,7) ORDER BY f.number`).all<{ number: number; count: number }>();
+    const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列%' AND f.number IN (5,13,3,7) ORDER BY f.number`).all<{ number: number; count: number }>();
     // 5尾 belongs to the current prediction and must not inflate the
     // historical frequency table; 7尾 is the historical evidence.
     expect(frequency.results?.some((row) => Number(row.number) === 5)).toBe(false);
     expect(frequency.results?.some((row) => Number(row.number) === 7 && Number(row.count) > 0)).toBe(true);
-    const current = await env.DB.prepare(`SELECT r.pick_text AS pickText,r.mark FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列' AND r.issue_no=356`).first<{ pickText: string; mark: string }>();
+    const current = await env.DB.prepare(`SELECT r.pick_text AS pickText,r.mark FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列%' AND r.issue_no=356`).first<{ pickText: string; mark: string }>();
     expect(current).toMatchObject({ pickText: '5尾', mark: 'prediction' });
   });
 
@@ -102,7 +102,7 @@ describe('article organizer incremental persistence', () => {
     expect(failed.completed).toBe(false);
     const preserved = await env.DB.prepare(`SELECT s.series_key AS seriesKey,r.pick_text AS pickText
       FROM article_organizer_series s JOIN article_organizer_records r ON r.series_id=s.id
-      WHERE s.series_key LIKE '%不受影响系列'`).all<{ seriesKey: string; pickText: string }>();
+      WHERE s.series_key LIKE '%不受影响系列%'`).all<{ seriesKey: string; pickText: string }>();
     expect(preserved.results?.length).toBeGreaterThan(0);
     expect(preserved.results?.some((row) => row.pickText === '1尾')).toBe(false);
     await env.DB.prepare('DROP TRIGGER organizer_failure_fixture').run();

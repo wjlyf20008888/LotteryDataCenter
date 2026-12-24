@@ -4,26 +4,34 @@ import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wr
 import { nowIso, type Env } from '../src/domain';
 import { getArticleOrganizerData, organizeArticles } from '../src/article-organizer';
 
-type Counter = { prepared: number; calls: number; rowsRead: number; rowsWritten: number; startedAt: number };
+type SqlStat = { calls: number; rowsRead: number; rowsWritten: number };
+type Counter = { prepared: number; calls: number; rowsRead: number; rowsWritten: number; startedAt: number; sql: Map<string, SqlStat> };
 
-function addMeta(counter: Counter, result: unknown): void {
+function addMeta(counter: Counter, sql: string, result: unknown): void {
   const meta = result && typeof result === 'object' && 'meta' in result
     ? (result as { meta?: { rows_read?: unknown; rows_written?: unknown } }).meta
     : undefined;
-  counter.rowsRead += Number(meta?.rows_read ?? 0);
-  counter.rowsWritten += Number(meta?.rows_written ?? 0);
+  const rowsRead = Number(meta?.rows_read ?? 0);
+  const rowsWritten = Number(meta?.rows_written ?? 0);
+  counter.rowsRead += rowsRead;
+  counter.rowsWritten += rowsWritten;
   counter.calls += 1;
+  const stat = counter.sql.get(sql) ?? { calls: 0, rowsRead: 0, rowsWritten: 0 };
+  stat.calls += 1;
+  stat.rowsRead += rowsRead;
+  stat.rowsWritten += rowsWritten;
+  counter.sql.set(sql, stat);
 }
 
-function instrumentStatement(statement: unknown, counter: Counter): unknown {
+function instrumentStatement(statement: unknown, counter: Counter, sql: string, sqlByStatement: WeakMap<object, string>): unknown {
   return new Proxy(statement as object, {
     get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver);
-      if (property === 'bind') return (...args: unknown[]) => instrumentStatement((value as (...values: unknown[]) => unknown)(...args), counter);
+      if (property === 'bind') return (...args: unknown[]) => instrumentStatement((value as (...values: unknown[]) => unknown)(...args), counter, sql, sqlByStatement);
       if (property === 'run' || property === 'all' || property === 'first' || property === 'raw') {
         return async (...args: unknown[]) => {
           const result = await (value as (...values: unknown[]) => Promise<unknown>)(...args);
-          addMeta(counter, result);
+          addMeta(counter, sql, result);
           return result;
         };
       }
@@ -33,16 +41,19 @@ function instrumentStatement(statement: unknown, counter: Counter): unknown {
 }
 
 function instrumentDatabase(db: Env['DB'], counter: Counter): Env['DB'] {
+  const sqlByStatement = new WeakMap<object, string>();
   return new Proxy(db as object, {
     get(target, property, receiver) {
       const value = Reflect.get(target, property, receiver);
       if (property === 'prepare') return (sql: string) => {
         counter.prepared += 1;
-        return instrumentStatement((value as (query: string) => unknown).call(target, sql), counter);
+        const statement = instrumentStatement((value as (query: string) => unknown).call(target, sql), counter, sql, sqlByStatement);
+        sqlByStatement.set(statement as object, sql);
+        return statement;
       };
       if (property === 'batch') return async (statements: unknown[]) => {
         const result = await (value as (items: unknown[]) => Promise<unknown[]>).call(target, statements);
-        for (const item of result) addMeta(counter, item);
+        result.forEach((item, index) => addMeta(counter, sqlByStatement.get(statements[index] as object) ?? '<batch statement>', item));
         return result;
       };
       return typeof value === 'function' ? value.bind(target) : value;
@@ -50,8 +61,10 @@ function instrumentDatabase(db: Env['DB'], counter: Counter): Env['DB'] {
   }) as Env['DB'];
 }
 
-function measure(env: Env, operation: string): Promise<{ operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean }> {
-  const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now() };
+type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
+
+function measure(env: Env, operation: string): Promise<Measurement> {
+  const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now(), sql: new Map() };
   return organizeArticles({ ...env, DB: instrumentDatabase(env.DB, counter) }, 'manual').then((result) => ({
     operation,
     queries: counter.calls,
@@ -60,13 +73,16 @@ function measure(env: Env, operation: string): Promise<{ operation: string; quer
     rowsWritten: counter.rowsWritten,
     elapsedMs: Date.now() - counter.startedAt,
     completed: result.completed,
+    sqlBreakdown: [...counter.sql.entries()]
+      .map(([sql, stat]) => ({ sql, ...stat }))
+      .sort((a, b) => b.rowsRead - a.rowsRead),
   }));
 }
 
-async function measurePage(env: Env): Promise<{ operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean }> {
-  const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now() };
+async function measurePage(env: Env): Promise<Measurement> {
+  const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now(), sql: new Map() };
   await getArticleOrganizerData({ ...env, DB: instrumentDatabase(env.DB, counter) }, new URLSearchParams());
-  return { operation: 'organizer_page', queries: counter.calls, prepared: counter.prepared, rowsRead: counter.rowsRead, rowsWritten: counter.rowsWritten, elapsedMs: Date.now() - counter.startedAt, completed: true };
+  return { operation: 'organizer_page', queries: counter.calls, prepared: counter.prepared, rowsRead: counter.rowsRead, rowsWritten: counter.rowsWritten, elapsedMs: Date.now() - counter.startedAt, completed: true, sqlBreakdown: [...counter.sql.entries()].map(([sql, stat]) => ({ sql, ...stat })).sort((a, b) => b.rowsRead - a.rowsRead) };
 }
 
 describe('article organizer local resource regression', () => {
@@ -144,6 +160,21 @@ describe('article organizer local resource regression', () => {
     const page = await measurePage(env);
     expect(page.completed).toBe(true);
 
-    console.log(JSON.stringify({ benchmark: [first, unchanged, updated, added, deleted, issueSwitch, page], note: 'rowsRead/rowsWritten are local D1 metadata from the isolated test database, not Cloudflare account billing.' }));
+    const benchmark = [first, unchanged, updated, added, deleted, issueSwitch, page].map((item) => ({
+      operation: item.operation,
+      queries: item.queries,
+      prepared: item.prepared,
+      rowsRead: item.rowsRead,
+      rowsWritten: item.rowsWritten,
+      elapsedMs: item.elapsedMs,
+      completed: item.completed,
+      topSql: item.sqlBreakdown.slice(0, 5).map((entry) => ({
+        sql: entry.sql.replace(/\\s+/g, ' ').slice(0, 220),
+        calls: entry.calls,
+        rowsRead: entry.rowsRead,
+        rowsWritten: entry.rowsWritten,
+      })),
+    }));
+    console.log(JSON.stringify({ benchmark, note: 'rowsRead/rowsWritten are local D1 metadata from the isolated test database, not Cloudflare account billing.' }));
   }, 60_000);
 });

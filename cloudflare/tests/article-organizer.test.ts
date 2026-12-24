@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle } from '../src/article-organizer';
+import { articleOrganizerContent } from '../src/admin-view';
+import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle, type OrganizerData } from '../src/article-organizer';
 
 function article(id: number, issueNo: number, entries: Array<[number, string]>, columnId = 39, title = '【样例】平特一尾'): OrganizerArticle {
   const body = [
@@ -21,6 +22,47 @@ describe('article organizer rules', () => {
     expect(classifyOrganizerPrediction('4尾', '绝杀一尾', '绝杀一尾').direction).toBe('排除');
     expect(classifyOrganizerPrediction('01,02,03', '五不中', '五不中').direction).toBe('不中');
     expect(classifyOrganizerPrediction('春夏', '混合属性', '混合属性').direction).toBe('待核');
+  });
+
+  it('recognizes multi-gameplay article sections as separate series', () => {
+    const mixed = article(20, 356, [[356, '大单,小双,小单'], [355, '大单,小双,小单']], 39, '【综合资料】');
+    const head = article(21, 356, [[356, '0头,1头,4头'], [355, '0头,1头,4头']], 39, '【三头仲特】');
+    const results = organizeArticleRecords([mixed, head], 356);
+    expect(results.some((row) => row.gameplay === '单双')).toBe(true);
+    expect(results.some((row) => row.gameplay === '头数')).toBe(true);
+    expect(results.every((row) => row.records[0]?.mark === 'prediction')).toBe(true);
+  });
+
+  it('names identifiable but unmapped gameplay without fabricating number mappings', () => {
+    expect(classifyOrganizerPrediction('5段', '绝杀特号段', '标题').gameplay).toBe('杀号码段');
+    expect(classifyOrganizerPrediction('03合', '九宫杀合', '标题').gameplay).toBe('杀合数');
+    expect(classifyOrganizerPrediction('金,木,火', '三行中特', '标题').gameplay).toBe('五行');
+    expect(classifyOrganizerPrediction('5段', '绝杀特号段', '标题').numbers).toEqual([]);
+  });
+
+  it('renders one series row with same-count number groups and a gameplay summary', () => {
+    const data = {
+      currentIssue: 356,
+      lastRun: null,
+      series: [{ id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' }],
+      records: [],
+      frequency: [
+        { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 1, count: 2 },
+        { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 11, count: 2 },
+        { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 21, count: 1 },
+      ],
+      rules: [],
+      currentPredictions: [],
+      automaticEnabled: false,
+      scopeStats: { rawMaterials: 1, validTextMaterials: 1, excludedImageMaterials: 0, excludedCommentMaterials: 0, recognizedGameplayCount: 1, seriesCount: 1, readySeriesCount: 1, insufficientSeriesCount: 0, pendingRecognitionSeriesCount: 0 },
+    } as OrganizerData;
+    const html = articleOrganizerContent(data, 'csrf-fixture', 'frequency');
+    expect(html).toContain('玩法号码汇总');
+    expect(html).toContain('2次：');
+    expect(html).toContain('01');
+    expect(html).toContain('11');
+    expect(html).toContain('21');
+    expect(html).toContain('seriesId=7');
   });
 
   it('keeps a ten-issue window, records missing periods, and excludes the current prediction from verification', () => {
