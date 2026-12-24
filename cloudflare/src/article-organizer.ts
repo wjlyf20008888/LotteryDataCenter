@@ -535,6 +535,18 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
 
 type OrganizerArticleSelection = { articleIds?: readonly number[]; seriesKeys?: readonly string[] };
 
+async function readPendingOrganizerSeriesKeys(env: Pick<Env, 'DB'>): Promise<string[]> {
+  const rows = await withD1Retry(() => env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,normalized_title AS normalizedTitle
+    FROM article_organizer_series
+    WHERE gameplay='待识别' OR recognition_status IN ('pending_review','conflict')`).all<Record<string, unknown>>());
+  return [...new Set((rows.results ?? []).flatMap((row) => {
+    const sourceId = Number(row.sourceId);
+    const columnId = Number(row.columnId);
+    if (!Number.isSafeInteger(sourceId) || !Number.isSafeInteger(columnId)) return [];
+    return [`${sourceId}|${columnId}|${flat(String(row.normalizedTitle ?? ''))}`];
+  }))];
+}
+
 async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selection: OrganizerArticleSelection = {}): Promise<OrganizerArticle[]> {
   // Most rows have source_column_id populated by the ingest ledger migration.
   // Keep that path independent from the legacy fallback: a correlated ledger
@@ -1017,7 +1029,9 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
   return scope;
 }
 
-async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
+type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted';
+
+async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: OrganizerRunMode = 'manual'): Promise<OrganizerRunResult> {
   const currentIssue = await readEffectiveCurrentIssue(env);
   if (currentIssue === undefined) throw new Error('current_issue_unavailable');
   const runId = id(); const startedAt = nowIso();
@@ -1037,6 +1051,22 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       }
     }
     const rules = await readRules(env);
+    if (mode === 'targeted') {
+      const affectedSeriesKeys = await readPendingOrganizerSeriesKeys(env);
+      const candidates = affectedSeriesKeys.length
+        ? await readArticles(env, currentIssue, { seriesKeys: affectedSeriesKeys })
+        : [];
+      const articles = candidates.filter(isEligibleOrganizerArticle);
+      const draws = await readDraws(env, currentIssue);
+      const collectionStatuses = await readCollectionStatuses(env, currentIssue);
+      stage = 'organize_targeted';
+      const results = affectedSeriesKeys.length
+        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses)
+        : [];
+      stage = 'persist_targeted';
+      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys });
+      return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
+    }
     const canIncrement = mode !== 'reprocess'
       && Boolean(previous)
       && Number(previous?.currentIssue) === currentIssue
@@ -1087,7 +1117,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   }
 }
 
-export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: 'manual' | 'reprocess' | 'automatic' = 'manual'): Promise<OrganizerRunResult> {
+export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: OrganizerRunMode = 'manual'): Promise<OrganizerRunResult> {
   const startedAt = nowIso();
   const tracker = createD1UsageTracker(env.DB);
   const trackedEnv = { ...env, DB: tracker.db };

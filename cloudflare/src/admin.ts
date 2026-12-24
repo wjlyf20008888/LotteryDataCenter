@@ -471,7 +471,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     try {
       if (path === '/admin/article-organizer/run') {
-        const mode = form.get('mode') === 'reprocess' ? 'reprocess' : 'manual';
+        const requestedMode = form.get('mode');
+        const mode = requestedMode === 'reprocess' || requestedMode === 'targeted' ? requestedMode : 'manual';
         const result = await organizeArticles(env, mode);
         const params = new URLSearchParams({ tab: 'overview', run: result.completed ? 'completed' : 'failed' });
         if (result.error) params.set('error', result.error);
