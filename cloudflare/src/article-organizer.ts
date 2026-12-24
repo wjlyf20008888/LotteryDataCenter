@@ -564,7 +564,7 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   else for (let index = 0; index < seriesKeys.length; index += 24) seriesKeyChunks.push(seriesKeys.slice(index, index + 24));
   const boundRows: Array<Record<string, unknown>> = [];
   for (const seriesKeyChunk of seriesKeyChunks) {
-    const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR oi.series_key LIKE ? || '|%')`).join(' OR ');
+    const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR instr(oi.series_key, ? || '|')=1)`).join(' OR ');
     const selectionParts = [
       articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
       seriesKeyChunk.length ? seriesSelection : '',
@@ -598,7 +598,7 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   if (Number(legacyExists?.hasLegacy ?? 0) === 1) {
     legacyRows.results = [];
     for (const seriesKeyChunk of seriesKeyChunks) {
-      const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR oi.series_key LIKE ? || '|%')`).join(' OR ');
+      const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR instr(oi.series_key, ? || '|')=1)`).join(' OR ');
       const selectionParts = [
         articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
         seriesKeyChunk.length ? seriesSelection : '',
@@ -782,7 +782,7 @@ async function readRowsByInChunks<T>(db: Env['DB'], queryPrefix: string, column:
 async function readRowsBySeriesKeys<T>(db: Env['DB'], queryPrefix: string, values: readonly string[]): Promise<T[]> {
   const rows: T[] = [];
   for (const chunk of splitSqlVariableChunks(values)) {
-    const predicates = chunk.map(() => '(series_key=? OR series_key LIKE ? || \'|%\')').join(' OR ');
+    const predicates = chunk.map(() => '(series_key=? OR instr(series_key, ? || \'|\')=1)').join(' OR ');
     const result = await withD1Retry(() => db.prepare(`${queryPrefix} WHERE ${predicates}`).bind(...chunk.flatMap((key) => [key, key])).all<T>());
     rows.push(...(result.results ?? []));
   }
@@ -839,7 +839,7 @@ async function deleteOrganizerTableInChunks(db: Env['DB'], table: 'article_organ
 async function deleteOrganizerSeriesByKeys(db: Env['DB'], seriesKeys: readonly string[]): Promise<void> {
   const keys = [...new Set(seriesKeys.filter(Boolean))];
   for (const chunk of splitSqlVariableChunks(keys)) {
-    const predicates = chunk.map(() => '(series_key=? OR series_key LIKE ? || \'|%\')').join(' OR ');
+    const predicates = chunk.map(() => '(series_key=? OR instr(series_key, ? || \'|\')=1)').join(' OR ');
     await withD1Retry(() => db.prepare(`DELETE FROM article_organizer_series WHERE ${predicates}`).bind(...chunk.flatMap((key) => [key, key])).run());
   }
 }
