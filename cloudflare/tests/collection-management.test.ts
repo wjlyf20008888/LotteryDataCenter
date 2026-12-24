@@ -295,7 +295,7 @@ describe('dynamic collection management and collector contract', () => {
     expect(validateSourceInput({ sourceKey: 'unicode', name: 'Unicode', baseUrl: 'https://例子.测试' }).baseUrl).toMatch(/^https:\/\//);
   });
 
-  it('renders administrator controls for status management and dependency-safe deletion', () => {
+  it('renders administrator controls for status management and dependency-safe deletion', async () => {
     const html = sourcesContent([{
       id: 1, sourceKey: 'managed', name: '管理员来源', baseUrl: origin, homepageUrl: origin, lotteryId: null,
       licenseStatus: 'approved', accessStatus: 'unknown', isEnabled: 1, requestTimeoutMs: 15000,
@@ -321,6 +321,11 @@ describe('dynamic collection management and collector contract', () => {
     expect(lifecycleHtml).toContain('/admin/lifecycle/date-cleanup');
     expect(lifecycleHtml).toContain('name="date"');
     expect(lifecycleHtml).toContain('name="reason"');
+    expect(lifecycleHtml).toContain('id="storage-audit-button"');
+    expect(lifecycleHtml).toContain('id="unreferenced-image-preview-form"');
+    expect(lifecycleHtml).toContain('id="unreferenced-image-preview-reason"');
+    expect(await (await adminScript()).text()).toContain('/api/admin/storage-cleanup/unreferenced/preview');
+    expect(lifecycleHtml).toContain('<script src="/admin/app.js" defer></script>');
     expect(html).toContain('name="articleLimit"');
     expect(html).toContain('name="imageLimit"');
     expect(html).toContain('name="autoScheduleEnabled"');
@@ -739,6 +744,20 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare("SELECT COUNT(*) AS count FROM audit_logs WHERE action='physical_delete' AND target_id='2026-12-17'").first<number>('count')).toBe(1);
   });
 
+  it('physically deletes same-day orphan image rows when the target articles were already removed', async () => {
+    const createdAt = '2026-12-23T01:00:00.000Z';
+    const objectKey = 'images/orphan-after-article-purge.png';
+    const sha = await sha256Hex(new Uint8Array([1, 2, 3, 4]).buffer);
+    await env.DB.prepare(`INSERT INTO images(sha256,object_key,content_type,byte_size,source_url,created_at,is_deleted)
+      VALUES(?,?,?,?,?,?,0)`).bind(sha, objectKey, 'image/png', 4, `${origin}/orphan-after-article-purge.png`, createdAt).run();
+    await env.IMAGES_BUCKET.put(objectKey, new Uint8Array([1, 2, 3, 4]), { httpMetadata: { contentType: 'image/png' } });
+
+    const result = await cleanupArchiveDate(env, '2026-12-23', 'test-admin', 'orphan image purge test');
+    expect(result).toEqual({ date: '2026-12-23', articles: 0, images: 1 });
+    expect(await env.DB.prepare('SELECT id FROM images WHERE sha256=?').bind(sha).first()).toBeNull();
+    expect(await env.IMAGES_BUCKET.get(objectKey)).toBeNull();
+  });
+
   it('chunks physical date cleanup when more than 100 article IDs match', async () => {
     const now = '2026-12-18T02:00:00.000Z';
     await env.DB.prepare("INSERT INTO archives(archive_date,lottery_id,expires_at,updated_at) VALUES('2026-12-18','new_macau_mark_six','2026-12-29T23:59:59Z',?)").bind(now).run();
@@ -844,6 +863,9 @@ describe('dynamic collection management and collector contract', () => {
     expect(upload.status, await upload.clone().text()).toBe(200);
     const complete = await request(grant.completeUrl, { method: 'POST', headers: { 'x-image-grant': grant.uploadToken } });
     expect(complete.status).toBe(200);
+    // R2 confirmation is provisional.  The formal image row must be created
+    // only by the same batch that commits the article and its link.
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM images').first<number>('count')).toBe(0);
     const contentHash = await sha256Hex(JSON.stringify({ title: '测试文章', body: '正文', bodyHtml: '<p style="color:red">正文</p>', publishedAt: null, imageHashes: [sha] }));
     const ingestIdempotencyKey = await sha256Hex(`article-v1\0example\0news\0${origin}/article/1\0${contentHash}`);
     const article = { articleKey: 'a-1', sourceUrl: `${origin}/article/1`, title: '测试文章', body: '正文', bodyHtml: '<p style="color:red">正文</p>', contentHash, ingestIdempotencyKey, images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }] };

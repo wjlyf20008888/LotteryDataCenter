@@ -15,7 +15,7 @@ import { runGitHubPreflight } from './github-app';
 import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
-import { auditImageStorage, createImageCleanupPreview, executeImageCleanup } from './image-storage-admin';
+import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
@@ -796,6 +796,31 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     if (!reason || reason.length > 500) return errorResponse('请填写有效的清理原因。');
     const preview = await createImageCleanupPreview(env, session.username, reason);
     return jsonResponse({ ok: true, ...preview }, 201);
+  }
+  if (path === '/api/admin/storage-cleanup/unreferenced/preview') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { reason?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。'); }
+    const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+    if (!reason || reason.length > 500) return errorResponse('请填写有效的清理原因。');
+    const preview = await createUnreferencedImageCleanupPreview(env, session.username, reason);
+    return jsonResponse({ ok: true, ...preview }, 201);
+  }
+  const unreferencedCleanup = path.match(/^\/api\/admin\/storage-cleanup\/unreferenced\/([a-f0-9-]+)(?:\/execute)?$/i);
+  if (unreferencedCleanup) {
+    const cleanupId = unreferencedCleanup[1];
+    if (request.method === 'GET') {
+      const task = await env.DB.prepare('SELECT cleanup_id AS cleanupId,scope_type AS scopeType,scope_value AS scopeValue,status,actor,reason,object_count AS objectCount,byte_count AS byteCount,deleted_count AS deletedCount,failed_count AS failedCount,created_at AS createdAt,started_at AS startedAt,finished_at AS finishedAt,last_error AS lastError FROM image_cleanup_tasks WHERE cleanup_id=?').bind(cleanupId).first();
+      const objects = await env.DB.prepare('SELECT object_key AS objectKey,image_id AS imageId,byte_size AS byteSize,status,error FROM image_cleanup_objects WHERE cleanup_id=? ORDER BY object_key').bind(cleanupId).all();
+      return jsonResponse({ task, objects: objects.results ?? [] });
+    }
+    if (request.method !== 'POST' || !path.endsWith('/execute')) return methodNotAllowed('GET, POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { confirmed?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。'); }
+    if (body?.confirmed !== true) return errorResponse('必须明确确认物理删除。', 400);
+    return jsonResponse(await executeUnreferencedImageCleanup(env, cleanupId, session.username));
   }
   const storageCleanup = path.match(/^\/api\/admin\/storage-cleanup\/([a-f0-9-]+)(?:\/execute)?$/i);
   if (storageCleanup) {

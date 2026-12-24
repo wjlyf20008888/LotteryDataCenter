@@ -28,4 +28,24 @@ describe('image storage audit contracts', () => {
     expect(result.unreferencedImageRows.map((item) => item.imageId)).toEqual([2]);
     expect(result.missingObjects).toHaveLength(1);
   });
+
+  it('stops safely when R2 returns a repeated pagination cursor', async () => {
+    const env = {
+      DB: {
+        prepare(sql: string) {
+          return { all: async () => ({ results: sql.includes('FROM images') ? [] : [] }) };
+        },
+      },
+      IMAGES_BUCKET: {
+        list: async () => ({
+          objects: [],
+          truncated: true,
+          cursor: 'same-cursor',
+        }),
+      },
+    } as never;
+    const result = await auditImageStorage(env);
+    expect(result.r2.complete).toBe(false);
+    expect(result.r2.objectCount).toBe(0);
+  });
 });

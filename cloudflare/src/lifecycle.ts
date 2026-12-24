@@ -136,6 +136,9 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
     WHERE archive_date=? OR (archive_date IS NULL AND collected_at>=? AND collected_at<?)`).bind(date, start, end).all<{ id: number }>();
   const articleIds = (targetRows.results ?? []).map((row) => row.id);
   const now = nowIso();
+  const optionalImageTableRows = await env.DB.prepare(`SELECT name FROM sqlite_master
+    WHERE type='table' AND name IN ('collection_stage_images','image_upload_grants','image_uploads')`).all<{ name: string }>();
+  const optionalImageTables = new Set((optionalImageTableRows.results ?? []).map((row) => row.name));
   let imageRows: Array<{ id: number; objectKey: string; sha256: string; byteSize: number }> = [];
   const ledgerKeys = new Set<string>();
   const dateLedger = await env.DB.prepare(`SELECT l.ingest_idempotency_key AS ingestIdempotencyKey
@@ -164,18 +167,49 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
     const deletableImageById = new Map<number, { id: number; objectKey: string; sha256: string; byteSize: number }>();
     for (const imageIdChunk of chunks(imageIds, physicalPurgeChunkSize)) {
       const placeholders = imageIdChunk.map(() => '?').join(',');
+      const stageGuard = optionalImageTables.has('collection_stage_images')
+        ? `AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)` : '';
       const rows = await env.DB.prepare(`SELECT i.id,i.object_key AS objectKey,i.sha256,i.byte_size AS byteSize FROM images i
         WHERE i.id IN (${placeholders})
           AND NOT EXISTS (SELECT 1 FROM article_images ai JOIN articles linked ON linked.id=ai.article_id
             WHERE ai.image_id=i.id
               AND COALESCE(linked.archive_date=? OR (linked.archive_date IS NULL AND linked.collected_at>=? AND linked.collected_at<?), 0)=0)
           AND NOT EXISTS (SELECT 1 FROM comment_images ci WHERE ci.image_id=i.id)
-          AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)`)
+          ${stageGuard}`)
         .bind(...imageIdChunk, date, start, end).all<{ id: number; objectKey: string; sha256: string; byteSize: number }>();
       for (const row of rows.results ?? []) deletableImageById.set(row.id, row);
     }
     imageRows = [...deletableImageById.values()];
   }
+
+  // A failed collector result can leave a formal image row without an
+  // article_images link (the old upload-confirm path did exactly that). A
+  // date purge must still remove those rows when they were created on the
+  // requested Beijing date, while protecting any image that is referenced by
+  // a live article, comment, staged collection, or an active upload grant.
+  const stageGuard = optionalImageTables.has('collection_stage_images')
+    ? `AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)` : '';
+  const grantGuard = optionalImageTables.has('image_upload_grants')
+    ? `AND NOT EXISTS (SELECT 1 FROM image_upload_grants g
+        WHERE g.sha256=i.sha256 AND g.status IN ('issued','uploaded') AND g.expires_at>?)` : '';
+  const uploadGuard = optionalImageTables.has('image_uploads')
+    ? `AND NOT EXISTS (SELECT 1 FROM image_uploads u WHERE u.sha256=i.sha256 AND u.status='staged')` : '';
+  const orphanImageRows = await env.DB.prepare(`SELECT i.id,i.object_key AS objectKey,i.sha256,i.byte_size AS byteSize
+    FROM images i
+    WHERE i.is_deleted=0 AND i.created_at>=? AND i.created_at<?
+      AND NOT EXISTS (SELECT 1 FROM article_images ai JOIN articles linked ON linked.id=ai.article_id
+        WHERE ai.image_id=i.id AND linked.is_deleted=0)
+      AND NOT EXISTS (SELECT 1 FROM comment_images ci JOIN collection_comments cc ON cc.id=ci.comment_id
+        WHERE ci.image_id=i.id)
+      ${stageGuard}
+      ${grantGuard}
+      ${uploadGuard}`)
+    .bind(...[start, end, ...(optionalImageTables.has('image_upload_grants') ? [now] : [])])
+    .all<{ id: number; objectKey: string; sha256: string; byteSize: number }>();
+  const allImageRows = new Map<number, { id: number; objectKey: string; sha256: string; byteSize: number }>();
+  for (const row of imageRows) allImageRows.set(row.id, row);
+  for (const row of orphanImageRows.results ?? []) allImageRows.set(row.id, row);
+  imageRows = [...allImageRows.values()];
 
   const statements: D1PreparedStatement[] = [];
   for (const ledgerKeyChunk of chunks([...ledgerKeys], physicalPurgeChunkSize)) {

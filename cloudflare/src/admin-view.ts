@@ -915,23 +915,35 @@ export function adminScript(): Response {
     };
     const loadStorageAudit = async () => {
       if (!auditBox) return;
+      auditBox.textContent = '正在读取实际 R2 对象列表…';
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45000);
       try {
-        const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store' });
+        const response = await fetch('/api/admin/storage-audit', { credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        if (!data.r2?.complete) throw new Error('R2对象列表未完整扫描，未生成可用核对结果。');
         renderAudit(data);
       } catch (error) {
-        auditBox.textContent = '存储核对失败：' + (error instanceof Error ? error.message : String(error));
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? '扫描超过45秒，已安全停止；未执行删除，请稍后重试。'
+          : (error instanceof Error ? error.message : String(error));
+        auditBox.textContent = '存储核对失败：' + message;
         auditBox.classList.add('queue-warning');
+      } finally {
+        window.clearTimeout(timeout);
       }
     };
+    document.getElementById('storage-audit-button')?.addEventListener('click', () => { void loadStorageAudit(); });
     document.getElementById('storage-preview-form')?.addEventListener('submit', async (event) => {
       event.preventDefault();
       const reason = String(document.getElementById('storage-preview-reason')?.value || '').trim();
       if (!reason || !previewBox) return;
       previewBox.textContent = '正在创建只读清理预览…';
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45000);
       try {
-        const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }) });
+        const response = await fetch('/api/admin/storage-cleanup/preview', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ reason }), signal: controller.signal });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
         const items = data.previewObjects || [];
@@ -944,10 +956,56 @@ export function adminScript(): Response {
           await loadStorageAudit();
         });
       } catch (error) {
-        previewBox.textContent = '创建预览失败：' + (error instanceof Error ? error.message : String(error));
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? '扫描超过45秒，已安全停止；未创建清理预览，请稍后重试。'
+          : (error instanceof Error ? error.message : String(error));
+        previewBox.textContent = '创建预览失败：' + message;
+      } finally {
+        window.clearTimeout(timeout);
       }
     });
-    loadStorageAudit();
+    document.getElementById('unreferenced-image-preview-form')?.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const reason = String(document.getElementById('unreferenced-image-preview-reason')?.value || '').trim();
+      const resultBox = document.getElementById('unreferenced-image-preview-result');
+      if (!reason || !resultBox) return;
+      resultBox.textContent = '正在创建未引用 D1 图片记录预览…';
+      const controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 45000);
+      try {
+        const response = await fetch('/api/admin/storage-cleanup/unreferenced/preview', {
+          method: 'POST', credentials: 'same-origin',
+          headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
+          body: JSON.stringify({ reason }), signal: controller.signal,
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+        const items = Array.isArray(data.previewObjects) ? data.previewObjects : [];
+        resultBox.innerHTML = '<p class="notice success">未引用 D1 图片记录预览已保存：' + data.cleanupId + '，可清理记录 ' + items.length + ' 条。</p>' + (items.length
+          ? '<button type="button" id="unreferenced-image-execute">确认清理未引用 D1 图片记录</button>'
+          : '<p class="muted">没有达到安全等待时间且仍未引用的 D1 图片记录。</p>');
+        document.getElementById('unreferenced-image-execute')?.addEventListener('click', async () => {
+          if (!window.confirm('确认物理删除预览中仍未被文章或评论引用的 D1 图片记录及对应 R2 对象？')) return;
+          const execute = await fetch('/api/admin/storage-cleanup/unreferenced/' + encodeURIComponent(data.cleanupId) + '/execute', {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
+            body: JSON.stringify({ confirmed: true }),
+          });
+          const result = await execute.json();
+          resultBox.textContent = execute.ok
+            ? '清理结果：' + result.status + '，删除 D1 记录 ' + result.deletedRows + ' 条，R2 对象 ' + result.deletedObjects + ' 个，失败 ' + result.failedCount + ' 个。'
+            : '清理失败：' + (result.error || ('HTTP ' + execute.status));
+          await loadStorageAudit();
+        });
+      } catch (error) {
+        const message = error instanceof DOMException && error.name === 'AbortError'
+          ? '扫描超过45秒，已安全停止；未创建清理预览，请稍后重试。'
+          : (error instanceof Error ? error.message : String(error));
+        resultBox.textContent = '创建未引用记录预览失败：' + message;
+      } finally {
+        window.clearTimeout(timeout);
+      }
+    });
   }
   refresh();
   refreshQueueSummary();
@@ -1000,13 +1058,23 @@ export function lifecycleContent(done: boolean, csrf: string, today: string, man
   <section class="panel storage-audit-panel" data-csrf="${escapeHtml(csrf)}">
     <h2>R2 存储核对与孤立对象清理</h2>
     <p class="muted">先完整扫描 Preview R2 与 D1 引用关系。创建预览不会删除对象；只有再次确认且对象仍未被引用时才会物理删除。</p>
-    <div id="storage-audit-result" class="queue-reconciliation">正在读取实际 R2 对象列表…</div>
+    <div id="storage-audit-result" class="queue-reconciliation">尚未开始核对。为避免每次打开页面触发全量扫描，请点击“开始核对 R2”。</div>
+    <button type="button" id="storage-audit-button">开始核对 R2</button>
     <form id="storage-preview-form" class="actions">
       <input id="storage-preview-reason" maxlength="500" placeholder="清理原因，例如：清理已确认的孤立测试对象" required>
       <button type="submit">创建清理预览</button>
     </form>
     <div id="storage-preview-result"></div>
-  </section>`;
+    <hr>
+    <h3>未引用 D1 图片记录清理</h3>
+    <p class="muted">只处理没有文章图片关联、没有评论图片关联且已超过安全等待时间的图片记录；共享图片和近期上传会自动保护。</p>
+    <form id="unreferenced-image-preview-form" class="actions">
+      <input id="unreferenced-image-preview-reason" maxlength="500" placeholder="清理原因，例如：清理未引用的 D1 图片记录" required>
+      <button type="submit">创建未引用记录预览</button>
+    </form>
+    <div id="unreferenced-image-preview-result"></div>
+  </section>
+  <script src="/admin/app.js" defer></script>`;
 }
 
 function organizerFrequency(value: unknown): Array<{ number: number; count: number }> {
@@ -1019,6 +1087,16 @@ function organizerFrequency(value: unknown): Array<{ number: number; count: numb
       const count = Number((item as { count?: unknown }).count);
       return Number.isInteger(number) && Number.isInteger(count) ? [{ number, count }] : [];
     }) : [];
+  } catch { return []; }
+}
+
+function organizerNumbers(value: unknown): number[] {
+  if (typeof value !== 'string') return [];
+  try {
+    const parsed = JSON.parse(value) as unknown;
+    return Array.isArray(parsed)
+      ? [...new Set(parsed.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))].sort((a, b) => a - b)
+      : [];
   } catch { return []; }
 }
 
@@ -1056,15 +1134,56 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const detailNotice = data.query?.number ? `<p class="notice success">正在查看号码 ${String(data.query.number).padStart(2, '0')} 的文章证据。</p>` : '';
     body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
   } else if (tab === 'frequency') {
-    const rows = data.series.filter((row) => Number(row.isReady ?? 0) === 1).flatMap((series) => organizerFrequency(series.frequencyJson).map((item) => `<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)}</td><td><a href="/admin/article-organizer?tab=records&seriesId=${Number(series.id ?? 0)}&number=${item.number}">${item.number.toString().padStart(2, '0')}</a></td><td>${item.count}</td><td><a href="/admin/articles/${Number(series.currentArticleId ?? 0)}">查看当期依据</a></td></tr>`));
-    body = `<section class="panel table-wrap"><h2>十期号码次数排序</h2><p class="muted">只显示已进入十期窗口且玩法已识别的系列。正选、排除和不中分开统计，号码次数不等同于未来概率。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>号码</th><th>次数</th><th>依据</th></tr></thead><tbody>${rows.join('') || '<tr><td colspan="7">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section>`;
+    const readySeries = data.series.filter((row) => Number(row.isReady ?? 0) === 1);
+    const readyIds = new Set(readySeries.map((row) => Number(row.id ?? 0)));
+    type FrequencyEntry = { seriesId: number; gameplay: string; subPlay: string; direction: string; number: number; count: number };
+    const entries: FrequencyEntry[] = (data.frequency.length
+      ? data.frequency
+      : readySeries.flatMap((series) => organizerFrequency(series.frequencyJson).map((item) => ({ seriesId: Number(series.id ?? 0), gameplay: String(series.gameplay ?? ''), subPlay: String(series.subPlay ?? ''), direction: String(series.direction ?? ''), number: item.number, count: item.count }))))
+      .map((row) => ({ seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) }))
+      .filter((row) => readyIds.has(row.seriesId) && Number.isInteger(row.number) && row.number >= 1 && row.number <= 49 && Number.isInteger(row.count) && row.count > 0);
+    const numberLink = (number: number, seriesId?: number): string => {
+      const suffix = seriesId ? `&seriesId=${seriesId}` : '';
+      return `<a href="/admin/article-organizer?tab=records&number=${number}${suffix}">${number.toString().padStart(2, '0')}</a>`;
+    };
+    const bySeries = new Map<number, FrequencyEntry[]>();
+    for (const entry of entries) (bySeries.get(entry.seriesId) ?? (bySeries.set(entry.seriesId, []), bySeries.get(entry.seriesId)!)).push(entry);
+    const seriesRows = readySeries.flatMap((series) => {
+      const seriesId = Number(series.id ?? 0);
+      const groups = new Map<number, number[]>();
+      for (const entry of bySeries.get(seriesId) ?? []) (groups.get(entry.count) ?? (groups.set(entry.count, []), groups.get(entry.count)!)).push(entry.number);
+      if (!groups.size) return [];
+      const groupedNumbers = [...groups.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${[...new Set(numbers)].sort((a, b) => a - b).map((number) => numberLink(number, seriesId)).join('、')}`).join('<br>');
+      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${groupedNumbers}</td><td><a href="/admin/articles/${Number(series.currentArticleId ?? 0)}">查看当期依据</a></td></tr>`];
+    }).join('');
+    const aggregate = new Map<string, { gameplay: string; subPlay: string; direction: string; numbers: Map<number, number> }>();
+    for (const entry of entries) {
+      const key = `${entry.gameplay}|${entry.subPlay}|${entry.direction}`;
+      const group = aggregate.get(key) ?? { gameplay: entry.gameplay, subPlay: entry.subPlay, direction: entry.direction, numbers: new Map<number, number>() };
+      group.numbers.set(entry.number, (group.numbers.get(entry.number) ?? 0) + entry.count);
+      aggregate.set(key, group);
+    }
+    const aggregateRows = [...aggregate.values()].sort((a, b) => `${a.gameplay}|${a.subPlay}|${a.direction}`.localeCompare(`${b.gameplay}|${b.subPlay}|${b.direction}`, 'zh-Hans')).map((group) => {
+      const byCount = new Map<number, number[]>();
+      for (const [number, count] of group.numbers) (byCount.get(count) ?? (byCount.set(count, []), byCount.get(count)!)).push(number);
+      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => numberLink(number)).join('、')}`).join('<br>');
+      return `<tr><td>${escapeHtml(group.gameplay)}</td><td>${escapeHtml(group.subPlay)}</td><td>${escapeHtml(group.direction)}</td><td>${groupedNumbers}</td></tr>`;
+    }).join('');
+    body = `<section class="panel table-wrap"><h2>历史号码次数排序</h2><p class="muted">只统计已进入十期窗口的历史记录；当期预测单独显示在归集列表，不计入历史次数。每个系列/玩法只显示一行，相同次数的号码合并展示；正选、排除和不中按方向分开。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>号码次数分组</th><th>依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>玩法号码汇总</h2><p class="muted">按玩法、子玩法和方向汇总已核对系列的历史次数；点击号码可查看对应证据。</p><table><thead><tr><th>玩法</th><th>子玩法</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的十期资料。</td></tr>'}</tbody></table></section>`;
   } else {
     const query = data.query?.q ?? '';
     const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';
     const selectionRows = tab === 'overview' ? (row: Record<string, unknown>) => `<td><input type="checkbox" name="seriesId" value="${Number(row.id ?? 0)}" form="organizer-delete-form" aria-label="选择整理系列"></td>` : () => '';
-    const rows = data.series.map((row) => `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`).join('');
+    const currentBySeries = new Map(data.currentPredictions.map((row) => [Number(row.seriesId), row]));
+    const rows = data.series.map((row) => {
+      const current = currentBySeries.get(Number(row.id));
+      const currentNumbers = organizerNumbers(current?.numbersJson).map((number) => number.toString().padStart(2, '0')).join('、');
+      const currentContent = [current?.pickText ? String(current.pickText) : '', currentNumbers ? `号码：${currentNumbers}` : ''].filter(Boolean).join('；') || '—';
+      const seriesLink = `<a href="/admin/article-organizer?tab=records&seriesId=${Number(row.id ?? 0)}">${escapeHtml(row.title)}</a>`;
+      return `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${seriesLink}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(currentContent)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`;
+    }).join('');
     const deletePanel = tab === 'overview' ? `<form id="organizer-delete-form" class="inline-form" method="post" action="/admin/article-organizer/delete" onsubmit="return confirm('确认删除所选整理系列？原始文章不会删除。')">${csrfField(csrf)}<button class="danger" type="submit">物理删除选中系列</button></form>` : '';
-    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(data.query?.sourceId ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>方向</th><th>窗口</th><th>实录</th><th>缺失</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 11 : 10}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
+    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(data.query?.sourceId ?? '')}"></label></div><button type="submit">筛选</button></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>当期内容 / 号码归集</th><th>方向</th><th>窗口</th><th>实录</th><th>缺失</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 12 : 11}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
   }
   return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${body}`;
 }

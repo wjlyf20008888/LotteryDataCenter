@@ -195,6 +195,7 @@ export async function finalizeCollectorRunAfterRunnerStatus(
   runnerStatus: string,
   clock: Date,
   executionMode: ExecutionMode = 'normal',
+  runnerError?: string,
 ): Promise<void> {
   const now = clock.toISOString();
   for (const taskId of [...new Set(taskIds)]) {
@@ -224,7 +225,7 @@ export async function finalizeCollectorRunAfterRunnerStatus(
         ? 'Collector runner reported partial without a terminal Result'
         : runnerStatus === 'completed'
           ? 'Collector runner completed without a terminal Result'
-          : `Collector runner reported ${runnerStatus}`;
+          : runnerError || `Collector runner reported ${runnerStatus}`;
     if (!task.activeRunId) {
       // A runner can terminate after claiming a task but before its first
       // progress heartbeat creates collector_runs. There is no finalization
