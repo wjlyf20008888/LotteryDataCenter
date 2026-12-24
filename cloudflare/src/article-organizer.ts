@@ -1035,14 +1035,18 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   const currentIssue = await readEffectiveCurrentIssue(env);
   if (currentIssue === undefined) throw new Error('current_issue_unavailable');
   const runId = id(); const startedAt = nowIso();
-  await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,mode,'running',currentIssue,startedAt).run());
+  // `article_organizer_runs.mode` is constrained by the already-applied 0024
+  // migration. Keep the new targeted execution path compatible with that
+  // immutable schema; the resource event still records the requested mode.
+  const persistedMode = mode === 'targeted' ? 'manual' : mode;
+  await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,persistedMode,'running',currentIssue,startedAt).run());
   let stage = 'read';
   try {
     const previous = await env.DB.prepare(`SELECT current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,finished_at AS finishedAt FROM article_organizer_runs WHERE status='completed' ORDER BY finished_at DESC LIMIT 1`).first<{ currentIssue: number; articleCount: number; seriesCount: number; finishedAt: string | null }>();
     let changeState: OrganizerChangeState | undefined;
     const organizerVersion = await env.DB.prepare('SELECT updated_by AS updatedBy FROM article_organizer_scope WHERE id=1').first<{ updatedBy: string | null }>();
     const algorithmChanged = String(organizerVersion?.updatedBy ?? '') !== ORGANIZER_ALGORITHM_VERSION;
-    if (mode !== 'reprocess' && previous && Number(previous.currentIssue) === currentIssue) {
+    if (mode !== 'reprocess' && mode !== 'targeted' && previous && Number(previous.currentIssue) === currentIssue) {
       changeState = await readOrganizerChangeState(env, currentIssue, previous.finishedAt);
       if (changeState.known && changeState.changed === 0 && !algorithmChanged) {
         const finishedAt = nowIso();
