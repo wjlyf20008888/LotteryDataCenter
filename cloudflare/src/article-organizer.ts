@@ -8,10 +8,23 @@ const CHINESE_DIGITS = '零一二三四五六七八九';
 // Bump this whenever the materialized organizer contract changes. A manual
 // run after an upgrade must rebuild the affected result instead of returning
 // the previous run as an unchanged no-op.
-const ORGANIZER_ALGORITHM_VERSION = 'organizer-v3-current-history-split';
+const ORGANIZER_ALGORITHM_VERSION = 'organizer-v4-stable-gameplay-series';
 
 export type OrganizerDirection = '正选' | '排除' | '不中' | '待核';
 export type OrganizerRecognitionStatus = 'recognized' | 'pending_review' | 'conflict';
+export type OrganizerRuleVerificationStatus = 'pending_review' | 'verified' | 'disabled';
+
+export const ORGANIZER_RULE_CATEGORIES = [
+  { key: '生肖', label: '生肖及年份映射', description: '生肖与年份、号码的映射关系' },
+  { key: '波色', label: '波色', description: '红蓝绿波及其号码映射' },
+  { key: '单双', label: '单双、大小', description: '单双与大小属性映射' },
+  { key: '家禽野兽', label: '家禽野兽', description: '家禽、野兽属性映射' },
+  { key: '头数', label: '头数、尾数、合数', description: '头数、尾数及合数映射' },
+  { key: '半波', label: '半波及组合属性', description: '半波和组合玩法映射' },
+  { key: '前后肖', label: '前后肖', description: '前肖、后肖映射' },
+  { key: '号码段', label: '号码段', description: '号码段映射' },
+  { key: '五行', label: '五行', description: '年度五行映射' },
+] as const;
 
 export interface OrganizerArticle {
   id: number;
@@ -25,10 +38,15 @@ export interface OrganizerArticle {
   bodyText: string;
   bodyHtml?: string;
   contentHash: string;
+  /** Reserved for sources that expose an author; current articles may omit it. */
+  author?: string;
 }
 
 export interface OrganizerRule {
+  id?: number;
   ruleType: 'gameplay_alias' | 'title_alias';
+  ruleScope?: string;
+  verificationStatus?: OrganizerRuleVerificationStatus;
   pattern: string;
   replacement: string;
   gameplay?: string;
@@ -87,7 +105,28 @@ export interface OrganizerData {
   frequency: Array<Record<string, unknown>>;
   rules: Array<Record<string, unknown>>;
   currentPredictions: Array<Record<string, unknown>>;
-  query?: { q: string; sourceId: string; number?: string; seriesId?: string };
+  query?: {
+    q: string;
+    sourceId: string;
+    columnId?: string;
+    completeness?: string;
+    hits?: string;
+    misses?: string;
+    gaps?: string;
+    hitRateMin?: string;
+    hitRateMax?: string;
+    currentIssue?: string;
+    number?: string;
+    seriesId?: string;
+    ruleId?: string;
+    ruleScope?: string;
+    ruleType?: string;
+    pattern?: string;
+    replacement?: string;
+    gameplay?: string;
+    verificationStatus?: string;
+  };
+  availableColumns?: Array<{ id: number; name: string }>;
   automaticEnabled: boolean;
   scopeStats: OrganizerScopeStats;
   message?: string;
@@ -180,7 +219,7 @@ export function normalizeOrganizerTitle(title: string, rules: ReadonlyArray<Orga
 }
 
 interface BodyBlock { issueNo: number; label: string; lines: string[] }
-interface PredictionCandidate { issueNo: number; pickText: string; label: string; mark: 'observed' | 'unverified' }
+interface PredictionCandidate { issueNo: number; pickText: string; label: string; mark: 'observed' | 'unverified' | 'conflict' }
 
 function getIssueBlocks(article: OrganizerArticle): BodyBlock[] {
   const blocks: BodyBlock[] = [];
@@ -343,11 +382,15 @@ function parseDrawNumbers(value: unknown): number[] {
 }
 
 function stableGroupKey(article: OrganizerArticle, normalizedTitle: string): string {
-  return `${article.sourceId}|${article.columnId}|${flat(normalizedTitle)}`;
+  const author = flat(article.author ?? '');
+  return `${article.sourceId}|${article.columnId}|${flat(normalizedTitle)}${author ? `|author:${author}` : ''}`;
 }
 
 function stableSeriesKey(article: OrganizerArticle, normalizedTitle: string, classification: ClassifiedPrediction): string {
-  return `${stableGroupKey(article, normalizedTitle)}|${flat(classification.gameplay)}|${flat(classification.subPlay)}|${classification.direction}`;
+  // A series is identified by source, column, normalized title, gameplay and
+  // direction. The current prediction value (subPlay) changes every issue and
+  // must never create a new series row.
+  return `${stableGroupKey(article, normalizedTitle)}|${flat(classification.gameplay)}|${classification.direction}`;
 }
 
 function verifyRecord(record: OrganizerIssueRecord, drawNumbers: number[]): OrganizerIssueRecord {
@@ -363,6 +406,7 @@ interface ClassifiedArticlePrediction {
   prediction: PredictionCandidate;
   classification: ClassifiedPrediction;
   seriesKey: string;
+  articleIds: number[];
 }
 
 export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>, currentIssue: number, rules: ReadonlyArray<OrganizerRule> = [], draws: ReadonlyMap<number, number[]> = new Map(), collectionStatuses: ReadonlyMap<string, OrganizerCollectionStatus> = new Map()): OrganizerSeriesResult[] {
@@ -381,7 +425,7 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       : [{ issueNo: currentIssue, pickText: '', label: article.title, mark: 'unverified' as const }];
     for (const prediction of predictions) {
       const classification = classifyOrganizerPrediction(prediction.pickText, prediction.label, normalizedTitle, rules);
-      candidates.push({ article, prediction, classification, seriesKey: stableSeriesKey(article, normalizedTitle, classification) });
+      candidates.push({ article, prediction, classification, seriesKey: stableSeriesKey(article, normalizedTitle, classification), articleIds: [article.id] });
     }
   }
   const groups = new Map<string, ClassifiedArticlePrediction[]>();
@@ -397,7 +441,6 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       .sort((a, b) => b.article.id - a.article.id)[0]
       ?? group.sort((a, b) => b.prediction.issueNo - a.prediction.issueNo || b.article.id - a.article.id)[0];
     if (!current) continue;
-    const classification = current.classification;
     const byIssue = new Map<number, ClassifiedArticlePrediction>();
     let earliestEvidenceIssue: number | undefined;
     for (const candidate of group.sort((a, b) => a.prediction.issueNo - b.prediction.issueNo || a.article.id - b.article.id)) {
@@ -407,8 +450,23 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       if (issueNo < currentIssue - 9) continue;
       const existing = byIssue.get(issueNo);
       if (!existing) byIssue.set(issueNo, candidate);
-      else if (clean(existing.prediction.pickText) !== clean(candidate.prediction.pickText)) {
-        byIssue.set(issueNo, { ...existing, prediction: { ...existing.prediction, mark: 'unverified' }, classification: { ...existing.classification, reason: '同一期文章内容冲突' } });
+      else {
+        const existingPick = clean(existing.prediction.pickText);
+        const candidatePick = clean(candidate.prediction.pickText);
+        const pickText = existingPick === candidatePick
+          ? existing.prediction.pickText
+          : [existing.prediction.pickText, candidate.prediction.pickText].filter(Boolean).join('；');
+        const label = [existing.prediction.label, candidate.prediction.label].filter(Boolean).join(' / ');
+        byIssue.set(issueNo, {
+          ...existing,
+          articleIds: [...new Set([...existing.articleIds, ...candidate.articleIds])],
+          prediction: { ...existing.prediction, pickText, label, mark: existingPick === candidatePick ? existing.prediction.mark : 'conflict' },
+          classification: {
+            ...existing.classification,
+            numbers: [...new Set([...existing.classification.numbers, ...candidate.classification.numbers])].sort((a, b) => a - b),
+            reason: existingPick === candidatePick ? existing.classification.reason : '同一期文章内容冲突',
+          },
+        });
       }
     }
     const records: OrganizerIssueRecord[] = [];
@@ -419,7 +477,7 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       if (candidate) {
         const mark = issue === currentIssue ? 'prediction' : candidate.prediction.mark;
         const verificationStatus = issue === currentIssue ? 'not_applicable' : 'unverified';
-        const verified = verifyRecord({ issueNo: issue, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: [candidate.article.id] }, draws.get(issue) ?? []);
+        const verified = verifyRecord({ issueNo: issue, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: candidate.articleIds }, draws.get(issue) ?? []);
         records.push(verified);
       } else if (issue === currentIssue) {
         records.push({ issueNo: issue, mark: 'unverified', pickText: '', numbers: [], sourceLabel: '', verificationStatus: 'unverified', evidenceArticleIds: [] });
@@ -433,10 +491,12 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
     }
     const realCount = records.filter((record) => record.mark !== 'missing').length;
     const gapCount = records.filter((record) => record.mark === 'missing').length;
+    const currentCandidate = byIssue.get(currentIssue) ?? current;
+    const currentClassification = currentCandidate.classification;
     const frequency = NUMBERS.map((number) => ({ number, count: records.filter((record) => record.mark !== 'missing' && record.mark !== 'prediction' && record.numbers.includes(number)).length }))
       .sort((a, b) => b.count - a.count || a.number - b.number);
-    const reason = classification.reason || (records.some((record) => record.mark === 'conflict') ? '同一期文章内容冲突' : undefined);
-    output.push({ sourceId: current.article.sourceId, columnId: current.article.columnId, columnName: current.article.columnName, seriesKey, rawTitle: current.article.title, normalizedTitle: normalizeOrganizerTitle(current.article.title, rules), gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, recognitionStatus: reason || classification.direction === '待核' ? 'pending_review' : 'recognized', reason, currentArticleId: current.article.id, windowSpan, realCount, gapCount, ready: windowSpan === 10 && !reason && classification.numbers.length > 0, frequency, records });
+    const reason = currentClassification.reason || (records.some((record) => record.mark === 'conflict') ? '同一期文章内容冲突' : undefined);
+    output.push({ sourceId: current.article.sourceId, columnId: current.article.columnId, columnName: current.article.columnName, seriesKey, rawTitle: current.article.title, normalizedTitle: normalizeOrganizerTitle(current.article.title, rules), gameplay: currentClassification.gameplay, subPlay: currentClassification.subPlay, direction: currentClassification.direction, recognitionStatus: reason || currentClassification.direction === '待核' ? 'pending_review' : 'recognized', reason, currentArticleId: currentCandidate.article.id, windowSpan, realCount, gapCount, ready: windowSpan === 10 && !reason && currentClassification.numbers.length > 0, frequency, records });
   }
   return output.sort((a, b) => a.columnId - b.columnId || a.normalizedTitle.localeCompare(b.normalizedTitle, 'zh-Hans') || a.gameplay.localeCompare(b.gameplay, 'zh-Hans'));
 }
@@ -529,8 +589,19 @@ function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>,
 }
 
 async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
-  const rows = await withD1Retry(() => env.DB.prepare(`SELECT rule_type AS ruleType,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 ORDER BY sort_order,id`).all<Record<string, unknown>>());
-  return (rows.results ?? []).map((row) => ({ ruleType: String(row.ruleType) as OrganizerRule['ruleType'], pattern: String(row.pattern), replacement: String(row.replacement), gameplay: row.gameplay == null ? undefined : String(row.gameplay) }));
+  let rows: { results?: Array<Record<string, unknown>> };
+  try {
+    rows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 AND verification_status<>'disabled' ORDER BY sort_order,id`).all<Record<string, unknown>>());
+  } catch {
+    rows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_type AS ruleType,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 ORDER BY sort_order,id`).all<Record<string, unknown>>());
+  }
+  return (rows.results ?? []).map((row) => ({
+    id: row.id == null ? undefined : Number(row.id),
+    ruleType: String(row.ruleType) as OrganizerRule['ruleType'],
+    ruleScope: row.ruleScope == null ? undefined : String(row.ruleScope),
+    verificationStatus: row.verificationStatus == null ? undefined : String(row.verificationStatus) as OrganizerRuleVerificationStatus,
+    pattern: String(row.pattern), replacement: String(row.replacement), gameplay: row.gameplay == null ? undefined : String(row.gameplay),
+  }));
 }
 
 type OrganizerArticleSelection = { articleIds?: readonly number[]; seriesKeys?: readonly string[] };
@@ -692,6 +763,44 @@ function buildOrganizerInputCheckpoints(candidates: ReadonlyArray<OrganizerArtic
     // variants below.
     seriesKey: isEligibleOrganizerArticle(article) ? stableGroupKey(article, normalizeOrganizerTitle(article.title, rules)) : null,
   }));
+}
+
+async function readDuplicateOrganizerSeriesKeys(env: Pick<Env, 'DB'>): Promise<string[]> {
+  const rows = await withD1Retry(() => env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,normalized_title AS normalizedTitle
+    FROM article_organizer_series
+    GROUP BY source_id,column_id,normalized_title,gameplay,direction
+    HAVING COUNT(*)>1`).all<Record<string, unknown>>());
+  return [...new Set((rows.results ?? []).flatMap((row) => {
+    const sourceId = Number(row.sourceId);
+    const columnId = Number(row.columnId);
+    if (!Number.isSafeInteger(sourceId) || !Number.isSafeInteger(columnId)) return [];
+    return [`${sourceId}|${columnId}|${flat(String(row.normalizedTitle ?? ''))}`];
+  }))];
+}
+
+async function readRuleAffectedOrganizerSeriesKeys(env: Pick<Env, 'DB'>, since?: string | null): Promise<string[]> {
+  if (!since) return [];
+  const rules = await withD1Retry(() => env.DB.prepare(`SELECT rule_type AS ruleType,pattern,gameplay
+    FROM article_organizer_rules WHERE updated_at>? AND is_enabled=1`).bind(since).all<Record<string, unknown>>());
+  if (!(rules.results ?? []).length) return [];
+  const series = await withD1Retry(() => env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,normalized_title AS normalizedTitle,raw_title AS rawTitle,gameplay,recognition_status AS recognitionStatus
+    FROM article_organizer_series`).all<Record<string, unknown>>());
+  const keys = new Set<string>();
+  for (const row of series.results ?? []) {
+    const sourceId = Number(row.sourceId); const columnId = Number(row.columnId);
+    if (!Number.isSafeInteger(sourceId) || !Number.isSafeInteger(columnId)) continue;
+    const title = `${String(row.normalizedTitle ?? '')} ${String(row.rawTitle ?? '')}`;
+    const matches = (rules.results ?? []).some((rule) => {
+      const gameplay = String(rule.gameplay ?? '').trim();
+      if (gameplay && gameplay === String(row.gameplay ?? '')) return true;
+      if (String(row.recognitionStatus ?? '') !== 'recognized') return true;
+      const pattern = String(rule.pattern ?? '').trim();
+      if (!pattern) return false;
+      try { return new RegExp(pattern, 'iu').test(title); } catch { return title.includes(pattern); }
+    });
+    if (matches) keys.add(`${sourceId}|${columnId}|${flat(String(row.normalizedTitle ?? ''))}`);
+  }
+  return [...keys];
 }
 
 type OrganizerChangeState = {
@@ -1052,7 +1161,7 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
   return scope;
 }
 
-type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted';
+type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted' | 'repair';
 
 async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: OrganizerRunMode = 'manual'): Promise<OrganizerRunResult> {
   const currentIssue = await readEffectiveCurrentIssue(env);
@@ -1061,7 +1170,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   // `article_organizer_runs.mode` is constrained by the already-applied 0024
   // migration. Keep the new targeted execution path compatible with that
   // immutable schema; the resource event still records the requested mode.
-  const persistedMode = mode === 'targeted' ? 'manual' : mode;
+  const persistedMode = mode === 'targeted' || mode === 'repair' ? 'manual' : mode;
   await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,persistedMode,'running',currentIssue,startedAt).run());
   let stage = 'read';
   try {
@@ -1069,7 +1178,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     let changeState: OrganizerChangeState | undefined;
     const organizerVersion = await env.DB.prepare('SELECT updated_by AS updatedBy FROM article_organizer_scope WHERE id=1').first<{ updatedBy: string | null }>();
     const algorithmChanged = String(organizerVersion?.updatedBy ?? '') !== ORGANIZER_ALGORITHM_VERSION;
-    if (mode !== 'reprocess' && mode !== 'targeted' && previous && Number(previous.currentIssue) === currentIssue) {
+    if (mode !== 'reprocess' && mode !== 'targeted' && mode !== 'repair' && previous && Number(previous.currentIssue) === currentIssue) {
       changeState = await readOrganizerChangeState(env, currentIssue, previous.finishedAt);
       if (changeState.known && changeState.changed === 0 && !algorithmChanged) {
         const finishedAt = nowIso();
@@ -1078,21 +1187,33 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       }
     }
     const rules = await readRules(env);
-    if (mode === 'targeted') {
-      const affectedSeriesKeys = await readPendingOrganizerSeriesKeys(env);
+    const runTargeted = async (affectedSeriesKeys: string[], targetStage: string): Promise<OrganizerRunResult> => {
       const candidates = affectedSeriesKeys.length
         ? await readArticles(env, currentIssue, { seriesKeys: affectedSeriesKeys })
         : [];
       const articles = candidates.filter(isEligibleOrganizerArticle);
       const draws = await readDraws(env, currentIssue);
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
-      stage = 'organize_targeted';
+      stage = `organize_${targetStage}`;
       const results = affectedSeriesKeys.length
         ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses)
         : [];
-      stage = 'persist_targeted';
+      stage = `persist_${targetStage}`;
       const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys });
       return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
+    };
+    if (mode === 'targeted') {
+      return runTargeted(await readPendingOrganizerSeriesKeys(env), 'targeted');
+    }
+    if (mode === 'repair') {
+      return runTargeted(await readDuplicateOrganizerSeriesKeys(env), 'repair');
+    }
+    if (previous && Number(previous.currentIssue) === currentIssue && (algorithmChanged || changeState?.rulesChanged)) {
+      const affected = new Set<string>();
+      if (algorithmChanged) for (const key of await readDuplicateOrganizerSeriesKeys(env)) affected.add(key);
+      if (changeState?.rulesChanged) for (const key of await readRuleAffectedOrganizerSeriesKeys(env, previous.finishedAt)) affected.add(key);
+      if (changeState?.rulesChanged) for (const key of await readPendingOrganizerSeriesKeys(env)) affected.add(key);
+      return runTargeted([...affected], algorithmChanged ? 'repair' : 'rules');
     }
     const canIncrement = mode !== 'reprocess'
       && Boolean(previous)
@@ -1186,8 +1307,27 @@ export async function deleteOrganizerSeries(env: Pick<Env, 'DB'>, ids: number[],
 
 export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: OrganizerRule): Promise<void> {
   if (!input.pattern.trim() || input.pattern.length > 200 || input.replacement.length > 200) throw new Error('整理规则内容无效。');
+  if (input.verificationStatus && !['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
   const now = nowIso();
-  await env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now).run();
+  try {
+    if (input.id) {
+      await env.DB.prepare(`UPDATE article_organizer_rules SET rule_type=?,rule_scope=?,verification_status=?,pattern=?,replacement=?,gameplay=?,updated_at=?,is_enabled=? WHERE id=?`).bind(input.ruleType,input.ruleScope ?? input.gameplay ?? 'custom',input.verificationStatus ?? 'pending_review',input.pattern.trim(),input.replacement,input.gameplay ?? null,now,input.verificationStatus === 'disabled' ? 0 : 1,input.id).run();
+    } else {
+      await env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,rule_scope,verification_status,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET rule_scope=excluded.rule_scope,verification_status=excluded.verification_status,gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.ruleScope ?? input.gameplay ?? 'custom',input.verificationStatus ?? 'pending_review',input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now).run();
+    }
+  } catch {
+    await env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now).run();
+  }
+}
+
+export async function setOrganizerRuleEnabled(env: Pick<Env, 'DB'>, id: number, enabled: boolean): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('规则编号无效。');
+  const now = nowIso();
+  try {
+    await env.DB.prepare('UPDATE article_organizer_rules SET is_enabled=?,verification_status=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, enabled ? 'pending_review' : 'disabled', now, id).run();
+  } catch {
+    await env.DB.prepare('UPDATE article_organizer_rules SET is_enabled=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, now, id).run();
+  }
 }
 
 export async function getOrganizerAutomaticSetting(env: Pick<Env, 'DB'>): Promise<boolean> {
@@ -1224,27 +1364,67 @@ async function readOrganizerScope(env: Pick<Env, 'DB'>, seriesRows: ReadonlyArra
   return buildOrganizerScopeStats([], seriesRows);
 }
 
-async function readOrganizerFrequency(env: Pick<Env, 'DB'>): Promise<Array<Record<string, unknown>>> {
+async function readOrganizerFrequency(env: Pick<Env, 'DB'>, seriesIds?: readonly number[]): Promise<Array<Record<string, unknown>>> {
+  if (seriesIds && !seriesIds.length) return [];
   try {
-    const rows = await env.DB.prepare(`SELECT f.series_id AS seriesId,f.gameplay,f.sub_play AS subPlay,f.direction,f.number,f.count FROM article_organizer_frequency f ORDER BY f.gameplay,f.sub_play,f.direction,f.count DESC,f.number`).all<Record<string, unknown>>();
+    const rows = seriesIds
+      ? { results: await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT f.series_id AS seriesId,f.gameplay,f.sub_play AS subPlay,f.direction,f.number,f.count FROM article_organizer_frequency f', 'f.series_id', seriesIds) }
+      : await env.DB.prepare(`SELECT f.series_id AS seriesId,f.gameplay,f.sub_play AS subPlay,f.direction,f.number,f.count FROM article_organizer_frequency f ORDER BY f.gameplay,f.sub_play,f.direction,f.count DESC,f.number`).all<Record<string, unknown>>();
     if ((rows.results ?? []).length) return rows.results ?? [];
   } catch { /* old local fixtures do not have 0025 */ }
-  const legacyRows = await env.DB.prepare(`SELECT s.id AS seriesId,s.gameplay,s.sub_play AS subPlay,s.direction,json_each.value->>'number' AS number,json_each.value->>'count' AS count FROM article_organizer_series s,json_each(s.frequency_json) ORDER BY s.gameplay,s.sub_play,s.direction,CAST(json_each.value->>'count' AS INTEGER) DESC,CAST(json_each.value->>'number' AS INTEGER)`).all<Record<string, unknown>>();
+  const legacyRows = seriesIds
+    ? { results: await readRowsByInChunks<Record<string, unknown>>(env.DB, `SELECT s.id AS seriesId,s.gameplay,s.sub_play AS subPlay,s.direction,json_each.value->>'number' AS number,json_each.value->>'count' AS count FROM article_organizer_series s,json_each(s.frequency_json)`, 's.id', seriesIds) }
+    : await env.DB.prepare(`SELECT s.id AS seriesId,s.gameplay,s.sub_play AS subPlay,s.direction,json_each.value->>'number' AS number,json_each.value->>'count' AS count FROM article_organizer_series s,json_each(s.frequency_json) ORDER BY s.gameplay,s.sub_play,s.direction,CAST(json_each.value->>'count' AS INTEGER) DESC,CAST(json_each.value->>'number' AS INTEGER)`).all<Record<string, unknown>>();
   return legacyRows.results ?? [];
 }
 
 export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, search: URLSearchParams): Promise<OrganizerData> {
   const currentIssue = await readEffectiveCurrentIssue(env);
-  const [lastRun, series, records, frequency, rules, automaticEnabled, currentPredictions] = await Promise.all([
+  const query = {
+    q: search.get('q') ?? '', sourceId: search.get('sourceId') ?? '', columnId: search.get('columnId') ?? '',
+    completeness: search.get('completeness') ?? '', hits: search.get('hits') ?? '', misses: search.get('misses') ?? '', gaps: search.get('gaps') ?? '',
+    hitRateMin: search.get('hitRateMin') ?? '', hitRateMax: search.get('hitRateMax') ?? '', currentIssue: search.get('currentIssue') ?? '',
+    number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '',
+    ruleId: search.get('ruleId') ?? '', ruleScope: search.get('ruleScope') ?? '', ruleType: search.get('ruleType') ?? '',
+    pattern: search.get('pattern') ?? '', replacement: search.get('replacement') ?? '', gameplay: search.get('gameplay') ?? '',
+    verificationStatus: search.get('verificationStatus') ?? '',
+  };
+  const seriesWhere: string[] = [];
+  const seriesBinds: unknown[] = [];
+  if (query.q) { seriesWhere.push('(s.gameplay LIKE ? OR s.normalized_title LIKE ?)'); seriesBinds.push(`%${query.q}%`, `%${query.q}%`); }
+  if (query.sourceId) { seriesWhere.push('s.source_id=?'); seriesBinds.push(query.sourceId); }
+  if (query.columnId) { seriesWhere.push('s.column_id=?'); seriesBinds.push(query.columnId); }
+  if (query.seriesId) { seriesWhere.push('s.id=?'); seriesBinds.push(query.seriesId); }
+  if (query.completeness === 'complete') seriesWhere.push('s.window_span>=10');
+  if (query.completeness === 'incomplete') seriesWhere.push('s.window_span<10');
+  if (query.hits !== '') { seriesWhere.push('COALESCE(rs.hitCount,0)=?'); seriesBinds.push(query.hits); }
+  if (query.misses !== '') { seriesWhere.push('COALESCE(rs.missCount,0)=?'); seriesBinds.push(query.misses); }
+  if (query.gaps !== '') { seriesWhere.push('COALESCE(rs.gapCount,0)=?'); seriesBinds.push(query.gaps); }
+  if (query.hitRateMin !== '') { seriesWhere.push('CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN 0 ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END>=?'); seriesBinds.push(query.hitRateMin); }
+  if (query.hitRateMax !== '') { seriesWhere.push('CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN 0 ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END<=?'); seriesBinds.push(query.hitRateMax); }
+  if (query.currentIssue) { seriesWhere.push("EXISTS (SELECT 1 FROM article_organizer_records cr WHERE cr.series_id=s.id AND cr.issue_no=? AND cr.mark='prediction')"); seriesBinds.push(query.currentIssue); }
+  const seriesSql = `SELECT s.id,s.source_id AS sourceId,s.column_id AS columnId,src.name AS sourceName,c.name AS columnName,s.current_article_id AS currentArticleId,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,s.recognition_status AS recognitionStatus,s.reason,s.window_span AS windowSpan,s.real_count AS realCount,s.gap_count AS gapCount,s.is_ready AS isReady,s.frequency_json AS frequencyJson,COALESCE(rs.hitCount,0) AS hitCount,COALESCE(rs.missCount,0) AS missCount,COALESCE(rs.gapCount,0) AS historyGapCount,CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN 0 ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END AS hitRate
+    FROM article_organizer_series s
+    JOIN sources src ON src.id=s.source_id
+    JOIN source_columns c ON c.id=s.column_id
+    LEFT JOIN (SELECT series_id,SUM(CASE WHEN verification_status='verified_hit' THEN 1 ELSE 0 END) AS hitCount,SUM(CASE WHEN verification_status='verified_miss' THEN 1 ELSE 0 END) AS missCount,SUM(CASE WHEN mark='missing' THEN 1 ELSE 0 END) AS gapCount FROM article_organizer_records GROUP BY series_id) rs ON rs.series_id=s.id
+    ${seriesWhere.length ? `WHERE ${seriesWhere.join(' AND ')}` : ''}
+    ORDER BY s.is_ready DESC,s.updated_at DESC`;
+  const [lastRun, series, records, rules, automaticEnabled, currentPredictions, availableColumns] = await Promise.all([
     env.DB.prepare('SELECT run_id AS runId,mode,status,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,error,started_at AS startedAt,finished_at AS finishedAt FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1').first<Record<string, unknown>>(),
-    env.DB.prepare(`SELECT s.id,s.source_id AS sourceId,s.column_id AS columnId,src.name AS sourceName,c.name AS columnName,s.current_article_id AS currentArticleId,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,s.recognition_status AS recognitionStatus,s.reason,s.window_span AS windowSpan,s.real_count AS realCount,s.gap_count AS gapCount,s.is_ready AS isReady,s.frequency_json AS frequencyJson FROM article_organizer_series s JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id WHERE (?='' OR s.gameplay LIKE ? OR s.normalized_title LIKE ?) AND (?='' OR s.source_id=?) ORDER BY s.is_ready DESC,s.updated_at DESC`).bind(search.get('q') ?? '',`%${search.get('q') ?? ''}%`,`%${search.get('q') ?? ''}%`,search.get('sourceId') ?? '',search.get('sourceId') ?? '').all<Record<string, unknown>>(),
-    env.DB.prepare(`SELECT r.id,r.series_id AS seriesId,r.issue_no AS issueNo,r.mark,r.missing_kind AS missingKind,r.pick_text AS pickText,r.numbers_json AS numbersJson,r.source_label AS sourceLabel,r.verification_status AS verificationStatus,r.verified_hit_count AS verifiedHitCount,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,c.name AS columnName,src.name AS sourceName FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id WHERE (?='' OR s.id=?) AND (?='' OR EXISTS (SELECT 1 FROM json_each(r.numbers_json) n WHERE CAST(n.value AS INTEGER)=?)) ORDER BY r.issue_no DESC,r.id DESC LIMIT 500`).bind(search.get('seriesId') ?? '',search.get('seriesId') ?? '',search.get('number') ?? '',search.get('number') ?? '').all<Record<string, unknown>>(),
-    readOrganizerFrequency(env),
-    env.DB.prepare('SELECT id,rule_type AS ruleType,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_type,sort_order,id').all<Record<string, unknown>>(),
+    env.DB.prepare(seriesSql).bind(...seriesBinds).all<Record<string, unknown>>(),
+    env.DB.prepare(`SELECT r.id,r.series_id AS seriesId,r.issue_no AS issueNo,r.mark,r.missing_kind AS missingKind,r.pick_text AS pickText,r.numbers_json AS numbersJson,r.source_label AS sourceLabel,r.verification_status AS verificationStatus,r.verified_hit_count AS verifiedHitCount,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,c.name AS columnName,src.name AS sourceName FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id WHERE (?='' OR s.id=?) AND (?='' OR EXISTS (SELECT 1 FROM json_each(r.numbers_json) n WHERE CAST(n.value AS INTEGER)=?)) ORDER BY r.issue_no DESC,r.id DESC LIMIT 500`).bind(query.seriesId,query.seriesId,query.number,query.number).all<Record<string, unknown>>(),
+    (async () => {
+      try { return await env.DB.prepare('SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_scope,rule_type,sort_order,id').all<Record<string, unknown>>(); }
+      catch { return await env.DB.prepare('SELECT id,rule_type AS ruleType,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_type,sort_order,id').all<Record<string, unknown>>(); }
+    })(),
     getOrganizerAutomaticSetting(env),
     env.DB.prepare(`SELECT r.series_id AS seriesId,r.pick_text AS pickText,r.numbers_json AS numbersJson
       FROM article_organizer_records r WHERE r.mark='prediction' ORDER BY r.series_id`).all<Record<string, unknown>>(),
+    env.DB.prepare('SELECT DISTINCT c.id,c.name FROM source_columns c JOIN article_organizer_series s ON s.column_id=c.id ORDER BY c.name,c.id').all<Record<string, unknown>>(),
   ]);
   const seriesRows = series.results ?? [];
-  return { currentIssue, lastRun, series: seriesRows, records: records.results ?? [], frequency, rules: rules.results ?? [], currentPredictions: currentPredictions.results ?? [], automaticEnabled, scopeStats: await readOrganizerScope(env, seriesRows), query: { q: search.get('q') ?? '', sourceId: search.get('sourceId') ?? '', number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '' } };
+  const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue);
+  const frequency = await readOrganizerFrequency(env, filterActive ? seriesRows.map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0) : undefined);
+  return { currentIssue, lastRun, series: seriesRows, records: records.results ?? [], frequency, rules: rules.results ?? [], currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
 }

@@ -16,7 +16,7 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, upsertOrganizerRule, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleEnabled, upsertOrganizerRule, type OrganizerData } from './article-organizer';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
@@ -472,7 +472,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     try {
       if (path === '/admin/article-organizer/run') {
         const requestedMode = form.get('mode');
-        const mode = requestedMode === 'reprocess' || requestedMode === 'targeted' ? requestedMode : 'manual';
+        const mode = requestedMode === 'reprocess' || requestedMode === 'targeted' || requestedMode === 'repair' ? requestedMode : 'manual';
         const result = await organizeArticles(env, mode);
         const params = new URLSearchParams({ tab: 'overview', run: result.completed ? 'completed' : 'failed' });
         if (result.error) params.set('error', result.error);
@@ -492,9 +492,14 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         await setOrganizerAutomaticSetting(env, form.get('enabled') === '1', session.username);
         return redirect('/admin/article-organizer?tab=settings&automaticSaved=1');
       }
+      if (form.get('action') === 'disable' || form.get('action') === 'enable') {
+        await setOrganizerRuleEnabled(env, Number(form.get('ruleId') ?? 0), form.get('action') === 'enable');
+        return redirect('/admin/article-organizer?tab=rules&rule=saved');
+      }
       const ruleType = form.get('ruleType') === 'title_alias' ? 'title_alias' : 'gameplay_alias';
-      await upsertOrganizerRule(env, { ruleType, pattern: form.get('pattern') ?? '', replacement: form.get('replacement') ?? '', gameplay: form.get('gameplay') ?? undefined });
-      return redirect('/admin/article-organizer?tab=settings&rule=saved');
+      const verificationStatus = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
+      await upsertOrganizerRule(env, { id: Number(form.get('ruleId') ?? 0) || undefined, ruleType, ruleScope: form.get('ruleScope') ?? 'custom', verificationStatus, pattern: form.get('pattern') ?? '', replacement: form.get('replacement') ?? '', gameplay: form.get('gameplay') ?? undefined });
+      return redirect('/admin/article-organizer?tab=rules&rule=saved');
     } catch (error) {
       return errorResponse(error instanceof Error ? error.message : String(error), 400);
     }
