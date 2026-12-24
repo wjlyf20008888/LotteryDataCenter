@@ -556,26 +556,36 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   const seriesKeys = [...new Set((selection.seriesKeys ?? []).filter((value) => value.length > 0))];
   if (selection.articleIds && !articleIds.length) return [];
   if (selection.seriesKeys && !seriesKeys.length) return [];
-  const seriesSelection = seriesKeys.map(() => `(oi.series_key=? OR oi.series_key LIKE ? || '|%')`).join(' OR ');
-  const selectionParts = [
-    articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
-    seriesKeys.length ? seriesSelection : '',
-  ].filter(Boolean);
-  const selectionSql = selectionParts.length ? `AND (${selectionParts.join(' OR ')})` : '';
-  const selectionParams = [...articleIds, ...seriesKeys.flatMap((key) => [key, key])];
-  const boundRows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
-      a.source_column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
-      cat.kind AS categoryKind,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash
-    FROM articles a
-    JOIN sources s ON s.id=a.source_id
-    JOIN source_columns sc ON sc.id=a.source_column_id
-    LEFT JOIN article_organizer_inputs oi ON oi.article_id=a.id
-    LEFT JOIN categories cat ON cat.id=a.category_id
-    WHERE a.source_column_id IS NOT NULL AND a.is_deleted=0
-      AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
-      AND a.issue_no BETWEEN 1 AND ?
-      ${selectionSql}
-      ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, LOTTERY_ID, currentIssue, ...selectionParams).all<Record<string, unknown>>());
+  // D1 has a relatively small practical bound-variable budget. A targeted
+  // run can legitimately contain hundreds of pending series, so keep each
+  // selection query bounded instead of constructing one giant OR predicate.
+  const seriesKeyChunks: string[][] = [];
+  if (!seriesKeys.length) seriesKeyChunks.push([]);
+  else for (let index = 0; index < seriesKeys.length; index += 24) seriesKeyChunks.push(seriesKeys.slice(index, index + 24));
+  const boundRows: Array<Record<string, unknown>> = [];
+  for (const seriesKeyChunk of seriesKeyChunks) {
+    const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR oi.series_key LIKE ? || '|%')`).join(' OR ');
+    const selectionParts = [
+      articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
+      seriesKeyChunk.length ? seriesSelection : '',
+    ].filter(Boolean);
+    const selectionSql = selectionParts.length ? `AND (${selectionParts.join(' OR ')})` : '';
+    const selectionParams = [...articleIds, ...seriesKeyChunk.flatMap((key) => [key, key])];
+    const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+        a.source_column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
+        cat.kind AS categoryKind,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash
+      FROM articles a
+      JOIN sources s ON s.id=a.source_id
+      JOIN source_columns sc ON sc.id=a.source_column_id
+      LEFT JOIN article_organizer_inputs oi ON oi.article_id=a.id
+      LEFT JOIN categories cat ON cat.id=a.category_id
+      WHERE a.source_column_id IS NOT NULL AND a.is_deleted=0
+        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+        AND a.issue_no BETWEEN 1 AND ?
+        ${selectionSql}
+        ORDER BY a.issue_no,a.id`).bind(LOTTERY_ID, LOTTERY_ID, currentIssue, ...selectionParams).all<Record<string, unknown>>());
+    boundRows.push(...(rows.results ?? []));
+  }
 
   // Only legacy rows without a materialized source-column link need the
   // compatibility lookup. It is intentionally a separate, much smaller query.
@@ -585,33 +595,46 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
       WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no BETWEEN 1 AND ?
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
     ) AS hasLegacy`).bind(currentIssue, LOTTERY_ID, LOTTERY_ID).first<{ hasLegacy: number }>());
-  if (Number(legacyExists?.hasLegacy ?? 0) === 1) legacyRows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
-      legacy.column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
-      cat.kind AS categoryKind,
-      a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash,
-      s.lottery_id AS lotteryId
-    FROM articles a
-    JOIN sources s ON s.id=a.source_id
-    JOIN (
-      SELECT source_id,source_article_id,column_id
-      FROM (
-        SELECT l.source_id,l.source_article_id,l.column_id,
-          ROW_NUMBER() OVER (PARTITION BY l.source_id,l.source_article_id
-            ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC) AS rowNumber
-        FROM collector_ingest_ledger l
-        WHERE l.status='committed' AND l.column_id IS NOT NULL
-      ) ranked
-      WHERE rowNumber=1
-    ) legacy ON legacy.source_id=a.source_id AND legacy.source_article_id=a.source_article_id
-    JOIN source_columns sc ON sc.id=legacy.column_id
-    LEFT JOIN article_organizer_inputs oi ON oi.article_id=a.id
-    LEFT JOIN categories cat ON cat.id=a.category_id
-    WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no BETWEEN 1 AND ?
-      AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
-      ${selectionSql}
-    ORDER BY a.issue_no,a.id`).bind(currentIssue, LOTTERY_ID, LOTTERY_ID, ...selectionParams).all<Record<string, unknown>>());
+  if (Number(legacyExists?.hasLegacy ?? 0) === 1) {
+    legacyRows.results = [];
+    for (const seriesKeyChunk of seriesKeyChunks) {
+      const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR oi.series_key LIKE ? || '|%')`).join(' OR ');
+      const selectionParts = [
+        articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
+        seriesKeyChunk.length ? seriesSelection : '',
+      ].filter(Boolean);
+      const selectionSql = selectionParts.length ? `AND (${selectionParts.join(' OR ')})` : '';
+      const selectionParams = [...articleIds, ...seriesKeyChunk.flatMap((key) => [key, key])];
+      const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+        legacy.column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
+        cat.kind AS categoryKind,
+        a.issue_no AS issueNo,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash,
+        s.lottery_id AS lotteryId
+      FROM articles a
+      JOIN sources s ON s.id=a.source_id
+      JOIN (
+        SELECT source_id,source_article_id,column_id
+        FROM (
+          SELECT l.source_id,l.source_article_id,l.column_id,
+            ROW_NUMBER() OVER (PARTITION BY l.source_id,l.source_article_id
+              ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC) AS rowNumber
+          FROM collector_ingest_ledger l
+          WHERE l.status='committed' AND l.column_id IS NOT NULL
+        ) ranked
+        WHERE rowNumber=1
+      ) legacy ON legacy.source_id=a.source_id AND legacy.source_article_id=a.source_article_id
+      JOIN source_columns sc ON sc.id=legacy.column_id
+      LEFT JOIN article_organizer_inputs oi ON oi.article_id=a.id
+      LEFT JOIN categories cat ON cat.id=a.category_id
+      WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no BETWEEN 1 AND ?
+        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+        ${selectionSql}
+      ORDER BY a.issue_no,a.id`).bind(currentIssue, LOTTERY_ID, LOTTERY_ID, ...selectionParams).all<Record<string, unknown>>());
+      legacyRows.results.push(...(rows.results ?? []));
+    }
+  }
 
-  const rows = [...(boundRows.results ?? []), ...(legacyRows.results ?? [])];
+  const rows = [...boundRows, ...(legacyRows.results ?? [])];
   return rows.flatMap((row) => {
     const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
     if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
