@@ -886,4 +886,68 @@ describe('dynamic collection management and collector contract', () => {
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM sync_changes').first<number>('count')).toBe(1);
   });
+
+  it('keeps rolling current-lottery URLs issue-scoped and cleans failed R2 grants', async () => {
+    const sourceUrl = `${origin}/article.aspx?id=1438`;
+    const now = new Date().toISOString();
+    await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted)
+      VALUES('new_macau_mark_six',?,?,?,?,?,?,?,?,?,?,?,?,1,0)`).bind(
+      sourceId, columnId, 345, sourceUrl, '旧期文章', '<p>旧期</p>', '旧期', sourceUrl, now, now, 'old-content-hash', 'pending_review',
+    ).run();
+
+    const createTask = async (key: string): Promise<Record<string, string>> => {
+      const taskNow = new Date().toISOString();
+      const row = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,category_slug,rules_version,payload_json,status,progress,next_run_at,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).bind(
+        key, 'listing', taskNow.slice(0, 10), sourceId, columnId, 'news', 1,
+        JSON.stringify({ listUrl: `${origin}/list`, articleLimitMode: 'auto', imageLimitMode: 'auto', currentIssue: 346 }),
+        'queued', 'queued', taskNow, taskNow, taskNow,
+      ).first<{ id: number }>();
+      const claimed = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: key }) });
+      const tasks = (await claimed.json()) as { tasks: Array<Record<string, string>> };
+      return tasks.tasks.find((item) => item.taskId === String(row?.id))!;
+    };
+
+    const failedTask = await createTask(`rolling-url-failure-${crypto.randomUUID()}`);
+    const sha = await sha256Hex(png.buffer as ArrayBuffer);
+    const grantResponse = await request(`/api/collector/tasks/${failedTask.taskId}/image-grants`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: failedTask.leaseToken, images: [{ sha256: sha, contentType: 'image/png', byteSize: png.byteLength }] }),
+    });
+    const grant = (await grantResponse.json() as { grants: Array<Record<string, string>> }).grants[0];
+    expect((await request(grant.uploadUrl, { method: 'PUT', body: png, headers: { 'x-image-grant': grant.uploadToken, 'content-type': 'image/png', 'content-length': String(png.byteLength) } })).status).toBe(200);
+    expect((await request(grant.completeUrl, { method: 'POST', headers: { 'x-image-grant': grant.uploadToken } })).status).toBe(200);
+    const failedTitle = '359期滚动图片';
+    const failedBody = '当前期正文';
+    const failedHtml = '<p>当前期正文</p>';
+    const failedHash = await sha256Hex(JSON.stringify({ title: failedTitle, body: failedBody, bodyHtml: failedHtml, publishedAt: null, imageHashes: [sha] }));
+    const failedKey = await sha256Hex(`article-v1\0example\0news\0${sourceUrl}\0${failedHash}`);
+    const failedResult = await request(`/api/collector/tasks/${failedTask.taskId}/result`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: failedTask.leaseToken, runId: 'rolling-url-failure-run', status: 'completed', articles: [{
+        articleKey: sourceUrl, sourceUrl, title: failedTitle, body: failedBody, bodyHtml: failedHtml, issueNo: 346,
+        contentHash: failedHash, ingestIdempotencyKey: failedKey,
+        images: [{ sourceUrl: `${origin}/image.png`, finalUrl: `${origin}/image.png`, sha256: sha, contentType: 'image/png', byteLength: png.byteLength, storageStatus: 'uploaded', r2ObjectKey: grant.objectKey }],
+      }] }),
+    });
+    expect(failedResult.status).toBe(422);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM images').first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_images').first<number>('count')).toBe(0);
+    expect(await env.DB.prepare('SELECT status FROM image_upload_grants WHERE grant_id=?').bind(grant.grantId).first()).toEqual({ status: 'rejected' });
+
+    const successTask = await createTask(`rolling-url-success-${crypto.randomUUID()}`);
+    const currentKey = `${sourceUrl}#issue-346`;
+    const currentTitle = '346期滚动正文';
+    const currentBody = '当前期无图片正文';
+    const currentHtml = '<p>当前期无图片正文</p>';
+    const currentHash = await sha256Hex(JSON.stringify({ title: currentTitle, body: currentBody, bodyHtml: currentHtml, publishedAt: null, imageHashes: [] }));
+    const currentIngestKey = await sha256Hex(`article-v1\0example\0news\0${currentKey}\0${currentHash}`);
+    const successResult = await request(`/api/collector/tasks/${successTask.taskId}/result`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: successTask.leaseToken, runId: 'rolling-url-success-run', status: 'completed', articles: [{
+        articleKey: currentKey, sourceUrl, title: currentTitle, body: currentBody, bodyHtml: currentHtml, issueNo: 346,
+        contentHash: currentHash, ingestIdempotencyKey: currentIngestKey, images: [],
+      }] }),
+    });
+    expect(successResult.status).toBe(200);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles WHERE source_id=?').bind(sourceId).first<number>('count')).toBe(2);
+    expect(await env.DB.prepare('SELECT issue_no AS issueNo FROM articles WHERE source_id=? AND source_article_id=?').bind(sourceId, currentKey).first()).toEqual({ issueNo: 346 });
+  });
 });

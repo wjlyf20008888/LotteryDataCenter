@@ -726,8 +726,15 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
       ? legacyContentHash
       : undefined;
   if (!matchedContentHash) throw new Error('Article content hash does not match the submitted content');
-  const expectedIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.sourceUrl}\0${matchedContentHash}`);
-  if (article.ingestIdempotencyKey.toLowerCase() !== expectedIngestKey) throw new Error('Article idempotency key does not match the submitted content');
+  // Current-lottery sources may reuse the same detail URL for every issue.
+  // Include the issue-scoped business identity in the idempotency key. During
+  // rollout, accept the legacy URL-based key only for non-issue-scoped rows.
+  const expectedIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.articleKey}\0${matchedContentHash}`);
+  const legacyIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.sourceUrl}\0${matchedContentHash}`);
+  if (article.ingestIdempotencyKey.toLowerCase() !== expectedIngestKey
+    && (article.articleKey.includes('#issue-') || article.ingestIdempotencyKey.toLowerCase() !== legacyIngestKey)) {
+    throw new Error('Article idempotency key does not match the submitted content');
+  }
   const archiveDate = article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null;
   const ledgerExisting = await env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?').bind(article.ingestIdempotencyKey).first<{ status: string }>();
   if (ledgerExisting?.status === 'committed') return null;
@@ -776,6 +783,33 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
   statements.push(env.DB.prepare(`UPDATE collector_ingest_ledger SET status='committed',response_json=json_object('articleId',(SELECT id FROM articles WHERE source_id=? AND source_article_id=?)),updated_at=?
     WHERE ingest_idempotency_key=? AND ${guard}`).bind(task.sourceId, article.articleKey, now, article.ingestIdempotencyKey, ...guardArgs));
   return { statements };
+}
+
+/**
+ * A collector uploads R2 bytes before the article transaction is committed.
+ * If D1 rejects the result, remove only grants that do not already correspond
+ * to a live D1 image row. Shared images are deliberately left untouched.
+ */
+async function cleanupUncommittedImageGrants(env: Env, taskId: number, leaseToken: string, reason: string): Promise<void> {
+  const rows = await env.DB.prepare(`
+    SELECT g.grant_id AS grantId,g.object_key AS objectKey,g.sha256
+    FROM image_upload_grants g
+    WHERE g.task_id=? AND g.lease_token=? AND g.status='uploaded'
+      AND NOT EXISTS (SELECT 1 FROM images i WHERE i.sha256=g.sha256 AND i.is_deleted=0)
+  `).bind(taskId, leaseToken).all<{ grantId: string; objectKey: string; sha256: string }>();
+  for (const row of rows.results ?? []) {
+    let cleanupError: string | null = null;
+    try {
+      await env.IMAGES_BUCKET.delete(row.objectKey);
+    } catch (cause) {
+      cleanupError = safeImageErrorMessage(cause);
+    }
+    const detail = cleanupError
+      ? `result_commit_failed:${reason.slice(0, 220)};r2_delete_failed:${cleanupError}`
+      : `result_commit_failed:${reason.slice(0, 300)}`;
+    await env.DB.prepare(`UPDATE image_upload_grants SET status='rejected',last_error=?,updated_at=?
+      WHERE grant_id=? AND status='uploaded'`).bind(detail, nowIso(), row.grantId).run();
+  }
 }
 
 type StorageClassification = 'inserted' | 'updated' | 'duplicate';
@@ -1079,6 +1113,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     if (finalizationResult?.meta.changes !== 1) {
       const replay = await replayResultAfterConcurrentFinalization(env, taskId, effectiveRunId, resultFingerprint);
       if (replay) return replay;
+      await cleanupUncommittedImageGrants(env, taskId, token, '任务终态无法原子提交').catch(() => undefined);
       return error('任务终态无法原子提交，租约可能已失效。', 409);
     }
     return ok({ ok: true, taskId, status, runId: effectiveRunId });
@@ -1098,6 +1133,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
         if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
           await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
         }
+        await cleanupUncommittedImageGrants(env, taskId, token, live.code).catch(() => undefined);
         return live.response;
       }
     } catch {
@@ -1106,6 +1142,7 @@ async function submitResult(request: Request, env: Env, taskId: number, executio
     if (resultRunEnsured && !hadActiveRunBeforeEnsure) {
       await discardProvisionalCollectorRun(env, lease, effectiveRunId, attemptId, resultFingerprint).catch(() => undefined);
     }
+    await cleanupUncommittedImageGrants(env, taskId, token, e instanceof Error ? e.message : String(e)).catch(() => undefined);
     return error(e instanceof Error ? e.message : String(e), 422);
   }
 }

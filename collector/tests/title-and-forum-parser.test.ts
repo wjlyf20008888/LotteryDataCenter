@@ -81,6 +81,13 @@ test('forum rolling listing identity includes the detected issue and cannot over
   assert.equal(forumArticleIdentity({ parsingRules: {} } as CollectorTask, url, 346), url);
 });
 
+test('current-lottery article pages also use an issue-scoped identity when URLs roll forward', () => {
+  const task = { parsingRules: { parserMode: 'article', contentPolicy: 'current-lottery' } } as CollectorTask;
+  const url = 'https://b.amzc.cc/article.aspx?id=1438';
+  assert.equal(forumArticleIdentity(task, url, 359), `${url}#issue-359`);
+  assert.equal(forumArticleIdentity(task, url, undefined), url);
+});
+
 test('strict gallery resolver accepts visible matching evidence and rejects URL-only evidence', () => {
   assert.equal(resolveGalleryIssue({ currentIssue: 341, pageText: '标题 341期', imageText: '341期 图片' }).accepted, true);
   assert.equal(resolveGalleryIssue({ currentIssue: 341, pageText: '标题 341期', imageText: '图片文件' }).reason, 'unknown-image-issue');

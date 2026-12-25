@@ -197,16 +197,17 @@ function isNonSubstantiveArticleParseError(error: StageError): boolean {
 }
 
 /**
- * Forum listing pages such as bbs.aspx?id=001 are rolling issue tables, not
- * immutable article URLs. Keep the source URL unchanged for fetching and
- * idempotency, but use the detected issue in the business identity so a new
- * issue cannot overwrite the previous issue's article row.
+ * Some source pages reuse the same detail URL for every lottery issue. Keep
+ * the source URL unchanged for fetching, but include the detected issue in
+ * the business identity so a new issue cannot overwrite the previous issue's
+ * article row. Forum issue tables were the first known case; current-lottery
+ * article columns use the same identity rule even when their parser mode is
+ * `article` (for example, AMZC list.aspx/article.aspx pages).
  */
 export function forumArticleIdentity(task: CollectorTask, articleUrl: string, issueNo?: number): string {
-  if (task.parsingRules.parserMode === 'forum'
-    && task.parsingRules.forumPageMode === 'single'
-    && Number.isSafeInteger(issueNo)
-    && Number(issueNo) > 0) {
+  const rollingIssuePage = task.parsingRules.contentPolicy === 'current-lottery'
+    || (task.parsingRules.parserMode === 'forum' && task.parsingRules.forumPageMode === 'single');
+  if (rollingIssuePage && Number.isSafeInteger(issueNo) && Number(issueNo) > 0) {
     return `${articleUrl}#issue-${Number(issueNo)}`;
   }
   return articleUrl;
@@ -413,9 +414,7 @@ export class Collector {
           }
           try {
             const canonicalUrl = (await this.urlPolicy.validate(articleUrl, pageUrl)).href;
-            const knownKey = task.parsingRules.parserMode === 'forum'
-              && task.parsingRules.forumPageMode === 'single'
-              && task.currentIssue !== undefined
+            const knownKey = task.currentIssue !== undefined
               ? forumArticleIdentity(task, canonicalUrl, task.currentIssue)
               : canonicalUrl;
             const known = await this.store.getArticle(knownKey);
@@ -876,7 +875,7 @@ export class Collector {
       ingestIdempotencyKey: '',
     };
     article.ingestIdempotencyKey = createHash('sha256')
-      .update(`article-v1\0${task.sourceId}\0${task.columnId}\0${article.sourceUrl}\0${article.contentHash}`)
+      .update(`article-v1\0${task.sourceId}\0${task.columnId}\0${article.articleKey}\0${article.contentHash}`)
       .digest('hex');
     await this.store.saveArticle(article);
     return article;
