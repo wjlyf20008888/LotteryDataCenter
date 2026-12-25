@@ -727,13 +727,25 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
       : undefined;
   if (!matchedContentHash) throw new Error('Article content hash does not match the submitted content');
   // Current-lottery sources may reuse the same detail URL for every issue.
-  // Include the issue-scoped business identity in the idempotency key. During
-  // rollout, accept the legacy URL-based key only for non-issue-scoped rows.
-  const expectedIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.articleKey}\0${matchedContentHash}`);
+  // Older GitHub Collector builds submit the rolling URL as articleKey, while
+  // newer builds include #issue-N before calculating the idempotency key. Keep
+  // the compatibility boundary here so a stale Runner cannot overwrite the
+  // prior issue or fail after uploading images.
+  const parsingRules = payload.parsingRules;
+  const rollingIssuePage = parsingRules && typeof parsingRules === 'object' && !Array.isArray(parsingRules)
+    && (parsingRules as Record<string, unknown>).contentPolicy === 'current-lottery';
+  const normalizedArticleKey = rollingIssuePage && Number.isSafeInteger(article.issueNo) && Number(article.issueNo) > 0
+    ? `${article.articleKey.replace(/#issue-\d+$/iu, '')}#issue-${Number(article.issueNo)}`
+    : article.articleKey;
+  const expectedIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${normalizedArticleKey}\0${matchedContentHash}`);
   const legacyIngestKey = await sha256Hex(`article-v1\0${task.sourceKey}\0${task.columnKey}\0${article.sourceUrl}\0${matchedContentHash}`);
-  if (article.ingestIdempotencyKey.toLowerCase() !== expectedIngestKey
-    && (article.articleKey.includes('#issue-') || article.ingestIdempotencyKey.toLowerCase() !== legacyIngestKey)) {
+  const submittedIngestKey = article.ingestIdempotencyKey.toLowerCase();
+  const acceptsLegacyKey = !article.articleKey.includes('#issue-') && submittedIngestKey === legacyIngestKey;
+  if (submittedIngestKey !== expectedIngestKey && !acceptsLegacyKey) {
     throw new Error('Article idempotency key does not match the submitted content');
+  }
+  if (normalizedArticleKey !== article.articleKey) {
+    article = { ...article, articleKey: normalizedArticleKey, ingestIdempotencyKey: expectedIngestKey };
   }
   const archiveDate = article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null;
   const ledgerExisting = await env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?').bind(article.ingestIdempotencyKey).first<{ status: string }>();

@@ -895,12 +895,13 @@ describe('dynamic collection management and collector contract', () => {
       sourceId, columnId, 345, sourceUrl, '旧期文章', '<p>旧期</p>', '旧期', sourceUrl, now, now, 'old-content-hash', 'pending_review',
     ).run();
 
-    const createTask = async (key: string): Promise<Record<string, string>> => {
+    const createTask = async (key: string, currentLottery = false): Promise<Record<string, string>> => {
       const taskNow = new Date().toISOString();
       const row = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,archive_date,source_id,column_id,category_slug,rules_version,payload_json,status,progress,next_run_at,created_at,updated_at)
         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`).bind(
         key, 'listing', taskNow.slice(0, 10), sourceId, columnId, 'news', 1,
-        JSON.stringify({ listUrl: `${origin}/list`, articleLimitMode: 'auto', imageLimitMode: 'auto', currentIssue: 346 }),
+        JSON.stringify({ listUrl: `${origin}/list`, articleLimitMode: 'auto', imageLimitMode: 'auto', currentIssue: 346,
+          ...(currentLottery ? { parsingRules: { contentPolicy: 'current-lottery' } } : {}) }),
         'queued', 'queued', taskNow, taskNow, taskNow,
       ).first<{ id: number }>();
       const claimed = await request('/api/collector/tasks/claim', { method: 'POST', body: JSON.stringify({ workerId: key }) });
@@ -949,5 +950,20 @@ describe('dynamic collection management and collector contract', () => {
     expect(successResult.status).toBe(200);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM articles WHERE source_id=?').bind(sourceId).first<number>('count')).toBe(2);
     expect(await env.DB.prepare('SELECT issue_no AS issueNo FROM articles WHERE source_id=? AND source_article_id=?').bind(sourceId, currentKey).first()).toEqual({ issueNo: 346 });
+
+    const compatibilityTask = await createTask(`rolling-url-compat-${crypto.randomUUID()}`, true);
+    const legacyTitle = '346期旧版Collector滚动正文';
+    const legacyBody = '旧版Collector仍提交基础URL';
+    const legacyHtml = '<p>旧版Collector仍提交基础URL</p>';
+    const legacyHash = await sha256Hex(JSON.stringify({ title: legacyTitle, body: legacyBody, bodyHtml: legacyHtml, publishedAt: null, imageHashes: [] }));
+    const legacyIngestKey = await sha256Hex(`article-v1\0example\0news\0${sourceUrl}\0${legacyHash}`);
+    const compatibilityResult = await request(`/api/collector/tasks/${compatibilityTask.taskId}/result`, {
+      method: 'POST', body: JSON.stringify({ leaseToken: compatibilityTask.leaseToken, runId: 'rolling-url-compat-run', status: 'completed', articles: [{
+        articleKey: sourceUrl, sourceUrl, title: legacyTitle, body: legacyBody, bodyHtml: legacyHtml, issueNo: 346,
+        contentHash: legacyHash, ingestIdempotencyKey: legacyIngestKey, images: [],
+      }] }),
+    });
+    expect(compatibilityResult.status).toBe(200);
+    expect(await env.DB.prepare('SELECT issue_no AS issueNo FROM articles WHERE source_id=? AND source_article_id=?').bind(sourceId, `${sourceUrl}#issue-346`).first()).toEqual({ issueNo: 346 });
   });
 });
