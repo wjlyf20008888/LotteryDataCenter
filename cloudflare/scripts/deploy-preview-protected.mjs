@@ -1,20 +1,35 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const cloudflareRoot = join(repositoryRoot, 'cloudflare');
-const workerName = 'lottery-data-center-preview';
-const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || '3e0ba8165b1c80d43e80eb7bf397ca22';
 const configFile = 'wrangler.admin-preview.toml';
-const apiBaseUrl = process.env.CLOUDFLARE_API_BASE_URL || 'https://api.cloudflare.com/client/v4';
+const configPath = join(cloudflareRoot, configFile);
+const workerName = 'lottery-data-center-preview';
+const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
+const dpapiTokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'deploy-token.dpapi');
 const requiredBindings = [
   ['CLIENT_READ_TOKEN', 'secret_text'],
   ['DB', 'd1'],
   ['IMAGES_BUCKET', 'r2_bucket'],
 ];
+
+function configValue(name) {
+  const content = readFileSync(configPath, 'utf8');
+  const match = content.match(new RegExp(`^\\s*${name}\\s*=\\s*["']([^"']+)["']\\s*$`, 'mu'));
+  if (!match?.[1]) throw new Error(`部署配置缺少 ${name}。`);
+  return match[1];
+}
+
+const accountId = configValue('account_id');
+const configuredWorkerName = configValue('name');
+if (configuredWorkerName !== workerName) {
+  throw new Error(`部署配置目标必须是 ${workerName}，当前配置为 ${configuredWorkerName}。`);
+}
+
+let deploymentToken;
 
 function git(...args) {
   return execFileSync('git', args, { cwd: repositoryRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -49,36 +64,53 @@ export function assertPreservedBindings(before, after) {
   if (changed.length) throw new Error(`部署后发现已有绑定丢失或类型变化：${changed.join(', ')}`);
 }
 
-function readWranglerOAuthToken() {
-  const appData = process.env.APPDATA || join(homedir(), 'AppData', 'Roaming');
-  const xdgConfig = process.env.XDG_CONFIG_HOME || join(appData, 'xdg.config');
-  const candidates = [
-    process.env.WRANGLER_CONFIG_FILE,
-    join(xdgConfig, '.wrangler', 'config', 'default.toml'),
-    join(homedir(), '.wrangler', 'config', 'default.toml'),
-  ].filter(Boolean);
-  for (const file of [...new Set(candidates)]) {
-    try {
-      const content = readFileSync(file, 'utf8');
-      const match = content.match(/^\s*oauth_token\s*=\s*["']([^"']+)["']\s*$/mu);
-      if (match?.[1]) return match[1];
-    } catch {
-      // A missing or unreadable local auth file is equivalent to no fallback.
-    }
-  }
-  return undefined;
+function decryptDpapiToken() {
+  if (process.platform !== 'win32') throw new Error('部署 Token 仅支持 Windows 当前用户 DPAPI；已阻止非 Windows 部署。');
+  if (!existsSync(dpapiTokenPath)) throw new Error(`缺少 DPAPI 部署 Token 文件：${dpapiTokenPath}。未回退到 Wrangler OAuth。`);
+  const powershell = process.env.SystemRoot ? join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe') : 'powershell.exe';
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    '$encrypted = [IO.File]::ReadAllText($env:LOTTERY_DEPLOY_TOKEN_FILE).Trim()',
+    '$secure = ConvertTo-SecureString -String $encrypted',
+    '$pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)',
+    'try { [Console]::Out.Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)) }',
+    'finally { if ($pointer -ne [IntPtr]::Zero) { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer) } }',
+  ].join('\n');
+  const systemRoot = process.env.SystemRoot || 'C:\\Windows';
+  const powershellEnv = {
+    ...process.env,
+    LOTTERY_DEPLOY_TOKEN_FILE: dpapiTokenPath,
+    // The host shell may inject PowerShell 7/Codex modules into PSModulePath.
+    // Windows PowerShell's security module must load against its own module set
+    // or duplicate type data can make ConvertTo-SecureString fail before it runs.
+    PSModulePath: [
+      process.env.USERPROFILE ? join(process.env.USERPROFILE, 'Documents', 'WindowsPowerShell', 'Modules') : undefined,
+      process.env.ProgramFiles ? join(process.env.ProgramFiles, 'WindowsPowerShell', 'Modules') : undefined,
+      join(systemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'),
+    ].filter(Boolean).join(';'),
+  };
+  const result = spawnSync(powershell, ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', script], {
+    cwd: cloudflareRoot,
+    env: powershellEnv,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'ignore'],
+  });
+  if (result.status !== 0) throw new Error('DPAPI 部署 Token 解密失败；未回退到 Wrangler OAuth。');
+  const token = String(result.stdout ?? '').trim();
+  if (!token) throw new Error('DPAPI 部署 Token 为空；未回退到 Wrangler OAuth。');
+  return token;
 }
 
 function deploymentAuthToken() {
-  return process.env.CLOUDFLARE_API_TOKEN?.trim() || readWranglerOAuthToken();
+  if (!deploymentToken) deploymentToken = decryptDpapiToken();
+  return deploymentToken;
 }
 
 async function cloudflareRequest(path) {
   const token = deploymentAuthToken();
-  if (!token) throw new Error('缺少部署认证：请设置 CLOUDFLARE_API_TOKEN 或先完成本机 Wrangler login；禁止在未完成绑定预检时部署。');
   const response = await fetch(`${apiBaseUrl}${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: 'application/json' } });
   if (!response.ok) {
-    const hint = response.status === 401 ? '；本机 Wrangler 登录可能已过期，请重新登录' : '';
+    const hint = response.status === 401 ? '；请核对 DPAPI 中的专用 Token 是否有效且仍具有目标 Worker Editor 权限' : '';
     throw new Error(`Cloudflare 绑定预检失败，HTTP ${response.status}${hint}。`);
   }
   const body = await response.json();
@@ -98,6 +130,7 @@ function bindingReport(bindings) {
 function runWrangler() {
   const wranglerPath = getWranglerPath();
   if (!existsSync(wranglerPath)) throw new Error(`缺少项目 Wrangler：${wranglerPath}`);
+  const token = deploymentAuthToken();
   const args = ['deploy', '--config', configFile, '--name', workerName, '--keep-vars'];
   if (isDryRun()) {
     const outDir = join(cloudflareRoot, `.wrangler-protected-dry-run-${Date.now()}`);
@@ -107,6 +140,9 @@ function runWrangler() {
   // as an environment selector and would turn the fixed Worker name into
   // lottery-data-center-preview-preview. Never pass it to the child process.
   const childEnv = { ...process.env };
+  childEnv.CLOUDFLARE_API_TOKEN = token;
+  childEnv.CLOUDFLARE_ACCOUNT_ID = accountId;
+  delete childEnv.CLOUDFLARE_API_BASE_URL;
   delete childEnv.CLOUDFLARE_ENV;
   const result = spawnSync(process.execPath, [wranglerPath, ...args], {
     cwd: cloudflareRoot, env: childEnv, encoding: 'utf8', stdio: ['inherit', 'pipe', 'pipe'],
@@ -189,44 +225,61 @@ export async function main() {
   if (process.env.WORKER_NAME && process.env.WORKER_NAME !== workerName) throw new Error(`只允许部署 ${workerName}，拒绝目标 ${process.env.WORKER_NAME}。`);
   if (process.env.CLOUDFLARE_ENV && process.env.CLOUDFLARE_ENV !== 'preview') throw new Error('仅允许 Preview 环境。');
 
-  const before = await readBindings();
-  const requiredErrors = validateRequiredBindings(before);
-  if (requiredErrors.length) {
-    if (requiredErrors.some((error) => error.startsWith('CLIENT_READ_TOKEN 类型为'))) {
-      throw new Error(`${requiredErrors.join('；')}。请先在 Preview 将 CLIENT_READ_TOKEN 转换为 Workers Secret（secret_text），不要删除或发送其值；转换前禁止线上部署验收。`);
+  const previousToken = process.env.CLOUDFLARE_API_TOKEN;
+  process.env.CLOUDFLARE_API_TOKEN = deploymentAuthToken();
+  try {
+    if (process.argv.includes('--verify-auth')) {
+      const bindings = await readBindings();
+      const bindingErrors = validateRequiredBindings(bindings);
+      if (bindingErrors.length) throw new Error(`DPAPI 认证已连接，但目标 Worker 绑定预检失败：${bindingErrors.join('；')}`);
+      const schedules = await readCronSchedules();
+      console.log(`DPAPI 认证验证通过：目标 ${workerName} 的 Worker 设置、必要绑定和 ${schedules.length} 条 Cron 只读接口均可访问；未执行部署。`);
+      return;
     }
-    throw new Error(`部署前必要绑定检查失败：${requiredErrors.join('；')}`);
-  }
 
-  console.log(`部署前绑定检查通过：${before.length} 个绑定，仅输出名称和类型。`);
-  console.log(`绑定摘要：${bindingReport(before)}`);
-  console.log('部署保护：Wrangler --keep-vars；已有 Secret 按 Wrangler 规则保留；目标固定为 Preview。');
-  const schedulesBefore = await readCronSchedules();
-  const previousVersionId = isDryRun() ? undefined : readLatestVersionId();
-  const deployResult = runWrangler();
-  if (isDryRun()) {
-    console.log('dry-run 完成，未上传 Worker。');
-    return;
-  }
+    const before = await readBindings();
+    const requiredErrors = validateRequiredBindings(before);
+    if (requiredErrors.length) {
+      if (requiredErrors.some((error) => error.startsWith('CLIENT_READ_TOKEN 类型为'))) {
+        throw new Error(`${requiredErrors.join('；')}。请先在 Preview 将 CLIENT_READ_TOKEN 转换为 Workers Secret（secret_text），不要删除或发送其值；转换前禁止线上部署验收。`);
+      }
+      throw new Error(`部署前必要绑定检查失败：${requiredErrors.join('；')}`);
+    }
 
-  const workerVersionId = readLatestVersionId();
-  if (!workerVersionId || workerVersionId === previousVersionId) {
-    throw new Error('Wrangler 未产生新的 Worker Version；本次发布未完成，可能在配置差异提示处选择了取消。');
+    console.log(`部署前绑定检查通过：${before.length} 个绑定，仅输出名称和类型。`);
+    console.log(`绑定摘要：${bindingReport(before)}`);
+    console.log('部署保护：DPAPI Token；Wrangler --keep-vars；已有 Secret 按 Wrangler 规则保留；目标固定为 Preview。');
+    const schedulesBefore = await readCronSchedules();
+    const previousVersionId = isDryRun() ? undefined : readLatestVersionId();
+    const deployResult = runWrangler();
+    if (isDryRun()) {
+      console.log('dry-run 完成，未上传 Worker。');
+      return;
+    }
+
+    const workerVersionId = readLatestVersionId();
+    if (!workerVersionId || workerVersionId === previousVersionId) {
+      throw new Error('Wrangler 未产生新的 Worker Version；本次发布未完成，可能在配置差异提示处选择了取消。');
+    }
+    const deployment = readDeploymentForVersion(workerVersionId);
+    if (!deployment?.id) throw new Error('新 Worker Version 未找到对应 Deployment；本次发布证据不完整，已阻止验收。');
+    const after = await readBindings();
+    assertPreservedBindings(before, after);
+    const postErrors = validateRequiredBindings(after);
+    if (postErrors.length) throw new Error(`部署后必要绑定检查失败：${postErrors.join('；')}`);
+    const schedulesAfter = await readCronSchedules();
+    if (JSON.stringify(schedulesBefore) !== JSON.stringify(schedulesAfter)) {
+      throw new Error(`部署后 Cron 规则发生变化，已阻止验收：${schedulesBefore.join(',')} -> ${schedulesAfter.join(',')}`);
+    }
+    if (deployResult.cronLimitOnly) console.warn('注意：版本已上传且现有 Cron 规则保持不变；账户免费计划拒绝了无变化的 Cron 更新，本次按保护规则继续完成绑定与版本验收。');
+    console.log(`部署后绑定检查通过：${after.length} 个绑定，已有绑定名称和类型均保持不变。`);
+    console.log(`部署证据：Worker Version ${workerVersionId}；Deployment ${deployment.id}。`);
+    writeReport(before, after, false, { workerVersionId, deploymentId: deployment.id });
+  } finally {
+    if (previousToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN;
+    else process.env.CLOUDFLARE_API_TOKEN = previousToken;
+    deploymentToken = undefined;
   }
-  const deployment = readDeploymentForVersion(workerVersionId);
-  if (!deployment?.id) throw new Error('新 Worker Version 未找到对应 Deployment；本次发布证据不完整，已阻止验收。');
-  const after = await readBindings();
-  assertPreservedBindings(before, after);
-  const postErrors = validateRequiredBindings(after);
-  if (postErrors.length) throw new Error(`部署后必要绑定检查失败：${postErrors.join('；')}`);
-  const schedulesAfter = await readCronSchedules();
-  if (JSON.stringify(schedulesBefore) !== JSON.stringify(schedulesAfter)) {
-    throw new Error(`部署后 Cron 规则发生变化，已阻止验收：${schedulesBefore.join(',')} -> ${schedulesAfter.join(',')}`);
-  }
-  if (deployResult.cronLimitOnly) console.warn('注意：版本已上传且现有 Cron 规则保持不变；账户免费计划拒绝了无变化的 Cron 更新，本次按保护规则继续完成绑定与版本验收。');
-  console.log(`部署后绑定检查通过：${after.length} 个绑定，已有绑定名称和类型均保持不变。`);
-  console.log(`部署证据：Worker Version ${workerVersionId}；Deployment ${deployment.id}。`);
-  writeReport(before, after, false, { workerVersionId, deploymentId: deployment.id });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
