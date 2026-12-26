@@ -9,6 +9,7 @@ const configFile = 'wrangler.admin-preview.toml';
 const configPath = join(cloudflareRoot, configFile);
 const workerName = 'lottery-data-center-preview';
 const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
+const resourceMonitorCron = '*/30 * * * *';
 const dpapiTokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'deploy-token.dpapi');
 const requiredBindings = [
   ['CLIENT_READ_TOKEN', 'secret_text'],
@@ -63,6 +64,16 @@ export function assertPreservedBindings(before, after) {
     .filter((binding) => afterMap.get(binding.name) !== binding.type)
     .map((binding) => `${binding.name}:${binding.type}->${afterMap.get(binding.name) ?? 'missing'}`);
   if (changed.length) throw new Error(`部署后发现已有绑定丢失或类型变化：${changed.join(', ')}`);
+}
+
+export function assertPreservedCronSchedules(before, after) {
+  const missing = before.filter((cron) => !after.includes(cron));
+  const unexpected = after.filter((cron) => !before.includes(cron) && cron !== resourceMonitorCron);
+  const monitorWasAdded = !before.includes(resourceMonitorCron) && after.includes(resourceMonitorCron);
+  const monitorWasRemoved = before.includes(resourceMonitorCron) && !after.includes(resourceMonitorCron);
+  if (missing.length || unexpected.length || monitorWasRemoved || (monitorWasAdded && after.filter((cron) => cron === resourceMonitorCron).length !== 1)) {
+    throw new Error(`部署后 Cron 规则不符合保护策略：原有规则必须保留，只允许新增一次 ${resourceMonitorCron}；${before.join(',')} -> ${after.join(',')}`);
+  }
 }
 
 function decryptDpapiToken() {
@@ -269,9 +280,7 @@ export async function main() {
     const postErrors = validateRequiredBindings(after);
     if (postErrors.length) throw new Error(`部署后必要绑定检查失败：${postErrors.join('；')}`);
     const schedulesAfter = await readCronSchedules();
-    if (JSON.stringify(schedulesBefore) !== JSON.stringify(schedulesAfter)) {
-      throw new Error(`部署后 Cron 规则发生变化，已阻止验收：${schedulesBefore.join(',')} -> ${schedulesAfter.join(',')}`);
-    }
+    assertPreservedCronSchedules(schedulesBefore, schedulesAfter);
     if (deployResult.cronLimitOnly) console.warn('注意：版本已上传且现有 Cron 规则保持不变；账户免费计划拒绝了无变化的 Cron 更新，本次按保护规则继续完成绑定与版本验收。');
     console.log(`部署后绑定检查通过：${after.length} 个绑定，已有绑定名称和类型均保持不变。`);
     console.log(`部署证据：Worker Version ${workerVersionId}；Deployment ${deployment.id}。`);
