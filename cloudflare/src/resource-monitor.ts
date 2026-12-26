@@ -68,6 +68,10 @@ function usageTotals(value: unknown): { rowsRead: number; rowsWritten: number } 
   return { rowsRead: Number(meta?.rows_read ?? 0), rowsWritten: Number(meta?.rows_written ?? 0) };
 }
 
+export function summarizeD1Usage(results: readonly unknown[]): { rowsRead: number; rowsWritten: number } {
+  return usageTotals(results);
+}
+
 export type ResourceUsageSnapshot = {
   available: boolean;
   today: { rowsRead: number; rowsWritten: number; queryCount: number };

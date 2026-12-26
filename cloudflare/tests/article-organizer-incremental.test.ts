@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
-import { organizeArticles } from '../src/article-organizer';
+import { deleteOrganizerSeries, organizeArticles } from '../src/article-organizer';
 
 describe('article organizer incremental persistence', () => {
   let platform: PlatformProxy<Env> | undefined;
@@ -73,7 +73,7 @@ describe('article organizer incremental persistence', () => {
     expect(preserved?.id).toBe(unaffected?.id);
     expect(preserved?.updatedAt).toBe(unaffected?.updatedAt);
     const changed = after.results?.find((row) => row.seriesKey.includes('增量系列'));
-    expect(changed?.id).not.toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.id);
+    expect(changed?.id).toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.id);
     const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列%' AND f.number IN (5,13,3,7) ORDER BY f.number`).all<{ number: number; count: number }>();
     // 5尾 belongs to the current prediction and must not inflate the
     // historical frequency table; 7尾 is the historical evidence.
@@ -83,13 +83,15 @@ describe('article organizer incremental persistence', () => {
     expect(current).toMatchObject({ pickText: '5尾', mark: 'prediction' });
   });
 
-  it('removes a deleted article series without touching the other series', async () => {
+  it('keeps organizer history when the raw article is deleted', async () => {
     await env.DB.prepare('UPDATE articles SET is_deleted=1,updated_at=? WHERE id=?').bind(nowIso(), firstArticleId).run();
     const result = await organizeArticles(env, 'manual');
     expect(result.completed).toBe(true);
     const rows = await env.DB.prepare('SELECT series_key AS seriesKey FROM article_organizer_series').all<{ seriesKey: string }>();
-    expect(rows.results?.some((row) => row.seriesKey.includes('增量系列'))).toBe(false);
+    expect(rows.results?.some((row) => row.seriesKey.includes('增量系列'))).toBe(true);
     expect(rows.results?.some((row) => row.seriesKey.includes('不受影响系列'))).toBe(true);
+    const snapshots = await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_evidence_snapshots').first<{ count: number }>();
+    expect(Number(snapshots?.count ?? 0)).toBeGreaterThan(0);
     expect(secondArticleId).toBeGreaterThan(0);
   });
 
@@ -106,5 +108,21 @@ describe('article organizer incremental persistence', () => {
     expect(preserved.results?.length).toBeGreaterThan(0);
     expect(preserved.results?.some((row) => row.pickText === '1尾')).toBe(false);
     await env.DB.prepare('DROP TRIGGER organizer_failure_fixture').run();
+  });
+
+  it('allows a newly collected current article to reopen a tombstoned series', async () => {
+    const series = await env.DB.prepare(`SELECT id,series_key AS seriesKey FROM article_organizer_series WHERE series_key LIKE '%不受影响系列%' LIMIT 1`).first<{ id: number; seriesKey: string }>();
+    expect(series?.id).toBeGreaterThan(0);
+    await deleteOrganizerSeries(env, [Number(series?.id)], 'test');
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_tombstones WHERE series_key=?').bind(series?.seriesKey).first<{ count: number }>()).toMatchObject({ count: 1 });
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    const freshArticleId = await insertArticle('second-recollected', 356, '356期：不受影响系列', '356期：不受影响系列\n356期 不受影响系列：【2尾】开 ??\n355期 不受影响系列：【8尾】开 08 准', nowIso());
+    const result = await organizeArticles(env, 'manual');
+    expect(result.completed).toBe(true);
+    const reopened = await env.DB.prepare(`SELECT id,current_article_id AS currentArticleId FROM article_organizer_series WHERE series_key LIKE '%不受影响系列%' LIMIT 1`).first<{ id: number; currentArticleId: number }>();
+    expect(reopened?.id).toBeGreaterThan(0);
+    expect(reopened?.currentArticleId).toBe(freshArticleId);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_tombstones WHERE series_key=?').bind(series?.seriesKey).first<{ count: number }>()).toMatchObject({ count: 0 });
   });
 });

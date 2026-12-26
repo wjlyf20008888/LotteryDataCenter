@@ -72,7 +72,7 @@ describe('article organizer rules', () => {
     expect(result.windowSpan).toBe(10);
     expect(result.realCount).toBe(3);
     expect(result.gapCount).toBe(7);
-    expect(result.ready).toBe(true);
+    expect(result.ready).toBe(false);
     expect(result.records[0].mark).toBe('prediction');
     expect(result.records[0].verificationStatus).toBe('not_applicable');
     expect(result.records[2].mark).toBe('missing');
@@ -88,13 +88,29 @@ describe('article organizer rules', () => {
     expect(result.records.every((record) => record.mark !== 'missing')).toBe(true);
   });
 
-  it('keeps a series when the effective issue has not been published yet', () => {
+  it('does not create a synthetic current record when the effective issue has not been published yet', () => {
     const latestPublished = article(1, 356, [[356, '3尾'], [355, '7尾']]);
     const [result] = organizeArticleRecords([latestPublished], 357);
     expect(result).toBeTruthy();
-    expect(result.records[0]).toMatchObject({ issueNo: 357, mark: 'unverified' });
-    expect(result.records[1].issueNo).toBe(356);
-    expect(result.records[1].mark).not.toBe('prediction');
+    expect(result.records.some((record) => record.issueNo === 357)).toBe(false);
+    expect(result.records[0].issueNo).toBe(356);
+    expect(result.records[0].mark).not.toBe('prediction');
+    expect(result.ready).toBe(false);
+  });
+
+  it('keeps the previous calendar year in the ten-issue identity', () => {
+    const crossYear: OrganizerArticle = {
+      id: 90, sourceId: 4, columnId: 39, columnName: '跨年栏目', issueNo: 1, issueYear: 2026,
+      title: '2026年第1期：平特一尾', contentHash: 'cross-year', bodyText: [
+        '2026年第1期：平特一尾',
+        '2026年第1期 平特一尾：【3尾】开 ??',
+        '2025年第52期 平特一尾：【7尾】开 07 准',
+        '2025年第51期 平特一尾：【8尾】开 08 准',
+      ].join('\n'),
+    };
+    const [result] = organizeArticleRecords([crossYear], 1);
+    expect(result.records.map((record) => record.issueKey)).toEqual(['2026-1', '2025-52', '2025-51']);
+    expect(result.windowSpan).toBe(3);
   });
 
   it('keeps collection failure and source omission as different missing evidence', () => {

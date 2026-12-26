@@ -65,7 +65,7 @@ function instrumentDatabase(db: Env['DB'], counter: Counter): Env['DB'] {
   }) as Env['DB'];
 }
 
-type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
+type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; changeSummary?: Record<string, number>; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
 
 function measure(env: Env, operation: string): Promise<Measurement> {
   const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now(), sql: new Map() };
@@ -77,16 +77,17 @@ function measure(env: Env, operation: string): Promise<Measurement> {
     rowsWritten: counter.rowsWritten,
     elapsedMs: Date.now() - counter.startedAt,
     completed: result.completed,
+    changeSummary: result.changeSummary,
     sqlBreakdown: [...counter.sql.entries()]
       .map(([sql, stat]) => ({ sql, ...stat }))
       .sort((a, b) => b.rowsRead - a.rowsRead),
   }));
 }
 
-async function measurePage(env: Env): Promise<Measurement> {
+async function measurePage(env: Env, search = new URLSearchParams(), operation = 'organizer_page'): Promise<Measurement> {
   const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now(), sql: new Map() };
-  await getArticleOrganizerData({ ...env, DB: instrumentDatabase(env.DB, counter) }, new URLSearchParams());
-  return { operation: 'organizer_page', queries: counter.calls, prepared: counter.prepared, rowsRead: counter.rowsRead, rowsWritten: counter.rowsWritten, elapsedMs: Date.now() - counter.startedAt, completed: true, sqlBreakdown: [...counter.sql.entries()].map(([sql, stat]) => ({ sql, ...stat })).sort((a, b) => b.rowsRead - a.rowsRead) };
+  await getArticleOrganizerData({ ...env, DB: instrumentDatabase(env.DB, counter) }, search);
+  return { operation, queries: counter.calls, prepared: counter.prepared, rowsRead: counter.rowsRead, rowsWritten: counter.rowsWritten, elapsedMs: Date.now() - counter.startedAt, completed: true, sqlBreakdown: [...counter.sql.entries()].map(([sql, stat]) => ({ sql, ...stat })).sort((a, b) => b.rowsRead - a.rowsRead) };
 }
 
 describe('article organizer local resource regression', () => {
@@ -162,9 +163,14 @@ describe('article organizer local resource regression', () => {
     const issueSwitch = await measure(env, 'current_issue_switch');
     expect(issueSwitch.completed).toBe(true);
     const page = await measurePage(env);
+    const titlesPage = await measurePage(env, new URLSearchParams('tab=titles'), 'organizer_titles_page');
+    const recordsPage = await measurePage(env, new URLSearchParams('tab=records&seriesId=1'), 'organizer_records_page');
+    const historyPage = await measurePage(env, new URLSearchParams('tab=history&seriesId=1'), 'organizer_history_page');
+    const frequencyPage = await measurePage(env, new URLSearchParams('tab=frequency'), 'organizer_frequency_page');
     expect(page.completed).toBe(true);
+    for (const detailPage of [titlesPage, recordsPage, historyPage, frequencyPage]) expect(detailPage.completed).toBe(true);
 
-    const benchmark = [first, unchanged, updated, added, deleted, issueSwitch, page].map((item) => ({
+    const benchmark = [first, unchanged, updated, added, deleted, issueSwitch, page, titlesPage, recordsPage, historyPage, frequencyPage].map((item) => ({
       operation: item.operation,
       queries: item.queries,
       prepared: item.prepared,
@@ -172,6 +178,7 @@ describe('article organizer local resource regression', () => {
       rowsWritten: item.rowsWritten,
       elapsedMs: item.elapsedMs,
       completed: item.completed,
+      changeSummary: item.changeSummary,
       topSql: item.sqlBreakdown.slice(0, 5).map((entry) => ({
         sql: entry.sql.replace(/\\s+/g, ' ').slice(0, 220),
         calls: entry.calls,
