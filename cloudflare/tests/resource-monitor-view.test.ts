@@ -15,11 +15,13 @@ describe('resource monitor admin surface', () => {
       recent: [{ date: '2026-12-23', rowsRead: 10, rowsWritten: 2, queryCount: 1 }],
       operations: [{ operation: 'fixture', rowsRead: 10, rowsWritten: 2, queryCount: 1 }],
       lastEvent: null,
-      official: { available: true, latest: { provider: 'cloudflare', scope: 'account', periodStart: '2026-12-23T00:00:00Z', periodEnd: '2026-12-23T01:00:00Z', d1RowsRead: 100, d1RowsWritten: 20, sourceLabel: 'official', verifiedAt: '2026-12-23T01:00:00Z' }, history: [], message: 'official' },
+      official: { available: true, latest: { provider: 'cloudflare', scope: 'account', periodStart: '2026-12-23T00:00:00Z', periodEnd: '2026-12-23T01:00:00Z', d1RowsRead: 100, d1RowsWritten: 20, sourceLabel: 'official', importedAt: '2026-12-23T01:00:00Z', verifiedAt: '2026-12-23T01:00:00Z' }, history: [], message: 'official' },
     });
     expect(html).toContain('官方账户统计');
     expect(html).toContain('D1业务用量');
     expect(html).toContain('08:00至次日08:00');
     expect(html).toContain('账户套餐：<strong>未确认</strong>');
+    expect(html).toContain('缓存状态：');
+    expect(html).toContain('手动刷新冷却：');
   });
 });
