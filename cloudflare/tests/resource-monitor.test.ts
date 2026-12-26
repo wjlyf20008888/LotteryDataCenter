@@ -33,6 +33,7 @@ describe('resource monitor accounting boundary', () => {
       provider: 'cloudflare', scope: 'account', periodStart: '2026-12-22T00:00:00Z', periodEnd: '2026-12-22T23:59:59Z',
       sourceLabel: 'isolated-fixture', verifiedAt: nowIso(), d1RowsRead: 5000, d1RowsWritten: 200, d1ReadLimit: 10000, d1WriteLimit: 1000,
       workersRequests: 88, workersCpuMs: 1234, r2Objects: 7, r2Bytes: 9000, githubRuns: 4,
+      detail: { plan: { id: 'fixture', name: 'Fixture Plan', state: 'Paid' } },
     });
     const snapshot = await getResourceUsageSnapshot(env, new Date('2026-12-22T12:00:00+08:00'));
     expect(snapshot.available).toBe(true);
@@ -41,6 +42,7 @@ describe('resource monitor accounting boundary', () => {
     expect(snapshot.official.available).toBe(true);
     expect(snapshot.official.latest?.d1RowsRead).toBe(5000);
     expect(snapshot.official.latest?.sourceLabel).toBe('isolated-fixture');
+    expect(snapshot.official.plan).toMatchObject({ confirmed: true, label: 'Fixture Plan，状态：Paid' });
     expect(snapshot.official.history).toHaveLength(1);
     expect(snapshot.official.latest?.d1RowsRead).not.toBe(snapshot.operations.find((row) => row.operation === 'resource-monitor-fixture')?.rowsRead);
   });

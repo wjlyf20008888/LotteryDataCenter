@@ -11,7 +11,8 @@
     "deploy": "node scripts/deploy-preview-protected.mjs",
     "deploy:preview": "node scripts/deploy-preview-protected.mjs",
     "test:deploy-protection": "node scripts/test-deploy-protection.mjs",
-    "resource:official-d1": "node scripts/import-official-d1-usage.mjs"
+    "resource:official-d1": "node scripts/import-official-d1-usage.mjs",
+    "resource:official": "node scripts/import-official-d1-usage.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.12.0",

@@ -80,6 +80,7 @@ export type ResourceUsageSnapshot = {
     latest: Record<string, unknown> | null;
     history: Array<Record<string, unknown>>;
     message: string;
+    plan?: { confirmed: boolean; label: string; reason: string };
   };
   message?: string;
 };
@@ -101,8 +102,28 @@ export type OfficialResourceSnapshotInput = {
   periodEnd: string;
   sourceLabel: string;
   verifiedAt?: string;
-  [key: string]: string | number | undefined;
+  detail?: Record<string, unknown>;
+  [key: string]: string | number | Record<string, unknown> | undefined;
 };
+
+function officialPlan(row: Record<string, unknown> | null): { confirmed: boolean; label: string; reason: string } {
+  if (!row) return { confirmed: false, label: '未确认', reason: '尚未导入官方账户统计。' };
+  let detail: Record<string, unknown> = {};
+  try {
+    detail = typeof row.detailJson === 'string' ? JSON.parse(row.detailJson) as Record<string, unknown> : {};
+  } catch { detail = {}; }
+  const plan = detail.plan && typeof detail.plan === 'object' ? detail.plan as Record<string, unknown> : null;
+  if (plan?.name || plan?.id) {
+    const name = String(plan.name ?? plan.id);
+    const state = plan.state ? `，状态：${String(plan.state)}` : '';
+    return { confirmed: true, label: `${name}${state}`, reason: '来自官方订阅接口。' };
+  }
+  const capability = detail.capabilities && typeof detail.capabilities === 'object'
+    ? (detail.capabilities as Record<string, unknown>).subscriptions as Record<string, unknown> | undefined
+    : undefined;
+  const permission = capability?.missingPermission ? `需要权限：${String(capability.missingPermission)}` : '官方订阅接口未返回计划信息。';
+  return { confirmed: false, label: '未确认', reason: permission };
+}
 
 /** Store an already verified platform export without mixing it with Worker meta counters. */
 export async function recordOfficialResourceSnapshot(env: Pick<Env, 'DB'>, input: OfficialResourceSnapshotInput): Promise<void> {
@@ -169,7 +190,7 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
       const official = await env.DB.prepare(`SELECT provider,scope,period_start AS periodStart,period_end AS periodEnd,d1_rows_read AS d1RowsRead,d1_rows_written AS d1RowsWritten,
           d1_read_limit AS d1ReadLimit,d1_write_limit AS d1WriteLimit,workers_requests AS workersRequests,workers_cpu_ms AS workersCpuMs,workers_errors AS workersErrors,
           r2_objects AS r2Objects,r2_bytes AS r2Bytes,r2_get_requests AS r2GetRequests,r2_put_requests AS r2PutRequests,
-          github_runs AS githubRuns,github_failed_runs AS githubFailedRuns,github_duration_ms AS githubDurationMs,source_label AS sourceLabel,verified_at AS verifiedAt
+          github_runs AS githubRuns,github_failed_runs AS githubFailedRuns,github_duration_ms AS githubDurationMs,source_label AS sourceLabel,imported_at AS importedAt,verified_at AS verifiedAt,detail_json AS detailJson
           FROM resource_official_snapshots ORDER BY period_end DESC,id DESC LIMIT 90`).all<Record<string, unknown>>();
       officialRows = official.results ?? [];
     } catch {
@@ -198,6 +219,7 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
         available: officialRows.length > 0,
         latest: latestOfficial,
         history: officialRows,
+        plan: officialPlan(latestOfficial),
         message: officialRows.length > 0
           ? '以下为已导入并标注来源的官方平台统计，与程序内部业务计数分开显示；官方区间由导入记录决定。'
           : '尚未导入 Cloudflare/GitHub 官方账户统计；当前页面不会用内部业务计数冒充官方额度。',
@@ -205,6 +227,6 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
       message: `内部业务计数按北京时间 08:00 至次日 08:00 统计，仅覆盖已接入 recordResourceUsage 的操作；账户级 D1/Workers/R2/GitHub Analytics 需通过官方导入记录核对。当前配额日：${today}`,
     };
   } catch {
-    return { available: false, today: { rowsRead: 0, rowsWritten: 0, queryCount: 0 }, hourly: [], recent: [], operations: [], lastEvent: null, official: { available: false, latest: null, history: [], message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' }, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' };
+    return { available: false, today: { rowsRead: 0, rowsWritten: 0, queryCount: 0 }, hourly: [], recent: [], operations: [], lastEvent: null, official: { available: false, latest: null, history: [], plan: officialPlan(null), message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' }, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' };
   }
 }

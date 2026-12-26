@@ -20,5 +20,6 @@ describe('resource monitor admin surface', () => {
     expect(html).toContain('官方账户统计');
     expect(html).toContain('D1业务用量');
     expect(html).toContain('08:00至次日08:00');
+    expect(html).toContain('账户套餐：<strong>未确认</strong>');
   });
 });
