@@ -9,6 +9,7 @@ import { runJinniuCommentScheduler } from './comment-scheduler';
 import { handleClientApi } from './client-api';
 import { cleanupExpiredComments } from './comment-admin';
 import { runAutomaticOrganizerIfDue } from './article-organizer';
+import { RESOURCE_MONITOR_CRON, runOfficialResourceMonitor } from './resource-monitor-scheduler';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -129,6 +130,10 @@ export default {
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const now = new Date(controller.scheduledTime);
+    if (controller.cron === RESOURCE_MONITOR_CRON) {
+      await runOfficialResourceMonitor(env, now);
+      return;
+    }
     if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);
     if (env.COMMENT_SYNC_ENABLED === 'true') await runJinniuCommentScheduler(env, now);
     if (env.SCHEDULED_JOBS_ENABLED === 'true') await runAutomaticOrganizerIfDue(env, now);

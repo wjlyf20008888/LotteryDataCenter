@@ -54,6 +54,14 @@ export interface Env {
   IMAGE_MAX_REDIRECTS?: string;
   IMAGE_CPU_TEST_ENABLED?: string;
   IMAGE_CPU_TEST_SOURCE_BASE_URL?: string;
+  /** Independent official resource monitor switch; unrelated to collection switches. */
+  RESOURCE_MONITOR_ENABLED?: string;
+  /** Account Analytics Read token configured as a Worker Secret in Preview. */
+  CF_MONITOR_API_TOKEN?: string;
+  CF_ACCOUNT_ID?: string;
+  CF_MONITOR_DATABASE_ID?: string;
+  CF_MONITOR_DATABASE_NAME?: string;
+  CF_MONITOR_BUCKET_NAME?: string;
 }
 
 export interface ParsedArticle {

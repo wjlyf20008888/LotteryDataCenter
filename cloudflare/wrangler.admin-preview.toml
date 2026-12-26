@@ -8,8 +8,11 @@ preview_urls = true
 [triggers]
 # Cloudflare cron expressions are evaluated in UTC; the Worker converts
 # scheduledTime to Asia/Shanghai before applying the business windows.
-# 08:00-20:30 Beijing, every 30 minutes; 02:00/03:00 maintenance; 21:36 draw check.
-crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *"]
+# Existing business crons remain unchanged. The independent monitor cron is
+# exact-match gated in src/index.ts and never enters collection/maintenance.
+# 08:00-20:30 Beijing, every 30 minutes; 02:00/03:00 maintenance; 21:36 draw check;
+# resource monitor, every 30 minutes UTC (08:00-08:00 Beijing quota window).
+crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *", "*/30 * * * *"]
 
 # Both entries target the dedicated preview D1.
 [[d1_databases]]
@@ -47,6 +50,11 @@ head_sampling_rate = 1
 persist = true
 
 [vars]
+RESOURCE_MONITOR_ENABLED = "true"
+CF_ACCOUNT_ID = "3e0ba8165b1c80d43e80eb7bf397ca22"
+CF_MONITOR_DATABASE_ID = "d648ac78-5e57-44b8-9e08-d275d9a58104"
+CF_MONITOR_DATABASE_NAME = "lottery-data-admin-cpu-preview"
+CF_MONITOR_BUCKET_NAME = "lottery-data-image-cpu-preview"
 GITHUB_ACTIONS_DISPATCH_ENABLED = "true"
 FIXTURE_API_ENABLED = "false"
 FIXTURE_AUTH_PROBE_ENABLED = "false"

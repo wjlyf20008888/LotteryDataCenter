@@ -27,4 +27,18 @@ describe('official resource monitor authentication boundary', () => {
     expect(source).toContain("attempt('d1Graphql'");
     expect(source).toContain('result.statuses?.d1Graphql?.ok !== true');
   });
+
+  it('keeps the Worker monitor independent from OAuth, DPAPI files and collection switches', async () => {
+    const source = await readFile(new URL('../src/resource-monitor-scheduler.ts', import.meta.url), 'utf8');
+    const index = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+    const config = await readFile(new URL('../wrangler.admin-preview.toml', import.meta.url), 'utf8');
+    expect(source).toContain('CF_MONITOR_API_TOKEN');
+    expect(source).toContain("RESOURCE_MONITOR_CRON = '*/30 * * * *'");
+    expect(index).toContain('await runOfficialResourceMonitor(env, now);\n      return;');
+    expect(source).not.toContain('monitor-token.dpapi');
+    expect(source).not.toContain('deploy-token.dpapi');
+    expect(source).not.toContain('SCHEDULED_JOBS_ENABLED');
+    expect(config).toContain('RESOURCE_MONITOR_ENABLED = "true"');
+    expect(config).toContain('"*/30 * * * *"');
+  });
 });

@@ -12,6 +12,7 @@ const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
 const dpapiTokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'deploy-token.dpapi');
 const requiredBindings = [
   ['CLIENT_READ_TOKEN', 'secret_text'],
+  ['CF_MONITOR_API_TOKEN', 'secret_text'],
   ['DB', 'd1'],
   ['IMAGES_BUCKET', 'r2_bucket'],
 ];

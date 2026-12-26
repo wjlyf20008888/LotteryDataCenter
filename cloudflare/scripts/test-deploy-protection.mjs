@@ -4,6 +4,7 @@ import { assertPreservedBindings, validateRequiredBindings } from './deploy-prev
 const bindings = [
   { name: 'ADMIN_ALLOWED_ORIGINS', type: 'plain_text' },
   { name: 'CLIENT_READ_TOKEN', type: 'secret_text' },
+  { name: 'CF_MONITOR_API_TOKEN', type: 'secret_text' },
   { name: 'MANUAL_USER_VAR', type: 'plain_text' },
   { name: 'MANUAL_USER_SECRET', type: 'secret_text' },
   { name: 'DB', type: 'd1' },

@@ -82,6 +82,17 @@ export type ResourceUsageSnapshot = {
     message: string;
     plan?: { confirmed: boolean; label: string; reason: string };
   };
+  monitor?: {
+    enabled: boolean;
+    status: string;
+    scheduledAt: string | null;
+    startedAt: string | null;
+    finishedAt: string | null;
+    nextRunAt: string | null;
+    lastSuccessAt: string | null;
+    error: string | null;
+    attempt: number;
+  };
   message?: string;
 };
 
@@ -197,6 +208,30 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
       // 0025 may not be present in an older local fixture. Internal usage is
       // still useful and must not disappear merely because official import is absent.
     }
+    let monitor: ResourceUsageSnapshot['monitor'];
+    try {
+      const [latestRun, latestSuccess] = await env.DB.batch([
+        env.DB.prepare(`SELECT status,scheduled_at AS scheduledAt,started_at AS startedAt,finished_at AS finishedAt,next_run_at AS nextRunAt,error,attempt
+          FROM resource_monitor_runs ORDER BY scheduled_at DESC LIMIT 1`),
+        env.DB.prepare(`SELECT finished_at AS finishedAt FROM resource_monitor_runs WHERE status='succeeded' AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1`),
+      ]);
+      const latest = (latestRun.results as Array<Record<string, unknown>> ?? [])[0] ?? null;
+      const success = (latestSuccess.results as Array<Record<string, unknown>> ?? [])[0] ?? null;
+      monitor = {
+        enabled: true,
+        status: latest ? String(latest.status ?? 'unknown') : 'not_started',
+        scheduledAt: latest?.scheduledAt == null ? null : String(latest.scheduledAt),
+        startedAt: latest?.startedAt == null ? null : String(latest.startedAt),
+        finishedAt: latest?.finishedAt == null ? null : String(latest.finishedAt),
+        nextRunAt: latest?.nextRunAt == null ? null : String(latest.nextRunAt),
+        lastSuccessAt: success?.finishedAt == null ? null : String(success.finishedAt),
+        error: latest?.error == null ? null : String(latest.error),
+        attempt: Number(latest?.attempt ?? 0),
+      };
+    } catch {
+      // Before 0027 is applied the rest of the resource page remains usable.
+      monitor = { enabled: true, status: 'migration_pending', scheduledAt: null, startedAt: null, finishedAt: null, nextRunAt: null, lastSuccessAt: null, error: 'resource_monitor_runs_not_available', attempt: 0 };
+    }
     const recent = (daily.results as Array<Record<string, unknown>> ?? []).map((row) => ({ date: String(row.date), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) }));
     const hourlyRows = (hourly.results as Array<Record<string, unknown>> ?? []).map((row) => ({ hour: String(row.hour), rowsRead: Number(row.rowsRead ?? 0), rowsWritten: Number(row.rowsWritten ?? 0), queryCount: Number(row.queryCount ?? 0) }));
     const todayRow = recent.find((row) => row.date === today) ?? { date: today, rowsRead: 0, rowsWritten: 0, queryCount: 0 };
@@ -224,9 +259,10 @@ export async function getResourceUsageSnapshot(env: Pick<Env, 'DB'>, now = new D
           ? '以下为已导入并标注来源的官方平台统计，与程序内部业务计数分开显示；官方区间由导入记录决定。'
           : '尚未导入 Cloudflare/GitHub 官方账户统计；当前页面不会用内部业务计数冒充官方额度。',
       },
+      monitor,
       message: `内部业务计数按北京时间 08:00 至次日 08:00 统计，仅覆盖已接入 recordResourceUsage 的操作；账户级 D1/Workers/R2/GitHub Analytics 需通过官方导入记录核对。当前配额日：${today}`,
     };
   } catch {
-    return { available: false, today: { rowsRead: 0, rowsWritten: 0, queryCount: 0 }, hourly: [], recent: [], operations: [], lastEvent: null, official: { available: false, latest: null, history: [], plan: officialPlan(null), message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' }, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' };
+    return { available: false, today: { rowsRead: 0, rowsWritten: 0, queryCount: 0 }, hourly: [], recent: [], operations: [], lastEvent: null, official: { available: false, latest: null, history: [], plan: officialPlan(null), message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' }, monitor: { enabled: true, status: 'migration_pending', scheduledAt: null, startedAt: null, finishedAt: null, nextRunAt: null, lastSuccessAt: null, error: 'resource_monitor_tables_not_available', attempt: 0 }, message: '资源监控表尚未执行迁移，当前仅完成本地代码接入。' };
   }
 }
