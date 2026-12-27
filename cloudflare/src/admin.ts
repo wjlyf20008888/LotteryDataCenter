@@ -464,7 +464,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/automatic') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
@@ -492,6 +492,18 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       if (path === '/admin/article-organizer/automatic') {
         await setOrganizerAutomaticSetting(env, form.get('enabled') === '1', session.username);
         return redirect('/admin/article-organizer?tab=settings&automaticSaved=1');
+      }
+      if (path === '/admin/article-organizer/snapshot-backfill') {
+        const requestedBatchSize = Number(form.get('batchSize') ?? 8);
+        const batchSize = Number.isSafeInteger(requestedBatchSize) && requestedBatchSize >= 1 && requestedBatchSize <= 48 ? requestedBatchSize : 8;
+        const result = await backfillOrganizerEvidenceSnapshots(env, { batchSize });
+        const params = new URLSearchParams({
+          tab: 'settings', snapshotBackfill: '1', status: result.status, runId: result.runId,
+          attempted: String(result.attempted), inserted: String(result.inserted), hasMore: result.hasMore ? '1' : '0',
+          rowsRead: String(result.rowsRead), rowsWritten: String(result.rowsWritten),
+        });
+        if (result.error) params.set('error', result.error);
+        return redirect(`/admin/article-organizer?${params.toString()}`);
       }
       if (form.get('action') === 'disable' || form.get('action') === 'enable') {
         await setOrganizerRuleEnabled(env, Number(form.get('ruleId') ?? 0), form.get('action') === 'enable');
@@ -705,7 +717,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'
         : url.searchParams.get('rule') === 'saved' ? '整理规则已保存，下次整理时生效。'
         : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
-        : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}` : '';
+        : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}`
+        : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：本批尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
       content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice);
       break;
     }
