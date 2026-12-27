@@ -496,7 +496,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       if (path === '/admin/article-organizer/snapshot-backfill') {
         const requestedBatchSize = Number(form.get('batchSize') ?? 8);
         const batchSize = Number.isSafeInteger(requestedBatchSize) && requestedBatchSize >= 1 && requestedBatchSize <= 48 ? requestedBatchSize : 8;
-        const result = await backfillOrganizerEvidenceSnapshots(env, { batchSize });
+        const result = await backfillOrganizerEvidenceSnapshots(env, { batchSize, maxBatches: batchSize >= 48 ? 8 : 1 });
         const params = new URLSearchParams({
           tab: 'settings', snapshotBackfill: '1', status: result.status, runId: result.runId,
           attempted: String(result.attempted), inserted: String(result.inserted), hasMore: result.hasMore ? '1' : '0',
@@ -876,16 +876,18 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
   if (path === '/api/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     const input = await smallBody(request, 'application/json');
-    let body: { batchSize?: unknown; runId?: unknown } | null;
-    try { body = input === null ? {} : JSON.parse(input) as { batchSize?: unknown; runId?: unknown }; }
+    let body: { batchSize?: unknown; runId?: unknown; maxBatches?: unknown } | null;
+    try { body = input === null ? {} : JSON.parse(input) as { batchSize?: unknown; runId?: unknown; maxBatches?: unknown }; }
     catch { return errorResponse('请求 JSON 无效。'); }
     const batchSize = body?.batchSize == null ? undefined : Number(body.batchSize);
     if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 48)) {
       return errorResponse('batchSize 必须是 1 到 48 之间的整数。', 400);
     }
     const runId = body?.runId == null ? undefined : String(body.runId);
+    const requestedMaxBatches = body?.maxBatches == null ? undefined : Number(body.maxBatches);
+    const maxBatches = requestedMaxBatches === undefined ? undefined : (Number.isSafeInteger(requestedMaxBatches) && requestedMaxBatches >= 1 && requestedMaxBatches <= 8 ? requestedMaxBatches : undefined);
     try {
-      return jsonResponse(await backfillOrganizerEvidenceSnapshots(env, { batchSize, runId }));
+      return jsonResponse(await backfillOrganizerEvidenceSnapshots(env, { batchSize, runId, maxBatches }));
     } catch (error) {
       return errorResponse(error instanceof Error ? error.message : String(error), 500);
     }
