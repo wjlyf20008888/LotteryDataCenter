@@ -392,7 +392,7 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     gameplay = '头数'; subPlay = tokens.join('/');
     const heads = new Set(tokens.map((token) => Number(token.slice(0, -1))));
     numbers = NUMBERS.filter((number) => heads.has(Number(resolveFixedAttribute('头数', number))));
-  } else if (tokens.length > 0 && tokens.every((token) => /^\d段$/u.test(token))) {
+  } else if (tokens.length > 0 && tokens.every((token) => /^\d{1,2}(?:至|-|~|—)\d{1,2}段$/u.test(token) || /^\d段$/u.test(token))) {
     gameplay = '号码段'; subPlay = tokens.join('/'); reason = '号码段映射规则未核验';
   } else if (tokens.length > 0 && tokens.every((token) => /^[金木水火土]$/u.test(token))) {
     gameplay = '五行'; subPlay = tokens.join('/'); reason = '年度五行映射规则未核验';
@@ -518,11 +518,21 @@ function stableSeriesKey(article: OrganizerArticle, normalizedTitle: string, cla
   return `${stableGroupKey(article, normalizedTitle)}|${flat(canonicalGameplayName(classification.gameplay))}|${classification.direction}`;
 }
 
+function stableSeriesBaseKey(seriesKey: string): string {
+  const directionSeparator = seriesKey.lastIndexOf('|');
+  const gameplaySeparator = directionSeparator < 0 ? -1 : seriesKey.lastIndexOf('|', directionSeparator - 1);
+  return gameplaySeparator < 0 ? seriesKey : seriesKey.slice(0, gameplaySeparator);
+}
+
 function numbersForDraw(record: OrganizerIssueRecord, drawValue: OrganizerDrawValue | undefined, gameplay?: string): number[] {
   if (!drawValue) return [];
   if (Array.isArray(drawValue)) return normalizeDrawValues(drawValue);
   if (!drawValue.positioned) return [];
-  const special = /特码|特码|平特肖|平特尾|特肖|特尾/u.test(`${gameplay ?? ''}${record.sourceLabel}`);
+  // Keep the seventh number separate for 特码/平特肖/平特尾 families.  The
+  // source commonly inserts a count between “平特” and “肖/尾” (for example
+  // “平特一尾” or “平特五肖”), so matching only the literal “平特尾” would
+  // incorrectly verify those predictions against the first six numbers.
+  const special = /特码|特肖|特尾|平特.{0,3}[肖尾]/u.test(`${gameplay ?? ''}${record.sourceLabel}`);
   return special && drawValue.specialNumber !== undefined ? [drawValue.specialNumber] : drawValue.regularNumbers;
 }
 
@@ -1357,6 +1367,39 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
     }
     return false;
   });
+  // A parser/rule upgrade can turn an existing pending series into a verified
+  // gameplay without changing its source, column or normalized title. Reuse
+  // that legacy row's ID and move its stable key instead of creating a second
+  // series. Only pending/unknown rows are eligible; two already-recognized
+  // gameplay rows with the same title remain independent for multi-play
+  // articles. Tombstoned rows are intentionally excluded so an explicit user
+  // deletion remains authoritative.
+  const missingIdentityResults = activeResults;
+  if (missingIdentityResults.length) {
+    const pairs = [...new Set(missingIdentityResults.map((result) => `${result.sourceId}|${result.columnId}`))]
+      .map((pair) => pair.split('|').map(Number))
+      .filter((pair) => pair.length === 2 && pair.every((value) => Number.isSafeInteger(value)));
+    if (pairs.length) {
+      const predicates = pairs.map(() => '(source_id=? AND column_id=?)').join(' OR ');
+      const rows = await env.DB.prepare(`SELECT id,source_id AS sourceId,column_id AS columnId,series_key AS seriesKey,gameplay,recognition_status AS recognitionStatus,direction FROM article_organizer_series
+        WHERE (${predicates}) ORDER BY id`).bind(...pairs.flat()).all<Record<string, unknown>>();
+      const usedLegacyIds = new Set<number>();
+      const identityRows = (rows.results ?? []).map((row) => ({
+        id: Number(row.id), sourceId: Number(row.sourceId), columnId: Number(row.columnId), seriesKey: String(row.seriesKey ?? ''),
+        pending: String(row.gameplay ?? '') === '待识别' || String(row.recognitionStatus ?? '') === 'pending_review' || String(row.direction ?? '') === '待核',
+      })).filter((row) => Number.isSafeInteger(row.id) && row.seriesKey && !tombstones.has(`${row.sourceId}|${row.columnId}|${row.seriesKey}`));
+      const existingExactKeys = new Set(identityRows.map((row) => `${row.sourceId}|${row.columnId}|${row.seriesKey}`));
+      for (const result of missingIdentityResults) {
+        if (existingExactKeys.has(`${result.sourceId}|${result.columnId}|${result.seriesKey}`)) continue;
+        const base = stableSeriesBaseKey(result.seriesKey);
+        const match = identityRows.find((row) => row.pending && !usedLegacyIds.has(row.id)
+          && row.sourceId === result.sourceId && row.columnId === result.columnId && stableSeriesBaseKey(row.seriesKey) === base);
+        if (!match) continue;
+        await env.DB.prepare('UPDATE article_organizer_series SET series_key=?,updated_at=? WHERE id=?').bind(result.seriesKey, now, match.id).run();
+        usedLegacyIds.add(match.id);
+      }
+    }
+  }
   const summary: OrganizerChangeSummary = {
     newSeries: 0, updatedSeries: 0, newHistoricalRecords: 0, newCurrentRecords: 0,
     becameComplete: 0, stillIncomplete: 0, evictedRecords: 0, skippedSeries: 0, failedSeries: 0,

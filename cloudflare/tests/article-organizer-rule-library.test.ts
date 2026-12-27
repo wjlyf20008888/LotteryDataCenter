@@ -74,6 +74,12 @@ describe('article organizer unified rule library', () => {
     expect(result.reason).toBeUndefined();
   });
 
+  it('recognizes a range-valued number-segment prediction as pending, not unknown', () => {
+    const result = classifyOrganizerPrediction('01至09段', '必杀特段', '361期必杀特段');
+    expect(result).toMatchObject({ gameplay: '号码段', subPlay: '01至09段', direction: '排除', numbers: [] });
+    expect(result.reason).toContain('号码段映射');
+  });
+
   it('does not apply pending title aliases to stable title grouping', () => {
     const pending = { ruleType: 'title_alias' as const, pattern: '旧名称', replacement: '新名称', verificationStatus: 'pending_review' as const };
     const verified = { ...pending, verificationStatus: 'verified' as const };

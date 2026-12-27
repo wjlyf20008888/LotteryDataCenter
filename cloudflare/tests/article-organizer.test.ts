@@ -148,6 +148,17 @@ describe('article organizer rules', () => {
     expect(result.records[1].verifiedHitCount).toBe(1);
   });
 
+  it('uses the seventh draw number for positioned 平特肖/平特尾 predictions', () => {
+    const current = article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '【样例】平特一尾');
+    const draws = new Map([[355, {
+      regularNumbers: [1, 2, 3, 4, 5, 6], specialNumber: 47,
+      allNumbers: [1, 2, 3, 4, 5, 6, 47], positioned: true,
+    }]]);
+    const [result] = organizeArticleRecords([current], 356, [], draws);
+    expect(result.records[1].verificationStatus).toBe('verified_hit');
+    expect(result.records[1].verifiedHitCount).toBe(1);
+  });
+
   it('keeps current prediction numbers out of historical frequency counts', () => {
     const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
     const [result] = organizeArticleRecords([current], 356);
