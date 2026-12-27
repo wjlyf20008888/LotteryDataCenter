@@ -31,6 +31,18 @@ describe('article organizer unified rule library', () => {
     expect(row.statuses.生肖).toBe('verified');
   });
 
+  it('derives current prediction numbers from the verified 2026 attribute rows', () => {
+    const entries: RuleCatalogEntry[] = [
+      { ruleKey: 'value.zodiac', categoryKey: '生肖', name: '马', kind: 'annual', verificationStatus: 'verified', isEnabled: true, version: '2026-v1', sourceReference: 'fixture', notes: '', effectiveYear: 2026, number: 1 },
+      { ruleKey: 'value.wave', categoryKey: '波色', name: '红波', kind: 'source_custom', verificationStatus: 'verified', isEnabled: true, version: '2026-v1', sourceReference: 'fixture', notes: '', effectiveYear: 2026, number: 1 },
+      { ruleKey: 'value.size', categoryKey: '大小', name: '小', kind: 'source_custom', verificationStatus: 'verified', isEnabled: true, version: '2026-v1', sourceReference: 'fixture', notes: '', effectiveYear: 2026, number: 1 },
+    ];
+    const rows = buildNumberAttributeRows(entries, 2026);
+    expect(classifyOrganizerPrediction('马', '一肖', '资料标题', [], rows).numbers).toEqual([1]);
+    expect(classifyOrganizerPrediction('红波', '两波中特', '资料标题', [], rows).numbers).toEqual([1]);
+    expect(classifyOrganizerPrediction('小', '小', '资料标题', [], rows).numbers).toEqual([1]);
+  });
+
   it('does not use the former modulo-12 zodiac or poultry fallback', () => {
     const zodiac = classifyOrganizerPrediction('鼠', '一肖', '资料标题');
     const poultry = classifyOrganizerPrediction('家禽', '家禽', '资料标题');

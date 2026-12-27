@@ -19,7 +19,7 @@ const CHINESE_DIGITS = '零一二三四五六七八九';
 // Bump this whenever the materialized organizer contract changes. A manual
 // run after an upgrade must rebuild the affected result instead of returning
 // the previous run as an unchanged no-op.
-const ORGANIZER_ALGORITHM_VERSION = 'organizer-v5-independent-history-window';
+const ORGANIZER_ALGORITHM_VERSION = 'organizer-v6-unified-verified-attributes-current-frequency';
 
 export type OrganizerDirection = '正选' | '排除' | '不中' | '待核';
 export type OrganizerRecognitionStatus = 'recognized' | 'pending_review' | 'conflict';
@@ -1603,7 +1603,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     }
     if (previous && Number(previous.currentIssue) === currentIssue && (algorithmChanged || changeState?.rulesChanged)) {
       const affected = new Set<string>();
-      if (algorithmChanged) for (const key of await readDuplicateOrganizerSeriesKeys(env)) affected.add(key);
+      if (algorithmChanged) for (const key of await readOrganizerSeriesKeys(env)) affected.add(key);
       if (changeState?.rulesChanged) for (const key of await readRuleAffectedOrganizerSeriesKeys(env, previous.finishedAt)) affected.add(key);
       if (changeState?.rulesChanged) for (const key of await readPendingOrganizerSeriesKeys(env)) affected.add(key);
       return runTargeted([...affected], algorithmChanged ? 'repair' : 'rules');
@@ -1962,7 +1962,9 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
       : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
     env.DB.prepare('SELECT DISTINCT c.id,c.name FROM source_columns c JOIN article_organizer_series s ON s.column_id=c.id ORDER BY c.name,c.id').all<Record<string, unknown>>(),
   ]);
-  const selectedRuleYear = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear) ? Number(query.ruleYear) : undefined;
+  const selectedRuleYear = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear)
+    ? Number(query.ruleYear)
+    : tab === 'rules' ? await readCurrentOrganizerRuleYear(env) : undefined;
   const ruleCatalogRead = tab === 'rules' ? await readOrganizerRuleCatalog(env, selectedRuleYear) : { catalog: [], numberAttributes: [] };
   const seriesRows = series.results ?? [];
   const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue);
