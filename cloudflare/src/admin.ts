@@ -16,7 +16,8 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleEnabled, upsertOrganizerRule, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
@@ -464,7 +465,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
@@ -504,6 +505,32 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         });
         if (result.error) params.set('error', result.error);
         return redirect(`/admin/article-organizer?${params.toString()}`);
+      }
+      if (path === '/admin/article-organizer/rule-catalog') {
+        const action = form.get('action') ?? 'save';
+        const ruleId = Number(form.get('ruleId') ?? 0) || undefined;
+        if (action === 'enable' || action === 'disable') {
+          await setOrganizerRuleCatalogEnabled(env, Number(ruleId ?? 0), action === 'enable', session.username);
+        } else {
+          const status = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
+          const kind = form.get('kind') === 'fixed' || form.get('kind') === 'annual' ? form.get('kind') : 'source_custom';
+          await upsertOrganizerRuleCatalog(env, {
+            id: ruleId, ruleKey: form.get('ruleKey') ?? '', categoryKey: form.get('categoryKey') ?? '', name: form.get('name') ?? '',
+            kind: kind as RuleCatalogEntry['kind'], verificationStatus: status, isEnabled: form.get('isEnabled') === '1',
+            version: form.get('version') ?? 'v1', sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
+          }, session.username);
+        }
+        return redirect('/admin/article-organizer?tab=rules&ruleCatalog=saved');
+      }
+      if (path === '/admin/article-organizer/rule-value') {
+        const status = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
+        const numeric = (name: string): number | undefined => { const value = Number(form.get(name) ?? ''); return Number.isSafeInteger(value) && value > 0 ? value : undefined; };
+        await upsertOrganizerRuleValue(env, {
+          id: numeric('valueId'), ruleId: numeric('ruleId') ?? 0, year: numeric('year'), issueFrom: numeric('issueFrom'), issueTo: numeric('issueTo'),
+          dateFrom: form.get('dateFrom') ?? undefined, dateTo: form.get('dateTo') ?? undefined, number: numeric('number'), value: form.get('value') ?? '',
+          verificationStatus: status, sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
+        });
+        return redirect('/admin/article-organizer?tab=rules&ruleValue=saved');
       }
       if (form.get('action') === 'disable' || form.get('action') === 'enable') {
         await setOrganizerRuleEnabled(env, Number(form.get('ruleId') ?? 0), form.get('action') === 'enable');

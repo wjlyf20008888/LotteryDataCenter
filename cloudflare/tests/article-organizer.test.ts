@@ -28,14 +28,14 @@ describe('article organizer rules', () => {
     const mixed = article(20, 356, [[356, '大单,小双,小单'], [355, '大单,小双,小单']], 39, '【综合资料】');
     const head = article(21, 356, [[356, '0头,1头,4头'], [355, '0头,1头,4头']], 39, '【三头仲特】');
     const results = organizeArticleRecords([mixed, head], 356);
-    expect(results.some((row) => row.gameplay === '单双')).toBe(true);
+    expect(results.some((row) => row.gameplay === '大小单双')).toBe(true);
     expect(results.some((row) => row.gameplay === '头数')).toBe(true);
     expect(results.every((row) => row.records[0]?.mark === 'prediction')).toBe(true);
   });
 
   it('names identifiable but unmapped gameplay without fabricating number mappings', () => {
-    expect(classifyOrganizerPrediction('5段', '绝杀特号段', '标题').gameplay).toBe('杀号码段');
-    expect(classifyOrganizerPrediction('03合', '九宫杀合', '标题').gameplay).toBe('杀合数');
+    expect(classifyOrganizerPrediction('5段', '绝杀特号段', '标题').gameplay).toBe('号码段');
+    expect(classifyOrganizerPrediction('03合', '九宫杀合', '标题').gameplay).toBe('合数');
     expect(classifyOrganizerPrediction('金,木,火', '三行中特', '标题').gameplay).toBe('五行');
     expect(classifyOrganizerPrediction('5段', '绝杀特号段', '标题').numbers).toEqual([]);
   });

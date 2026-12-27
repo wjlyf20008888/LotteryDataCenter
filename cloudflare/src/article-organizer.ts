@@ -1,8 +1,17 @@
 import { LOTTERY_ID, nowIso, type Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
+import {
+  buildDefaultRuleCatalog,
+  buildNumberAttributeRows,
+  canonicalGameplayName,
+  isVerifiedRule,
+  resolveFixedAttribute,
+  RULE_LIBRARY_CATEGORIES,
+  type NumberAttributeRow,
+  type RuleCatalogEntry,
+} from './article-organizer-rule-library';
 
-const ANIMALS = '马蛇龙兔虎牛鼠猪狗鸡猴羊';
 const NUMBERS = Array.from({ length: 49 }, (_, index) => index + 1);
 const CHINESE_DIGITS = '零一二三四五六七八九';
 // Bump this whenever the materialized organizer contract changes. A manual
@@ -14,17 +23,7 @@ export type OrganizerDirection = '正选' | '排除' | '不中' | '待核';
 export type OrganizerRecognitionStatus = 'recognized' | 'pending_review' | 'conflict';
 export type OrganizerRuleVerificationStatus = 'pending_review' | 'verified' | 'disabled';
 
-export const ORGANIZER_RULE_CATEGORIES = [
-  { key: '生肖', label: '生肖及年份映射', description: '生肖与年份、号码的映射关系' },
-  { key: '波色', label: '波色', description: '红蓝绿波及其号码映射' },
-  { key: '单双', label: '单双、大小', description: '单双与大小属性映射' },
-  { key: '家禽野兽', label: '家禽野兽', description: '家禽、野兽属性映射' },
-  { key: '头数', label: '头数、尾数、合数', description: '头数、尾数及合数映射' },
-  { key: '半波', label: '半波及组合属性', description: '半波和组合玩法映射' },
-  { key: '前后肖', label: '前后肖', description: '前肖、后肖映射' },
-  { key: '号码段', label: '号码段', description: '号码段映射' },
-  { key: '五行', label: '五行', description: '年度五行映射' },
-] as const;
+export const ORGANIZER_RULE_CATEGORIES = RULE_LIBRARY_CATEGORIES;
 
 export interface OrganizerArticle {
   id: number;
@@ -120,6 +119,8 @@ export interface OrganizerData {
   records: Array<Record<string, unknown>>;
   frequency: Array<Record<string, unknown>>;
   rules: Array<Record<string, unknown>>;
+  ruleCatalog?: RuleCatalogEntry[];
+  numberAttributes?: NumberAttributeRow[];
   currentPredictions: Array<Record<string, unknown>>;
   query?: {
     q: string;
@@ -141,6 +142,8 @@ export interface OrganizerData {
     replacement?: string;
     gameplay?: string;
     verificationStatus?: string;
+    ruleYear?: string;
+    catalogId?: string;
   };
   availableColumns?: Array<{ id: number; name: string }>;
   automaticEnabled: boolean;
@@ -238,7 +241,7 @@ export function buildOrganizerScopeStats(articles: ReadonlyArray<OrganizerArticl
 
 export function normalizeOrganizerTitle(title: string, rules: ReadonlyArray<OrganizerRule> = []): string {
   let result = title.normalize('NFKC').trim();
-  for (const rule of rules.filter((item) => item.ruleType === 'title_alias')) {
+  for (const rule of rules.filter((item: OrganizerRule) => item.ruleType === 'title_alias' && isVerifiedRule(item))) {
     if (!rule.pattern) continue;
     try { result = result.replace(new RegExp(rule.pattern, 'giu'), rule.replacement); } catch { /* invalid rules stay visible in settings */ }
   }
@@ -325,8 +328,11 @@ function numberWords(value: number): string {
 }
 
 function parseNumbers(value: string): number[] {
+  // A three-or-more digit run is normally an issue/date/draw identifier, not
+  // a 01–49 prediction list.  Refuse it instead of splitting 356 into 35/6.
+  if (/\d{3,}/u.test(value)) return [];
   const numbers = [...value.matchAll(/\d{1,2}/g)].map((match) => Number(match[0]));
-  return [...new Set(numbers)].sort((a, b) => a - b);
+  return [...new Set(numbers)].filter((number) => number >= 1 && number <= 49).sort((a, b) => a - b);
 }
 
 interface ClassifiedPrediction {
@@ -340,7 +346,7 @@ interface ClassifiedPrediction {
 export function classifyOrganizerPrediction(pickText: string, label: string, title: string, rules: ReadonlyArray<OrganizerRule> = []): ClassifiedPrediction {
   const sourceText = flat(`${title} ${label}`);
   let text = sourceText;
-  for (const rule of rules.filter((item) => item.ruleType === 'gameplay_alias')) {
+  for (const rule of rules.filter((item: OrganizerRule) => item.ruleType === 'gameplay_alias' && isVerifiedRule(item))) {
     if (!rule.pattern) continue;
     try { text = text.replace(new RegExp(rule.pattern, 'giu'), rule.replacement); } catch { /* keep invalid rule pending */ }
   }
@@ -355,37 +361,47 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   let reason: string | undefined;
   const digitNumbers = parseNumbers(value);
 
-  const sizeParityTokens = tokens.length > 1 && tokens.every((token) => /^(?:大|小)?(?:单|双)$/u.test(token));
+  const sizeParityTokens = tokens.length > 0 && tokens.every((token) => /^(?:大|小)?(?:单|双)$/u.test(token));
   if (sizeParityTokens) {
-    gameplay = excluded ? '杀单双' : '单双';
+    const hasSize = tokens.some((token) => /[大小]/u.test(token));
+    const hasParity = tokens.some((token) => /[单双]/u.test(token));
+    gameplay = hasSize && hasParity ? '大小单双' : hasSize ? '大小' : '单双';
     subPlay = tokens.join('/');
     const selected = new Set<number>();
     for (const token of tokens) {
       for (const number of NUMBERS) {
-        const parityOk = token.includes('单') ? number % 2 === 1 : token.includes('双') ? number % 2 === 0 : true;
-        const sizeOk = token.includes('大') ? number >= 25 : token.includes('小') ? number < 25 : true;
+        const parity = resolveFixedAttribute('单双', number);
+        const parityOk = token.includes('单') ? parity === '单' : token.includes('双') ? parity === '双' : true;
+        // Size boundaries are source-defined in this project and therefore
+        // are not derived until an enabled verified size rule exists.
+        const sizeOk = !/[大小]/u.test(token);
         if (parityOk && sizeOk) selected.add(number);
       }
     }
-    numbers = [...selected].sort((a, b) => a - b);
-  } else if (tokens.length > 1 && tokens.every((token) => /^[红蓝绿]波$/u.test(token))) {
-    gameplay = excluded ? '杀码波色' : '波色'; subPlay = tokens.join('/'); reason = '波色表需要独立规则核对';
+    if (hasSize) {
+      reason = '号码大小边界未核验';
+      numbers = [];
+    } else {
+      numbers = [...selected].sort((a, b) => a - b);
+    }
+  } else if (tokens.length > 0 && tokens.every((token) => /^[红蓝绿]波$/u.test(token))) {
+    gameplay = '波色'; subPlay = tokens.join('/'); reason = '波色规则未核验';
   } else if (tokens.length > 0 && tokens.every((token) => /^\d头$/u.test(token))) {
-    gameplay = excluded ? '杀头数' : '头数'; subPlay = tokens.join('/');
+    gameplay = '头数'; subPlay = tokens.join('/');
     const heads = new Set(tokens.map((token) => Number(token.slice(0, -1))));
-    numbers = NUMBERS.filter((number) => heads.has(Math.floor(number / 10)));
+    numbers = NUMBERS.filter((number) => heads.has(Number(resolveFixedAttribute('头数', number))));
   } else if (tokens.length > 0 && tokens.every((token) => /^\d段$/u.test(token))) {
-    gameplay = excluded ? '杀号码段' : '号码段'; subPlay = tokens.join('/'); reason = '号码段映射规则未配置';
+    gameplay = '号码段'; subPlay = tokens.join('/'); reason = '号码段映射规则未核验';
   } else if (tokens.length > 0 && tokens.every((token) => /^[金木水火土]$/u.test(token))) {
-    gameplay = excluded ? '杀五行' : '五行'; subPlay = tokens.join('/'); reason = '年度五行映射规则未配置';
+    gameplay = '五行'; subPlay = tokens.join('/'); reason = '年度五行映射规则未核验';
   } else if (/^\d+合$/u.test(value)) {
-    gameplay = excluded ? '杀合数' : '合数'; subPlay = value; reason = '合数映射规则未配置';
+    gameplay = '合数'; subPlay = value; reason = '合数规则未核验';
   } else if (/^(?:前肖|后肖)[鼠牛虎兔龙蛇马羊猴鸡狗猪]+$/u.test(value) || /^(?:前肖|后肖)\+/.test(rawValue)) {
-    gameplay = excluded ? '杀前后肖' : '前后肖'; subPlay = rawValue; reason = '前后肖映射规则未配置';
+    gameplay = '前后肖'; subPlay = rawValue; reason = '前后肖规则未核验';
   } else if (/^[鼠牛虎兔龙蛇马羊猴鸡狗猪]+\+\d/.test(rawValue)) {
-    gameplay = excluded ? '杀生肖加码' : '生肖加码'; subPlay = rawValue; reason = '生肖与号码混合内容需要分别核对'; numbers = digitNumbers;
+    gameplay = '生肖号码组合'; subPlay = rawValue; reason = '生肖与号码组合规则未核验';
   } else if (/^\d+(?:头|尾)(?:单|双)$/u.test(value)) {
-    gameplay = excluded ? '杀头数单双' : '头数单双'; subPlay = value; reason = '头数单双需要独立核对';
+    gameplay = value.includes('尾') ? '尾数' : '头数'; subPlay = value; reason = '头数/尾数单双组合规则未核验';
   } else if (/^\d+$/.test(value)) {
     numbers = digitNumbers;
     if (!numbers.length || numbers.some((number) => number < 1 || number > 49) || numbers.length !== digitNumbers.length) reason = '号码为空、越界或重复';
@@ -402,26 +418,28 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
       gameplay = '号码直列'; subPlay = `${numberWords(numbers.length)}码`;
     }
   } else if (/^[鼠牛虎兔龙蛇马羊猴鸡狗猪]+$/u.test(value)) {
-    gameplay = excluded ? '杀肖' : /平特|平肖|平码肖|仲特平/u.test(text) ? '平特肖' : '生肖';
-    subPlay = `${gameplay}·${numberWords(value.length)}肖`;
-    numbers = NUMBERS.filter((number) => value.includes(ANIMALS[(number - 1) % 12]));
+    gameplay = '生肖';
+    subPlay = `${/平特|平肖|平码肖|仲特平/u.test(text) ? '平特' : '生肖'}·${numberWords(value.length)}肖`;
+    reason = '年度生肖映射未核验';
   } else if (/^(\d尾)+$/u.test(value)) {
-    gameplay = excluded ? '杀尾' : /平特|平尾|平码|中平|仲平|特平/u.test(text) ? '平特尾' : '尾数';
+    gameplay = '尾数';
     subPlay = `${gameplay}·${numberWords(digitNumbers.length)}尾`;
-    numbers = NUMBERS.filter((number) => digitNumbers.includes(number % 10));
+    numbers = NUMBERS.filter((number) => digitNumbers.includes(Number(resolveFixedAttribute('尾数', number))));
   } else if (/^[单双]$/u.test(value)) {
-    gameplay = excluded ? '杀单双' : '单双'; subPlay = value; numbers = NUMBERS.filter((number) => value === (number % 2 ? '单' : '双'));
+    gameplay = '单双'; subPlay = value; numbers = NUMBERS.filter((number) => value === resolveFixedAttribute('单双', number));
   } else if (/^(大|小)$/u.test(value)) {
-    gameplay = excluded ? '杀大小' : '大小'; subPlay = value; numbers = NUMBERS.filter((number) => value === (number >= 25 ? '大' : '小'));
+    gameplay = '大小'; subPlay = value; reason = '号码大小边界未核验';
   } else if (/^[红蓝绿](波|单|双)$/u.test(value)) {
-    gameplay = excluded ? '杀码波色' : '波色'; subPlay = value; reason = '波色表需要独立规则核对';
+    gameplay = '波色'; subPlay = value; reason = '波色规则未核验';
   } else if (/^(家禽|野兽)$/u.test(value)) {
-    gameplay = excluded ? '杀家禽野兽' : '家禽野兽'; subPlay = value; numbers = NUMBERS.filter((number) => '牛马羊鸡狗猪'.includes(ANIMALS[(number - 1) % 12]) === (value === '家禽'));
+    gameplay = '家禽野兽'; subPlay = value; reason = '年度生肖家禽野兽映射未核验';
   } else {
     gameplay = '待识别'; subPlay = '待识别'; direction = '待核'; reason = '未识别为受支持的玩法';
   }
   if (numbers.some((number) => number < 1 || number > 49)) reason = reason ?? '号码超出01至49范围';
-  return { gameplay, subPlay: subPlay || gameplay, direction, numbers: reason ? [] : numbers, reason };
+  // Direction is a separate dimension.  It must not create names such as
+  // “杀生肖” that later become accidental sub-games or stable-key fragments.
+  return { gameplay: canonicalGameplayName(gameplay), subPlay: subPlay || gameplay, direction, numbers: reason ? [] : numbers, reason };
 }
 
 function parseDrawNumbers(value: unknown): number[] {
@@ -442,7 +460,7 @@ function stableSeriesKey(article: OrganizerArticle, normalizedTitle: string, cla
   // A series is identified by source, column, normalized title, gameplay and
   // direction. The current prediction value (subPlay) changes every issue and
   // must never create a new series row.
-  return `${stableGroupKey(article, normalizedTitle)}|${flat(classification.gameplay)}|${classification.direction}`;
+  return `${stableGroupKey(article, normalizedTitle)}|${flat(canonicalGameplayName(classification.gameplay))}|${classification.direction}`;
 }
 
 function verifyRecord(record: OrganizerIssueRecord, drawNumbers: number[]): OrganizerIssueRecord {
@@ -646,7 +664,9 @@ function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>,
 async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
   let rows: { results?: Array<Record<string, unknown>> };
   try {
-    rows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 AND verification_status<>'disabled' ORDER BY sort_order,id`).all<Record<string, unknown>>());
+    // Pending rules remain visible in administration, but are not allowed to
+    // affect recognition or derived numbers until explicitly verified.
+    rows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 AND verification_status='verified' ORDER BY sort_order,id`).all<Record<string, unknown>>());
   } catch {
     rows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_type AS ruleType,pattern,replacement,gameplay FROM article_organizer_rules WHERE is_enabled=1 ORDER BY sort_order,id`).all<Record<string, unknown>>());
   }
@@ -657,6 +677,41 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
     verificationStatus: row.verificationStatus == null ? undefined : String(row.verificationStatus) as OrganizerRuleVerificationStatus,
     pattern: String(row.pattern), replacement: String(row.replacement), gameplay: row.gameplay == null ? undefined : String(row.gameplay),
   }));
+}
+
+type OrganizerRuleCatalogRead = { catalog: RuleCatalogEntry[]; numberAttributes: NumberAttributeRow[] };
+
+async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number): Promise<OrganizerRuleCatalogRead> {
+  try {
+    const catalogRows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_key AS ruleKey,category_key AS categoryKey,display_name AS name,rule_kind AS kind,verification_status AS verificationStatus,is_enabled AS isEnabled,version,source_reference AS sourceReference,notes,updated_at AS updatedAt FROM article_organizer_rule_catalog ORDER BY category_key,rule_key`).all<Record<string, unknown>>());
+    const valueRows = await withD1Retry(() => env.DB.prepare(`SELECT v.rule_id AS ruleId,c.category_key AS categoryKey,c.rule_kind AS kind,c.verification_status AS catalogVerificationStatus,c.is_enabled AS catalogEnabled,v.effective_year AS effectiveYear,v.effective_issue_from AS effectiveIssueFrom,v.effective_issue_to AS effectiveIssueTo,v.effective_date_from AS effectiveDateFrom,v.effective_date_to AS effectiveDateTo,v.number,v.value AS name,v.verification_status AS verificationStatus,v.source_reference AS sourceReference,v.notes
+      FROM article_organizer_rule_values v JOIN article_organizer_rule_catalog c ON c.id=v.rule_id ORDER BY c.category_key,v.effective_year,v.number`).all<Record<string, unknown>>());
+    const catalog = (catalogRows.results ?? []).map((row) => ({
+      id: Number(row.id), ruleKey: String(row.ruleKey ?? ''), categoryKey: String(row.categoryKey ?? ''), name: String(row.name ?? ''),
+      kind: String(row.kind ?? 'source_custom') as RuleCatalogEntry['kind'],
+      verificationStatus: String(row.verificationStatus ?? 'pending_review') as RuleCatalogEntry['verificationStatus'],
+      isEnabled: Number(row.isEnabled ?? 0) === 1, version: String(row.version ?? 'v1'),
+      sourceReference: String(row.sourceReference ?? ''), notes: String(row.notes ?? ''),
+    }));
+    const values = (valueRows.results ?? []).map((row) => ({
+      ruleKey: `value.${Number(row.ruleId)}`, categoryKey: String(row.categoryKey ?? ''), name: String(row.name ?? ''),
+      kind: String(row.kind ?? 'source_custom') as RuleCatalogEntry['kind'],
+      verificationStatus: String(row.catalogVerificationStatus ?? '') === 'verified' && Number(row.catalogEnabled ?? 0) === 1 ? String(row.verificationStatus ?? 'pending_review') as RuleCatalogEntry['verificationStatus'] : 'pending_review',
+      isEnabled: Number(row.catalogEnabled ?? 0) === 1, version: 'value', sourceReference: String(row.sourceReference ?? ''), notes: String(row.notes ?? ''),
+      effectiveYear: row.effectiveYear == null ? undefined : Number(row.effectiveYear),
+      effectiveIssueFrom: row.effectiveIssueFrom == null ? undefined : Number(row.effectiveIssueFrom),
+      effectiveIssueTo: row.effectiveIssueTo == null ? undefined : Number(row.effectiveIssueTo),
+      effectiveDateFrom: row.effectiveDateFrom == null ? undefined : String(row.effectiveDateFrom),
+      effectiveDateTo: row.effectiveDateTo == null ? undefined : String(row.effectiveDateTo),
+      number: row.number == null ? undefined : Number(row.number),
+    }));
+    return { catalog: catalog.length ? catalog : buildDefaultRuleCatalog(), numberAttributes: buildNumberAttributeRows(values, year) };
+  } catch {
+    // The read model remains compatible with a local database frozen before
+    // 0029, while clearly showing all non-arithmetic attributes as pending.
+    const catalog = buildDefaultRuleCatalog();
+    return { catalog, numberAttributes: buildNumberAttributeRows([], year) };
+  }
 }
 
 type OrganizerArticleSelection = { articleIds?: readonly number[]; seriesKeys?: readonly string[]; issueOnly?: number; minIssue?: number };
@@ -871,7 +926,13 @@ async function readRuleAffectedOrganizerSeriesKeys(env: Pick<Env, 'DB'>, since?:
   if (!since) return [];
   const rules = await withD1Retry(() => env.DB.prepare(`SELECT rule_type AS ruleType,pattern,gameplay
     FROM article_organizer_rules WHERE updated_at>? AND is_enabled=1`).bind(since).all<Record<string, unknown>>());
-  if (!(rules.results ?? []).length) return [];
+  let catalogRules: Array<Record<string, unknown>> = [];
+  try {
+    const result = await withD1Retry(() => env.DB.prepare(`SELECT category_key AS categoryKey,verification_status AS verificationStatus,is_enabled AS isEnabled
+      FROM article_organizer_rule_catalog WHERE updated_at>?`).bind(since).all<Record<string, unknown>>());
+    catalogRules = result.results ?? [];
+  } catch { /* 0029 is not present in an older isolated fixture */ }
+  if (!(rules.results ?? []).length && !catalogRules.length) return [];
   const series = await withD1Retry(() => env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,normalized_title AS normalizedTitle,raw_title AS rawTitle,gameplay,recognition_status AS recognitionStatus
     FROM article_organizer_series`).all<Record<string, unknown>>());
   const keys = new Set<string>();
@@ -887,7 +948,8 @@ async function readRuleAffectedOrganizerSeriesKeys(env: Pick<Env, 'DB'>, since?:
       if (!pattern) return false;
       try { return new RegExp(pattern, 'iu').test(title); } catch { return title.includes(pattern); }
     });
-    if (matches) keys.add(`${sourceId}|${columnId}|${flat(String(row.normalizedTitle ?? ''))}`);
+    const catalogMatches = catalogRules.some((rule) => Number(rule.isEnabled ?? 0) === 1 && String(rule.verificationStatus ?? '') === 'verified' && (String(rule.categoryKey ?? '') === canonicalGameplayName(String(row.gameplay ?? '')) || String(rule.categoryKey ?? '') === '其他'));
+    if (matches || catalogMatches) keys.add(`${sourceId}|${columnId}|${flat(String(row.normalizedTitle ?? ''))}`);
   }
   return [...keys];
 }
@@ -922,7 +984,11 @@ async function readOrganizerChangeState(env: Pick<Env, 'DB'>, currentIssue: numb
     const deletedRows = await env.DB.prepare(`SELECT i.article_id AS articleId,i.series_key AS previousSeriesKey
       FROM article_organizer_inputs i LEFT JOIN articles a ON a.id=i.article_id
       WHERE a.id IS NULL OR a.is_deleted=1`).all<{ articleId: number; previousSeriesKey: string | null }>();
-    const ruleRow = await env.DB.prepare(`SELECT EXISTS(SELECT 1 FROM article_organizer_rules WHERE updated_at>COALESCE(?,'')) AS changed`).bind(previousFinishedAt ?? null).first<{ changed: number }>();
+    const ruleRow = await env.DB.prepare(`SELECT MAX(changed) AS changed FROM (
+      SELECT EXISTS(SELECT 1 FROM article_organizer_rules WHERE updated_at>COALESCE(?,'')) AS changed
+      UNION ALL
+      SELECT EXISTS(SELECT 1 FROM article_organizer_rule_catalog WHERE updated_at>COALESCE(?,'')) AS changed
+    )`).bind(previousFinishedAt ?? null, previousFinishedAt ?? null).first<{ changed: number }>();
     const articleIds = [...new Set((changedRows.results ?? []).map((row) => Number(row.articleId)).filter((value) => Number.isSafeInteger(value) && value > 0))];
     const deletedArticleIds = [...new Set((deletedRows.results ?? []).map((row) => Number(row.articleId)).filter((value) => Number.isSafeInteger(value) && value > 0))];
     const seriesKeys = [...new Set([
@@ -1615,6 +1681,64 @@ export async function setOrganizerRuleEnabled(env: Pick<Env, 'DB'>, id: number, 
   }
 }
 
+export async function upsertOrganizerRuleCatalog(env: Pick<Env, 'DB'>, input: RuleCatalogEntry, actor = 'admin'): Promise<void> {
+  if (!input.ruleKey.trim() || !input.categoryKey.trim() || !input.name.trim()) throw new Error('规则库字段不完整。');
+  if (!['fixed', 'annual', 'source_custom'].includes(input.kind)) throw new Error('规则类型无效。');
+  if (!['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
+  const now = nowIso();
+  const enabled = input.verificationStatus === 'verified' && input.isEnabled ? 1 : 0;
+  const snapshot = JSON.stringify({ ruleKey: input.ruleKey, categoryKey: input.categoryKey, name: input.name, kind: input.kind, verificationStatus: input.verificationStatus, isEnabled: enabled, version: input.version || 'v1', sourceReference: input.sourceReference, notes: input.notes });
+  if (input.id) {
+    await env.DB.prepare(`UPDATE article_organizer_rule_catalog SET rule_key=?,category_key=?,display_name=?,rule_kind=?,verification_status=?,is_enabled=?,version=?,source_reference=?,notes=?,updated_at=? WHERE id=?`)
+      .bind(input.ruleKey.trim(), input.categoryKey.trim(), input.name.trim(), input.kind, input.verificationStatus, enabled, input.version || 'v1', input.sourceReference ?? '', input.notes ?? '', now, input.id).run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason) VALUES(?,?,?,?,?,?)`)
+      .bind(input.id, input.version || 'v1', snapshot, actor, now, '规则库编辑').run();
+    return;
+  }
+  const result = await env.DB.prepare(`INSERT INTO article_organizer_rule_catalog(rule_key,category_key,display_name,rule_kind,verification_status,is_enabled,version,source_reference,notes,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule_key) DO UPDATE SET category_key=excluded.category_key,display_name=excluded.display_name,rule_kind=excluded.rule_kind,verification_status=excluded.verification_status,is_enabled=excluded.is_enabled,version=excluded.version,source_reference=excluded.source_reference,notes=excluded.notes,updated_at=excluded.updated_at RETURNING id`)
+    .bind(input.ruleKey.trim(), input.categoryKey.trim(), input.name.trim(), input.kind, input.verificationStatus, enabled, input.version || 'v1', input.sourceReference ?? '', input.notes ?? '', now, now).first<{ id: number }>();
+  if (result?.id) await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason) VALUES(?,?,?,?,?,?)`)
+    .bind(Number(result.id), input.version || 'v1', snapshot, actor, now, '规则库新增或更新').run();
+}
+
+export async function setOrganizerRuleCatalogEnabled(env: Pick<Env, 'DB'>, id: number, enabled: boolean, actor = 'admin'): Promise<void> {
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('规则库编号无效。');
+  const now = nowIso();
+  const status = enabled ? 'verified' : 'disabled';
+  await env.DB.prepare('UPDATE article_organizer_rule_catalog SET is_enabled=?,verification_status=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, status, now, id).run();
+  await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+    SELECT id,version,json_object('ruleKey',rule_key,'categoryKey',category_key,'name',display_name,'kind',rule_kind,'verificationStatus',verification_status,'isEnabled',is_enabled,'sourceReference',source_reference,'notes',notes),?,?,?
+    FROM article_organizer_rule_catalog WHERE id=?`).bind(actor, now, enabled ? '启用规则' : '停用规则', id).run();
+}
+
+export async function upsertOrganizerRuleValue(env: Pick<Env, 'DB'>, input: {
+  id?: number;
+  ruleId: number;
+  year?: number;
+  issueFrom?: number;
+  issueTo?: number;
+  dateFrom?: string;
+  dateTo?: string;
+  number?: number;
+  value: string;
+  verificationStatus: OrganizerRuleVerificationStatus;
+  sourceReference: string;
+  notes: string;
+}): Promise<void> {
+  if (!Number.isSafeInteger(input.ruleId) || input.ruleId <= 0 || !input.value.trim()) throw new Error('规则值字段不完整。');
+  if (input.number != null && (!Number.isSafeInteger(input.number) || input.number < 1 || input.number > 49)) throw new Error('号码必须在01至49范围内。');
+  if (input.verificationStatus === 'verified' && !input.sourceReference.trim()) throw new Error('已核验规则值必须填写可追溯来源。');
+  const now = nowIso();
+  const binds = [input.ruleId, input.year ?? null, input.issueFrom ?? null, input.issueTo ?? null, input.dateFrom || null, input.dateTo || null, input.number ?? null, input.value.trim(), input.verificationStatus, input.sourceReference.trim(), input.notes.trim(), now, now];
+  if (input.id) {
+    await env.DB.prepare(`UPDATE article_organizer_rule_values SET rule_id=?,effective_year=?,effective_issue_from=?,effective_issue_to=?,effective_date_from=?,effective_date_to=?,number=?,value=?,verification_status=?,source_reference=?,notes=?,updated_at=? WHERE id=?`).bind(...binds.slice(0, 12), input.id).run();
+    return;
+  }
+  await env.DB.prepare(`INSERT INTO article_organizer_rule_values(rule_id,effective_year,effective_issue_from,effective_issue_to,effective_date_from,effective_date_to,number,value,verification_status,source_reference,notes,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(...binds).run();
+}
+
 export async function getOrganizerAutomaticSetting(env: Pick<Env, 'DB'>): Promise<boolean> {
   try {
     const row = await env.DB.prepare('SELECT auto_enabled AS autoEnabled FROM article_organizer_settings WHERE id=1').first<{ autoEnabled: number }>();
@@ -1677,7 +1801,7 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '',
     ruleId: search.get('ruleId') ?? '', ruleScope: search.get('ruleScope') ?? '', ruleType: search.get('ruleType') ?? '',
     pattern: search.get('pattern') ?? '', replacement: search.get('replacement') ?? '', gameplay: search.get('gameplay') ?? '',
-    verificationStatus: search.get('verificationStatus') ?? '',
+    verificationStatus: search.get('verificationStatus') ?? '', ruleYear: search.get('ruleYear') ?? '', catalogId: search.get('catalogId') ?? '',
   };
   const seriesWhere: string[] = [];
   const seriesBinds: unknown[] = [];
@@ -1744,10 +1868,12 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
       : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
     env.DB.prepare('SELECT DISTINCT c.id,c.name FROM source_columns c JOIN article_organizer_series s ON s.column_id=c.id ORDER BY c.name,c.id').all<Record<string, unknown>>(),
   ]);
+  const selectedRuleYear = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear) ? Number(query.ruleYear) : undefined;
+  const ruleCatalogRead = tab === 'rules' ? await readOrganizerRuleCatalog(env, selectedRuleYear) : { catalog: [], numberAttributes: [] };
   const seriesRows = series.results ?? [];
   const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue);
   const frequency = tab === 'frequency'
     ? await readOrganizerFrequency(env, filterActive ? seriesRows.map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0) : undefined)
     : [];
-  return { currentIssue, lastRun, series: seriesRows, records: records.results ?? [], frequency, rules: rules.results ?? [], currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
+  return { currentIssue, lastRun, series: seriesRows, records: records.results ?? [], frequency, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
 }
