@@ -1,4 +1,5 @@
 import { Env, addDays, beijingDate, beijingDayUtcRange, DEFAULT_RETENTION_DAYS, nowIso, retentionWindow } from './domain';
+import { ensureOrganizerEvidenceSnapshotsForArticles } from './article-organizer-snapshots';
 
 const imageTempPrefix = 'tmp/images/';
 const imageObjectPrefix = 'images/';
@@ -66,8 +67,10 @@ export async function cleanupExpiredArchives(env: Env, today = beijingDate(), ba
   let images = 0;
   for (const candidate of candidates.results ?? []) {
     const date = candidate.archiveDate;
-    const count = await env.DB.prepare(`SELECT COUNT(*) as count FROM articles WHERE archive_date=? AND is_deleted=0`).bind(date).first<{ count: number }>();
-    articles += count?.count ?? 0;
+    const candidateArticles = await env.DB.prepare(`SELECT id FROM articles WHERE archive_date=? AND is_deleted=0`).bind(date).all<{ id: number }>();
+    const articleIds = (candidateArticles.results ?? []).map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0);
+    await ensureOrganizerEvidenceSnapshotsForArticles(env, articleIds);
+    articles += articleIds.length;
     await env.DB.batch([
       env.DB.prepare(`UPDATE articles SET body_html='', body_text='', is_deleted=1, updated_at=? WHERE archive_date=? AND is_deleted=0`).bind(nowIso(), date),
       env.DB.prepare(`UPDATE archives SET cloud_status='expired', cloud_completeness=0, updated_at=? WHERE archive_date=?`).bind(nowIso(), date),
@@ -98,6 +101,8 @@ export async function cleanupExpiredArchives(env: Env, today = beijingDate(), ba
 
 export async function forceWithdraw(env: Env, date: string, actor: string, reason: string): Promise<void> {
   const now = nowIso();
+  const rows = await env.DB.prepare('SELECT id FROM articles WHERE archive_date=? AND is_deleted=0').bind(date).all<{ id: number }>();
+  await ensureOrganizerEvidenceSnapshotsForArticles(env, (rows.results ?? []).map((row) => Number(row.id)));
   await env.DB.prepare(`UPDATE articles SET is_deleted=1, updated_at=? WHERE archive_date=?`).bind(now, date).run();
   await env.DB.prepare(`UPDATE archives SET cloud_status='withdrawn', cloud_completeness=0, updated_at=? WHERE archive_date=?`).bind(now, date).run();
   await env.DB.prepare(
@@ -135,6 +140,7 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
   const targetRows = await env.DB.prepare(`SELECT id FROM articles
     WHERE archive_date=? OR (archive_date IS NULL AND collected_at>=? AND collected_at<?)`).bind(date, start, end).all<{ id: number }>();
   const articleIds = (targetRows.results ?? []).map((row) => row.id);
+  await ensureOrganizerEvidenceSnapshotsForArticles(env, articleIds);
   const now = nowIso();
   const optionalImageTableRows = await env.DB.prepare(`SELECT name FROM sqlite_master
     WHERE type='table' AND name IN ('collection_stage_images','image_upload_grants','image_uploads')`).all<{ name: string }>();

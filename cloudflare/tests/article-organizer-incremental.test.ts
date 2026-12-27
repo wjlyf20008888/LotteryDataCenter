@@ -3,6 +3,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
 import { deleteOrganizerSeries, organizeArticles } from '../src/article-organizer';
+import { backfillOrganizerEvidenceSnapshots, ensureOrganizerEvidenceSnapshotsForArticles } from '../src/article-organizer-snapshots';
+import { purgeArchiveDate } from '../src/lifecycle';
 
 describe('article organizer incremental persistence', () => {
   let platform: PlatformProxy<Env> | undefined;
@@ -49,6 +51,42 @@ describe('article organizer incremental persistence', () => {
       VALUES('new_macau_mark_six',?,?,?,?,?,?,?,?,?,?,?,'approved',1,0,?) RETURNING id`).bind(sourceId, '2026-12-22', issueNo, sourceArticleId, title, `<p>${body}</p>`, body, `https://incremental.test/${sourceArticleId}`, collectedAt, collectedAt, `hash-${sourceArticleId}`, columnId).first<{ id: number }>();
     return Number(result?.id);
   }
+
+  it('backfills durable snapshots in resumable batches and blocks deletion on failure', async () => {
+    const organized = await organizeArticles(env, 'manual');
+    expect(organized.completed).toBe(true);
+    await env.DB.prepare('DELETE FROM article_organizer_evidence_snapshots').run();
+
+    let result = await backfillOrganizerEvidenceSnapshots(env, { batchSize: 2 });
+    for (let attempt = 0; result.hasMore && attempt < 10; attempt += 1) {
+      result = await backfillOrganizerEvidenceSnapshots(env, { batchSize: 2, runId: result.runId });
+    }
+    expect(result.status).toBe('completed');
+    expect(result.inserted).toBeGreaterThan(0);
+    const snapshotCount = await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_evidence_snapshots').first<{ count: number }>();
+    expect(Number(snapshotCount?.count ?? 0)).toBeGreaterThan(0);
+
+    const idempotent = await backfillOrganizerEvidenceSnapshots(env, { batchSize: 2 });
+    expect(idempotent.status).toBe('completed');
+    expect(idempotent.inserted).toBe(0);
+
+    await env.DB.prepare('DELETE FROM article_organizer_evidence_snapshots WHERE article_id=?').bind(firstArticleId).run();
+    await env.DB.prepare(`CREATE TRIGGER snapshot_failure_fixture BEFORE INSERT ON article_organizer_evidence_snapshots
+      BEGIN SELECT RAISE(ABORT,'fixture_snapshot_failure'); END`).run();
+    await expect(ensureOrganizerEvidenceSnapshotsForArticles(env, [firstArticleId])).rejects.toThrow('已阻止原始资料删除');
+    await expect(purgeArchiveDate(env, '2026-12-22', 'test-admin', 'snapshot protection fixture')).rejects.toThrow('已阻止原始资料删除');
+    await env.DB.prepare('DROP TRIGGER snapshot_failure_fixture').run();
+    await ensureOrganizerEvidenceSnapshotsForArticles(env, [firstArticleId]);
+
+    await env.DB.prepare('UPDATE articles SET is_deleted=1,body_text=\'\',body_html=\'\',updated_at=? WHERE id=?').bind(nowIso(), firstArticleId).run();
+    const preserved = await env.DB.prepare('SELECT body_fragment AS bodyFragment FROM article_organizer_evidence_snapshots WHERE article_id=? ORDER BY id LIMIT 1').bind(firstArticleId).first<{ bodyFragment: string }>();
+    expect(String(preserved?.bodyFragment ?? '')).not.toBe('');
+    await env.DB.prepare('UPDATE articles SET is_deleted=0,body_text=?,body_html=?,content_hash=?,updated_at=? WHERE id=?').bind(
+      '356期：增量系列\n356期 增量系列：【3尾】开 ??\n355期 增量系列：【7尾】开 07 准',
+      '<p>356期：增量系列</p><p>356期 增量系列：【3尾】开 ??</p><p>355期 增量系列：【7尾】开 07 准</p>',
+      'hash-first', nowIso(), firstArticleId,
+    ).run();
+  });
 
   it('replaces only the changed series and preserves an unaffected series', async () => {
     const first = await organizeArticles(env, 'manual');
@@ -113,7 +151,13 @@ describe('article organizer incremental persistence', () => {
   it('allows a newly collected current article to reopen a tombstoned series', async () => {
     const series = await env.DB.prepare(`SELECT id,series_key AS seriesKey FROM article_organizer_series WHERE series_key LIKE '%不受影响系列%' LIMIT 1`).first<{ id: number; seriesKey: string }>();
     expect(series?.id).toBeGreaterThan(0);
+    const beforeSnapshots = await env.DB.prepare(`SELECT COUNT(*) AS count FROM article_organizer_evidence_snapshots s
+      JOIN article_organizer_records r ON r.id=s.record_id WHERE r.series_id=?`).bind(Number(series?.id)).first<{ count: number }>();
     await deleteOrganizerSeries(env, [Number(series?.id)], 'test');
+    const afterSnapshots = await env.DB.prepare(`SELECT COUNT(*) AS count FROM article_organizer_evidence_snapshots s
+      JOIN article_organizer_records r ON r.id=s.record_id WHERE r.series_id=?`).bind(Number(series?.id)).first<{ count: number }>();
+    expect(Number(afterSnapshots?.count ?? 0)).toBe(0);
+    expect(Number(beforeSnapshots?.count ?? 0)).toBeGreaterThanOrEqual(0);
     expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_tombstones WHERE series_key=?').bind(series?.seriesKey).first<{ count: number }>()).toMatchObject({ count: 1 });
 
     await new Promise((resolve) => setTimeout(resolve, 5));

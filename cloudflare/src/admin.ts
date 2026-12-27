@@ -17,6 +17,7 @@ import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleEnabled, upsertOrganizerRule, type OrganizerData } from './article-organizer';
+import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
@@ -593,8 +594,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const parsed = new Date(`${date}T00:00:00Z`);
     if (!Number.isFinite(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) return errorResponse('日期无效。', 400);
     if (!reason || reason.length > 500) return errorResponse('请填写清理原因。', 400);
-    const result = await cleanupArchiveDate(env, date, session.username, reason);
-    return redirect(`/admin/lifecycle?manual=1&date=${encodeURIComponent(result.date)}&articles=${result.articles}&images=${result.images}&imageDeleteFailures=${result.imageDeleteFailures}${result.cleanupId ? `&cleanupId=${encodeURIComponent(result.cleanupId)}` : ''}`);
+    try {
+      const result = await cleanupArchiveDate(env, date, session.username, reason);
+      return redirect(`/admin/lifecycle?manual=1&date=${encodeURIComponent(result.date)}&articles=${result.articles}&images=${result.images}&imageDeleteFailures=${result.imageDeleteFailures}${result.cleanupId ? `&cleanupId=${encodeURIComponent(result.cleanupId)}` : ''}`);
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : String(error), 409);
+    }
   }
   if (path === '/admin/lifecycle/cleanup') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
@@ -855,6 +860,23 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     if (!input) return errorResponse('请求 JSON 无效。');
     try { return await triggerCommentSync(env, JSON.parse(input) as Record<string, unknown>); } catch { return errorResponse('请求 JSON 无效。'); }
   }
+  if (path === '/api/admin/article-organizer/snapshot-backfill') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { batchSize?: unknown; runId?: unknown } | null;
+    try { body = input === null ? {} : JSON.parse(input) as { batchSize?: unknown; runId?: unknown }; }
+    catch { return errorResponse('请求 JSON 无效。'); }
+    const batchSize = body?.batchSize == null ? undefined : Number(body.batchSize);
+    if (batchSize !== undefined && (!Number.isSafeInteger(batchSize) || batchSize < 1 || batchSize > 48)) {
+      return errorResponse('batchSize 必须是 1 到 48 之间的整数。', 400);
+    }
+    const runId = body?.runId == null ? undefined : String(body.runId);
+    try {
+      return jsonResponse(await backfillOrganizerEvidenceSnapshots(env, { batchSize, runId }));
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : String(error), 500);
+    }
+  }
   if (path === '/api/admin/comment-cleanup/preview') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     const input = await smallBody(request, 'application/json');
@@ -943,7 +965,8 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
   }
   if (path === '/api/admin/cleanup') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
-    return jsonResponse(await cleanupExpiredArchives(env));
+    try { return jsonResponse(await cleanupExpiredArchives(env)); }
+    catch (error) { return errorResponse(error instanceof Error ? error.message : String(error), 409); }
   }
   if (path === '/api/admin/withdraw') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
@@ -957,8 +980,12 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     }
     const date = new Date(body.date + 'T00:00:00Z');
     if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== body.date) return errorResponse('日期无效。');
-    await forceWithdraw(env, body.date, session.username, body.reason.trim());
-    return jsonResponse({ ok: true });
+    try {
+      await forceWithdraw(env, body.date, session.username, body.reason.trim());
+      return jsonResponse({ ok: true });
+    } catch (error) {
+      return errorResponse(error instanceof Error ? error.message : String(error), 409);
+    }
   }
   return errorResponse('管理接口不存在。', 404);
 }
