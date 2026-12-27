@@ -67,6 +67,23 @@ export interface NumberAttributeRow {
   statuses: Record<string, RuleCatalogStatus>;
 }
 
+/**
+ * Resolve an article value only from an enabled, verified rule row.  An empty
+ * result is different from an unresolved result: callers must keep unresolved
+ * values in the pending-review state instead of falling back to hidden maps.
+ */
+export function numbersForVerifiedAttribute(rows: readonly NumberAttributeRow[], category: string, value: string): number[] | undefined {
+  const matches = rows
+    .filter((row) => row.statuses[category] === 'verified' && row.values[category] === value)
+    .map((row) => row.number)
+    .filter((number) => Number.isInteger(number) && number >= 1 && number <= 49);
+  return matches.length ? [...new Set(matches)].sort((a, b) => a - b) : undefined;
+}
+
+export function hasVerifiedAttribute(rows: readonly NumberAttributeRow[], category: string): boolean {
+  return rows.some((row) => row.statuses[category] === 'verified');
+}
+
 export function isVerifiedRule(rule: { verificationStatus?: string; isEnabled?: boolean }): boolean {
   return rule.isEnabled !== false && rule.verificationStatus === 'verified';
 }

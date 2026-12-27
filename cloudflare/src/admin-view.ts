@@ -1214,9 +1214,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const readySeries = data.series.filter((row) => Number(row.isReady ?? 0) === 1 && Number(row.realCount ?? 0) === 10 && Number(row.windowSpan ?? 0) === 10);
     const readyIds = new Set(readySeries.map((row) => Number(row.id ?? 0)));
     type FrequencyEntry = { seriesId: number; gameplay: string; subPlay: string; direction: string; number: number; count: number };
-    const entries: FrequencyEntry[] = (data.frequency.length
-      ? data.frequency
-      : readySeries.flatMap((series) => organizerFrequency(series.frequencyJson).map((item) => ({ seriesId: Number(series.id ?? 0), gameplay: String(series.gameplay ?? ''), subPlay: String(series.subPlay ?? ''), direction: String(series.direction ?? ''), number: item.number, count: item.count }))))
+    const entries: FrequencyEntry[] = data.frequency
       .map((row) => ({ seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) }))
       .filter((row) => readyIds.has(row.seriesId) && Number.isInteger(row.number) && row.number >= 1 && row.number <= 49 && Number.isInteger(row.count) && row.count > 0);
     const numberLink = (number: number, seriesId?: number): string => {
@@ -1225,33 +1223,41 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     };
     const bySeries = new Map<number, FrequencyEntry[]>();
     for (const entry of entries) (bySeries.get(entry.seriesId) ?? (bySeries.set(entry.seriesId, []), bySeries.get(entry.seriesId)!)).push(entry);
+    const currentBySeries = new Map(data.currentPredictions.map((row) => [Number(row.seriesId), row]));
     const seriesRows = readySeries.flatMap((series) => {
       const seriesId = Number(series.id ?? 0);
-      const groups = new Map<number, number[]>();
-      for (const entry of bySeries.get(seriesId) ?? []) (groups.get(entry.count) ?? (groups.set(entry.count, []), groups.get(entry.count)!)).push(entry.number);
-      if (!groups.size) return [];
-      const groupedNumbers = [...groups.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${[...new Set(numbers)].sort((a, b) => a - b).map((number) => numberLink(number, seriesId)).join('、')}`).join('<br>');
-      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${groupedNumbers}</td><td><a href="/admin/articles/${Number(series.currentArticleId ?? 0)}">查看当期依据</a></td></tr>`];
+      const current = currentBySeries.get(seriesId);
+      const numbers = organizerNumbers(current?.numbersJson);
+      if (!numbers.length) return [];
+      const groupedNumbers = `当期：${numbers.map((number) => numberLink(number, seriesId)).join('、')}`;
+      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&seriesId=${seriesId}">查看十期依据</a></td></tr>`];
     }).join('');
-    const aggregate = new Map<string, { gameplay: string; direction: string; subPlays: Set<string>; numbers: Map<number, number> }>();
+    const aggregate = new Map<string, { gameplay: string; direction: string; subPlays: Set<string>; numbers: Map<number, number>; seriesIds: Map<number, Set<number>> }>();
     for (const entry of entries) {
       // Sub-play text is a prediction value (for example a specific zodiac or
       // head/tail). It must not split the gameplay aggregate into separate
       // rows. Keep it only as an explanatory label.
       const key = `${entry.gameplay}|${entry.direction}`;
-      const group = aggregate.get(key) ?? { gameplay: entry.gameplay, direction: entry.direction, subPlays: new Set<string>(), numbers: new Map<number, number>() };
+      const group = aggregate.get(key) ?? { gameplay: entry.gameplay, direction: entry.direction, subPlays: new Set<string>(), numbers: new Map<number, number>(), seriesIds: new Map<number, Set<number>>() };
       if (entry.subPlay) group.subPlays.add(entry.subPlay);
       group.numbers.set(entry.number, (group.numbers.get(entry.number) ?? 0) + entry.count);
+      (group.seriesIds.get(entry.number) ?? (group.seriesIds.set(entry.number, new Set<number>()), group.seriesIds.get(entry.number)!)).add(entry.seriesId);
       aggregate.set(key, group);
     }
     const aggregateRows = [...aggregate.values()].sort((a, b) => `${a.gameplay}|${a.direction}`.localeCompare(`${b.gameplay}|${b.direction}`, 'zh-Hans')).map((group) => {
       const byCount = new Map<number, number[]>();
       for (const [number, count] of group.numbers) (byCount.get(count) ?? (byCount.set(count, []), byCount.get(count)!)).push(number);
-      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => numberLink(number)).join('、')}`).join('<br>');
+      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => [...(group.seriesIds.get(number) ?? [])].map((seriesId) => numberLink(number, seriesId)).join('、')).join('、')}`).join('<br>');
       const subPlays = [...group.subPlays].sort((a, b) => a.localeCompare(b, 'zh-Hans')).join('、') || '—';
       return `<tr><td>${escapeHtml(group.gameplay)}</td><td>${escapeHtml(subPlays)}</td><td>${escapeHtml(group.direction)}</td><td>${groupedNumbers}</td></tr>`;
     }).join('');
-    body = `<section class="panel table-wrap"><h2>历史号码次数排序</h2><p class="muted">只统计已进入十期窗口的历史记录；当期预测单独显示在归集列表，不计入历史次数。每个系列/玩法只显示一行，相同次数的号码合并展示；正选、排除和不中按方向分开。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>号码次数分组</th><th>依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>玩法号码汇总</h2><p class="muted">按玩法和方向独立汇总已核对系列的历史次数；不同生肖、波色、单双等预测值只作为子玩法说明，不会生成独立玩法行；点击号码可查看对应证据。</p><table><thead><tr><th>玩法</th><th>涉及子玩法</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的十期资料。</td></tr>'}</tbody></table></section>`;
+    const allCurrentCounts = new Map<number, number>();
+    for (const entry of entries) allCurrentCounts.set(entry.number, (allCurrentCounts.get(entry.number) ?? 0) + entry.count);
+    const allNumberCells = Array.from({ length: 49 }, (_, index) => {
+      const number = index + 1;
+      return `<span class="number-count"><a href="/admin/article-organizer?tab=records&number=${number}">${number.toString().padStart(2, '0')}</a>：${allCurrentCounts.get(number) ?? 0}</span>`;
+    }).join('　');
+    body = `<section class="panel table-wrap"><h2>当期号码次数（第${Number(data.currentIssue ?? 0)}期）</h2><p class="muted">仅统计当前有效期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>当期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的当期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>当期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同当期系列数量；点击号码可查看对应当期证据。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的当期十期资料。</td></tr>'}</tbody></table><h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p></section>`;
   } else {
     const query = data.query?.q ?? '';
     const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';

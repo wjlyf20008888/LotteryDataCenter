@@ -47,6 +47,21 @@ describe('article organizer unified rule library', () => {
     expect(canonicalGameplayName('杀号码段')).toBe('号码段');
   });
 
+  it('recognizes fixed 合数单双 values without treating them as unknown gameplay', () => {
+    const result = classifyOrganizerPrediction('合单', '精选合数', '361期合数单双');
+    expect(result).toMatchObject({ gameplay: '合数单双', subPlay: '合单', direction: '正选' });
+    expect(result.reason).toBeUndefined();
+    expect(result.numbers).toEqual(expect.arrayContaining([1, 3, 5, 7, 9]));
+    expect(result.numbers).not.toContain(2);
+  });
+
+  it('keeps Chinese-separated numeric predictions as individual numbers', () => {
+    const result = classifyOrganizerPrediction('03、18、27', '平码三中三', '361期平码三中三');
+    expect(result).toMatchObject({ gameplay: '号码', subPlay: '三中三', direction: '正选' });
+    expect(result.numbers).toEqual([3, 18, 27]);
+    expect(result.reason).toBeUndefined();
+  });
+
   it('does not apply pending title aliases to stable title grouping', () => {
     const pending = { ruleType: 'title_alias' as const, pattern: '旧名称', replacement: '新名称', verificationStatus: 'pending_review' as const };
     const verified = { ...pending, verificationStatus: 'verified' as const };

@@ -5,7 +5,9 @@ import {
   buildDefaultRuleCatalog,
   buildNumberAttributeRows,
   canonicalGameplayName,
+  hasVerifiedAttribute,
   isVerifiedRule,
+  numbersForVerifiedAttribute,
   resolveFixedAttribute,
   RULE_LIBRARY_CATEGORIES,
   type NumberAttributeRow,
@@ -343,7 +345,7 @@ interface ClassifiedPrediction {
   reason?: string;
 }
 
-export function classifyOrganizerPrediction(pickText: string, label: string, title: string, rules: ReadonlyArray<OrganizerRule> = []): ClassifiedPrediction {
+export function classifyOrganizerPrediction(pickText: string, label: string, title: string, rules: ReadonlyArray<OrganizerRule> = [], numberAttributes: readonly NumberAttributeRow[] = []): ClassifiedPrediction {
   const sourceText = flat(`${title} ${label}`);
   let text = sourceText;
   for (const rule of rules.filter((item: OrganizerRule) => item.ruleType === 'gameplay_alias' && isVerifiedRule(item))) {
@@ -359,7 +361,10 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   let subPlay = '';
   let numbers: number[] = [];
   let reason: string | undefined;
-  const digitNumbers = parseNumbers(value);
+  // Parse the original tokenized value so separators such as the Chinese
+  // enumeration comma do not collapse `03、18、27` into one invalid run.
+  // A contiguous three-or-more digit run is still rejected by parseNumbers.
+  const digitNumbers = parseNumbers(rawValue);
 
   const sizeParityTokens = tokens.length > 0 && tokens.every((token) => /^(?:大|小)?(?:单|双)$/u.test(token));
   if (sizeParityTokens) {
@@ -372,20 +377,17 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
       for (const number of NUMBERS) {
         const parity = resolveFixedAttribute('单双', number);
         const parityOk = token.includes('单') ? parity === '单' : token.includes('双') ? parity === '双' : true;
-        // Size boundaries are source-defined in this project and therefore
-        // are not derived until an enabled verified size rule exists.
-        const sizeOk = !/[大小]/u.test(token);
+        const sizeValue = token.match(/[大小]/u)?.[0];
+        const sizeOk = sizeValue ? numberAttributes.some((row) => row.statuses['大小'] === 'verified' && row.values['大小'] === sizeValue && row.values['单双'] === parity) : true;
         if (parityOk && sizeOk) selected.add(number);
       }
     }
-    if (hasSize) {
-      reason = '号码大小边界未核验';
-      numbers = [];
-    } else {
-      numbers = [...selected].sort((a, b) => a - b);
-    }
+    if (hasSize && !hasVerifiedAttribute(numberAttributes, '大小')) reason = '号码大小边界未核验';
+    else numbers = [...selected].sort((a, b) => a - b);
   } else if (tokens.length > 0 && tokens.every((token) => /^[红蓝绿]波$/u.test(token))) {
-    gameplay = '波色'; subPlay = tokens.join('/'); reason = '波色规则未核验';
+    gameplay = '波色'; subPlay = tokens.join('/');
+    const selected = tokens.flatMap((token) => numbersForVerifiedAttribute(numberAttributes, '波色', token) ?? []);
+    if (!selected.length) reason = '波色规则未核验'; else numbers = [...new Set(selected)].sort((a, b) => a - b);
   } else if (tokens.length > 0 && tokens.every((token) => /^\d头$/u.test(token))) {
     gameplay = '头数'; subPlay = tokens.join('/');
     const heads = new Set(tokens.map((token) => Number(token.slice(0, -1))));
@@ -395,13 +397,23 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   } else if (tokens.length > 0 && tokens.every((token) => /^[金木水火土]$/u.test(token))) {
     gameplay = '五行'; subPlay = tokens.join('/'); reason = '年度五行映射规则未核验';
   } else if (/^\d+合$/u.test(value)) {
-    gameplay = '合数'; subPlay = value; reason = '合数规则未核验';
+    gameplay = '合数'; subPlay = value;
+    const target = value.slice(0, -1);
+    numbers = NUMBERS.filter((number) => resolveFixedAttribute('合数', number) === target);
+  } else if (/^合[单双]$/u.test(value)) {
+    gameplay = '合数单双'; subPlay = value;
+    numbers = NUMBERS.filter((number) => resolveFixedAttribute('合数单双', number) === value.slice(1));
   } else if (/^(?:前肖|后肖)[鼠牛虎兔龙蛇马羊猴鸡狗猪]+$/u.test(value) || /^(?:前肖|后肖)\+/.test(rawValue)) {
     gameplay = '前后肖'; subPlay = rawValue; reason = '前后肖规则未核验';
   } else if (/^[鼠牛虎兔龙蛇马羊猴鸡狗猪]+\+\d/.test(rawValue)) {
     gameplay = '生肖号码组合'; subPlay = rawValue; reason = '生肖与号码组合规则未核验';
   } else if (/^\d+(?:头|尾)(?:单|双)$/u.test(value)) {
-    gameplay = value.includes('尾') ? '尾数' : '头数'; subPlay = value; reason = '头数/尾数单双组合规则未核验';
+    gameplay = value.includes('尾') ? '尾数' : '头数'; subPlay = value;
+    const match = value.match(/^(\d+)(头|尾)(单|双)$/u);
+    if (match) {
+      const attribute = match[2] === '头' ? '头数' : '尾数';
+      numbers = NUMBERS.filter((number) => resolveFixedAttribute(attribute, number) === match[1] && resolveFixedAttribute('单双', number) === match[3]);
+    }
   } else if (/^\d+$/.test(value)) {
     numbers = digitNumbers;
     if (!numbers.length || numbers.some((number) => number < 1 || number > 49) || numbers.length !== digitNumbers.length) reason = '号码为空、越界或重复';
@@ -420,7 +432,8 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   } else if (/^[鼠牛虎兔龙蛇马羊猴鸡狗猪]+$/u.test(value)) {
     gameplay = '生肖';
     subPlay = `${/平特|平肖|平码肖|仲特平/u.test(text) ? '平特' : '生肖'}·${numberWords(value.length)}肖`;
-    reason = '年度生肖映射未核验';
+    const selected = [...new Set([...value].flatMap((zodiac) => numbersForVerifiedAttribute(numberAttributes, '生肖', zodiac) ?? []))];
+    if (!selected.length) reason = '年度生肖映射未核验'; else numbers = selected.sort((a, b) => a - b);
   } else if (/^(\d尾)+$/u.test(value)) {
     gameplay = '尾数';
     subPlay = `${gameplay}·${numberWords(digitNumbers.length)}尾`;
@@ -428,11 +441,26 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   } else if (/^[单双]$/u.test(value)) {
     gameplay = '单双'; subPlay = value; numbers = NUMBERS.filter((number) => value === resolveFixedAttribute('单双', number));
   } else if (/^(大|小)$/u.test(value)) {
-    gameplay = '大小'; subPlay = value; reason = '号码大小边界未核验';
-  } else if (/^[红蓝绿](波|单|双)$/u.test(value)) {
-    gameplay = '波色'; subPlay = value; reason = '波色规则未核验';
+    gameplay = '大小'; subPlay = value;
+    numbers = numbersForVerifiedAttribute(numberAttributes, '大小', value) ?? [];
+    if (!numbers.length) reason = '号码大小边界未核验';
+  } else if (/^[红蓝绿](?:波)?[大小][单双]$/u.test(value)) {
+    gameplay = '半半波'; subPlay = value;
+    numbers = numbersForVerifiedAttribute(numberAttributes, '半半波', value.replace('波', '')) ?? [];
+    if (!numbers.length) reason = '半半波规则未核验';
+  } else if (/^[红蓝绿](?:波)?[大小]$/u.test(value)) {
+    gameplay = '波色大小'; subPlay = value;
+    numbers = numbersForVerifiedAttribute(numberAttributes, '波色大小', value.replace('波', '')) ?? [];
+    if (!numbers.length) reason = '波色大小规则未核验';
+  } else if (/^[红蓝绿](?:波)?[单双]$/u.test(value)) {
+    const halfwave = /^[红蓝绿](?:波)?[单双]$/u.test(value);
+    gameplay = halfwave ? '半波' : '波色'; subPlay = value;
+    numbers = numbersForVerifiedAttribute(numberAttributes, '半波', value.replace('波', '')) ?? [];
+    if (!numbers.length) reason = '半波规则未核验';
   } else if (/^(家禽|野兽)$/u.test(value)) {
-    gameplay = '家禽野兽'; subPlay = value; reason = '年度生肖家禽野兽映射未核验';
+    gameplay = '家禽野兽'; subPlay = value;
+    numbers = numbersForVerifiedAttribute(numberAttributes, '家禽野兽', value) ?? [];
+    if (!numbers.length) reason = '年度生肖家禽野兽映射未核验';
   } else {
     gameplay = '待识别'; subPlay = '待识别'; direction = '待核'; reason = '未识别为受支持的玩法';
   }
@@ -442,13 +470,40 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   return { gameplay: canonicalGameplayName(gameplay), subPlay: subPlay || gameplay, direction, numbers: reason ? [] : numbers, reason };
 }
 
-function parseDrawNumbers(value: unknown): number[] {
-  if (typeof value !== 'string') return [];
+export interface OrganizerDrawResult {
+  regularNumbers: number[];
+  specialNumber?: number;
+  allNumbers: number[];
+  positioned: boolean;
+}
+
+type OrganizerDrawValue = number[] | OrganizerDrawResult;
+
+function normalizeDrawValues(values: unknown[]): number[] {
+  return [...new Set(values.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))].sort((a, b) => a - b);
+}
+
+function parseDrawResult(value: unknown): OrganizerDrawResult | undefined {
+  if (typeof value !== 'string') return undefined;
   try {
     const parsed = JSON.parse(value) as unknown;
-    const values = Array.isArray(parsed) ? parsed : parsed && typeof parsed === 'object' && Array.isArray((parsed as { numbers?: unknown }).numbers) ? (parsed as { numbers: unknown[] }).numbers : [];
-    return [...new Set(values.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))].sort((a, b) => a - b);
-  } catch { return []; }
+    if (Array.isArray(parsed)) {
+      const ordered = parsed.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49);
+      const allNumbers = normalizeDrawValues(ordered);
+      return allNumbers.length ? { regularNumbers: normalizeDrawValues(ordered.slice(0, 6)), specialNumber: ordered.length === 7 ? ordered[6] : undefined, allNumbers, positioned: ordered.length === 7 } : undefined;
+    }
+    if (!parsed || typeof parsed !== 'object') return undefined;
+    const object = parsed as Record<string, unknown>;
+    const regularValue = object.regularNumbers ?? object.frontSix ?? object.regular ?? object['平码'] ?? object['前六位'];
+    const specialValue = object.specialNumber ?? object.special ?? object['特码'] ?? object['第七位'];
+    const rawNumbers = Array.isArray(object.numbers) ? object.numbers : [];
+    const regularNumbers = Array.isArray(regularValue) ? normalizeDrawValues(regularValue) : [];
+    const specialCandidate = Number(specialValue);
+    const specialNumber = Number.isInteger(specialCandidate) && specialCandidate >= 1 && specialCandidate <= 49 ? specialCandidate : undefined;
+    if (regularNumbers.length && specialNumber !== undefined) return { regularNumbers, specialNumber, allNumbers: normalizeDrawValues([...regularNumbers, specialNumber]), positioned: true };
+    const allNumbers = normalizeDrawValues(rawNumbers);
+    return allNumbers.length ? { regularNumbers: [], allNumbers, positioned: false } : undefined;
+  } catch { return undefined; }
 }
 
 function stableGroupKey(article: OrganizerArticle, normalizedTitle: string): string {
@@ -463,8 +518,17 @@ function stableSeriesKey(article: OrganizerArticle, normalizedTitle: string, cla
   return `${stableGroupKey(article, normalizedTitle)}|${flat(canonicalGameplayName(classification.gameplay))}|${classification.direction}`;
 }
 
-function verifyRecord(record: OrganizerIssueRecord, drawNumbers: number[]): OrganizerIssueRecord {
+function numbersForDraw(record: OrganizerIssueRecord, drawValue: OrganizerDrawValue | undefined, gameplay?: string): number[] {
+  if (!drawValue) return [];
+  if (Array.isArray(drawValue)) return normalizeDrawValues(drawValue);
+  if (!drawValue.positioned) return [];
+  const special = /特码|特码|平特肖|平特尾|特肖|特尾/u.test(`${gameplay ?? ''}${record.sourceLabel}`);
+  return special && drawValue.specialNumber !== undefined ? [drawValue.specialNumber] : drawValue.regularNumbers;
+}
+
+function verifyRecord(record: OrganizerIssueRecord, drawValue: OrganizerDrawValue | undefined, gameplay?: string): OrganizerIssueRecord {
   if (record.mark === 'prediction' || record.mark === 'missing') return record;
+  const drawNumbers = numbersForDraw(record, drawValue, gameplay);
   if (!drawNumbers.length || !record.numbers.length) return { ...record, verificationStatus: 'unverified' };
   const hitCount = record.numbers.filter((number) => drawNumbers.includes(number)).length;
   const expectedHit = record.mark === 'observed' ? hitCount > 0 : hitCount === 0;
@@ -479,7 +543,7 @@ interface ClassifiedArticlePrediction extends OrganizerIssueIdentity {
   articleIds: number[];
 }
 
-export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>, currentIssue: number, rules: ReadonlyArray<OrganizerRule> = [], draws: ReadonlyMap<number | string, number[]> = new Map(), collectionStatuses: ReadonlyMap<string, OrganizerCollectionStatus> = new Map()): OrganizerSeriesResult[] {
+export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>, currentIssue: number, rules: ReadonlyArray<OrganizerRule> = [], draws: ReadonlyMap<number | string, OrganizerDrawValue> = new Map(), collectionStatuses: ReadonlyMap<string, OrganizerCollectionStatus> = new Map(), numberAttributes: readonly NumberAttributeRow[] = []): OrganizerSeriesResult[] {
   if (!Number.isSafeInteger(currentIssue) || currentIssue <= 0) throw new Error('current_issue_unavailable');
   const deduped = new Map<number, OrganizerArticle>();
   for (const article of articles) {
@@ -495,7 +559,7 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       ? parsed
       : [{ ...articleIssueIdentity(article, currentIssue), pickText: '', label: article.title, mark: 'unverified' }];
     for (const prediction of predictions) {
-      const classification = classifyOrganizerPrediction(prediction.pickText, prediction.label, normalizedTitle, rules);
+      const classification = classifyOrganizerPrediction(prediction.pickText, prediction.label, normalizedTitle, rules, numberAttributes);
       const identity = articleIssueIdentity(article, prediction.issueNo, prediction.issueKey, prediction.issueYear);
       candidates.push({ ...identity, article, prediction, classification, seriesKey: stableSeriesKey(article, normalizedTitle, classification), articleIds: [article.id] });
     }
@@ -548,7 +612,7 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       if (candidate) {
         const mark = isCurrent ? 'prediction' : candidate.prediction.mark;
         const verificationStatus = isCurrent ? 'not_applicable' : 'unverified';
-        records.push(verifyRecord({ issueNo: issue.issueNo, issueKey: issue.issueKey, issueEpoch: issue.issueEpoch, issueYear: issue.issueYear, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: candidate.articleIds }, draws.get(issue.issueKey) ?? draws.get(issue.issueNo) ?? []));
+        records.push(verifyRecord({ issueNo: issue.issueNo, issueKey: issue.issueKey, issueEpoch: issue.issueEpoch, issueYear: issue.issueYear, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: candidate.articleIds }, draws.get(issue.issueKey) ?? draws.get(issue.issueNo), candidate.classification.gameplay));
       } else if (isCurrent) {
         // A new effective issue without a collected article is not a real
         // record. Leave the slot absent so a later collection can add the
@@ -574,7 +638,7 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
   return output.sort((a, b) => a.columnId - b.columnId || a.normalizedTitle.localeCompare(b.normalizedTitle, 'zh-Hans') || a.gameplay.localeCompare(b.gameplay, 'zh-Hans'));
 }
 
-function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>, currentIssue: number, rules: ReadonlyArray<OrganizerRule> = [], draws: ReadonlyMap<number, number[]> = new Map(), collectionStatuses: ReadonlyMap<string, OrganizerCollectionStatus> = new Map()): OrganizerSeriesResult[] {
+function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>, currentIssue: number, rules: ReadonlyArray<OrganizerRule> = [], draws: ReadonlyMap<number, OrganizerDrawValue> = new Map(), collectionStatuses: ReadonlyMap<string, OrganizerCollectionStatus> = new Map(), numberAttributes: readonly NumberAttributeRow[] = []): OrganizerSeriesResult[] {
   if (!Number.isSafeInteger(currentIssue) || currentIssue <= 0) throw new Error('current_issue_unavailable');
   const deduped = new Map<string, OrganizerArticle>();
   for (const article of articles) {
@@ -609,7 +673,7 @@ function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>,
         .filter((block) => block.issueNo <= currentIssue)
         .sort((a, b) => b.issueNo - a.issueNo)[0];
     const currentPrediction = extractPrediction(currentBlock);
-    const classification = currentPrediction ? classifyOrganizerPrediction(currentPrediction.pickText, currentPrediction.label, normalizedTitle, rules) : { gameplay: '待识别', subPlay: '待识别', direction: '待核' as const, numbers: [], reason: '当期文章没有可识别预测行' };
+    const classification = currentPrediction ? classifyOrganizerPrediction(currentPrediction.pickText, currentPrediction.label, normalizedTitle, rules, numberAttributes) : { gameplay: '待识别', subPlay: '待识别', direction: '待核' as const, numbers: [], reason: '当期文章没有可识别预测行' };
     const byIssue = new Map<number, { record: OrganizerIssueRecord; article: OrganizerArticle }>();
     let earliestEvidenceIssue: number | undefined;
     for (const article of group.sort((a, b) => a.issueNo - b.issueNo || a.id - b.id)) {
@@ -617,7 +681,7 @@ function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>,
         if (block.issueNo > currentIssue) continue;
         const extracted = extractPrediction(block);
         if (!extracted) continue;
-        const typed = classifyOrganizerPrediction(extracted.pickText, extracted.label, normalizedTitle, rules);
+        const typed = classifyOrganizerPrediction(extracted.pickText, extracted.label, normalizedTitle, rules, numberAttributes);
         if (typed.gameplay !== classification.gameplay || typed.subPlay !== classification.subPlay || typed.direction !== classification.direction) continue;
         earliestEvidenceIssue = earliestEvidenceIssue === undefined ? block.issueNo : Math.min(earliestEvidenceIssue, block.issueNo);
         if (block.issueNo < currentIssue - 9) continue;
@@ -637,7 +701,7 @@ function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>,
     for (let offset = 0; offset < windowSpan; offset += 1) {
       const issue = currentIssue - offset;
       const existing = byIssue.get(issue);
-      if (existing) records.push({ ...verifyRecord(existing.record, draws.get(issue) ?? []), evidenceArticleIds: [...new Set(existing.record.evidenceArticleIds)] });
+      if (existing) records.push({ ...verifyRecord(existing.record, draws.get(issue), classification.gameplay), evidenceArticleIds: [...new Set(existing.record.evidenceArticleIds)] });
       else if (issue === currentIssue) records.push({ issueNo: issue, mark: 'unverified', pickText: '', numbers: [], sourceLabel: '', verificationStatus: 'unverified', evidenceArticleIds: [] });
       else if (issue < currentIssue) {
         const collectionStatus = collectionStatuses.get(`${current.sourceId}|${current.columnId}|${issue}`) ?? 'unknown';
@@ -712,6 +776,15 @@ async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number): Pr
     const catalog = buildDefaultRuleCatalog();
     return { catalog, numberAttributes: buildNumberAttributeRows([], year) };
   }
+}
+
+async function readCurrentOrganizerRuleYear(env: Pick<Env, 'DB'>): Promise<number | undefined> {
+  try {
+    const row = await withD1Retry(() => env.DB.prepare(`SELECT CAST(strftime('%Y', effective_at) AS INTEGER) AS year
+      FROM collection_issue_state WHERE lottery_id=? LIMIT 1`).bind(LOTTERY_ID).first<{ year?: number | null }>());
+    const year = Number(row?.year);
+    return Number.isSafeInteger(year) && year >= 2000 && year <= 2100 ? year : undefined;
+  } catch { return undefined; }
 }
 
 type OrganizerArticleSelection = { articleIds?: readonly number[]; seriesKeys?: readonly string[]; issueOnly?: number; minIssue?: number };
@@ -843,12 +916,12 @@ async function readCurrentOrganizerArticleIds(env: Pick<Env, 'DB'>, currentIssue
   return [...new Set((rows.results ?? []).map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0))];
 }
 
-async function readDraws(env: Pick<Env, 'DB'>, _currentIssue: number): Promise<Map<number | string, number[]>> {
+async function readDraws(env: Pick<Env, 'DB'>, _currentIssue: number): Promise<Map<number | string, OrganizerDrawValue>> {
   const rows = await withD1Retry(() => env.DB.prepare(`SELECT issue_no AS issueNo,draw_date AS drawDate,numbers_json AS numbersJson FROM issues WHERE lottery_id=? AND status='confirmed' ORDER BY COALESCE(draw_date,updated_at) DESC,id DESC LIMIT 12`).bind(LOTTERY_ID).all<Record<string, unknown>>());
-  const draws = new Map<number | string, number[]>();
+  const draws = new Map<number | string, OrganizerDrawValue>();
   for (const row of rows.results ?? []) {
-    const issueNo = Number(row.issueNo); const numbers = parseDrawNumbers(row.numbersJson);
-    if (!Number.isSafeInteger(issueNo) || !numbers.length) continue;
+    const issueNo = Number(row.issueNo); const numbers = parseDrawResult(row.numbersJson);
+    if (!Number.isSafeInteger(issueNo) || !numbers) continue;
     draws.set(issueNo, numbers);
     const year = Number(String(row.drawDate ?? '').slice(0, 4));
     if (Number.isSafeInteger(year) && year > 0) draws.set(`${year}-${issueNo}`, numbers);
@@ -1505,6 +1578,8 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       }
     }
     const rules = await readRules(env);
+    const ruleCatalogRead = await readOrganizerRuleCatalog(env, await readCurrentOrganizerRuleYear(env));
+    const numberAttributes = ruleCatalogRead.numberAttributes;
     const runTargeted = async (affectedSeriesKeys: string[], targetStage: string): Promise<OrganizerRunResult> => {
       const candidates = affectedSeriesKeys.length
         ? await readArticles(env, currentIssue, { seriesKeys: affectedSeriesKeys })
@@ -1514,7 +1589,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
       stage = `organize_${targetStage}`;
       const results = affectedSeriesKeys.length
-        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses)
+        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, numberAttributes)
         : [];
       stage = `persist_${targetStage}`;
       const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys });
@@ -1545,7 +1620,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       const draws = await readDraws(env, currentIssue);
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
       stage = 'organize_roll_window';
-      const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses);
+      const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, numberAttributes);
       stage = 'persist_roll_window';
       const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys, affectedArticleIds: [...currentArticleIds, ...changeState.articleIds, ...changeState.deletedArticleIds] });
       return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
@@ -1571,7 +1646,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
       stage = 'organize_incremental';
       const results = affectedSeriesKeys.length
-        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses)
+        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, numberAttributes)
         : [];
       stage = 'persist_incremental';
       const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys, affectedArticleIds: [...changeState.articleIds, ...changeState.deletedArticleIds] });
@@ -1584,7 +1659,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     const draws = await readDraws(env, currentIssue);
     const collectionStatuses = await readCollectionStatuses(env, currentIssue);
     stage = 'organize';
-    const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses);
+    const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, numberAttributes);
     stage = 'persist';
     await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: true });
     return { runId, currentIssue, articleCount: articles.length, seriesCount: results.length, completed: true };
@@ -1791,6 +1866,24 @@ async function readOrganizerFrequency(env: Pick<Env, 'DB'>, seriesIds?: readonly
   return legacyRows.results ?? [];
 }
 
+async function readOrganizerCurrentFrequency(env: Pick<Env, 'DB'>, currentIssue: number | undefined): Promise<Array<Record<string, unknown>>> {
+  if (!Number.isSafeInteger(currentIssue) || Number(currentIssue) <= 0) return [];
+  const rows = await env.DB.prepare(`SELECT r.series_id AS seriesId,s.gameplay,s.sub_play AS subPlay,s.direction,r.numbers_json AS numbersJson
+    FROM article_organizer_records r
+    JOIN article_organizer_series s ON s.id=r.series_id
+    WHERE r.mark='prediction' AND r.issue_no=? AND s.window_span=10 AND s.real_count=10 AND s.is_ready=1
+    ORDER BY s.gameplay,s.sub_play,s.direction,r.series_id`).bind(currentIssue).all<Record<string, unknown>>();
+  const output: Array<Record<string, unknown>> = [];
+  for (const row of rows.results ?? []) {
+    let numbers: unknown[] = [];
+    try { const parsed = JSON.parse(String(row.numbersJson ?? '[]')) as unknown; numbers = Array.isArray(parsed) ? parsed : []; } catch { numbers = []; }
+    for (const value of [...new Set(numbers.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))]) {
+      output.push({ seriesId: Number(row.seriesId), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: value, count: 1, issueNo: currentIssue });
+    }
+  }
+  return output;
+}
+
 export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, search: URLSearchParams): Promise<OrganizerData> {
   const currentIssue = await readEffectiveCurrentIssue(env);
   const tab = search.get('tab') ?? 'overview';
@@ -1837,7 +1930,7 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     ${seriesWhere.length ? `WHERE ${seriesWhere.join(' AND ')}` : ''}
     ORDER BY s.is_ready DESC,s.updated_at DESC`;
   const shouldReadRecords = tab === 'records' || tab === 'history';
-  const shouldReadCurrentPredictions = tab === 'overview' || tab === 'titles';
+  const shouldReadCurrentPredictions = tab === 'overview' || tab === 'titles' || tab === 'frequency';
   const [lastRun, series, records, rules, automaticEnabled, currentPredictions, availableColumns] = await Promise.all([
     env.DB.prepare('SELECT run_id AS runId,mode,status,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,error,started_at AS startedAt,finished_at AS finishedAt,change_summary_json AS changeSummary,rows_read AS rowsRead,rows_written AS rowsWritten,query_count AS queryCount,duration_ms AS durationMs FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1').first<Record<string, unknown>>(),
     env.DB.prepare(seriesSql).bind(...seriesBinds).all<Record<string, unknown>>(),
@@ -1863,8 +1956,9 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     })(),
     getOrganizerAutomaticSetting(env),
     shouldReadCurrentPredictions
-      ? env.DB.prepare(`SELECT r.series_id AS seriesId,r.pick_text AS pickText,r.numbers_json AS numbersJson
-        FROM article_organizer_records r WHERE r.mark='prediction' ORDER BY r.series_id`).all<Record<string, unknown>>()
+      ? env.DB.prepare(`SELECT r.series_id AS seriesId,r.issue_no AS issueNo,r.pick_text AS pickText,r.numbers_json AS numbersJson,s.gameplay,s.sub_play AS subPlay,s.direction
+        FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id
+        WHERE r.mark='prediction' AND r.issue_no=? ORDER BY r.series_id`).bind(currentIssue ?? -1).all<Record<string, unknown>>()
       : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
     env.DB.prepare('SELECT DISTINCT c.id,c.name FROM source_columns c JOIN article_organizer_series s ON s.column_id=c.id ORDER BY c.name,c.id').all<Record<string, unknown>>(),
   ]);
@@ -1872,8 +1966,6 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
   const ruleCatalogRead = tab === 'rules' ? await readOrganizerRuleCatalog(env, selectedRuleYear) : { catalog: [], numberAttributes: [] };
   const seriesRows = series.results ?? [];
   const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue);
-  const frequency = tab === 'frequency'
-    ? await readOrganizerFrequency(env, filterActive ? seriesRows.map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0) : undefined)
-    : [];
+  const frequency = tab === 'frequency' ? await readOrganizerCurrentFrequency(env, currentIssue) : [];
   return { currentIssue, lastRun, series: seriesRows, records: records.results ?? [], frequency, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
 }
