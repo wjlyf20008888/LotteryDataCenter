@@ -22,7 +22,9 @@ function localDatabase(sqlite = new DatabaseSync(':memory:')) {
       hook?.(sql);
       trace.push({ sql, args });
       const prepared = sqlite.prepare(sql);
-      const write = /^\s*(INSERT|UPDATE|DELETE)\b/iu.test(sql);
+      // Recheck materializes the visibility CTE before some writes.
+      const write = /^\s*(INSERT|UPDATE|DELETE)\b/iu.test(sql)
+        || (/^\s*WITH\b/iu.test(sql) && /\)\s*(INSERT|UPDATE|DELETE)\b/iu.test(sql));
       const results = prepared.columns().length ? prepared.all(...args) : [];
       const changes = write && prepared.columns().length
         ? Number(sqlite.prepare('SELECT changes() AS n').get()?.n ?? 0)

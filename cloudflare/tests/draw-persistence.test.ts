@@ -49,7 +49,7 @@ describe('draw persistence with local D1', () => {
     let candidateSql = '';
     const recording = {
       prepare(sql: string) {
-        if (sql.includes('WITH candidates AS')) candidateSql = sql;
+        if (sql.includes('candidates AS MATERIALIZED')) candidateSql = sql;
         return db.prepare(sql);
       },
       batch: db.batch.bind(db),
