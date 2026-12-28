@@ -32,6 +32,7 @@ const maxAttempts = 5;
 const token = () => crypto.randomUUID();
 
 function validate(issues: readonly AffectedDrawIssue[]): AffectedDrawIssue[] {
+
   if (issues.length > 10 || issues.some((i) => !Number.isSafeInteger(i.issueYear) || i.issueYear < 2000 || i.issueYear > 2100
     || !Number.isSafeInteger(i.issueNo) || i.issueNo < 1 || i.issueNo > 9999)) throw new Error('invalid_draw_recheck_scope');
   return [...new Map(issues.map((i) => [`${i.issueYear}:${i.issueNo}`, i])).values()];
@@ -75,7 +76,7 @@ async function startProgress(db: Database, row: DrawState): Promise<void> {
     db.prepare(`INSERT INTO draw_recheck_checkpoints
       (issue_id,draw_updated_at,corroboration_count,corroboration_updated_at,checked_at)
       SELECT id,'in_progress',0,NULL,? FROM issues WHERE id=?
-      ON CONFLICT(issue_id) DO NOTHING`).bind(`start:${token()}`, row.id),
+      ON CONFLICT(issue_id) DO NOTHING RETURNING issue_id`).bind(`start:${token()}`, row.id),
     db.prepare(`INSERT INTO draw_recheck_progress
     (issue_id,issue_no,generation,cursor_id,upper_id,draw_updated_at,corroboration_count,corroboration_updated_at,checkpoint_at)
     VALUES(?,?,?,0,COALESCE((SELECT max(id) FROM article_organizer_records),0),?,?,?,
@@ -114,12 +115,13 @@ async function finishProgress(db: Database, id: number, generation: string, owne
         AND (SELECT max(c.reviewed_at) FROM draw_source_corroborations c WHERE ${evidenceMatch}) IS g.corroboration_updated_at
       ON CONFLICT(issue_id) DO UPDATE SET draw_updated_at=excluded.draw_updated_at,
         corroboration_count=excluded.corroboration_count,corroboration_updated_at=excluded.corroboration_updated_at,
-        checked_at=excluded.checked_at`).bind(checkedAt, id, generation, owner),
+        checked_at=excluded.checked_at RETURNING issue_id`).bind(checkedAt, id, generation, owner),
     db.prepare(`DELETE FROM draw_recheck_progress WHERE issue_id=? AND generation=? AND lease_owner=?
       AND EXISTS (SELECT 1 FROM draw_recheck_checkpoints WHERE issue_id=? AND checked_at=?)`)
       .bind(id, generation, owner, id, checkedAt),
   ]);
-  if (result.some((r) => !r.success || r.meta.changes !== 1)) throw new Error('draw_recheck_checkpoint_changed');
+  if (!result[0]?.success || result[0].results?.length !== 1 || !result[1]?.success || result[1].meta.changes !== 1)
+    throw new Error('draw_recheck_checkpoint_changed');
 }
 
 // Organizer triggers also invalidate checkpoints for our own identity

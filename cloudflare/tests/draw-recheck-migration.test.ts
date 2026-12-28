@@ -42,7 +42,7 @@ function fixture() {
   return { db, cache, checkpoint };
 }
 
-describe('0037/0038 evidence invalidation and recheck progress', () => {
+describe('0038/0039 evidence invalidation and recheck progress', () => {
   it('upgrades a populated 0036 database without rerunning or replacing its dependency indexes', () => {
     const db = new DatabaseSync(':memory:');
     const dir = new URL('../migrations/', import.meta.url);
@@ -64,7 +64,7 @@ describe('0037/0038 evidence invalidation and recheck progress', () => {
         INSERT INTO draw_year_contexts(record_id,issue_year,snapshot_ids,token,sequence_dependencies)
         VALUES(1,2026,'[]','ready','[{"issueId":1,"issueNo":360}]');`);
       const before = db.prepare('SELECT * FROM draw_year_context_dependencies').all();
-      for (const name of ['0037_draw_year_evidence_cache.sql', '0038_draw_recheck_progress.sql']) {
+      for (const name of ['0038_draw_year_evidence_cache.sql', '0039_draw_recheck_progress.sql']) {
         expect(files).toContain(name);
         db.exec(readFileSync(new URL(name, dir), 'utf8'));
       }

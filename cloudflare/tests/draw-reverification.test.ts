@@ -29,8 +29,9 @@ function fixture() {
   if (contextStart < 0) throw new Error('draw_context_migration_missing');
   sqlite.exec(contextMigration.slice(contextStart));
   sqlite.exec(readFileSync(new URL('../migrations/0036_draw_sequence_dependencies.sql', import.meta.url), 'utf8'));
-  sqlite.exec(readFileSync(new URL('../migrations/0037_draw_year_evidence_cache.sql', import.meta.url), 'utf8'));
-  sqlite.exec(readFileSync(new URL('../migrations/0038_draw_recheck_progress.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0037_draw_sequence_bounds.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0038_draw_year_evidence_cache.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0039_draw_recheck_progress.sql', import.meta.url), 'utf8'));
   sqlite.prepare('INSERT INTO sources VALUES(1,?)').run(LOTTERY_ID);
   sqlite.prepare(`INSERT INTO articles(id,lottery_id,collected_at,updated_at,content_hash,source_id,title,source_column_id,source_article_id) VALUES(1,?,?,?,?,1,'fixture',1,'article-1')`).run(LOTTERY_ID, '2026-12-20T01:00:00Z', '2026-12-20T01:00:00Z', 'hash');
   let nextId = 0;
@@ -64,6 +65,8 @@ function fixture() {
   let beforeBatch: (() => void) | undefined;
   let reads = 0;
   let contextClaims = 0;
+  const writes: Array<{ sql: string; changes: number; rows: number }> = [];
+
   const db = {
     prepare(sql: string) {
       return { bind(...params: SQLInputValue[]) { return { sql, params, async all() {
@@ -73,23 +76,45 @@ function fixture() {
     async batch(statements: Array<{ sql: string; params: SQLInputValue[] }>) {
       contextClaims += statements.filter(({ sql }) => /INSERT INTO draw_year_contexts/u.test(sql)).length;
       if (statements.some(({ sql }) => /(?:UPDATE article_organizer_records AS r|INSERT INTO article_organizer_draw_pre_evidence|INSERT INTO article_organizer_draw_checks|DELETE FROM article_organizer_draw_checks)/u.test(sql))) beforeBatch?.();
-      return statements.map(({ sql, params }) => {
-        const statement = sqlite.prepare(sql);
-        if (statement.columns().length) {
-          const results = statement.all(...params);
-          return { success: true, results, meta: { changes: results.length } };
-        }
-        const changes = Number(statement.run(...params).changes);
-        return { success: true, results: [], meta: { changes } };
-      });
+      sqlite.exec('BEGIN');
+      try {
+        const results = statements.map(({ sql, params }) => {
+          const before = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n);
+          const results = sqlite.prepare(sql).all(...params);
+          const changes = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n) - before;
+          writes.push({ sql, changes, rows: results.length });
+          return { success: true, results, meta: { changes } };
+        });
+        sqlite.exec('COMMIT');
+        return results;
+      } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
     },
   } as unknown as Pick<D1Database, 'prepare' | 'batch'>;
   const result = (id: number) => sqlite.prepare('SELECT verification_status,verified_hit_count,evidence_json,issue_year FROM article_organizer_records WHERE id=?').get(id);
-  return { sqlite, db, record, snapshot, addSnapshot, draw, result, reads: () => reads, contextClaims: () => contextClaims,
+  return { sqlite, db, record, snapshot, addSnapshot, draw, result, writes, reads: () => reads, contextClaims: () => contextClaims,
     onBatch: (fn: () => void) => { beforeBatch = fn; } };
 }
 
 describe('affected draw reverification', () => {
+  it('counts the returned record once even when a trigger adds changes', async () => {
+    const f = fixture();
+    try {
+      const id = f.record();
+      f.draw(2026, 361);
+      f.sqlite.exec(`CREATE TABLE verification_audit (record_id INTEGER);
+        CREATE TRIGGER audit_verification AFTER UPDATE OF verification_status ON article_organizer_records
+        BEGIN INSERT INTO verification_audit VALUES(NEW.id),(NEW.id); END;`);
+      expect(await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }]))
+        .toMatchObject({ updated: 1, concurrentChanges: 0 });
+      expect(f.result(id)?.verification_status).toBe('verified_hit');
+      const write = f.writes.find((w) => w.sql.includes('SET verification_status='));
+      expect(write).toMatchObject({ rows: 1 });
+      expect(write!.changes).toBeGreaterThan(1);
+      expect(f.sqlite.prepare('SELECT count(*) AS n FROM verification_audit').get()?.n).toBe(2);
+    } finally { f.sqlite.close(); }
+  });
+
+
   function anchoredFixture() {
     const f = fixture();
     const id = f.record({ year: null, no: 361 });
@@ -166,7 +191,7 @@ describe('affected draw reverification', () => {
   it('claims only the selected nonadjacent records in bounded context batches', async () => {
     const f = fixture();
     try {
-      const all = Array.from({ length: 40 }, () => f.record());
+      const all = Array.from({ length: 102 }, () => f.record());
       const selected = all.filter((_, index) => index % 2 === 0);
       f.draw(2026, 361);
       await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }], { recordIds: selected });

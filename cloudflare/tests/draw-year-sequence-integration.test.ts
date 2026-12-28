@@ -9,7 +9,7 @@ function fixture() {
   const sql = new DatabaseSync(':memory:');
   const dir = new URL('../migrations/', import.meta.url);
   const files = readdirSync(dir).filter((f) => f.endsWith('.sql')).sort();
-  for (const required of ['0036_draw_sequence_dependencies.sql', '0037_draw_year_evidence_cache.sql', '0038_draw_recheck_progress.sql']) {
+  for (const required of ['0036_draw_sequence_dependencies.sql', '0037_draw_sequence_bounds.sql', '0038_draw_year_evidence_cache.sql', '0039_draw_recheck_progress.sql']) {
     if (!files.includes(required)) throw new Error(`missing_migration:${required}`);
   }
   try {
@@ -56,9 +56,11 @@ function fixture() {
         sql.exec('BEGIN');
         try {
           const result = statements.map((s) => {
-            const stmt = sql.prepare(s.query);
-            if (stmt.columns().length) { const results = stmt.all(...s.params); return { success: true, results, meta: { changes: results.length } }; }
-            return { success: true, results: [], meta: { changes: Number(stmt.run(...s.params).changes) } };
+            const before = Number(sql.prepare('SELECT total_changes() AS n').get()?.n);
+            const results = sql.prepare(s.query).all(...s.params);
+            const changes = Number(sql.prepare('SELECT total_changes() AS n').get()?.n) - before;
+            return { success: true, results, meta: { changes } };
+
           });
           sql.exec('COMMIT');
           return result;
@@ -73,14 +75,28 @@ function fixture() {
 }
 
 describe('draw sequence integration on migrated SQLite', () => {
-  it('rechecks legacy NULL dependencies and indexes every same-number ID, including the pending target', async () => {
+  it('publishes the returned context even when triggers add changes', async () => {
+    const f = fixture();
+    try {
+      f.sql.exec(`CREATE TABLE context_audit (record_id INTEGER);
+        CREATE TRIGGER audit_context_claim AFTER INSERT ON draw_year_contexts
+        BEGIN INSERT INTO context_audit VALUES(NEW.record_id),(NEW.record_id); END;
+        CREATE TRIGGER audit_context_update AFTER UPDATE ON draw_year_contexts
+        BEGIN INSERT INTO context_audit VALUES(NEW.record_id),(NEW.record_id); END;`);
+      await f.run();
+      expect(f.context()).toMatchObject({ token: 'ready', issue_year: 2026 });
+      expect(Number(f.sql.prepare('SELECT count(*) AS n FROM context_audit').get()?.n)).toBeGreaterThanOrEqual(4);
+    } finally { f.sql.close(); }
+  });
+
+  it('rechecks legacy NULL dependencies and bounds every same-number ID, including the pending target', async () => {
     const f = fixture();
     try {
       f.sql.exec("INSERT INTO draw_year_contexts(record_id,issue_year,snapshot_ids,token) VALUES(1,2025,'[]','ready')");
       await f.run();
       expect(f.context()?.issue_year).toBe(2026);
       expect(f.context()?.token).toBe('ready');
-      const deps = f.sql.prepare('SELECT issue_id,issue_no FROM draw_year_context_dependencies WHERE record_id=1 ORDER BY issue_id').all();
+      const deps = f.sql.prepare(`SELECT json_extract(j.value,'$.issueId') AS issue_id,json_extract(j.value,'$.issueNo') AS issue_no FROM draw_year_contexts c,json_each(c.sequence_dependencies) j WHERE c.record_id=1 ORDER BY issue_id`).all();
       expect(deps.map((d) => [d.issue_id, d.issue_no])).toEqual([[1,361],[2,360],[3,359],[4,362]]);
       expect(f.sql.prepare('SELECT count(*) n FROM draw_year_contexts WHERE record_id=2').get()?.n).toBe(0);
       f.sql.exec("INSERT INTO issues(id,lottery_id,issue_year,issue_no,status,created_at,updated_at) VALUES(5,'new_macau_mark_six',2025,362,'pending','t','t')");
@@ -156,7 +172,7 @@ describe('draw sequence integration on migrated SQLite', () => {
       f.sql.exec('DELETE FROM issues WHERE id=4');
       await f.run();
       expect(f.context()).toMatchObject({ token: 'ready', issue_year: null });
-      expect(f.sql.prepare('SELECT issue_id,issue_no FROM draw_year_context_dependencies WHERE record_id=1 AND issue_no=362').get())
+      expect(f.sql.prepare(`SELECT json_extract(j.value,'$.issueId') AS issue_id,json_extract(j.value,'$.issueNo') AS issue_no FROM draw_year_contexts c,json_each(c.sequence_dependencies) j WHERE c.record_id=1 AND json_extract(j.value,'$.issueNo')=362`).get())
         .toMatchObject({ issue_id: null, issue_no: 362 });
       const writes = f.writes();
       await f.run();
@@ -179,7 +195,7 @@ describe('draw sequence integration on migrated SQLite', () => {
         f.sql.exec('DELETE FROM article_organizer_evidence_snapshots WHERE record_id=1');
         await f.run();
         expect(f.context()).toMatchObject({ token: 'ready', issue_year: null });
-        expect(f.sql.prepare('SELECT issue_no FROM draw_year_context_dependencies WHERE record_id=1 ORDER BY issue_no').all().map((r) => r.issue_no))
+        expect(f.sql.prepare(`SELECT json_extract(j.value,'$.issueNo') AS issue_no FROM draw_year_contexts c,json_each(c.sequence_dependencies) j WHERE c.record_id=1 ORDER BY issue_no`).all().map((r) => r.issue_no))
           .toEqual([359,360,361,362]);
         const writes = f.writes();
         await f.run();

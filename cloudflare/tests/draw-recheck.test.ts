@@ -170,4 +170,44 @@ describe('stored draw recheck checkpoints', () => {
       WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=?`).bind(LOTTERY_ID, key.issueYear, key.issueNo).first<{checked_at: string}>();
     expect(checkpoint?.checked_at).toBe('organizer:race');
   }, 30_000);
+  it('uses returned checkpoint rows even when triggers perform additional writes', async () => {
+    const db = local.env.DB;
+    const key = { issueYear: 2026, issueNo: 347 };
+    await persistDrawResult(db, { ...key, lotteryId: LOTTERY_ID, drawDate: '2026-12-17',
+      numbers: [1,2,3,4,5,6,49], source: 'test:trigger', sourceVerified: false });
+    await db.prepare('CREATE TABLE fixture_checkpoint_writes (issue_id INTEGER NOT NULL)').run();
+    try {
+      for (const action of ['INSERT', 'UPDATE']) {
+        await db.prepare(`CREATE TRIGGER fixture_checkpoint_${action} AFTER ${action} ON draw_recheck_checkpoints
+          BEGIN INSERT INTO fixture_checkpoint_writes(issue_id) VALUES(NEW.issue_id); END`).run();
+      }
+      let triggerInclusiveResults = 0;
+      const triggerInclusiveDb = {
+        prepare: db.prepare.bind(db),
+        async batch(statements: D1PreparedStatement[]) {
+          const results = await db.batch(statements);
+          return results.map((result) => {
+            if (result.results?.length === 1 && Object.hasOwn(result.results[0] as object, 'issue_id')) {
+              // Model D1 metadata that includes the trigger's additional write.
+              triggerInclusiveResults++;
+              return { ...result, meta: { ...result.meta, changes: 2 } };
+            }
+            return result;
+          });
+        },
+      } as unknown as Pick<D1Database, 'prepare' | 'batch'>;
+      expect(await recheckStoredDraws(triggerInclusiveDb, [key])).toMatchObject({ checkedIssues: 1 });
+      expect(await recheckStoredDraws(triggerInclusiveDb, [key])).toMatchObject({ skippedIssues: 1 });
+      expect(await recheckStoredDraws(triggerInclusiveDb, [key], true)).toMatchObject({ checkedIssues: 1 });
+      expect(triggerInclusiveResults).toBe(2);
+      const writes = await db.prepare(`SELECT count(*) AS n FROM fixture_checkpoint_writes w
+        JOIN draw_results d ON d.id=w.issue_id WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=?`)
+        .bind(LOTTERY_ID, key.issueYear, key.issueNo).first<{ n: number }>();
+      // Claims live in the progress table; each completed run writes one checkpoint.
+      expect(writes?.n).toBe(2);
+    } finally {
+      for (const action of ['INSERT', 'UPDATE']) await db.prepare(`DROP TRIGGER IF EXISTS fixture_checkpoint_${action}`).run();
+      await db.prepare('DROP TABLE fixture_checkpoint_writes').run();
+    }
+  }, 30_000);
 });

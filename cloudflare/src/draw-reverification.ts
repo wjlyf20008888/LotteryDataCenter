@@ -5,7 +5,48 @@ import { resolveAnchoredSequence, type SequenceState } from './draw-sequence-evi
 import { parseDrawNumbersJson, toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { DrawScope, PredictionRecord, VerificationResult } from './lottery-verification-model';
 import { canonicalGameplayName } from './article-organizer-rule-library';
-import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
+import { durableOrganizerClosureSql, hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
+
+
+/** Materialize the closure relation once per statement to keep D1 expression
+ * depth bounded when visibility is combined with the verification fences. */
+function prepareRecheck(db: Pick<D1Database, 'prepare'>, sql: string): D1PreparedStatement {
+  const visibility = visibleOrganizerSeries('vs', true);
+  if (!sql.includes(visibility)) return db.prepare(sql);
+  const query = sql.replaceAll(visibility, 'vs.id NOT IN (SELECT duplicate_id FROM recheck_hidden_series)');
+  const cte = `recheck_hidden_series AS MATERIALIZED (${durableOrganizerClosureSql()})`;
+  const full = /^\s*WITH\s/i.test(query)
+    ? query.replace(/^\s*WITH\s/i, `WITH ${cte}, `)
+    : `WITH ${cte} ${query}`;
+  return db.prepare(full);
+}
+
+// Split only top-level conjunctions. Indentation also occurs inside correlated
+// subqueries, where splitting would change the SQL expression and its binds.
+function topLevelConjunctions(sql: string): string[] {
+  const parts: string[] = [];
+  let depth = 0, start = 0, quoted = false;
+  for (let i = 0; i < sql.length; i++) {
+    if (sql[i] === "'") {
+      if (quoted && sql[i + 1] === "'") { i++; continue; }
+      quoted = !quoted;
+    } else if (!quoted) {
+      if (sql[i] === '(') depth++;
+      else if (sql[i] === ')') depth--;
+      else if (depth === 0 && /\s/u.test(sql[i])) {
+        const separator = /^\s+AND\s+/u.exec(sql.slice(i));
+        if (separator) {
+          parts.push(sql.slice(start, i).trim());
+          i += separator[0].length - 1;
+          start = i + 1;
+        }
+      }
+    }
+  }
+  if (depth !== 0 || quoted) throw new Error('invalid_draw_recheck_guard');
+  parts.push(sql.slice(start).trim());
+  return parts;
+}
 
 /** Draw identity shared with draw_results. Organizer issue_key formats can differ. */
 export interface AffectedDrawIssue {
@@ -197,7 +238,7 @@ const CORROBORATION_JSON = (id: string) => `(SELECT json_group_array(json_object
 
 async function readCorroborations(db: Database, ids: number[]): Promise<Map<number, string>> {
   if (!ids.length) return new Map();
-  const result = await db.prepare(`SELECT k.value AS id,${CORROBORATION_JSON('k.value')} AS evidence
+  const result = await prepareRecheck(db, `SELECT k.value AS id,${CORROBORATION_JSON('k.value')} AS evidence
     FROM json_each(?) k`).bind(JSON.stringify(ids)).all<{ id: number; evidence: string }>();
   return new Map((result.results ?? []).map((row) => [row.id, row.evidence]));
 }
@@ -256,7 +297,7 @@ function withdrawOwnedResult(db: Database, row: StoredRow): D1PreparedStatement 
   const drawState = row.drawId === null ? null : JSON.stringify([
     row.drawId, row.drawSourceVerified, row.drawDate, row.drawTime, row.drawNumbers, row.drawSource, row.drawUpdatedAt,
   ]);
-  return db.prepare(`UPDATE article_organizer_records AS r
+  return prepareRecheck(db, `UPDATE article_organizer_records AS r
     SET verification_status='unverified',verified_hit_count=NULL,updated_at=?
     WHERE r.id=? AND r.updated_at=? AND r.verification_status=? AND r.verified_hit_count IS ?
       AND EXISTS (SELECT 1 FROM article_organizer_draw_pre_evidence p
@@ -330,7 +371,7 @@ const articleProofWithContext = ARTICLE_PROOF.replace(/\)\s*$/u, ` AND ${timingY
 // 0033 invalidate the cache on changes to any input used by PROVEN_YEAR.
 async function ensureYearEvidence(db: Database, scope: ReturnType<typeof candidateScope>): Promise<void> {
   await prepareDrawYearContexts(db, scope.issues, scope.range, resolveDrawCorroboration);
-  const result = await db.batch([db.prepare(`INSERT INTO article_organizer_year_evidence_cache
+  const result = await db.batch([prepareRecheck(db, `INSERT INTO article_organizer_year_evidence_cache
       (record_id,issue_no,resolved_year,valid)
     SELECT r.id,r.issue_no,${provenYearWithContext},1 FROM article_organizer_records r
     WHERE ${scope.sql} AND ${eligibleRecord}
@@ -361,13 +402,13 @@ const timeForSequence = zonedTime;
 // The confirmed collection-state anchor can resolve cases where the public
 // three-result proof cannot. Only unresolved records use this fenced fallback.
 async function resolveSequenceYears(db: Database, scope: ReturnType<typeof candidateScope>): Promise<void> {
-  const pending = await db.prepare(`SELECT r.id AS recordId,y.revision FROM article_organizer_records r
+  const pending = await prepareRecheck(db, `SELECT r.id AS recordId,y.revision FROM article_organizer_records r
     JOIN article_organizer_year_evidence_cache y ON y.record_id=r.id
     WHERE ${scope.sql} AND y.valid=1 AND y.resolved_year IS NULL AND y.sequence_checked=0`)
     .bind(...scope.values).all<{ recordId: number; revision: number }>();
   const versions = pending.results ?? [];
   if (!versions.length) return;
-  const snapshots = await db.prepare(`SELECT r.id AS recordId,y.revision,r.issue_no AS issueNo,r.issue_year AS issueYear,
+  const snapshots = await prepareRecheck(db, `SELECT r.id AS recordId,y.revision,r.issue_no AS issueNo,r.issue_year AS issueYear,
     r.issue_key AS issueKey,r.issue_epoch AS issueEpoch,r.pick_text AS pick,r.numbers_json AS recordNumbers,
     e.id AS snapshotId,e.issue_year AS snapshotYear,e.body_fragment AS fragment,e.raw_title AS rawTitle,
     e.pick_text AS snapshotPick,e.numbers_json AS snapshotNumbers,e.article_id AS articleId,
@@ -385,18 +426,18 @@ async function resolveSequenceYears(db: Database, scope: ReturnType<typeof candi
     return;
   }
   const articleIds = [...new Set(rows.flatMap(r => r.articleId === null ? [] : [r.articleId]))];
-  const articles = await db.prepare(`SELECT id,source_id AS sourceId,source_column_id AS columnId,issue_no AS issueNo,
+  const articles = await prepareRecheck(db, `SELECT id,source_id AS sourceId,source_column_id AS columnId,issue_no AS issueNo,
     title,body_text AS body,source_article_id AS sourceArticleId,source_url AS sourceUrl,collected_at AS collectedAt,
     updated_at AS updatedAt,content_hash AS hash FROM articles WHERE id IN (SELECT value FROM json_each(?))`)
     .bind(JSON.stringify(articleIds)).all<SequenceArticle>();
   const byArticle = new Map((articles.results ?? []).map(a => [a.id, a]));
-  const states = await db.prepare(`SELECT issue_no AS issueNo,latest_draw_issue AS latestDraw,open_time AS openTime,
+  const states = await prepareRecheck(db, `SELECT issue_no AS issueNo,latest_draw_issue AS latestDraw,open_time AS openTime,
     observed_at AS observedAt,status,source FROM collection_issue_state WHERE lottery_id=?`)
     .bind(LOTTERY_ID).all<SequenceState>();
   const state = states.results?.[0];
   const opened = state ? timeForSequence(state.openTime) : undefined;
   const year = opened === undefined ? 0 : Number(new Date(opened + 8 * 3_600_000).toISOString().slice(0, 4));
-  const draws = state && year ? await db.prepare(`SELECT id,lottery_id AS lotteryId,issue_year AS issueYear,
+  const draws = state && year ? await prepareRecheck(db, `SELECT id,lottery_id AS lotteryId,issue_year AS issueYear,
     issue_no AS issueNo,draw_date AS drawDate,draw_time AS drawTime,numbers_json AS numbersJson,source_ref AS sourceRef
     FROM draw_results WHERE lottery_id=? AND issue_year=? AND issue_no BETWEEN ? AND ?`)
     .bind(LOTTERY_ID, year, Math.max(1, state.latestDraw - 10), state.latestDraw).all<SequenceDraw>() : null;
@@ -421,7 +462,7 @@ async function resolveSequenceYears(db: Database, scope: ReturnType<typeof candi
     const payload = JSON.stringify(resolved.slice(i, i + 50).map(({ row, article, year }) => ({
       ...row, year, articleUpdated: article.updatedAt, articleHash: article.hash, articleTitle: article.title, collectedAt: article.collectedAt,
     })));
-    const [write] = await db.batch([db.prepare(`UPDATE article_organizer_year_evidence_cache AS y
+    const [write] = await db.batch([prepareRecheck(db, `UPDATE article_organizer_year_evidence_cache AS y
       SET resolved_year=json_extract(j.value,'$.year'),sequence_checked=1 FROM json_each(?) j
       WHERE y.record_id IN (SELECT json_extract(value,'$.recordId') FROM json_each(?))
         AND y.record_id=json_extract(j.value,'$.recordId') AND y.revision=json_extract(j.value,'$.revision')
@@ -442,7 +483,7 @@ async function resolveSequenceYears(db: Database, scope: ReturnType<typeof candi
 
 async function markSequenceChecked(db: Database, versions: Array<{ recordId: number; revision: number }>): Promise<void> {
   for (let i = 0; i < versions.length; i += 100) {
-    const marked = await db.batch([db.prepare(`UPDATE article_organizer_year_evidence_cache SET sequence_checked=1
+    const marked = await db.batch([prepareRecheck(db, `UPDATE article_organizer_year_evidence_cache SET sequence_checked=1
       WHERE valid=1 AND resolved_year IS NULL AND sequence_checked=0 AND (record_id,revision) IN (
         SELECT json_extract(value,'$.recordId'),json_extract(value,'$.revision') FROM json_each(?))`)
       .bind(JSON.stringify(versions.slice(i, i + 100)))]);
@@ -485,7 +526,7 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
     const keys = JSON.stringify(chunk);
     const scope = candidateScope(chunk, ids, options.recordRange, hasClosure);
     await ensureYearEvidence(db, scope);
-    const candidates = await db.prepare(`WITH candidates AS MATERIALIZED (
+    const candidates = await prepareRecheck(db, `WITH candidates AS MATERIALIZED (
       SELECT r.*,y.resolved_year FROM article_organizer_records r
       JOIN article_organizer_year_evidence_cache y ON y.record_id=r.id AND y.valid=1
       WHERE ${scope.sql}
@@ -516,7 +557,7 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
         json_extract(value,'$.issueEpoch') AS issueEpoch,json_extract(value,'$.issueNo') AS issueNo,
         json_extract(value,'$.resolvedYear') AS year,json_extract(value,'$.numbersJson') AS numbersJson,
         json_extract(value,'$.pickText') AS pickText,json_extract(value,'$.updatedAt') AS updatedAt FROM json_each(?)`;
-      const [write] = await db.batch([db.prepare(`UPDATE article_organizer_records AS r
+      const [write] = await db.batch([prepareRecheck(db, `UPDATE article_organizer_records AS r
         SET issue_year=i.year,issue_key=printf('%d-%d',i.year,i.issueNo),updated_at=?,
           verification_status='unverified',verified_hit_count=NULL FROM (${input}) i
         WHERE r.id IN (SELECT json_extract(value,'$.id') FROM json_each(?)) AND r.id=i.recordId
@@ -538,6 +579,7 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
         result.concurrentChanges += batch.length - changed;
         // Retry the group idempotently so a concurrent change is never lost.
         for (const row of batch) retryIds.add(row.id);
+
       }
     }
   }
@@ -611,7 +653,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     await ensureYearEvidence(db, scope);
     // Materialize the bounded issue candidates so the legacy-year aggregate
     // is evaluated once per record instead of being expanded at each join.
-    const rows = await db.prepare(`WITH candidates AS MATERIALIZED (
+    const rows = await prepareRecheck(db, `WITH candidates AS MATERIALIZED (
       SELECT r.*,y.resolved_year FROM article_organizer_records r
       JOIN article_organizer_year_evidence_cache y ON y.record_id=r.id AND y.valid=1
       WHERE ${scope.sql} AND ${eligibleRecord})
@@ -678,7 +720,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         if (corroboration === 'conflict') {
           // Remove only a stale provisional comparison for this exact draw.
           if (row.checkSourceUnverified === 1 && row.drawId !== null) {
-            updates.push({ id: row.id, kind: 'cleanup', statement: db.prepare(`DELETE FROM article_organizer_draw_checks
+            updates.push({ id: row.id, kind: 'cleanup', statement: prepareRecheck(db, `DELETE FROM article_organizer_draw_checks
               WHERE record_id=? AND source_unverified=1 AND EXISTS (SELECT 1 FROM draw_results d
                 WHERE d.id=? AND d.lottery_id=? AND d.issue_year=? AND d.issue_no=? AND d.source_verified IS ?
                   AND d.draw_date IS ? AND d.numbers_json IS ? AND d.updated_at IS ?
@@ -737,7 +779,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
       const timingParams = snapshotBefore
         ? [row.timingSnapshotId, row.resolvedYear, row.timingCapturedAt]
         : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash];
-      const guard = `r.id=? AND r.series_id=? AND r.issue_key=? AND r.issue_no=? AND r.issue_year IS ? AND r.issue_epoch IS ?
+      const guardText = `r.id=? AND r.series_id=? AND r.issue_key=? AND r.issue_no=? AND r.issue_year IS ? AND r.issue_epoch IS ?
           AND r.mark=? AND r.numbers_json=? AND r.source_label=? AND r.evidence_json=? AND r.pick_text=? AND r.article_id IS ?
           AND r.verification_status=? AND r.verified_hit_count IS ? AND r.updated_at=?
           AND ${currentYear('?')} AND ${scope.visible}
@@ -750,6 +792,10 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             AND d.draw_date IS ? AND d.numbers_json IS ? AND d.source_ref IS ? AND d.updated_at IS ? AND d.draw_time IS ?
             ${sourceUnverified ? `AND ${CORROBORATION_JSON('d.id')}=?` : ''})
           AND ${timingGuard}`;
+      const guardParts = topLevelConjunctions(guardText);
+      const balance = (parts: string[]): string => parts.length === 1 ? `(${parts[0]})` :
+        `(${balance(parts.slice(0, Math.floor(parts.length / 2)))} AND ${balance(parts.slice(Math.floor(parts.length / 2)))})`;
+      const guard = balance(guardParts);
       const guardParams = [row.id, row.seriesId, row.issueKey, row.issueNo, row.issueYear,
           row.issueEpoch, row.mark, row.numbersJson, row.sourceLabel, row.evidenceJson, row.pickText, row.articleId,
           row.verificationStatus, row.verifiedHitCount, row.recordUpdatedAt, row.resolvedYear, row.resolvedYear, row.resolvedYear,
@@ -758,8 +804,8 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
           row.drawDate, row.drawNumbers, row.drawSource, row.drawUpdatedAt, row.drawTime, ...(sourceUnverified ? [evidenceJson] : [])];
       if (needsDemotion) {
         // Retry the record after withdrawing only our own stale original result.
-        const demoteGuard = guard.replace(`AND ${timingGuard}`, '');
-        updates.push({ id: row.id, kind: 'demote', statement: db.prepare(`UPDATE article_organizer_records AS r
+        const demoteGuard = balance(guardParts.slice(0, -1));
+        updates.push({ id: row.id, kind: 'demote', statement: prepareRecheck(db, `UPDATE article_organizer_records AS r
           SET verification_status='unverified',verified_hit_count=NULL,updated_at=? WHERE ${demoteGuard}
           AND EXISTS (SELECT 1 FROM article_organizer_draw_pre_evidence p WHERE p.record_id=r.id
             AND p.record_updated_at=r.updated_at AND p.verification_status=r.verification_status AND p.hit_count=r.verified_hit_count)
@@ -769,7 +815,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
       }
       if (writeOriginal) {
         const originalUpdatedAt = originalUnchanged ? row.recordUpdatedAt : new Date().toISOString();
-        updates.push({ id: row.id, kind: 'proof', statement: db.prepare(`INSERT INTO article_organizer_draw_pre_evidence
+        updates.push({ id: row.id, kind: 'proof', statement: prepareRecheck(db, `INSERT INTO article_organizer_draw_pre_evidence
           (record_id,issue_year,issue_no,source_kind,source_id,captured_at,content_updated_at,draw_id,draw_time,draw_date,
            draw_updated_at,record_updated_at,series_updated_at,verification_status,hit_count,valid)
           SELECT r.id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1 FROM article_organizer_records r WHERE ${guard}
@@ -786,13 +832,23 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         if (originalUnchanged) {
           summary.unchanged++;
           // A newly proven pre-draw record supersedes its derived display result.
+          // The preceding proof write and this cleanup share one D1 transaction.
+          // A current, valid proof is sufficient to retire the supplemental row.
           updates.push({ id: row.id, kind: 'cleanup', statement: db.prepare(`DELETE FROM article_organizer_draw_checks WHERE record_id=?
-            AND EXISTS (SELECT 1 FROM article_organizer_records r WHERE ${guard})`)
-            .bind(row.id, ...guardParams, ...timingParams) });
+            AND EXISTS (SELECT 1 FROM article_organizer_draw_pre_evidence p
+              JOIN article_organizer_records r ON r.id=p.record_id
+              JOIN article_organizer_series s ON s.id=r.series_id
+              JOIN draw_results d ON d.id=p.draw_id AND d.lottery_id=? AND d.issue_year=p.issue_year AND d.issue_no=p.issue_no
+              JOIN article_organizer_year_evidence_cache y ON y.record_id=r.id AND y.valid=1 AND y.resolved_year=p.issue_year
+              WHERE p.record_id=article_organizer_draw_checks.record_id AND p.valid=1
+                AND p.record_updated_at=r.updated_at AND p.series_updated_at=s.updated_at AND p.draw_updated_at=d.updated_at
+                AND p.verification_status=r.verification_status AND p.hit_count=r.verified_hit_count)`)
+            .bind(row.id, LOTTERY_ID) });
         } else {
-          updates.push({ id: row.id, kind: 'original', statement: db.prepare(`UPDATE article_organizer_records AS r
+          updates.push({ id: row.id, kind: 'original', statement: prepareRecheck(db, `UPDATE article_organizer_records AS r
             SET verification_status=?,verified_hit_count=?,updated_at=? WHERE ${guard} RETURNING id`)
             .bind(result.checkStatus, count, originalUpdatedAt, ...guardParams, ...timingParams) });
+
         }
       } else {
         // Prevent a newly captured pre-draw snapshot from racing this write.
@@ -815,7 +871,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         const timingId = snapshotBefore ? row.timingSnapshotId : null;
         const capturedAt = snapshotBefore ? row.timingCapturedAt : null;
         const now = new Date().toISOString();
-        updates.push({ id: row.id, kind: sourceUnverified ? 'provisional' : 'supplemental', statement: db.prepare(`INSERT INTO article_organizer_draw_checks
+        updates.push({ id: row.id, kind: sourceUnverified ? 'provisional' : 'supplemental', statement: prepareRecheck(db, `INSERT INTO article_organizer_draw_checks
           (record_id,lottery_id,issue_year,issue_no,draw_scope,check_status,hit_count,expected_hit_count,collection_timing,
             source_unverified,record_updated_at,series_updated_at,draw_updated_at,article_id,article_collected_at,article_updated_at,article_content_hash,checked_at,
             evidence_valid,timing_snapshot_id,timing_captured_at)
@@ -828,6 +884,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             article_updated_at=excluded.article_updated_at,article_content_hash=excluded.article_content_hash,checked_at=excluded.checked_at,
             evidence_valid=1,timing_snapshot_id=excluded.timing_snapshot_id,timing_captured_at=excluded.timing_captured_at
           RETURNING record_id`)
+
           .bind(LOTTERY_ID, row.resolvedYear, row.issueNo, result.drawScope, checkStatus, count, result.expectedHitCount,
             timing, Number(sourceUnverified), row.recordUpdatedAt, row.seriesUpdatedAt, row.drawUpdatedAt, row.articleId, row.articleCollectedAt,
             row.articleUpdatedAt, row.articleHash, now, timingId, capturedAt, ...guardParams,
@@ -859,6 +916,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         continue;
       }
       if (changed === 1) {
+
         if (batch[index].kind === 'original') summary.updated++;
         else {
           summary.supplementalUpdated++;
