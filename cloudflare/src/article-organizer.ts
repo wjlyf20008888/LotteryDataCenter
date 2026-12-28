@@ -1787,7 +1787,16 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   // migration. Keep the new targeted execution path compatible with that
   // immutable schema; the resource event still records the requested mode.
   const persistedMode = mode === 'targeted' || mode === 'repair' ? 'manual' : mode;
-  await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) VALUES(?,?,?,?,?)`).bind(runId,persistedMode,'running',currentIssue,startedAt).run());
+  // Admission is a single D1 write so simultaneous requests cannot both
+  // start persistence. Old abandoned runs are retained as history. An
+  // unparseable timestamp blocks admission until an operator investigates.
+  const admission = await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at)
+    SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM article_organizer_runs
+      WHERE status='running' AND (julianday(started_at) IS NULL OR julianday(started_at)>julianday('now','-1 day')))`)
+    .bind(runId,persistedMode,'running',currentIssue,startedAt).run());
+  if (!Number(admission.meta.changes ?? 0)) {
+    return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false, error: 'article_organizer_already_running' };
+  }
   let stage = 'read';
   try {
     const previous = await env.DB.prepare(`SELECT current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,finished_at AS finishedAt FROM article_organizer_runs WHERE status='completed' ORDER BY finished_at DESC LIMIT 1`).first<{ currentIssue: number; articleCount: number; seriesCount: number; finishedAt: string | null }>();

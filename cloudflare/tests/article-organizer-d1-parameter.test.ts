@@ -200,6 +200,20 @@ async function assertIntegrity(db: Env['DB']) {
 }
 
 describe('article organizer D1 parameter boundaries and recovery', () => {
+  it('admits only one concurrent organizer run and retains stale run history', async () => {
+    await withFixture(async (fixture) => {
+      await seedHistory(fixture, 2, 3);
+      await fixture.raw.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at)
+        VALUES('stale-fixture','manual','running',355,'2000-01-01T00:00:00.000Z')`).run();
+      const results = await Promise.all([organizeArticles(fixture.env, 'manual'), organizeArticles(fixture.env, 'manual')]);
+      expect(results.filter((result) => result.completed)).toHaveLength(1);
+      expect(results.filter((result) => result.error === 'article_organizer_already_running')).toHaveLength(1);
+      const stale = await fixture.raw.prepare(`SELECT status FROM article_organizer_runs WHERE run_id='stale-fixture'`).first<{ status: string }>();
+      expect(stale?.status).toBe('running');
+      await assertIntegrity(fixture.raw);
+    });
+  }, 120_000);
+
   it('organizes and incrementally revisits more than 1000 articles within the binding limit', async () => {
     await withFixture(async ({ raw, guard, env, ...rest }) => {
       await seedHistory({ raw, guard, env, ...rest }, 101, 10);
