@@ -100,6 +100,21 @@ function enqueue(sqlite: DatabaseSync, id: number, at = 'same') {
 }
 
 describe('bounded draw recheck and organizer queue', () => {
+  it('reports a sanitized failure and retains queued records for retry', async () => {
+    const local = migrated();
+    try {
+      seed(local.sqlite, 1);
+      enqueue(local.sqlite, 1);
+      local.setHook((sql) => {
+        if (sql.includes('SELECT r.id,r.issue_no AS issueNo')) throw new Error('D1: too many subrequests');
+      });
+      expect(await consumeDrawRecheckQueue(local.db, { recordBudget: 20 }))
+        .toMatchObject({ error: true, failureCode: 'runtime_limit', processedRecords: 0, pendingRecords: true });
+      expect(local.sqlite.prepare('SELECT state,attempts FROM draw_recheck_pending_records').get())
+        .toMatchObject({ state: 'pending', attempts: 1 });
+    } finally { local.sqlite.close(); }
+  });
+
   it('verifies eligible source evidence and never caches ineligible records', async () => {
     const local = migrated();
     try {
