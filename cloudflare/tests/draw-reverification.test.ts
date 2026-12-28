@@ -758,7 +758,8 @@ describe('affected draw reverification', () => {
     const replay = (f: ReturnType<typeof fixture>) => {
       const write = f.writes.find((w) => w.sql.includes('INSERT INTO article_organizer_draw_checks'));
       if (!write) throw new Error('missing_supplemental_write');
-      const input = JSON.stringify({ database: Buffer.from(f.sqlite.serialize()).toString('base64'), sql: write.sql, params: write.params });
+      const serializable = f.sqlite as DatabaseSync & { serialize(): Uint8Array };
+      const input = JSON.stringify({ database: Buffer.from(serializable.serialize()).toString('base64'), sql: write.sql, params: write.params });
       const script = [
         'import base64, json, sqlite3, sys',
         'payload = json.load(sys.stdin.buffer)',

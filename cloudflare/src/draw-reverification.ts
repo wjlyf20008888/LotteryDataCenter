@@ -28,7 +28,12 @@ function prepareScopedRecheck(db: Pick<D1Database, 'prepare'>, recordIds: readon
 type RecheckStep = 'year_context' | 'year_evidence' | 'identity' | 'candidates' | 'corroboration' | 'writes';
 async function inRecheckStep<T>(step: RecheckStep, action: () => Promise<T>): Promise<T> {
   try { return await action(); }
-  catch (cause) { throw new Error(`draw_recheck_step_${step}`, { cause }); }
+  catch (cause) {
+    // Lease and checkpoint conflicts are actionable concurrency signals. Keep
+    // their identity across nested diagnostic stages for the caller.
+    if (cause instanceof Error && cause.message === 'draw_recheck_checkpoint_changed') throw cause;
+    throw new Error(`draw_recheck_step_${step}`, { cause });
+  }
 }
 
 // Split only top-level conjunctions. Indentation also occurs inside correlated

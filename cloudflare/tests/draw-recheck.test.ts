@@ -196,6 +196,8 @@ describe('stored draw recheck checkpoints', () => {
           });
         },
       } as unknown as Pick<D1Database, 'prepare' | 'batch'>;
+      const initialCheckpoint = await db.prepare('SELECT p.issue_id FROM draw_recheck_checkpoints p JOIN issues d ON d.id=p.issue_id WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=?')
+        .bind(LOTTERY_ID, key.issueYear, key.issueNo).first();
       expect(await recheckStoredDraws(triggerInclusiveDb, [key])).toMatchObject({ checkedIssues: 1 });
       expect(await recheckStoredDraws(triggerInclusiveDb, [key])).toMatchObject({ skippedIssues: 1 });
       expect(await recheckStoredDraws(triggerInclusiveDb, [key], true)).toMatchObject({ checkedIssues: 1 });
@@ -203,8 +205,8 @@ describe('stored draw recheck checkpoints', () => {
       const writes = await db.prepare(`SELECT count(*) AS n FROM fixture_checkpoint_writes w
         JOIN draw_results d ON d.id=w.issue_id WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=?`)
         .bind(LOTTERY_ID, key.issueYear, key.issueNo).first<{ n: number }>();
-      // Claims live in the progress table; each completed run writes one checkpoint.
-      expect(writes?.n).toBe(2);
+      // Initialization writes a checkpoint only if one does not already exist.
+      expect(writes?.n).toBe(initialCheckpoint ? 2 : 3);
     } finally {
       for (const action of ['INSERT', 'UPDATE']) await db.prepare(`DROP TRIGGER IF EXISTS fixture_checkpoint_${action}`).run();
       await db.prepare('DROP TABLE fixture_checkpoint_writes').run();
