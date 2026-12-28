@@ -15,7 +15,7 @@ vi.mock('../src/resource-monitor', () => ({
   recordResourceUsage: async () => {},
 }));
 
-const secret = 'https://user:secret@example.test/private?token=secret';
+const fixtureUrl = 'https://user:fixtureUrl@example.test/private?token=fixtureUrl';
 const row = {
   type: '8', expect: '2026363', openTime: '2026-12-23 21:30:00',
   openCode: '01,02,03,04,05,06,49', verify: false,
@@ -24,10 +24,10 @@ const now = new Date('2026-12-24T15:00:00Z');
 const env = { DB: {} } as Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>;
 const json = (value: unknown) => new Response(JSON.stringify(value));
 const options = (fetchImpl: typeof fetch): DrawFeedOptions => ({
-  fetchImpl, latestUrl: secret, historyUrl: 'https://example.test/history/{year}',
+  fetchImpl, latestUrl: fixtureUrl, historyUrl: 'https://example.test/history/{year}',
 });
 const healthy: typeof fetch = async (url) => json(String(url).includes('/history/') ? [row] : [row]);
-const secretError = () => new Error(`D1 failed with credentials ${secret}`);
+const secretError = () => new Error(`D1 failed with credentials ${fixtureUrl}`);
 
 beforeEach(() => {
   vi.resetAllMocks();
@@ -54,12 +54,12 @@ describe('sanitized draw feed diagnostics', () => {
     const timeout: typeof fetch = async (_url, init) => new Promise((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(secretError()), { once: true });
     });
-    const malformed: typeof fetch = async () => new Response(`not json ${secret}`);
+    const malformed: typeof fetch = async () => new Response(`not json ${fixtureUrl}`);
     await expect(fetchLatestDraw(options(network))).rejects.toThrow(/^draw_feed_network$/);
     await expect(fetchLatestDraw({ ...options(timeout), timeoutMs: 5 })).rejects.toThrow(/^draw_feed_timeout$/);
     await expect(fetchLatestDraw(options(malformed))).rejects.toThrow(/^draw_feed_json$/);
     const platformTimeout: typeof fetch = async () => {
-      throw new TypeError(`connection failed ${secret}`, { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
+      throw new TypeError(`connection failed ${fixtureUrl}`, { cause: { code: 'UND_ERR_CONNECT_TIMEOUT' } });
     };
     await expect(fetchLatestDraw(options(platformTimeout))).rejects.toThrow(/^draw_feed_timeout$/);
   });
@@ -73,7 +73,7 @@ describe('sanitized draw feed diagnostics', () => {
 
   it('reports both stages when latest and history fail', async () => {
     const fetchImpl: typeof fetch = async (url) => {
-      if (String(url).includes('/history/')) return new Response(`bad json ${secret}`);
+      if (String(url).includes('/history/')) return new Response(`bad json ${fixtureUrl}`);
       throw secretError();
     };
     await expect(syncLotteryDraws(env, now, options(fetchImpl)))
@@ -89,7 +89,7 @@ describe('sanitized draw feed diagnostics', () => {
     expect(await syncLotteryDraws(env, now, options(fallback)))
       .toMatchObject({ status: 'partial', errors: ['draw_sync_latest_network'] });
     const historyFailure: typeof fetch = async (url) => {
-      if (String(url).includes('/history/')) return new Response(`bad json ${secret}`);
+      if (String(url).includes('/history/')) return new Response(`bad json ${fixtureUrl}`);
       return json([row]);
     };
     expect(await syncLotteryDraws(env, now, options(historyFailure)))
