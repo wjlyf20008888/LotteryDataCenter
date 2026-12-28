@@ -10,6 +10,7 @@ import { handleClientApi } from './client-api';
 import { cleanupExpiredComments } from './comment-admin';
 import { runAutomaticOrganizerIfDue } from './article-organizer';
 import { RESOURCE_MONITOR_CRON, runOfficialResourceMonitor } from './resource-monitor-scheduler';
+import { syncLotteryDraws, shouldSyncLotteryDraws } from './draw-sync';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -82,7 +83,7 @@ export default {
         return privateResponse(jsonResponse({ items: result.results ?? [], offset, limit: parseLimit(url) }));
       }
       if (resource === 'issues') {
-        const result = await env.DB.prepare(`SELECT * FROM issues WHERE lottery_id=? ORDER BY issue_no DESC LIMIT ?`).bind(LOTTERY_ID, parseLimit(url)).all();
+        const result = await env.DB.prepare(`SELECT * FROM issues WHERE lottery_id=? ORDER BY draw_date DESC,issue_year DESC,issue_no DESC LIMIT ?`).bind(LOTTERY_ID, parseLimit(url)).all();
         return privateResponse(jsonResponse({ items: result.results ?? [] }));
       }
       if (resource === 'archives' && parts[3] === 'dates') {
@@ -130,6 +131,11 @@ export default {
 
   async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const now = new Date(controller.scheduledTime);
+    // Draw checks reuse existing schedules independently of article and comment collection.
+    if (shouldSyncLotteryDraws(controller.cron)) {
+      try { await syncLotteryDraws(env, now); }
+      catch (error) { console.error('lottery.draw.sync.failed', error instanceof Error ? error.message : 'unknown'); }
+    }
     if (controller.cron === RESOURCE_MONITOR_CRON) {
       await runOfficialResourceMonitor(env, now);
       return;

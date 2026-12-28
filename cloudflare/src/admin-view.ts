@@ -1139,7 +1139,7 @@ function organizerNumbers(value: unknown): number[] {
 }
 
 function organizerStatus(value: unknown): string {
-  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失计入未中', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', unverified: '待核验', verified_hit: '核对命中', verified_miss: '核对未中' };
+  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失计入未中', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', unverified: '待核验', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中' };
   return labels[String(value ?? '')] ?? String(value ?? '—');
 }
 
@@ -1206,7 +1206,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const records = data.records.filter((row) => tab === 'history' ? String(row.verificationStatus) !== 'not_applicable' : true);
     const rows = records.map((row) => {
       const snapshot = row.snapshotBodyFragment ? `<details><summary>历史证据快照${Number(row.snapshotRawArticleDeleted ?? 0) === 1 ? '（原文已删除）' : ''}</summary><pre class="organizer-evidence-snapshot">${escapeHtml(String(row.snapshotBodyFragment))}</pre></details>` : '';
-      return `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${row.issueKey ? escapeHtml(row.issueKey) : row.issueNo ?? '—'}</td><td>${organizerStatus(row.mark)}${row.missingKind ? ` / ${organizerStatus(row.missingKind)}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}${snapshot}</td><td>${organizerStatus(row.verificationStatus)}</td><td>${row.verifiedHitCount ?? '—'}</td></tr>`;
+      const supplemental = row.drawCheckStatus ? `<br><small>${row.drawCheckTiming === 'pre_draw' ? '开奖前记录' : row.drawCheckTiming === 'post_draw' ? '事后核对' : '采集时点未确认'}${Number(row.drawCheckSourceUnverified) === 1 ? ' · 开奖来源未核验' : ''} · ${escapeHtml(organizerStatus(row.drawCheckStatus))}（不计历史命中率）</small>` : '';
+      return `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${row.issueKey ? escapeHtml(row.issueKey) : row.issueNo ?? '—'}</td><td>${organizerStatus(row.mark)}${row.missingKind ? ` / ${organizerStatus(row.missingKind)}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}${snapshot}</td><td>${organizerStatus(row.verificationStatus)}${supplemental}</td><td>${row.verifiedHitCount ?? (row.drawCheckHitCount == null ? '—' : `${Number(row.drawCheckHitCount)} / ${Number(row.drawCheckExpectedHitCount)}`)}</td></tr>`;
     }).join('');
     const detailNotice = data.query?.number ? `<p class="notice success">正在查看号码 ${String(data.query.number).padStart(2, '0')} 的文章证据。</p>` : '';
     body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
@@ -1316,7 +1317,7 @@ export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string
       const parsed = JSON.parse(String(row.numbersJson ?? '')) as unknown;
       numbers = Array.isArray(parsed) ? parsed.map((value) => String(value).padStart(2, '0')).join('、') : '—';
     } catch { /* keep malformed source data visible as an audit row */ }
-    return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}</td><td>${escapeHtml(numbers)}</td><td>${escapeHtml(row.status ?? 'unknown')}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
+    return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}${row.drawTime ? `<br><small>${escapeHtml(adminDate(String(row.drawTime)))}</small>` : ''}</td><td>${escapeHtml(numbers)}</td><td>${escapeHtml(row.status ?? 'unknown')}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
   }).join('');
   return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">D1中已确认的开奖记录只用于历史核对。备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝，不会伪造结果。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>状态</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="5">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;
 }

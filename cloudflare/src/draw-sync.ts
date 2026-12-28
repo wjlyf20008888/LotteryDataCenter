@@ -1,0 +1,143 @@
+import { beijingDate, LOTTERY_ID, type Env } from './domain';
+import { persistCurrentIssueState } from './current-issue';
+import { fetchDrawHistory, fetchLatestDraw, type DrawFeedOptions, type DrawFeedRecord } from './draw-feed';
+import { persistDrawResult } from './draw-persistence';
+import { reverifyAffectedDraws } from './draw-reverification';
+import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
+
+export interface DrawSyncResult {
+  status: 'completed' | 'partial';
+  latestIssue: string;
+  latestNumbers: number[];
+  sourceVerified: boolean | null;
+  source: string;
+  inserted: number;
+  unchanged: number;
+  conflicts: number;
+  verificationUpdated: number;
+  supplementalUpdated: number;
+  provisionalUpdated: number;
+  verificationMatched: number;
+  verificationSkipped: number;
+  unprovenTiming: number;
+  unresolvedLegacyRecords: number;
+  errors: string[];
+  rowsRead: number;
+  rowsWritten: number;
+  queries: number;
+  durationMs: number;
+}
+
+// These are existing Preview cron schedules. Collection switches are independent.
+export function shouldSyncLotteryDraws(cron: string): boolean {
+  return cron === '36 13 * * *' || cron === '0 18 * * *';
+}
+
+function errorCode(error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  return /^draw_[a-z_0-9]+$/u.test(message) ? message : 'draw_source_or_database_unavailable';
+}
+
+function isPastDraw(draw: DrawFeedRecord, now: Date): boolean {
+  return Number.isFinite(Date.parse(draw.openTime)) && Date.parse(draw.openTime) <= now.getTime();
+}
+
+/** Sync only confirmed source observations and the identities used by the recent organizer window. */
+export async function syncLotteryDraws(
+  env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>,
+  now = new Date(),
+  options: DrawFeedOptions = {},
+): Promise<DrawSyncResult> {
+  const started = Date.now();
+  const tracker = createD1UsageTracker(env.DB);
+  const db = tracker.db;
+  const errors: string[] = [];
+  let latestFromLive = true;
+  let fallbackHistory: DrawFeedRecord[] | undefined;
+  let latest: DrawFeedRecord;
+  try {
+    latest = await fetchLatestDraw({ ...options, latestUrl: options.latestUrl ?? env.CURRENT_ISSUE_API_URL });
+    if (!isPastDraw(latest, now)) throw new Error('draw_feed_future_draw');
+  } catch (error) {
+    latestFromLive = false;
+    errors.push(errorCode(error));
+    fallbackHistory = await fetchDrawHistory(Number(beijingDate(now).slice(0, 4)), { ...options, limit: 12 });
+    const candidate = fallbackHistory.find((draw) => isPastDraw(draw, now));
+    if (!candidate) throw new Error('draw_feed_no_completed_draw');
+    latest = candidate;
+  }
+
+  const result: DrawSyncResult = {
+    status: 'completed', latestIssue: latest.issueKey, latestNumbers: latest.orderedNumbers, sourceVerified: latest.sourceVerified, source: latest.source,
+    inserted: 0, unchanged: 0, conflicts: 0, verificationUpdated: 0, supplementalUpdated: 0, provisionalUpdated: 0, verificationMatched: 0,
+    verificationSkipped: 0, unprovenTiming: 0, unresolvedLegacyRecords: 0, errors, rowsRead: 0, rowsWritten: 0, queries: 0, durationMs: 0,
+  };
+  const saved = new Map<string, DrawFeedRecord>();
+  async function save(draw: DrawFeedRecord): Promise<void> {
+    if (!isPastDraw(draw, now)) return;
+    const identity = `${draw.issueYear}-${draw.issueNo}`;
+    if (saved.has(identity)) return;
+    const outcome = await persistDrawResult(db, {
+      lotteryId: LOTTERY_ID, issueNo: draw.issueNo, issueYear: draw.issueYear, drawDate: draw.drawDate, drawTime: draw.openTime,
+      numbers: draw.orderedNumbers, source: draw.source, sourceVerified: draw.sourceVerified,
+    });
+    result[outcome.status === 'inserted' ? 'inserted' : outcome.status === 'unchanged' ? 'unchanged' : 'conflicts']++;
+    if (outcome.status !== 'conflict') saved.set(identity, draw);
+  }
+  await save(latest);
+
+  // A stale observation or a year boundary must not invent the next issue.
+  const dayDelta = (Date.parse(`${beijingDate(now)}T00:00:00Z`) - Date.parse(`${latest.drawDate}T00:00:00Z`)) / 86_400_000;
+  if (latestFromLive && dayDelta >= 0 && dayDelta <= 2 && Number(beijingDate(now).slice(0, 4)) === latest.issueYear && latest.issueNo < 999) {
+    await persistCurrentIssueState({ DB: db }, {
+      latestDrawIssue: latest.issueNo, targetIssue: latest.issueNo + 1, openTime: latest.openTime,
+      latestDrawDate: latest.drawDate, resolvedAt: now.toISOString(),
+      basis: 'next-scheduled-after-latest-draw', source: latest.source,
+    });
+  }
+
+  // Request the recent draw window, including the preceding year only when
+  // the current year has not yet accumulated ten completed draws.
+  const window = new Map<string, DrawFeedRecord>([[`${latest.issueYear}-${latest.issueNo}`, latest]]);
+  try {
+    for (const draw of fallbackHistory ?? await fetchDrawHistory(latest.issueYear, { ...options, limit: 12 })) {
+      if (isPastDraw(draw, now) && Date.parse(draw.openTime) <= Date.parse(latest.openTime)) {
+        const key = `${draw.issueYear}-${draw.issueNo}`;
+        if (key === `${latest.issueYear}-${latest.issueNo}` && draw.orderedNumbers.join() !== latest.orderedNumbers.join()) {
+          errors.push('draw_feed_conflicting_sources');
+        } else if (!window.has(key)) window.set(key, draw);
+      }
+    }
+    if (window.size < 10 && latest.issueNo < 10) {
+      for (const draw of await fetchDrawHistory(latest.issueYear - 1, { ...options, limit: 12 })) {
+        if (isPastDraw(draw, now)) window.set(`${draw.issueYear}-${draw.issueNo}`, draw);
+      }
+    }
+  } catch (error) {
+    errors.push(errorCode(error));
+  }
+  const recent = [...window.values()].sort((a, b) => Date.parse(b.openTime) - Date.parse(a.openTime)).slice(0, 10);
+  for (const draw of recent) await save(draw);
+  const wanted = new Set(recent.map((draw) => `${draw.issueYear}-${draw.issueNo}`));
+  // Include unchanged stored draws so a previous interrupted recheck can resume.
+  const affected = [...saved.values()].map((draw) => ({ issueNo: draw.issueNo, issueYear: draw.issueYear }));
+  const verification = await reverifyAffectedDraws(db, affected);
+  result.verificationUpdated = verification.updated;
+  result.supplementalUpdated = verification.supplementalUpdated;
+  result.provisionalUpdated = verification.provisionalUpdated;
+  result.verificationMatched = verification.matchedRecords;
+  result.verificationSkipped = verification.skipped + verification.concurrentChanges;
+  result.unprovenTiming = verification.unprovenTiming;
+  result.unresolvedLegacyRecords = verification.unresolvedLegacyRecords;
+  if (errors.length || result.conflicts || [...wanted].some((key) => !saved.has(key))) result.status = 'partial';
+  const usage = summarizeD1Usage(tracker.results);
+  result.rowsRead = usage.rowsRead;
+  result.rowsWritten = usage.rowsWritten;
+  result.queries = tracker.calls;
+  result.durationMs = Date.now() - started;
+  await recordResourceUsage(env, 'lottery.draw.sync', tracker.results, new Date(started).toISOString(), result.status, {
+    latestIssue: result.latestIssue, inserted: result.inserted, conflicts: result.conflicts,
+    verificationUpdated: result.verificationUpdated, sourceVerified: result.sourceVerified,
+  });
+  return result;
+}
