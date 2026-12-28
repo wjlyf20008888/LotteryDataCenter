@@ -1597,7 +1597,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     <pre id="organizer-closure-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
     <label>回滚操作编号<input id="organizer-closure-rollback-id" autocomplete="off"></label><button type="button" class="secondary" id="organizer-closure-rollback">回滚该次合并</button>
   </section>` : '';
-  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${body}${closurePanel}`;
+  return `<div class="organizer-content">${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${body}${closurePanel}</div>`;
 }
 
 export function settingsContent(session: AdminSession): string {
@@ -1765,6 +1765,11 @@ export function adminStylesheet(): Response {
     .queue-reconciliation.queue-warning { border-color: #e5bb62; background: #fff8e8; }
     small { color: var(--muted); white-space: normal; }
     .table-wrap { overflow-x: visible; }
+    .organizer-content { min-width: 0; }
+    .organizer-content .panel:has(table) { overflow-x: auto; }
+    .organizer-content table { min-width: 850px; table-layout: auto; }
+    .organizer-content th { white-space: nowrap; }
+    .organizer-content td { min-width: 4.5rem; overflow-wrap: break-word; }
     table { border-collapse: collapse; width: 100%; table-layout: fixed; }
     th, td { border-bottom: 1px solid var(--line); text-align: left; padding: .55rem .7rem; overflow-wrap: anywhere; word-break: break-word; }
     .button-link { display: inline-block; border: 1px solid var(--primary); border-radius: .45rem; padding: .45rem .75rem; text-decoration: none; }
@@ -1787,6 +1792,12 @@ export function adminStylesheet(): Response {
     dd + dt { margin-top: .65rem; }
     @media (max-width: 820px) { .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
     @media (max-width: 820px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 820px) {
+      .shell:has(.organizer-content) { grid-template-columns: minmax(0, 1fr); }
+      .shell:has(.organizer-content) .side { padding: .7rem 1rem; }
+      .shell:has(.organizer-content) .side nav { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+      .shell:has(.organizer-content) .nav-group { display: flex; flex-wrap: wrap; align-items: center; gap: .15rem; margin-top: .35rem; }
+    }
     @media (max-width: 620px) {
       .shell { grid-template-columns: 1fr; }
       .side nav { display: flex; gap: 1rem; flex-wrap: wrap; }
