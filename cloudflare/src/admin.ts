@@ -483,7 +483,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     try {
       const result = await syncLotteryDraws(env, new Date());
-      const summary = `${result.status === 'completed' ? '完成' : '部分完成'}，最近 ${result.latestIssue}，新增 ${result.inserted} 条，未变化 ${result.unchanged} 条，冲突 ${result.conflicts} 条；核对更新 ${result.verificationUpdated} 条，暂比对 ${result.provisionalUpdated} 条，其他补充核对 ${result.supplementalUpdated - result.provisionalUpdated} 条，待核对 ${result.verificationSkipped} 条${result.sourceVerified !== true ? '，开奖来源尚未标记核验' : ''}；D1 读取 ${result.rowsRead} 行、写入 ${result.rowsWritten} 行，${result.durationMs} 毫秒${result.errors.length ? '，错误 ' + result.errors.join('、') : ''}`;
+      const summary = `${result.status === 'completed' ? '完成' : '部分完成'}，最近 ${result.latestIssue}，新增 ${result.inserted} 条，未变化 ${result.unchanged} 条，冲突 ${result.conflicts} 条；核对更新 ${result.verificationUpdated} 条，暂比对 ${result.provisionalUpdated} 条，其他补充核对 ${result.supplementalUpdated - result.provisionalUpdated} 条，待核对 ${result.verificationSkipped} 条，开奖来源待确认 ${result.unverifiedDrawRecords} 条${result.sourceVerified !== true ? '，开奖来源尚未标记核验' : ''}；D1 读取 ${result.rowsRead} 行、写入 ${result.rowsWritten} 行，${result.durationMs} 毫秒${result.errors.length ? '，错误 ' + result.errors.join('、') : ''}`;
       return redirect(`/admin/issues?${new URLSearchParams({ drawSync: summary })}`);
     } catch (error) {
         const rawMessage = error instanceof Error ? error.message : '';
@@ -592,6 +592,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         await upsertOrganizerRuleValue(env, {
           id: numeric('valueId'), ruleId: numeric('ruleId') ?? 0, year: numeric('year'), issueFrom: numeric('issueFrom'), issueTo: numeric('issueTo'),
           dateFrom: form.get('dateFrom') ?? undefined, dateTo: form.get('dateTo') ?? undefined, number: numeric('number'), value: form.get('value') ?? '',
+          sourceKey: form.get('sourceKey') ?? undefined,
           verificationStatus: status, sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
         });
         return redirect('/admin/article-organizer?tab=rules&ruleValue=saved');

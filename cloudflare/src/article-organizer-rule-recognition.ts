@@ -1,5 +1,6 @@
 import {
   canonicalGameplayName,
+  hasCompleteVerifiedAttribute,
   hasVerifiedAttribute,
   normalizeRuleText,
   numbersForVerifiedAttribute,
@@ -64,7 +65,13 @@ function countLabel(text: string, unit: string): string | undefined {
 }
 
 function stableSubPlay(gameplay: string, label: string, text: string): string {
-  if (gameplay === '前后肖') return /后肖/u.test(text) ? '后肖' : '前肖';
+  if (gameplay === '前后肖') {
+    const explicit = label.replace(/前后肖/gu, '');
+    const source = /前肖|后肖/u.test(explicit) ? explicit : text.replace(/前后肖/gu, '');
+    const front = /前肖/u.test(source);
+    const back = /后肖/u.test(source);
+    return front === back ? '前后肖' : front ? '前肖' : '后肖';
+  }
   if (gameplay === '号码段') return '号码段';
   if (gameplay === '五行') return '五行';
   if (gameplay === '生肖号码组合') return '生肖号码组合';
@@ -130,7 +137,9 @@ export function recognizeOrganizerRuleShape(
   const normalizedLabel = normalizeRuleText(label);
   const normalizedPick = normalizeRuleText(pickText);
   const normalizedText = normalizeRuleText(`${title}${label}${pickText}`);
-  const gameplay = canonicalGameplayName(detectGameplay(normalizedText, normalizedPick));
+  // Prefer the prediction label to incidental references in an article title.
+  const labelGameplay = detectGameplay(normalizedLabel, '');
+  const gameplay = canonicalGameplayName(labelGameplay === '待识别' ? detectGameplay(normalizedText, normalizedPick) : labelGameplay);
   const direction = directionForText(normalizedText);
   const subPlay = stableSubPlay(gameplay, normalizedLabel || normalizedText, normalizedText);
   const values = extractValues(pickText);
@@ -160,14 +169,15 @@ function parseNumberValues(values: readonly string[]): number[] {
 function resolveFixedValues(category: string, values: readonly string[]): number[] | undefined {
   if (!['单双', '头数', '尾数', '合数', '合数单双'].includes(category)) return undefined;
   if (!values.length) return [];
-  return Array.from({ length: 49 }, (_, index) => index + 1)
-    .filter((number) => values.some((value) => {
+  const numbers = Array.from({ length: 49 }, (_, index) => index + 1);
+  const matches = values.map((value) => numbers.filter((number) => {
       if (category === '单双') return resolveFixedAttribute(category, number) === value;
       if (category === '头数') return value.replace(/头$/u, '') === resolveFixedAttribute(category, number);
       if (category === '尾数') return value.replace(/尾$/u, '') === resolveFixedAttribute(category, number);
       if (category === '合数') return value.replace(/合$/u, '') === resolveFixedAttribute(category, number);
       return value.replace(/^合/u, '') === resolveFixedAttribute(category, number);
     }));
+  return matches.some((match) => !match.length) ? [] : [...new Set(matches.flat())].sort((a, b) => a - b);
 }
 
 /** Resolve values only when the supplied rows are explicitly verified. */
@@ -178,11 +188,39 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
     return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'invalid', reason: '号码为空、越界或格式不正确' };
   }
   const fixed = resolveFixedValues(shape.gameplay, shape.values);
-  if (fixed !== undefined) return { numbers: fixed, status: 'resolved' };
+  if (fixed !== undefined) return fixed.length
+    ? { numbers: fixed, status: 'resolved' }
+    : { numbers: [], status: 'invalid', reason: '属性值为空或无效' };
+  // A zodiac-number combination needs its own verified relation and operator.
+  // Independent zodiac and number rows do not establish that relation.
+  if (shape.gameplay === '生肖号码组合') {
+    return { numbers: [], status: 'pending_review', reason: PENDING_MAPPING_REASONS[shape.gameplay] };
+  }
+  if (['五行', '前后肖', '号码段'].includes(shape.gameplay) && !hasCompleteVerifiedAttribute(rows, shape.gameplay)) {
+    return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] };
+  }
+  if (shape.gameplay === '前后肖') {
+    const group = shape.subPlay;
+    if (!['前肖', '后肖'].includes(group) || !hasCompleteVerifiedAttribute(rows, '生肖') || !shape.values.length) {
+      return { numbers: [], status: 'pending_review', reason: PENDING_MAPPING_REASONS[shape.gameplay] };
+    }
+    const groups = shape.values.map((value) => rows.filter((row) =>
+      Number.isSafeInteger(row.number) && row.number >= 1 && row.number <= 49 &&
+      row.statuses.前后肖 === 'verified' && row.statuses.生肖 === 'verified' &&
+      row.values.前后肖 === group && (value === group || row.values.生肖 === value)).map((row) => row.number));
+    if (groups.some((groupNumbers) => !groupNumbers.length)) {
+      return { numbers: [], status: 'pending_review', reason: PENDING_MAPPING_REASONS[shape.gameplay] };
+    }
+    return { numbers: [...new Set(groups.flat())].sort((a, b) => a - b), status: 'resolved' };
+  }
   if (!hasVerifiedAttribute(rows, shape.gameplay)) {
     return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] ?? '规则映射尚未核验' };
   }
-  const numbers = [...new Set(shape.values.flatMap((value) => numbersForVerifiedAttribute(rows, shape.gameplay, value) ?? []))].sort((a, b) => a - b);
+  const matches = shape.values.map((value) => numbersForVerifiedAttribute(rows, shape.gameplay, value));
+  if (matches.some((match) => !match)) {
+    return { numbers: [], status: 'pending_review', reason: '规则值尚未在已核验号码属性表中找到' };
+  }
+  const numbers = [...new Set(matches.flatMap((match) => match ?? []))].sort((a, b) => a - b);
   return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'pending_review', reason: '规则值尚未在已核验号码属性表中找到' };
 }
 

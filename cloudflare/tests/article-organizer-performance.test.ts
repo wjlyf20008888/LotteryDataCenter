@@ -1,5 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { beforeAll, afterAll, describe, expect, it } from 'vitest';
+import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
 import { getArticleOrganizerData, organizeArticles } from '../src/article-organizer';
@@ -65,7 +65,7 @@ function instrumentDatabase(db: Env['DB'], counter: Counter): Env['DB'] {
   }) as Env['DB'];
 }
 
-type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; changeSummary?: Record<string, number>; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
+type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; error?: string; changeSummary?: Record<string, number>; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
 
 function measure(env: Env, operation: string): Promise<Measurement> {
   const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now(), sql: new Map() };
@@ -77,6 +77,7 @@ function measure(env: Env, operation: string): Promise<Measurement> {
     rowsWritten: counter.rowsWritten,
     elapsedMs: Date.now() - counter.startedAt,
     completed: result.completed,
+    error: result.error,
     changeSummary: result.changeSummary,
     sqlBreakdown: [...counter.sql.entries()]
       .map(([sql, stat]) => ({ sql, ...stat }))
@@ -98,7 +99,8 @@ describe('article organizer local resource regression', () => {
 
   beforeAll(async () => {
     platform = await getPlatformProxy<Env>({ configPath: 'wrangler.admin-local.toml', persist: false, remoteBindings: false });
-    env = { ...platform.env, CURRENT_ISSUE_API_URL: 'http://127.0.0.1:1/unavailable' };
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
+    env = { ...platform.env, CURRENT_ISSUE_API_URL: undefined };
     const migrations = new URL('../migrations/', import.meta.url);
     const files = (await readdir(migrations)).filter((name) => name.endsWith('.sql')).sort();
     for (const file of files) {
@@ -114,7 +116,7 @@ describe('article organizer local resource regression', () => {
     columnId = Number(column?.id);
     await env.DB.prepare(`INSERT INTO archives(archive_date,lottery_id,updated_at) VALUES(?,?,?)`).bind('2026-12-22', 'new_macau_mark_six', now).run();
     await env.DB.prepare(`INSERT INTO collection_issue_state(lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at)
-      VALUES('new_macau_mark_six',356,1,355,?,?,?,?,?,'confirmed',?)`).bind(now, now, now, 'test', 'performance', now).run();
+      VALUES('new_macau_mark_six',356,1,355,?,?,?,?,?,'confirmed',?)`).bind('2026-12-26T13:32:32.000Z', now, now, 'https://macaumarksix.com/api/macaujc2.com', 'performance', now).run();
     const statements: D1PreparedStatement[] = [];
     for (let series = 0; series < 100; series += 1) {
       for (let issue = 347; issue <= 356; issue += 1) {
@@ -128,7 +130,7 @@ describe('article organizer local resource regression', () => {
     for (let offset = 0; offset < statements.length; offset += 400) await env.DB.batch(statements.slice(offset, offset + 400));
   }, 30_000);
 
-  afterAll(async () => { await platform?.dispose(); });
+  afterAll(async () => { vi.unstubAllGlobals(); await platform?.dispose(); });
 
   it('keeps unchanged and small-change work proportional to affected material', async () => {
     const first = await measure(env, 'initial_1000');
@@ -160,9 +162,11 @@ describe('article organizer local resource regression', () => {
     expect(deleted.completed).toBe(true);
     expect(deleted.rowsRead).toBeLessThan(first.rowsRead);
     const beforeSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
-    await env.DB.prepare(`UPDATE collection_issue_state SET issue_no=357,latest_draw_issue=356,effective_at=?,updated_at=? WHERE lottery_id='new_macau_mark_six'`).bind(nowIso(), nowIso()).run();
+    await env.DB.prepare(`UPDATE collection_issue_state SET issue_no=357,issue_epoch=issue_epoch+1,latest_draw_issue=356,
+      open_time='2026-12-27T13:32:32.000Z',effective_at=?,observed_at=?,updated_at=?,status='confirmed'
+      WHERE lottery_id='new_macau_mark_six'`).bind(nowIso(), nowIso(), nowIso()).run();
     const issueSwitch = await measure(env, 'current_issue_switch');
-    expect(issueSwitch.completed).toBe(true);
+    expect(issueSwitch.completed, issueSwitch.error).toBe(true);
     expect(issueSwitch.queries).toBeLessThan(first.queries);
     expect(issueSwitch.rowsRead).toBeLessThan(first.rowsRead);
     expect(issueSwitch.rowsWritten).toBeLessThan(first.rowsWritten);

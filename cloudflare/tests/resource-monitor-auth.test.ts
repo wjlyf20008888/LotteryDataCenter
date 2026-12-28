@@ -30,7 +30,7 @@ describe('official resource monitor authentication boundary', () => {
 
   it('keeps the Worker monitor independent from OAuth, DPAPI files and collection switches', async () => {
     const source = await readFile(new URL('../src/resource-monitor-scheduler.ts', import.meta.url), 'utf8');
-    const index = await readFile(new URL('../src/index.ts', import.meta.url), 'utf8');
+    const index = (await readFile(new URL('../src/index.ts', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
     const config = await readFile(new URL('../wrangler.admin-preview.toml', import.meta.url), 'utf8');
     expect(source).toContain('CF_MONITOR_API_TOKEN');
     expect(source).toContain("RESOURCE_MONITOR_CRON = '*/30 * * * *'");

@@ -5,12 +5,6 @@ import { getPlatformProxy, unstable_splitSqlQuery } from 'wrangler';
 import { organizeArticles, organizeArticleRecords, type OrganizerArticle } from '../src/article-organizer';
 import { nowIso, type Env } from '../src/domain';
 
-// Keep the current issue deterministic and prevent calls to an external feed.
-vi.mock('../src/current-issue', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../src/current-issue')>(),
-  readEffectiveCurrentIssue: async () => 356,
-}));
-
 function beforeAtomicBatch(db: D1Database, callback: () => Promise<void>) {
   const statements = new WeakMap<D1PreparedStatement, { sql: string; raw: D1PreparedStatement }>();
   const wrap = (raw: D1PreparedStatement, sql: string): D1PreparedStatement => {
@@ -55,6 +49,10 @@ async function fixture() {
       await db.batch(unstable_splitSqlQuery(await readFile(new URL(file, migrations), 'utf8')).map((sql) => db.prepare(sql)));
     }
     const now = nowIso();
+    await db.prepare(`INSERT INTO collection_issue_state(lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at)
+      VALUES('new_macau_mark_six',356,1,355,?,?,?,'https://macaumarksix.com/api/macaujc2.com','fixture','confirmed',?)`)
+      .bind('2026-12-27T13:32:32.000Z', now, now, now).run();
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
     const source = await db.prepare(`INSERT INTO sources(source_key,name,base_url,lottery_id,license_status,access_status,is_enabled,created_at,updated_at)
       VALUES('race-fixture','测试来源','https://organizer.test','new_macau_mark_six','approved','allowed',1,?,?) RETURNING id`)
       .bind(now, now).first<{ id: number }>();
@@ -74,11 +72,12 @@ async function fixture() {
       if (!article) throw new Error('Missing article');
       ids.set(issue, article.id);
     }
-    const env = { ...platform.env, DB: db };
+    const env = { ...platform.env, DB: db, CURRENT_ISSUE_API_URL: undefined };
     const initial = await organizeArticles(env, 'reprocess');
     expect(initial, initial.error).toMatchObject({ completed: true });
-    return { db, env, ids, dispose: () => platform.dispose() };
+    return { db, env, ids, dispose: async () => { vi.unstubAllGlobals(); await platform.dispose(); } };
   } catch (error) {
+    vi.unstubAllGlobals();
     await platform.dispose();
     throw error;
   }

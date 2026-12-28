@@ -97,6 +97,53 @@ describe('sanitized draw feed diagnostics', () => {
   });
 
   it.each([
+    { ...row, openCode: '02,01,03,04,05,06,49' },
+    { ...row, openTime: '2026-12-22 21:30:00' },
+  ])('quarantines a latest draw that disagrees with history', async (conflicting) => {
+    const previous = { ...row, expect: '2026362', openTime: '2026-12-22 20:30:00' };
+    const fetchImpl: typeof fetch = async (url) => json(String(url).includes('/history/') ? [conflicting, previous] : [row]);
+    const result = await syncLotteryDraws(env, now, options(fetchImpl));
+    expect(result).toMatchObject({ status: 'partial', errors: ['draw_feed_conflicting_sources'], inserted: 1 });
+    expect(persistDrawResult).toHaveBeenCalledTimes(1);
+    expect(persistDrawResult).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ issueNo: 362 }));
+    expect(persistCurrentIssueState).not.toHaveBeenCalled();
+    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 362, issueYear: 2026 }]);
+  });
+
+  it('does not advance the current issue when the stored latest draw conflicts', async () => {
+    vi.mocked(persistDrawResult).mockResolvedValue({ status: 'conflict', issueKey: 'test' });
+    const result = await syncLotteryDraws(env, now, options(healthy));
+    expect(result).toMatchObject({ status: 'partial', conflicts: 1 });
+    expect(persistCurrentIssueState).not.toHaveBeenCalled();
+    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), []);
+  });
+
+  it('does not advance from a stale latest endpoint when history is ahead', async () => {
+    const newer = { ...row, expect: '2026364', openTime: '2026-12-24 21:30:00' };
+    const fetchImpl: typeof fetch = async (url) => json(String(url).includes('/history/') ? [newer, row] : [row]);
+    const result = await syncLotteryDraws(env, now, options(fetchImpl));
+    expect(result).toMatchObject({ status: 'partial', errors: ['draw_feed_latest_stale'], inserted: 1 });
+    expect(persistCurrentIssueState).not.toHaveBeenCalled();
+    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 363, issueYear: 2026 }]);
+  });
+
+  it('includes the previous year in the recent window at the year boundary', async () => {
+    const latest = { ...row, expect: '2027001', openTime: '2027-01-02 21:30:00' };
+    const previous = { ...row, expect: '2026365', openTime: '2026-12-31 21:30:00' };
+    const fetchImpl = vi.fn(async (url: RequestInfo | URL) => {
+      const path = String(url);
+      return json(path.includes('/history/2026') ? [previous] : [latest]);
+    });
+    const result = await syncLotteryDraws(env, new Date('2027-01-02T15:00:00Z'), options(fetchImpl));
+    expect(result).toMatchObject({ status: 'completed', latestIssue: 'new_macau_mark_six:2027:1', inserted: 2 });
+    expect(fetchImpl).toHaveBeenCalledWith('https://example.test/history/2026', expect.anything());
+    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), [
+      { issueNo: 1, issueYear: 2027 }, { issueNo: 365, issueYear: 2026 },
+    ]);
+    expect(persistCurrentIssueState).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ targetIssue: 2 }));
+  });
+
+  it.each([
     [persistDrawResult, 'draw_sync_db_draw'],
     [persistCurrentIssueState, 'draw_sync_db_current_issue'],
     [reverifyAffectedDraws, 'draw_sync_db_reverification'],

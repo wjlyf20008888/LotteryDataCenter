@@ -57,6 +57,8 @@ export interface RuleCatalogEntry {
   effectiveIssueTo?: number;
   effectiveDateFrom?: string;
   effectiveDateTo?: string;
+  /** Optional explicit source scope. A reference URL alone does not identify a source. */
+  sourceKey?: string;
   number?: number;
   usedSeriesCount?: number;
 }
@@ -79,6 +81,41 @@ export function normalizeRuleText(value: string): string {
     .replace(/[龍馬雞豬]/g, (char) => '龙马鸡猪'['龍馬雞豬'.indexOf(char)] ?? char)
     .replace(/\s+/g, '')
     .trim();
+}
+
+/** The caller must supply identity fields from a verified source or ledger.
+ * Archive dates and the current calendar year do not establish an issue year.
+ */
+export interface OrganizerAnnualIdentityInput {
+  issueNo: number;
+  issueYear?: number | null;
+  issueEpoch?: number | null;
+  issueKey?: string | null;
+}
+
+export type OrganizerAnnualIdentity =
+  | { status: 'resolved'; issueNo: number; issueYear: number; issueKey: string; issueEpoch?: number }
+  | { status: 'pending_review'; observedKey?: string; reason: string };
+
+export function isOrganizerRuleYear(year: unknown): year is number {
+  return typeof year === 'number' && Number.isSafeInteger(year) && year >= 1900 && year <= 2200;
+}
+
+/** Resolve only canonical annual keys. Preserve ambiguous keys for review. */
+export function resolveOrganizerAnnualIdentity(input: OrganizerAnnualIdentityInput): OrganizerAnnualIdentity {
+  const observedKey = input.issueKey?.trim() || undefined;
+  const pending = (reason: string): OrganizerAnnualIdentity => ({ status: 'pending_review', observedKey, reason });
+  if (!Number.isSafeInteger(input.issueNo) || input.issueNo < 1) return pending('期号无效');
+  if (input.issueYear != null && !isOrganizerRuleYear(input.issueYear)) return pending('年度无效');
+  if (input.issueEpoch != null && (!Number.isSafeInteger(input.issueEpoch) || input.issueEpoch < 0)) return pending('期号世代无效');
+  const annual = observedKey?.match(/^(\d{4})-([1-9]\d*)$/u);
+  if (observedKey && !annual) return pending('期号键无法确认年度');
+  if (annual && (Number(annual[2]) !== input.issueNo || !isOrganizerRuleYear(Number(annual[1])))) return pending('期号键与期号不一致');
+  const keyYear = annual ? Number(annual[1]) : undefined;
+  if (keyYear != null && input.issueYear != null && keyYear !== input.issueYear) return pending('期号键与年度不一致');
+  const year = input.issueYear ?? keyYear;
+  if (year == null) return pending('年度身份未确认');
+  return { status: 'resolved', issueNo: input.issueNo, issueYear: year, issueKey: `${year}-${input.issueNo}`, issueEpoch: input.issueEpoch ?? undefined };
 }
 
 /** LotteryManager NumberAttributeEngine projection. Only the 2026 baseline
@@ -134,14 +171,28 @@ export function lotteryManagerBaselineAttributes(year: number): NumberAttributeR
  */
 export function numbersForVerifiedAttribute(rows: readonly NumberAttributeRow[], category: string, value: string): number[] | undefined {
   const matches = rows
-    .filter((row) => row.statuses[category] === 'verified' && row.values[category] === value)
+    .filter((row) => row.statuses[category] === 'verified' && row.values[category] !== '待核验' && row.values[category] === value)
     .map((row) => row.number)
     .filter((number) => Number.isInteger(number) && number >= 1 && number <= 49);
   return matches.length ? [...new Set(matches)].sort((a, b) => a - b) : undefined;
 }
 
 export function hasVerifiedAttribute(rows: readonly NumberAttributeRow[], category: string): boolean {
-  return rows.some((row) => row.statuses[category] === 'verified');
+  return rows.some((row) => Number.isSafeInteger(row.number) && row.number >= 1 && row.number <= 49 &&
+    row.statuses[category] === 'verified' && !!row.values[category]?.trim() && row.values[category] !== '待核验');
+}
+
+/** A partial table cannot establish the complete set of numbers for a rule. */
+export function hasCompleteVerifiedAttribute(rows: readonly NumberAttributeRow[], category: string): boolean {
+  const values = new Map<number, string>();
+  for (const row of rows) {
+    const value = row.values[category]?.trim();
+    if (!Number.isSafeInteger(row.number) || row.number < 1 || row.number > 49 ||
+        row.statuses[category] !== 'verified' || !value || value === '待核验') continue;
+    if (values.has(row.number) && values.get(row.number) !== value) return false;
+    values.set(row.number, value);
+  }
+  return values.size === 49;
 }
 
 export function isVerifiedRule(rule: { verificationStatus?: string; isEnabled?: boolean }): boolean {
@@ -153,6 +204,7 @@ export function isVerifiedRule(rule: { verificationStatus?: string; isEnabled?: 
  * They do not depend on a calendar year or a source's local definition.
  */
 export function resolveFixedAttribute(column: string, number: number): string | undefined {
+  if (!Number.isSafeInteger(number) || number < 1 || number > 49) return undefined;
   if (column === '单双') return number % 2 === 0 ? '双' : '单';
   if (column === '头数') return String(Math.floor(number / 10));
   if (column === '尾数') return String(number % 10);
@@ -164,18 +216,59 @@ export function resolveFixedAttribute(column: string, number: number): string | 
   return undefined;
 }
 
-function valueLookup(entries: readonly RuleCatalogEntry[]): Map<string, RuleCatalogEntry> {
-  const map = new Map<string, RuleCatalogEntry>();
+export interface RuleEvaluationContext {
+  issueNo?: number;
+  /** Calendar date in YYYY-MM-DD form, from the source's effective date. */
+  effectiveDate?: string;
+  sourceKey?: string;
+}
+
+function validDate(value: string | undefined): value is string {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+  const date = new Date(value + 'T00:00:00Z');
+  return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContext): boolean {
+  // These definitions vary by source. An unscoped row cannot establish one.
+  if (['前后肖', '号码段'].includes(entry.categoryKey) && !entry.sourceKey?.trim()) return false;
+  if (entry.sourceKey != null && (!entry.sourceKey.trim() || entry.sourceKey !== context.sourceKey)) return false;
+  const from = entry.effectiveIssueFrom;
+  const to = entry.effectiveIssueTo;
+  if (from != null || to != null) {
+    if (!Number.isSafeInteger(context.issueNo) || Number(context.issueNo) < 1) return false;
+    if (from != null && (!Number.isSafeInteger(from) || from < 1 || Number(context.issueNo) < from)) return false;
+    if (to != null && (!Number.isSafeInteger(to) || to < 1 || Number(context.issueNo) > to)) return false;
+  }
+  const dateFrom = entry.effectiveDateFrom;
+  const dateTo = entry.effectiveDateTo;
+  if (dateFrom != null || dateTo != null) {
+    if (!validDate(context.effectiveDate)) return false;
+    if (dateFrom != null && (!validDate(dateFrom) || context.effectiveDate < dateFrom)) return false;
+    if (dateTo != null && (!validDate(dateTo) || context.effectiveDate > dateTo)) return false;
+  }
+  return true;
+}
+
+function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluationContext): Map<string, string | null> {
+  const map = new Map<string, string | null>();
   for (const entry of entries) {
-    if (!entry.isEnabled || entry.effectiveYear == null) continue;
-    if (entry.number != null) map.set(`${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`, entry);
+    if (!isVerifiedRule(entry) || !isOrganizerRuleYear(entry.effectiveYear) ||
+        !Number.isSafeInteger(entry.number) || Number(entry.number) < 1 || Number(entry.number) > 49 ||
+        !entry.sourceReference.trim() || !entry.name.trim() || entry.name.trim() === '待核验' ||
+        !appliesToContext(entry, context)) continue;
+    const key = `${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`;
+    const value = entry.name.trim();
+    // Conflicting verified values are ambiguous, independent of input order.
+    if (!map.has(key)) map.set(key, value);
+    else if (map.get(key) !== value) map.set(key, null);
   }
   return map;
 }
 
 /** Build the 01–49 table without inventing annual or source-specific values. */
-export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number): NumberAttributeRow[] {
-  const lookup = valueLookup(entries);
+export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleEvaluationContext = {}): NumberAttributeRow[] {
+  const lookup = valueLookup(entries, context);
   return Array.from({ length: 49 }, (_, index) => {
     const number = index + 1;
     const values: Record<string, string> = {};
@@ -187,9 +280,9 @@ export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = 
         statuses[column] = 'verified';
         continue;
       }
-      const entry = year == null ? undefined : lookup.get(`${column}|${year}|${number}`);
-      values[column] = entry?.verificationStatus === 'verified' ? entry.name : '待核验';
-      statuses[column] = entry?.verificationStatus === 'verified' ? 'verified' : 'pending_review';
+      const value = isOrganizerRuleYear(year) ? lookup.get(`${column}|${year}|${number}`) : undefined;
+      values[column] = value ?? '待核验';
+      statuses[column] = value != null ? 'verified' : 'pending_review';
     }
     return { number, values, statuses };
   });
@@ -228,6 +321,6 @@ export function canonicalGameplayName(gameplay: string): string {
     '杀家禽野兽': '家禽野兽', '生肖组合': '生肖号码组合', '生肖号码': '生肖号码组合', '肖码组合': '生肖号码组合',
     '大小单双': '大小单双', '半单双': '大小单双',
   };
-  return aliases[value] ?? value;
+  return Object.prototype.hasOwnProperty.call(aliases, value) ? aliases[value] : value;
 }
 
