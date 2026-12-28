@@ -2101,14 +2101,18 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
         sourceLabel: String(old.source_label ?? ''), verificationStatus: old.verification_status as OrganizerIssueRecord['verificationStatus'],
         verifiedHitCount: old.verified_hit_count == null ? undefined : Number(old.verified_hit_count), evidenceArticleIds: [] };
     });
+    // Only the proposed current prediction identifies the current issue.
+    // A preserved legacy row may have a different key or an old prediction mark.
+    const currentNumbers = new Set(effectiveRecords.flatMap((record, index) =>
+      proposed.records[index].issueNo === currentIssue && proposed.records[index].mark === 'prediction'
+        && record.mark === 'prediction' ? record.numbers : []));
     const result = preserved.size ? { ...proposed, records: effectiveRecords,
       ...(legacyIdentityUnresolved ? { ready: false, recognitionStatus: 'pending_review' as const, reason: '旧期号键年度身份待核验' } : {}),
       realCount: effectiveRecords.filter((r) => r.mark !== 'missing').length,
       gapCount: effectiveRecords.filter((r) => r.mark === 'missing').length,
       ready: !legacyIdentityUnresolved && (proposed.ready || (proposed.windowSpan === 10 && !proposed.reason && proposed.direction !== '待核'
         && effectiveRecords.every((r) => r.mark !== 'missing') && effectiveRecords.some((r) => r.mark === 'prediction'))),
-      frequency: NUMBERS.map((number) => ({ number, count: effectiveRecords.filter((r) =>
-        r.mark !== 'missing' && r.mark !== 'prediction' && r.numbers.includes(number)).length }))
+      frequency: NUMBERS.map((number) => ({ number, count: Number(currentNumbers.has(number)) }))
         .sort((a, b) => b.count - a.count || a.number - b.number) } : proposed;
     const keys = new Set(result.records.map((record) => record.issueKey ?? String(record.issueNo)));
     const added = result.records.filter((record) => !oldRecords.has(record.issueKey ?? String(record.issueNo)));

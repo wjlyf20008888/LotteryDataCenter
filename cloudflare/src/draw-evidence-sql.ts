@@ -106,19 +106,31 @@ const KEY_HAS_YEAR = `(substr(r.issue_key,1,4) GLOB '[0-9][0-9][0-9][0-9]'
 // Declared years can veto a conflicting source header, but cannot establish
 // one. All matching snapshots participate in conflict detection, including
 // snapshots whose picks differ from the current record.
-export const PROVEN_YEAR = `(SELECT CASE WHEN min(y)=max(y) AND min(y) BETWEEN 2000 AND 2100
-    AND count(CASE WHEN kind<>2 AND y IS NOT NULL AND matches=1 THEN 1 END)>0
-    AND (r.issue_year IS NULL OR r.issue_year=min(y))
-    AND (NOT ${KEY_HAS_YEAR} OR (CAST(substr(r.issue_key,1,4) AS INTEGER)=min(y)
-      AND CAST(substr(r.issue_key,6) AS INTEGER)=r.issue_no))
-    THEN min(y) END
-  FROM (SELECT CASE k.kind WHEN 0 THEN ${snapshotHeaderYear('e.body_fragment')}
-      WHEN 1 THEN ${snapshotHeaderYear('e.raw_title')} WHEN 2 THEN e.issue_year
-      WHEN 3 THEN ${snapshotDrawDateYear('e.body_fragment')}
-      WHEN 4 THEN ${snapshotContextYear('e')} END AS y,
-      k.kind, CASE WHEN e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=es.direction THEN 1 ELSE 0 END AS matches
+// Evaluate the expensive source expressions once per snapshot. The previous
+// five-way expansion let SQLite flatten the projection and reevaluate them
+// for each aggregate. Declared years still participate in conflicts, but
+// cannot establish proof on their own. A -1 from a conflicting draw line
+// remains a veto, just as in the expanded aggregate.
+export const PROVEN_YEAR = `(WITH evidence AS MATERIALIZED (
+    SELECT ${snapshotHeaderYear('e.body_fragment')} AS header_year,
+      ${snapshotHeaderYear('e.raw_title')} AS title_year,
+      ${snapshotDrawDateYear('e.body_fragment')} AS draw_year,
+      ${snapshotContextYear('e')} AS context_year, e.issue_year AS declared_year,
+      CASE WHEN e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=es.direction THEN 1 ELSE 0 END AS matches
     FROM article_organizer_evidence_snapshots e
     JOIN article_organizer_series es ON es.id=r.series_id
-    CROSS JOIN (SELECT value AS kind FROM json_each('[0,1,2,3,4]')) k
     WHERE e.record_id=r.id AND e.source_id=es.source_id AND e.column_id=es.column_id
-      AND ${SNAPSHOT_KEY('e')} AND e.issue_no=r.issue_no))`;
+      AND ${SNAPSHOT_KEY('e')} AND e.issue_no=r.issue_no
+  ), bounds AS (
+    SELECT min(min(coalesce(header_year,9999),coalesce(title_year,9999),coalesce(draw_year,9999),
+        coalesce(context_year,9999),coalesce(declared_year,9999))) AS low,
+      max(max(coalesce(header_year,-9999),coalesce(title_year,-9999),coalesce(draw_year,-9999),
+        coalesce(context_year,-9999),coalesce(declared_year,-9999))) AS high,
+      max(CASE WHEN matches=1 AND (header_year IS NOT NULL OR title_year IS NOT NULL
+        OR draw_year IS NOT NULL OR context_year IS NOT NULL) THEN 1 ELSE 0 END) AS proven
+    FROM evidence
+  ) SELECT CASE WHEN low=high AND low BETWEEN 2000 AND 2100 AND proven=1
+      AND (r.issue_year IS NULL OR r.issue_year=low)
+      AND (NOT ${KEY_HAS_YEAR} OR (CAST(substr(r.issue_key,1,4) AS INTEGER)=low
+        AND CAST(substr(r.issue_key,6) AS INTEGER)=r.issue_no))
+    THEN low END FROM bounds)`;

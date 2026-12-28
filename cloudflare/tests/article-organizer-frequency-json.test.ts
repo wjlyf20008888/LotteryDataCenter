@@ -95,6 +95,10 @@ describe('organizer frequency JSON persistence', () => {
       const first = await organizeArticles(f.env, 'manual');
       expect(first, first.error).toMatchObject({ completed: true });
       await assertFrequencyJson(f.db);
+      const initialNumbers = (await f.db.prepare('SELECT number,count FROM article_organizer_frequency ORDER BY number').all<{ number: number; count: number }>()).results ?? [];
+      // The series cache contains only the current prediction (356期 3尾).
+      expect(initialNumbers.some(row => row.number === 3 && row.count === 1)).toBe(true);
+      expect(initialNumbers.some(row => row.number === 6 || row.number === 7)).toBe(false);
       const initialAudit = await f.db.prepare('SELECT op,series_id FROM frequency_json_audit').all<{ op: string; series_id: number }>();
       expect(initialAudit.results?.length).toBeGreaterThan(0);
       expect(initialAudit.results?.every((row) => row.op === 'insert')).toBe(true);
@@ -125,6 +129,9 @@ describe('organizer frequency JSON persistence', () => {
       const first = await organizeArticles(f.env, 'manual');
       expect(first, first.error).toMatchObject({ completed: true });
       await changeArticle(f.db, f.ids.get(355)!);
+      // Force a planned cache repair without changing the current prediction.
+      const removed = await f.db.prepare('DELETE FROM article_organizer_frequency WHERE number=43').run();
+      expect(removed.meta.changes).toBe(1);
       let atCommit: unknown;
       const state = async () => {
         const result: Record<string, unknown> = {};
@@ -135,8 +142,9 @@ describe('organizer frequency JSON persistence', () => {
         return result;
       };
       const control = beforeCommit(f.db, async () => {
-        // 6 occurs only in the unchanged 354 issue; the planned delta changes 7 to 8.
-        const edit = await f.db.prepare('UPDATE article_organizer_frequency SET count=count+1 WHERE number=6').run();
+        // The planned repair adds 43 and leaves 3尾 untouched. The guard
+        // must detect this separate concurrent edit and roll back the repair.
+        const edit = await f.db.prepare('UPDATE article_organizer_frequency SET count=count+1 WHERE number=3').run();
         expect(edit.meta.changes).toBeGreaterThan(0);
         atCommit = await state();
       });
@@ -144,6 +152,13 @@ describe('organizer frequency JSON persistence', () => {
       expect(control.called()).toBe(true);
       expect(result.completed, result.error).toBe(false);
       expect(await state()).toEqual(atCommit);
+      // Restoring the concurrent edit lets the same planned repair complete.
+      await f.db.prepare('UPDATE article_organizer_frequency SET count=1 WHERE number=3').run();
+      const repaired = await organizeArticles(f.env, 'manual');
+      expect(repaired, repaired.error).toMatchObject({ completed: true });
+      expect(await f.db.prepare('SELECT count FROM article_organizer_frequency WHERE number=43').first())
+        .toMatchObject({ count: 1 });
+      await assertFrequencyJson(f.db);
     } finally { await f.dispose(); }
   }, 120_000);
 });

@@ -125,10 +125,9 @@ describe('article organizer incremental persistence', () => {
     expect(changed?.id).toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.id);
     expect(changed?.seriesKey).toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.seriesKey);
     const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列%' AND f.number IN (5,13,3,7) ORDER BY f.number`).all<{ number: number; count: number }>();
-    // 5尾 belongs to the current prediction and must not inflate the
-    // historical frequency table; 7尾 is the historical evidence.
-    expect(frequency.results?.some((row) => Number(row.number) === 5)).toBe(false);
-    expect(frequency.results?.some((row) => Number(row.number) === 7 && Number(row.count) > 0)).toBe(true);
+    // The series frequency cache contains only the current prediction.
+    // Neither the old current pick nor the historical pick contributes.
+    expect(frequency.results).toEqual([{ number: 5, count: 1 }]);
     const current = await env.DB.prepare(`SELECT r.pick_text AS pickText,r.mark FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列%' AND r.issue_no=356`).first<{ pickText: string; mark: string }>();
     expect(current).toMatchObject({ pickText: '5尾', mark: 'prediction' });
     const duplicateSnapshots = await env.DB.prepare(`SELECT COUNT(*) AS count FROM (
@@ -137,7 +136,7 @@ describe('article organizer incremental persistence', () => {
     expect(Number(duplicateSnapshots?.count ?? 0)).toBe(0);
   });
 
-  it('updates only changed historical frequency numbers', async () => {
+  it('writes frequency only when current prediction numbers change', async () => {
     await env.DB.prepare('CREATE TABLE frequency_write_probe(action TEXT,series_id INTEGER,number INTEGER)').run();
     for (const [event, ref] of [['INSERT','NEW'],['UPDATE','NEW'],['DELETE','OLD']] as const) {
       await env.DB.prepare(`CREATE TRIGGER frequency_probe_${event} AFTER ${event} ON article_organizer_frequency
@@ -152,14 +151,87 @@ describe('article organizer incremental persistence', () => {
     const result = await organizeArticles(env, 'manual');
     expect(result.completed, result.error).toBe(true);
     const writes = (await env.DB.prepare('SELECT action,number FROM frequency_write_probe ORDER BY number').all<{action:string;number:number}>()).results ?? [];
-    expect(writes.length).toBeGreaterThan(0);
-    expect(writes.some((row) => Number(row.number) % 10 === 6)).toBe(false);
-    expect(writes.every((row) => [7,8].includes(Number(row.number) % 10))).toBe(true);
+    expect(writes).toEqual([]);
+    await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+      .bind(body.replace('【5尾】', '【2尾】'),'hash-current-frequency-delta',nowIso(),firstArticleId).run();
+    const currentResult = await organizeArticles(env, 'manual');
+    expect(currentResult.completed, currentResult.error).toBe(true);
+    const currentWrites = (await env.DB.prepare('SELECT action,number FROM frequency_write_probe ORDER BY number').all<{action:string;number:number}>()).results ?? [];
+    expect([...new Set(currentWrites.map((row) => Number(row.number) % 10))].sort()).toEqual([2,5]);
     for (const event of ['INSERT','UPDATE','DELETE']) await env.DB.prepare(`DROP TRIGGER frequency_probe_${event}`).run();
     await env.DB.prepare('DROP TABLE frequency_write_probe').run();
     await env.DB.prepare('UPDATE articles SET body_text=?,body_html=?,content_hash=?,updated_at=? WHERE id=?')
       .bind(original!.body_text,original!.body_html,original!.content_hash,nowIso(),firstArticleId).run();
     expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+  });
+
+  it('keeps only current prediction frequency when a missing historical record is preserved', async () => {
+    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    const original = await env.DB.prepare('SELECT body_text,content_hash FROM articles WHERE id=?')
+      .bind(firstArticleId).first<{ body_text: string; content_hash: string }>();
+    const history = await env.DB.prepare("SELECT id FROM articles WHERE source_article_id='first-history'").first<{ id: number }>();
+    try {
+      await env.DB.prepare('UPDATE articles SET is_deleted=1 WHERE id=?').bind(history!.id).run();
+      await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+        .bind('356期：增量系列\n356期 增量系列：【5尾】开 ??\n354期 增量系列：【6尾】开 06 准',
+          'hash-preserved-gap', nowIso(), firstArticleId).run();
+      const result = await organizeArticles(env, 'manual');
+      expect(result.completed, result.error).toBe(true);
+      const preserved = await env.DB.prepare(`SELECT r.pick_text AS pickText FROM article_organizer_records r
+        JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列%' AND r.issue_no=355`)
+        .first<{ pickText: string }>();
+      expect(preserved?.pickText).toBe('7尾');
+      const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f
+        JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列%' ORDER BY f.number`)
+        .all<{ number: number; count: number }>();
+      expect(frequency.results).toEqual([5,15,25,35,45].map((number) => ({ number, count: 1 })));
+    } finally {
+      await env.DB.prepare('UPDATE articles SET is_deleted=0 WHERE id=?').bind(history!.id).run();
+      await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+        .bind(original!.body_text,original!.content_hash,nowIso(),firstArticleId).run();
+      await organizeArticles(env, 'manual');
+    }
+  });
+
+  it('uses the preserved current prediction when its legacy key differs', async () => {
+    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    const original = await env.DB.prepare('SELECT body_text,content_hash FROM articles WHERE id=?')
+      .bind(firstArticleId).first<{ body_text: string; content_hash: string }>();
+    const other = await env.DB.prepare('SELECT body_text,content_hash FROM articles WHERE id=?')
+      .bind(secondArticleId).first<{ body_text: string; content_hash: string }>();
+    const record = await env.DB.prepare(`SELECT r.id,r.issue_key AS issueKey,r.pick_text AS pickText,r.numbers_json AS numbersJson FROM article_organizer_records r
+      JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列%' AND r.issue_no=356`)
+      .first<{ id: number; issueKey: string; pickText: string; numbersJson: string }>();
+    expect(record).not.toBeNull();
+    try {
+      // The persistence view loads keys present anywhere in the proposed window.
+      // An explicitly dated second series makes the legacy key available for matching.
+      await env.DB.prepare("UPDATE article_organizer_records SET issue_key='2026-356' WHERE id=?").bind(record!.id).run();
+      await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+        .bind('2026年第356期 不受影响系列：【4尾】开 ??\n355期 不受影响系列：【8尾】开 08 准',
+          'hash-dated-other',nowIso(),secondArticleId).run();
+      await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+        .bind('356期：增量系列\n356期 增量系列：【2尾】开 ??\n355期 增量系列：【7尾】开 07 准',
+          'hash-legacy-current',nowIso(),firstArticleId).run();
+      const result = await organizeArticles(env, 'manual');
+      expect(result.completed, result.error).toBe(true);
+      const preserved = await env.DB.prepare('SELECT pick_text AS pickText,mark FROM article_organizer_records WHERE id=?')
+        .bind(record!.id).first<{ pickText: string; mark: string }>();
+      expect(record!.pickText).not.toBe('2尾');
+      expect(preserved).toEqual({ pickText: record!.pickText, mark: 'prediction' });
+      const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f
+        JOIN article_organizer_records r ON r.series_id=f.series_id WHERE r.id=? ORDER BY f.number`)
+        .bind(record!.id).all<{ number: number; count: number }>();
+      const numbers = JSON.parse(record!.numbersJson) as number[];
+      expect(frequency.results).toEqual(numbers.map((number) => ({ number, count: 1 })));
+    } finally {
+      await env.DB.prepare('UPDATE article_organizer_records SET issue_key=? WHERE id=?').bind(record!.issueKey,record!.id).run();
+      await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+        .bind(original!.body_text,original!.content_hash,nowIso(),firstArticleId).run();
+      await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+        .bind(other!.body_text,other!.content_hash,nowIso(),secondArticleId).run();
+      await organizeArticles(env, 'manual');
+    }
   });
 
   it('keeps organizer history when the raw article is deleted', async () => {
