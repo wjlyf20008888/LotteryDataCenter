@@ -8,19 +8,21 @@ function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE sources(id INTEGER PRIMARY KEY,lottery_id TEXT);
-    CREATE TABLE articles(id INTEGER PRIMARY KEY,lottery_id TEXT,collected_at TEXT,updated_at TEXT,content_hash TEXT,source_id INTEGER,body_text TEXT DEFAULT '2026年361期');
+    CREATE TABLE articles(id INTEGER PRIMARY KEY,lottery_id TEXT,collected_at TEXT,updated_at TEXT,content_hash TEXT,source_id INTEGER,
+      source_column_id INTEGER,issue_no INTEGER,title TEXT,source_article_id TEXT,source_url TEXT,body_text TEXT DEFAULT '2026年361期');
     CREATE TABLE article_organizer_series(id INTEGER PRIMARY KEY,source_id INTEGER,column_id INTEGER,gameplay TEXT,sub_play TEXT,direction TEXT,normalized_title TEXT,recognition_status TEXT,updated_at TEXT);
     CREATE TABLE article_organizer_records(id INTEGER PRIMARY KEY,series_id INTEGER,issue_key TEXT,issue_no INTEGER,issue_year INTEGER,issue_epoch INTEGER,mark TEXT,numbers_json TEXT,pick_text TEXT,source_label TEXT,evidence_json TEXT,verification_status TEXT,verified_hit_count INTEGER,article_id INTEGER,updated_at TEXT);
     CREATE TABLE article_organizer_evidence_snapshots(id INTEGER PRIMARY KEY,record_id INTEGER,source_id INTEGER,column_id INTEGER,issue_key TEXT,issue_no INTEGER,issue_year INTEGER,pick_text TEXT,numbers_json TEXT,direction TEXT,captured_at TEXT,raw_title TEXT,body_fragment TEXT,article_id INTEGER);
     CREATE TABLE article_organizer_evidence(id INTEGER PRIMARY KEY,record_id INTEGER,payload TEXT);
-    CREATE TABLE issues(id INTEGER PRIMARY KEY);
-    CREATE TABLE draw_results(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT,numbers_json TEXT,source_ref TEXT,updated_at TEXT,source_verified INTEGER,UNIQUE(lottery_id,issue_year,issue_no));
+    CREATE TABLE issues(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT,status TEXT);
+    CREATE TABLE draw_results(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT,numbers_json TEXT,source_ref TEXT,updated_at TEXT,source_verified INTEGER,draw_time TEXT,UNIQUE(lottery_id,issue_year,issue_no));
   `);
   const migration = readFileSync(new URL('../migrations/0031_draw_results_by_year.sql', import.meta.url), 'utf8');
   const start = migration.indexOf('-- Derived results for records without proven pre-draw evidence.');
   if (start < 0) throw new Error('supplemental_migration_missing');
   sqlite.exec(migration.slice(start));
   sqlite.exec(readFileSync(new URL('../migrations/0032_draw_source_corroborations.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0034_draw_year_evidence_cache.sql', import.meta.url), 'utf8'));
   sqlite.prepare('INSERT INTO sources VALUES(1,?)').run(LOTTERY_ID);
   sqlite.prepare('INSERT INTO articles(id,lottery_id,collected_at,updated_at,content_hash,source_id) VALUES(1,?,?,?,?,1)').run(LOTTERY_ID, '2026-12-20T01:00:00Z', '2026-12-20T01:00:00Z', 'hash');
   let nextId = 0;
@@ -34,7 +36,7 @@ function fixture() {
     sqlite.prepare('INSERT INTO article_organizer_evidence VALUES(?,?,?)').run(id, id, 'original');
     // Stored issue_year alone can come from the archive date. Supply an
     // explicit source header for the records intended to have proven identity.
-    if (year !== null) addSnapshot(id, year, '2027-01-01T00:00:00Z', id * 10);
+    if (year !== null) addSnapshot(id, year, '2027-01-01 00:00:00', id * 10);
     return id;
   }
   function addSnapshot(id: number, year: number, capturedAt: string, snapshotId: number) {
@@ -48,7 +50,7 @@ function fixture() {
   }
   function draw(year: number, no: number, numbers: unknown = [1, 2, 3, 4, 5, 6, 49], sourceVerified: number | null = 1) {
     const id = Number(sqlite.prepare('INSERT INTO issues DEFAULT VALUES').run().lastInsertRowid);
-    sqlite.prepare('INSERT INTO draw_results VALUES(?,?,?,?,?,?,?,?,?)')
+    sqlite.prepare('INSERT INTO draw_results(id,lottery_id,issue_year,issue_no,draw_date,numbers_json,source_ref,updated_at,source_verified) VALUES(?,?,?,?,?,?,?,?,?)')
       .run(id, LOTTERY_ID, year, no, `${year}-12-27`, JSON.stringify(numbers), 'source', 'draw-version', sourceVerified);
   }
   let beforeBatch: (() => void) | undefined;
@@ -60,8 +62,11 @@ function fixture() {
       } }; } };
     },
     async batch(statements: Array<{ sql: string; params: SQLInputValue[] }>) {
-      beforeBatch?.();
-      return statements.map(({ sql, params }) => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...params).changes) } }));
+      if (!/^(?:INSERT INTO|UPDATE) article_organizer_year_evidence_cache/u.test(statements[0]?.sql.trim() ?? '')) beforeBatch?.();
+      return statements.map(({ sql, params }) => {
+        const changes = Number(sqlite.prepare(sql).run(...params).changes);
+        return { success: true, meta: { changes } };
+      });
     },
   } as unknown as Pick<D1Database, 'prepare' | 'batch'>;
   const result = (id: number) => sqlite.prepare('SELECT verification_status,verified_hit_count,evidence_json,issue_year FROM article_organizer_records WHERE id=?').get(id);
@@ -69,6 +74,198 @@ function fixture() {
 }
 
 describe('affected draw reverification', () => {
+  it('uses a matching adjacent source block and corroborated draws for legacy identity', async () => {
+    const f = fixture();
+    try {
+      const id = f.record({ year: null, no: 361 });
+      f.snapshot(id, 2026);
+      f.sqlite.prepare("UPDATE article_organizer_records SET issue_key='361' WHERE id=?").run(id);
+      f.sqlite.prepare(`UPDATE article_organizer_evidence_snapshots SET issue_key='361',issue_year=NULL,
+        raw_title='',body_fragment='361期: pick' WHERE record_id=?`).run(id);
+      f.sqlite.prepare(`UPDATE articles SET source_column_id=1,issue_no=362,title='362期 号码',source_article_id='article-1',
+        body_text=?,collected_at='2026-12-28T01:00:00Z' WHERE id=1`).run('362期: new\n361期: pick\n360期: other');
+      f.draw(2026, 361, [1,2,3,4,5,6,49], 0);
+      f.draw(2026, 360, [1,2,3,4,5,6,49], 0);
+      f.sqlite.prepare("UPDATE draw_results SET draw_date='2026-12-25' WHERE issue_no=360").run();
+      const corroborate = f.sqlite.prepare(`INSERT INTO draw_source_corroborations
+        SELECT id,lottery_id,issue_year,issue_no,draw_date,numbers_json,?,'public_corroboration','2026-12-28T01:00:00Z'
+        FROM draw_results WHERE issue_no=?`);
+      for (const no of [360,361]) for (const host of ['one.test','two.test']) corroborate.run(`https://${host}/${no}`,no);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      expect(await backfillProvenDrawIdentities(f.db, issues)).toMatchObject({ updated: 1 });
+      expect(f.result(id)?.issue_year).toBe(2026);
+    } finally { f.sqlite.close(); }
+  });
+
+  it('does not infer a year from a lone block or uncorroborated adjacent draw', async () => {
+    const f = fixture();
+    try {
+      const id = f.record({ year: null }); f.snapshot(id, 2026);
+      f.sqlite.prepare("UPDATE article_organizer_records SET issue_key='361' WHERE id=?").run(id);
+      f.sqlite.prepare(`UPDATE article_organizer_evidence_snapshots SET issue_key='361',issue_year=NULL,
+        raw_title='',body_fragment='361期: pick' WHERE record_id=?`).run(id);
+      f.sqlite.prepare(`UPDATE articles SET source_column_id=1,issue_no=362,title='362期 号码',source_article_id='article-1',
+        body_text=?,collected_at='2026-12-28T01:00:00Z' WHERE id=1`).run('362期: new\n361期: pick');
+      f.draw(2026, 361, [1,2,3,4,5,6,49], 0); f.draw(2026, 360, [1,2,3,4,5,6,49], 0);
+      expect(await backfillProvenDrawIdentities(f.db, [{ issueYear: 2026, issueNo: 361 }])).toMatchObject({ updated: 0 });
+      expect(f.result(id)?.issue_year).toBeNull();
+    } finally { f.sqlite.close(); }
+  });
+
+  it('anchors a block only to the immediately preceding year in the same original article', async () => {
+    const f = fixture();
+    try {
+      const id = f.record({ year: null });
+      f.snapshot(id, 2026);
+      f.sqlite.prepare("UPDATE article_organizer_records SET issue_key='361' WHERE id=?").run(id);
+      f.sqlite.prepare(`UPDATE article_organizer_evidence_snapshots SET issue_key='361',issue_year=NULL,
+        raw_title='',body_fragment='361期: pick' WHERE record_id=?`).run(id);
+      f.sqlite.prepare("UPDATE articles SET body_text=? WHERE id=1").run('2026年\n361期: pick');
+      f.draw(2026, 361);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      expect(await reverifyAffectedDraws(f.db, issues)).toMatchObject({ identityBackfilled: 1, updated: 1 });
+      expect(f.sqlite.prepare('SELECT source_kind,valid FROM article_organizer_draw_pre_evidence WHERE record_id=?').get(id))
+        .toMatchObject({ source_kind: 'snapshot', valid: 1 });
+    } finally { f.sqlite.close(); }
+  });
+
+  it('rejects a nearby year from another block, another article, or a repeated fragment', async () => {
+    const f = fixture();
+    try {
+      const id = f.record({ year: null });
+      f.snapshot(id, 2026);
+      f.sqlite.prepare("UPDATE article_organizer_records SET issue_key='361' WHERE id=?").run(id);
+      f.sqlite.prepare(`UPDATE article_organizer_evidence_snapshots SET issue_key='361',issue_year=NULL,
+        raw_title='',body_fragment='361期: pick' WHERE record_id=?`).run(id);
+      f.draw(2026, 361);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      for (const body of ['2026年\n360期: other\n361期: pick', '2026年\n361期: pick\n2025年\n361期: pick']) {
+        f.sqlite.prepare('UPDATE articles SET body_text=? WHERE id=1').run(body);
+        expect(await reverifyAffectedDraws(f.db, issues)).toMatchObject({ identityBackfilled: 0, updated: 0, unresolvedLegacyRecords: 1 });
+      }
+      f.sqlite.prepare('UPDATE articles SET body_text=? WHERE id=1').run('2026年\n361期: pick');
+      f.sqlite.prepare('UPDATE article_organizer_evidence_snapshots SET article_id=999 WHERE record_id=?').run(id);
+      expect(await reverifyAffectedDraws(f.db, issues)).toMatchObject({ identityBackfilled: 0, updated: 0, unresolvedLegacyRecords: 1 });
+    } finally { f.sqlite.close(); }
+  });
+
+  it('uses an exact verified draw time and keeps unverified same-day timestamps uncertain', async () => {
+    const f = fixture();
+    try {
+      const before = f.record({ article: null });
+      const post = f.record({ article: 2 });
+      f.sqlite.prepare('INSERT INTO articles(id,lottery_id,collected_at,updated_at,content_hash,source_id) VALUES(2,?,?,?,?,1)')
+        .run(LOTTERY_ID, '2026-12-27T14:00:00Z', '2026-12-27T14:00:00Z', 'post');
+      f.sqlite.prepare("UPDATE article_organizer_evidence_snapshots SET captured_at='2026-12-27T13:00:00Z' WHERE record_id=?").run(before);
+      f.sqlite.prepare("UPDATE article_organizer_evidence_snapshots SET body_fragment='2026年361期' WHERE record_id=?").run(post);
+      f.sqlite.prepare("UPDATE articles SET body_text='2026年361期' WHERE id=2").run();
+      f.draw(2026, 361);
+      f.sqlite.prepare("UPDATE draw_results SET draw_time='2026-12-27T13:30:00Z'").run();
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      expect(await reverifyAffectedDraws(f.db, issues)).toMatchObject({ updated: 1, supplementalUpdated: 1 });
+      expect(f.sqlite.prepare('SELECT collection_timing FROM article_organizer_draw_checks WHERE record_id=?').get(post))
+        .toMatchObject({ collection_timing: 'post_draw' });
+      f.sqlite.prepare('UPDATE draw_results SET source_verified=0').run();
+      expect(await reverifyAffectedDraws(f.db, issues, { recordIds: [before] })).toMatchObject({ updated: 0 });
+      expect(f.result(before)?.verification_status).toBe('unverified');
+    } finally { f.sqlite.close(); }
+  });
+
+  it('withdraws only its own stale pre-draw result when the source proof disappears', async () => {
+    const f = fixture();
+    try {
+      const managed = f.record({ article: null });
+      const legacy = f.record({ article: null, status: 'verified_hit' });
+      f.sqlite.prepare('UPDATE article_organizer_records SET verified_hit_count=1 WHERE id=?').run(legacy);
+      f.sqlite.prepare("UPDATE article_organizer_evidence_snapshots SET captured_at='2026-12-20T01:00:00Z'").run();
+      f.draw(2026, 361);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      await reverifyAffectedDraws(f.db, issues, { recordIds: [managed] });
+      expect(f.result(managed)?.verification_status).toBe('verified_hit');
+      f.sqlite.prepare('DELETE FROM article_organizer_evidence_snapshots WHERE record_id IN (?,?)').run(managed, legacy);
+      await reverifyAffectedDraws(f.db, issues, { recordIds: [managed, legacy] });
+      expect(f.result(managed)?.verification_status).toBe('unverified');
+      expect(f.result(legacy)?.verification_status).toBe('verified_hit');
+      expect(f.sqlite.prepare('SELECT valid FROM article_organizer_draw_pre_evidence WHERE record_id=?').get(managed))
+        .toMatchObject({ valid: 0 });
+    } finally { f.sqlite.close(); }
+  });
+
+  it('limits backfill and comparisons to explicit IDs and rejects oversized batches', async () => {
+    const f = fixture();
+    try {
+      const selected = f.record({ year: null, article: null });
+      const other = f.record({ year: null, article: null });
+      f.snapshot(selected, 2026); f.snapshot(other, 2026); f.draw(2026, 361);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      const result = await reverifyAffectedDraws(f.db, issues, { recordIds: [selected, selected, 999] });
+      expect(result.recordBatch).toEqual({ requestedIds: [selected, 999], processedIds: [selected],
+        unresolvedIds: [], missingIds: [999], retryIds: [] });
+      expect(f.result(other)?.issue_year).toBeNull();
+      expect(f.sqlite.prepare('SELECT * FROM article_organizer_year_evidence_cache WHERE record_id=?').get(other)).toBeUndefined();
+      expect(await backfillProvenDrawIdentities(f.db, issues, { recordIds: [] })).toMatchObject({ updated: 0 });
+      await expect(reverifyAffectedDraws(f.db, issues, { recordIds: Array.from({ length: 101 }, (_, i) => i + 1) }))
+        .rejects.toThrow('draw_reverification_record_batch_too_large');
+      await expect(reverifyAffectedDraws(f.db, issues, { recordIds: [0] })).rejects.toThrow('invalid_draw_reverification_record_ids');
+    } finally { f.sqlite.close(); }
+  });
+
+  it('caches ambiguous identities and invalidates them when snapshots or source text change', async () => {
+    const f = fixture();
+    try {
+      const id = f.record({ year: null }); f.draw(2026, 361);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      expect((await reverifyAffectedDraws(f.db, issues, { recordIds: [id] })).recordBatch?.unresolvedIds).toEqual([id]);
+      const cached = () => f.sqlite.prepare('SELECT valid,resolved_year FROM article_organizer_year_evidence_cache WHERE record_id=?').get(id);
+      expect(cached()).toMatchObject({ valid: 1, resolved_year: null });
+      f.snapshot(id, 2026);
+      expect(cached()).toMatchObject({ valid: 0 });
+      await reverifyAffectedDraws(f.db, issues, { recordIds: [id] });
+      expect(cached()).toMatchObject({ valid: 1, resolved_year: 2026 });
+      f.sqlite.prepare("UPDATE articles SET body_text='changed' WHERE id=1").run();
+      // Backfill may detach the article in other workflows. This fixture retains it.
+      expect(cached()).toMatchObject({ valid: 0 });
+    } finally { f.sqlite.close(); }
+  });
+
+  it('anchors a year heading only to the immediately following unique source fragment', async () => {
+    const f = fixture();
+    try {
+      const id = f.record({ year: null });
+      f.snapshot(id, 2026);
+      f.sqlite.prepare(`UPDATE article_organizer_evidence_snapshots SET issue_year=NULL,raw_title='',
+        body_fragment='361期: pick' WHERE record_id=?`).run(id);
+      f.sqlite.prepare('UPDATE articles SET body_text=? WHERE id=1').run('2025年\n361期: pick\nother');
+      f.draw(2025, 361); f.draw(2026, 361);
+      const issues = [{ issueYear: 2025, issueNo: 361 }, { issueYear: 2026, issueNo: 361 }];
+      await reverifyAffectedDraws(f.db, issues, { recordIds: [id] });
+      const cached = () => f.sqlite.prepare('SELECT resolved_year,valid FROM article_organizer_year_evidence_cache WHERE record_id=?').get(id);
+      expect(cached()).toMatchObject({ resolved_year: 2025, valid: 1 });
+      f.sqlite.prepare('UPDATE articles SET body_text=? WHERE id=1').run('2025年\nother\n361期: pick');
+      expect(cached()).toMatchObject({ valid: 0 });
+      expect((await reverifyAffectedDraws(f.db, issues, { recordIds: [id] })).recordBatch?.unresolvedIds).toEqual([id]);
+    } finally { f.sqlite.close(); }
+  });
+
+  it('uses a verified draw time for same-day evidence and stores pre-draw proof separately', async () => {
+    const f = fixture();
+    try {
+      const before = f.record({ article: null }); const after = f.record({ article: null });
+      const uncertain = f.record({ article: null });
+      f.snapshot(before, 2026, '2026-12-27T12:00:00Z');
+      f.snapshot(after, 2026, '2026-12-27T14:00:00Z');
+      f.snapshot(uncertain, 2026, '2026-12-27T13:00:00Z');
+      f.draw(2026, 361);
+      f.sqlite.prepare("UPDATE draw_results SET draw_time='2026-12-27T13:30:00Z'").run();
+      const result = await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }], { recordIds: [before, after, uncertain] });
+      expect(result).toMatchObject({ updated: 2, supplementalUpdated: 1 });
+      expect(f.sqlite.prepare('SELECT source_kind,valid FROM article_organizer_draw_pre_evidence WHERE record_id=?').get(before))
+        .toMatchObject({ source_kind: 'snapshot', valid: 1 });
+      expect(f.sqlite.prepare('SELECT collection_timing FROM article_organizer_draw_checks WHERE record_id=?').get(after))
+        .toMatchObject({ collection_timing: 'unknown' });
+      expect(f.sqlite.prepare('SELECT * FROM article_organizer_draw_pre_evidence WHERE record_id=?').get(after)).toBeUndefined();
+    } finally { f.sqlite.close(); }
+  });
   it('backfills only a same-issue draw-date line matching the stored draw and exposes the current check', async () => {
     const f = fixture();
     try {
@@ -282,7 +479,7 @@ describe('affected draw reverification', () => {
       const conflict = f.record({ mark: 'conflict' });
       f.draw(2026, 361);
       const result = await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }]);
-      expect(result).toMatchObject({ updated: 1, supplementalUpdated: 1, unresolvedLegacyRecords: 1, unprovenTiming: 1, skipped: 1 });
+      expect(result).toMatchObject({ updated: 1, supplementalUpdated: 1, unresolvedLegacyRecords: 1, unprovenTiming: 1, skipped: 0 });
       expect(f.result(proven)).toMatchObject({ verification_status: 'verified_hit', issue_year: null });
       for (const id of [unknown, post, conflict]) expect(f.result(id)?.verification_status).toBe('unverified');
       expect(f.sqlite.prepare('SELECT collection_timing,check_status FROM article_organizer_draw_checks WHERE record_id=?').get(post))

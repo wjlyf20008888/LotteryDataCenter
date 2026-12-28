@@ -4,6 +4,26 @@ export type DrawScope = 'front_six' | 'seventh' | 'all_7';
 
 export type CollectionTiming = 'pre_draw' | 'post_draw' | 'unknown';
 
+/** Evidence must refer to the exact captured prediction version and a verified draw time. */
+export interface VerificationTimingEvidence {
+  issueYear?: number;
+  issueNo?: number;
+  capturedAt?: string;
+  drawAt?: string;
+  capturedContentSha256?: string;
+  currentContentSha256?: string;
+  captureEvidenceReference?: string;
+  drawTimeReference?: string;
+  captureEvidenceVerified?: boolean;
+  drawTimeVerified?: boolean;
+}
+
+export interface VerificationPlayRule {
+  scope: DrawScope;
+  requiredHitCount: number;
+  selectionCount?: number;
+}
+
 export type RecordStatus = 'prediction' | 'observed' | 'gap';
 
 export type MissingKind = 'source_omission' | 'not_collected' | 'collection_failure' | 'not_drawn';
@@ -45,6 +65,10 @@ export interface PredictionRecord {
   requiredHitCount?: number;
   selectionCount?: number;
   collectionTiming?: CollectionTiming;
+  /** When supplied, this evidence takes precedence over collectionTiming. */
+  timingEvidence?: VerificationTimingEvidence;
+  /** Fingerprint of the rule snapshot used by the caller. */
+  ruleFingerprint?: string;
 }
 
 export interface VerificationResult {
@@ -60,6 +84,7 @@ export interface VerificationResult {
   collectionTiming: CollectionTiming;
   postDrawCollected: boolean;
   eligibleForRate: boolean;
+  ruleFingerprint?: string;
 }
 
 export interface HistoryStats {

@@ -75,6 +75,9 @@ export const LOTTERY_MANAGER_2026_REFERENCE = {
   engineSha256: '2D943FB47FA3981C66C9B335E52D241C81813D2CCA9BC2A89BFF95EDEDB6B2B1',
   fixturePath: 'fixtures/attributes_2026.csv',
   fixtureSha256: '567CDBF8335E9AACEBCFE399D472AB113776F50281288E49F9719465A605D3BC',
+  defaultSmallMaximum: 24,
+  /** The fixture does not establish an issue/date at which an annual mapping becomes effective. */
+  annualBoundary: 'unverified',
 } as const;
 
 export interface RuleEffectiveContext {
@@ -132,7 +135,7 @@ export function projectLotteryManagerZodiac(year: number): {
   };
 }
 
-/** Read-only reference projection for comparison and integration. No database writes. */
+/** Read-only reference projection. Its verified status describes the 2026 fixture, not a source's effective dates. */
 export function lotteryManagerBaselineAttributes(year: number): NumberAttributeRow[] {
   const zodiac = projectLotteryManagerZodiac(year);
   if (!zodiac.confirmed) return buildNumberAttributeRows([], year);
@@ -260,6 +263,29 @@ export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = 
     }
     return { number, values, statuses };
   });
+}
+
+/**
+ * Build a verification snapshot from caller-selected, source-applicable rules.
+ * A year on its own does not prove an annual mapping's effective boundary.
+ * In particular, the 2026 reference cannot establish a 2027 transition.
+ */
+export function buildVerificationAttributeRows(entries: readonly RuleCatalogEntry[], year?: number, context: RuleEffectiveContext = {}): NumberAttributeRow[] {
+  const validIdentity = Number.isSafeInteger(year) && year! >= 2000 && year! <= 2100
+    && (context.issue == null || (Number.isSafeInteger(context.issue) && context.issue >= 1 && context.issue <= 9999))
+    && (context.date == null || (validDate(context.date) && Number(context.date.slice(0, 4)) === year));
+  const scoped = entries.filter(entry => validIdentity && entry.version?.trim()
+    && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null));
+  const rows = buildNumberAttributeRows(scoped, year, context);
+  // A partial table cannot establish the complete set of numbers for a value.
+  for (const category of NUMBER_ATTRIBUTE_COLUMNS) {
+    if (rows.every(row => row.statuses[category] === 'verified')) continue;
+    for (const row of rows) {
+      row.values[category] = '待核验';
+      row.statuses[category] = 'pending_review';
+    }
+  }
+  return rows;
 }
 
 export function buildDefaultRuleCatalog(): RuleCatalogEntry[] {

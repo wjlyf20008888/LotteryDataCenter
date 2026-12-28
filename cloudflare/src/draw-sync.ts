@@ -149,7 +149,7 @@ export async function syncLotteryDraws(
   // Checkpoints retain interrupted work while avoiding repeated scans for
   // unchanged draws that were already checked successfully.
   const affected = [...saved.values()].map((draw) => ({ issueNo: draw.issueNo, issueYear: draw.issueYear }));
-  const verification = await databaseStage('reverification', () => recheckStoredDraws(db, affected));
+  const verification = await databaseStage('reverification', () => recheckStoredDraws(db, affected, false, { drainQueue: true }));
   result.verificationUpdated = verification.updated;
   result.supplementalUpdated = verification.supplementalUpdated;
   result.provisionalUpdated = verification.provisionalUpdated;
@@ -157,6 +157,8 @@ export async function syncLotteryDraws(
   result.verificationSkipped = verification.skipped + verification.concurrentChanges;
   result.unprovenTiming = verification.unprovenTiming;
   result.unresolvedLegacyRecords = verification.unresolvedLegacyRecords;
+  if ('drainPending' in verification && verification.drainPending) errors.push('draw_recheck_pending');
+  if ('drainFailed' in verification && verification.drainFailed) errors.push('draw_recheck_failed');
   if (errors.length || result.conflicts || [...wanted].some((key) => !saved.has(key))) result.status = 'partial';
   const usage = summarizeD1Usage(tracker.results);
   result.rowsRead = usage.rowsRead;

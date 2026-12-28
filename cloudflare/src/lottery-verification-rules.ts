@@ -1,0 +1,115 @@
+import { canonicalGameplayName, LOTTERY_MANAGER_2026_REFERENCE, type NumberAttributeRow, type RuleCatalogEntry, type RuleEffectiveContext } from './article-organizer-rule-library';
+import type { CollectionTiming, DrawScope, PredictionRecord, VerificationPlayRule, VerificationTimingEvidence } from './lottery-verification-model';
+
+/** Bump when scope, timing, or verification policy changes. */
+export const VERIFICATION_POLICY_VERSION = 'verification-policy-v1';
+
+export interface VerificationPlayInput {
+  gameplay: string;
+  subPlay: string;
+  sourceLabel: string;
+  direction: string;
+}
+
+const SIMPLE_PLAYS = new Set(['号码', '号码直列', '平码直列', '杀码', '不中', '生肖', '波色', '单双', '大小',
+  '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小', '大小单双', '前后肖', '号码段', '五行']);
+const COMBINATIONS: Readonly<Record<string, readonly [number, number]>> = {
+  '一中一': [1, 1], '二中一': [2, 1], '二中二': [2, 2], '三中二': [3, 2], '三中三': [3, 3],
+};
+
+/** Resolve only explicitly stated scopes. Selection count alone cannot establish a draw scope. */
+export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
+  if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
+  const text = [input.sourceLabel, input.subPlay, input.gameplay].map(value => value.trim()).filter(Boolean).join(' / ');
+  if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
+  const scopes: DrawScope[] = [];
+  if (/特码/u.test(text)) scopes.push('seventh');
+  if (/平码/u.test(text)) scopes.push('front_six');
+  if (/全七位|全部七位|全7位|全部7位|七位开奖号码|七个开奖号码|all_7/u.test(text)) scopes.push('all_7');
+  if (scopes.length !== 1) return undefined;
+  const groups = [...text.matchAll(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/gu)].map(match => match[0]);
+  const distinctGroups = [...new Set(groups)];
+  if (distinctGroups.length) {
+    const rule = distinctGroups.length === 1 ? COMBINATIONS[distinctGroups[0]] : undefined;
+    if (!rule || scopes[0] !== 'front_six' || input.direction !== '正选') return undefined;
+    return { scope: 'front_six', selectionCount: rule[0], requiredHitCount: rule[1] };
+  }
+  if (/组合/u.test(text) || (/中[一二三四五六七八九十\d]+/u.test(text) && input.direction !== '不中')) return undefined;
+  if (scopes[0] === 'all_7' && !SIMPLE_PLAYS.has(input.gameplay) && !SIMPLE_PLAYS.has(canonicalGameplayName(input.gameplay))) return undefined;
+  return { scope: scopes[0], requiredHitCount: 1 };
+}
+
+/** Require an explicit timezone and valid calendar components. Date-only values cannot establish ordering. */
+function instant(value?: string): number | undefined {
+  if (!value) return undefined;
+  const match = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,3})?(Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
+  if (!match) return undefined;
+  const date = new Date(`${match[1]}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== match[1]
+    || Number(match[2]) > 23 || Number(match[3]) > 59 || Number(match[4]) > 59
+    || (match[5] !== 'Z' && (Number(match[6]) > 14 || Number(match[7]) > 59 || (Number(match[6]) === 14 && Number(match[7]) !== 0)))) return undefined;
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) ? timestamp : undefined;
+}
+
+function sha256Value(value?: string): string | undefined {
+  const match = /^(?:sha256:)?([a-f\d]{64})$/iu.exec(value ?? '');
+  return match?.[1].toLowerCase();
+}
+
+/** Only independently verified capture and draw-time evidence for the current content can establish timing. */
+export function resolveVerificationTiming(evidence?: VerificationTimingEvidence, issue?: { issueYear?: number; issueNo: number }): CollectionTiming {
+  if (!evidence || evidence.captureEvidenceVerified !== true || evidence.drawTimeVerified !== true
+    || !evidence.captureEvidenceReference?.trim() || !evidence.drawTimeReference?.trim()
+    || !Number.isSafeInteger(evidence.issueYear) || evidence.issueYear! < 2000 || evidence.issueYear! > 2100
+    || !Number.isSafeInteger(evidence.issueNo) || evidence.issueNo! < 1 || evidence.issueNo! > 9999
+    || (issue && (issue.issueYear !== evidence.issueYear || issue.issueNo !== evidence.issueNo))) return 'unknown';
+  const capturedHash = sha256Value(evidence.capturedContentSha256);
+  const currentHash = sha256Value(evidence.currentContentSha256);
+  const captured = instant(evidence.capturedAt);
+  const drawn = instant(evidence.drawAt);
+  if (!capturedHash || capturedHash !== currentHash || captured === undefined || drawn === undefined) return 'unknown';
+  return captured < drawn ? 'pre_draw' : 'post_draw';
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(item => stableJson(item ?? null)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).filter(key => record[key] !== undefined).sort().map(key => `${JSON.stringify(key)}:${stableJson(record[key])}`).join(',')}}`;
+  }
+  return JSON.stringify(value ?? null);
+}
+
+async function fingerprint(value: unknown): Promise<string> {
+  const bytes = new TextEncoder().encode(stableJson(value));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
+export interface VerificationRuleSnapshot {
+  play: VerificationPlayRule;
+  gameplay: string;
+  direction: PredictionRecord['direction'];
+  subPlay?: string;
+  sourceKey?: string;
+  year?: number;
+  context?: RuleEffectiveContext;
+  catalog?: readonly RuleCatalogEntry[];
+  attributes?: readonly NumberAttributeRow[];
+}
+
+/** Hash the actual rule inputs and provenance. Catalog and attribute row order do not affect the result. */
+export function createVerificationRuleFingerprint(snapshot: VerificationRuleSnapshot): Promise<string> {
+  const catalog = (snapshot.catalog ?? []).map(({ id: _id, usedSeriesCount: _count, ...entry }) => entry)
+    .map(stableJson).sort();
+  const attributes = (snapshot.attributes ?? []).map(stableJson).sort();
+  return fingerprint({ policy: VERIFICATION_POLICY_VERSION, reference: LOTTERY_MANAGER_2026_REFERENCE,
+    play: snapshot.play, gameplay: snapshot.gameplay, direction: snapshot.direction, subPlay: snapshot.subPlay,
+    sourceKey: snapshot.sourceKey, year: snapshot.year, context: snapshot.context, catalog, attributes });
+}
+
+/** Store alongside the evidence so edits to a capture or draw cutoff invalidate the timing decision. */
+export function createVerificationTimingFingerprint(evidence: VerificationTimingEvidence): Promise<string> {
+  return fingerprint({ policy: VERIFICATION_POLICY_VERSION, evidence, timing: resolveVerificationTiming(evidence) });
+}

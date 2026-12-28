@@ -219,8 +219,44 @@ export function recognizeOrganizerRuleEvidence(
   const knownLabels = labels.map((part) => detectGameplay(normalizeRuleText(part)) !== '待识别' || /不中/u.test(part));
   const localLabels = labels.every((part, index) => !isSeoLabel(part) && part.length <= 32
     && (knownLabels[index] || /^(?:[鼠牛虎兔龙蛇马羊猴鸡狗猪]+|\d{1,2}(?:[、,，]\d{1,2})*)$/u.test(normalizeRuleText(picks[index] ?? '').replace(/\(\?+\)$/u, ''))));
-  const enoughLabels = knownLabels.filter(Boolean).length >= 2;
-  if (labels.length < 2 || picks.length < 2 || labels.length !== picks.length || !localLabels || !enoughLabels) {
+  // Matching separator counts alone do not establish a pairing. Require each
+  // value to have the syntax of its own label, including any declared count.
+  const validPair = (part: string, pick: string): boolean => {
+    const value = normalizeRuleText(pick).replace(/\s*\(\?+\)$/u, '');
+    if (/[?？]/u.test(value)) return false;
+    const detected = detectGameplay(normalizeRuleText(part));
+    const gameplay = detected === '待识别' && /不中/u.test(part) && new RegExp(`^[${ZODIAC}]+$`, 'u').test(value)
+      ? '生肖' : detected;
+    const count = normalizeRuleText(part).match(/([一二三四五六七八九十两\d]+)(肖|码)/u);
+    const countValue = count ? (/^\d+$/u.test(count[1]) ? Number(count[1])
+      : ['零','一','二','三','四','五','六','七','八','九','十','十一','十二'].indexOf(count[1].replace('两','二'))) : undefined;
+    if (gameplay === '生肖') {
+      const compact = value.replace(/[，,、.·—–-]/gu, '');
+      return !!compact && new RegExp(`^[${ZODIAC}]+$`, 'u').test(compact)
+        && new Set(compact).size === compact.length && (countValue === undefined || countValue === compact.length);
+    }
+    if (gameplay === '号码') {
+      if (!/^\d{1,2}(?:[，,、.·—–-]+\d{1,2})*$/u.test(value)) return false;
+      const numbers = value.split(/[，,、.·—–-]+/u).map(Number);
+      return numbers.every((number) => number >= 1 && number <= 49)
+        && new Set(numbers).size === numbers.length && (countValue === undefined || countValue === numbers.length);
+    }
+    if (gameplay === '尾数' || gameplay === '头数') {
+      const unit = gameplay === '尾数' ? '尾' : '头';
+      return new RegExp(`^\\d${unit}$`, 'u').test(value);
+    }
+    const tokens = value.split(/[，,、/／|｜]+/u).filter(Boolean);
+    if (!tokens.length) return false;
+    if (gameplay === '大小单双') return tokens.every((token) => /^[大小][单双]$/u.test(token));
+    if (gameplay === '单双') return tokens.every((token) => /^[单双]$/u.test(token));
+    if (gameplay === '大小') return tokens.every((token) => /^[大小]$/u.test(token));
+    if (gameplay === '波色') return tokens.every((token) => /^[红蓝绿]波?$/u.test(token));
+    if (gameplay === '五行') return tokens.every((token) => /^[金木水火土]+$/u.test(token));
+    return false;
+  };
+  const distinctLabels = new Set(labels.map(normalizeRuleText)).size === labels.length;
+  if (labels.length < 2 || picks.length < 2 || labels.length !== picks.length || !localLabels
+    || !knownLabels.every(Boolean) || !distinctLabels || !labels.every((part, index) => validPair(part, picks[index]))) {
     return [{ label, pickText, shape: recognizeOrganizerRuleShape(label, pickText, title, verifiedCategories) }];
   }
   return labels.map((localLabel, index) => {

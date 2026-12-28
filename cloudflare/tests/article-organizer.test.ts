@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { articleOrganizerContent } from '../src/admin-view';
 import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle, type OrganizerData } from '../src/article-organizer';
+import { lotteryManagerBaselineAttributes } from '../src/article-organizer-rule-library';
+import { recognizeOrganizerRuleEvidence } from '../src/article-organizer-rule-recognition';
 
 function article(id: number, issueNo: number, entries: Array<[number, string]>, columnId = 39, title = '【样例】平特一尾'): OrganizerArticle {
   const body = [
@@ -13,6 +15,53 @@ function article(id: number, issueNo: number, entries: Array<[number, string]>, 
 }
 
 describe('article organizer rules', () => {
+  it('classifies the 8919 size/parity evidence consistently across issues', () => {
+    const sample: OrganizerArticle = {
+      id: 8919, sourceId: 4, columnId: 31, columnName: '资料', issueNo: 361, issueYear: 2026,
+      title: '361期: 赛玛会提供:《三个半单双》', contentHash: '8919',
+      bodyText: [
+        '361期 独家提供:《三个半单双》 : 【大单,小单,小双】开 ?? 准',
+        '360期 独家提供:《三个半单双》 : 【小单,小双,大双】开 17 准',
+        '359期 独家提供:《三个半单双》 : 【小双,大单,小单】开 20 准',
+        '358期 独家提供:《三个半单双》 : 【大单,小双,小单】开 11 准',
+        '357期 独家提供:《三个半单双》 : 【小双,大单,大双】开 45 准',
+        '356期 独家提供:《三个半单双》 : 【小单,大双,大单】开 40 准',
+        '355期 独家提供:《三个半单双》 : 【大双,大单,小双】开 06 准',
+        '354期 独家提供:《三个半单双》 : 【小双,大单,小单】开 24 准',
+        '353期 独家提供:《三个半单双》 : 【小单,大双,大单】开 21 准',
+        '352期 独家提供:《三个半单双》 : 【大双,小双,大单】开 16 准',
+      ].join('\n'),
+    };
+    const results = organizeArticleRecords([sample], 361, [], new Map(), new Map(), lotteryManagerBaselineAttributes(2026));
+    expect(results).toHaveLength(1);
+    expect(results[0]).toMatchObject({ gameplay: '大小单双', subPlay: '大小单双', ready: true, realCount: 10 });
+    const current = results[0].records.find((record) => record.issueNo === 361)!;
+    expect(current.numbers).toHaveLength(37);
+    expect(current.numbers).not.toContain(26);
+    expect(results[0].records.find((record) => record.issueNo === 360)?.numbers).toHaveLength(36);
+  });
+
+  it('splits only aligned and independently valid body labels', () => {
+    expect(recognizeOrganizerRuleEvidence('七肖 / 二肖', '虎 猴 兔 猪 鸡 鼠 蛇；兔 猪')).toHaveLength(2);
+    expect(recognizeOrganizerRuleEvidence('七肖 / 二肖', '虎 猴 兔；兔 猪')).toHaveLength(1);
+    expect(recognizeOrganizerRuleEvidence('七肖 / 二肖', '虎 猴 兔 猪 鸡 鼠 蛇')).toHaveLength(1);
+    expect(recognizeOrganizerRuleEvidence('特码密码公式 / 三肖', '01,02；兔 猪 马')).toHaveLength(1);
+    const paired = article(31, 356, [[356, '虎']], 39, '综合资料');
+    paired.bodyText = '356期 七肖 / 二肖：【虎猴兔猪鸡鼠蛇；兔猪】开 ??';
+    const results = organizeArticleRecords([paired], 356, [], new Map(), new Map(), lotteryManagerBaselineAttributes(2026));
+    expect(results).toHaveLength(2);
+    expect(new Set(results.map((row) => row.seriesKey)).size).toBe(2);
+    expect(results.every((row) => row.seriesKey.includes('|label:'))).toBe(true);
+  });
+
+  it('keeps gaps in dated ten-issue windows and does not treat no_update as a full scan', () => {
+    const sample = { ...article(33, 362, [[362, '3尾'], [360, '3尾'], [359, '3尾'], [358, '3尾'],
+      [357, '3尾'], [356, '3尾'], [355, '3尾'], [354, '3尾'], [353, '3尾'], [352, '3尾']], 39), issueYear: 2026 };
+    const [result] = organizeArticleRecords([sample], 362, [], new Map(), new Map([['4|39|361', 'no_update']]));
+    expect(result).toMatchObject({ windowSpan: 10, realCount: 9, gapCount: 1, ready: false });
+    expect(result.records.find((record) => record.issueNo === 361)).toMatchObject({ mark: 'missing', missingKind: 'not_collected' });
+    expect(result.records.some((record) => record.issueNo === 352)).toBe(false);
+  });
   it('normalizes issue prefixes without changing the meaningful title', () => {
     expect(normalizeOrganizerTitle('2026年第356期：平特一尾【已更新】')).toBe('平特一尾');
   });
@@ -263,7 +312,7 @@ describe('article organizer rules', () => {
     } as OrganizerData;
     const rulesHtml = articleOrganizerContent(data, 'csrf-fixture', 'rules');
     expect(rulesHtml).toContain('生肖及年份映射');
-    expect(rulesHtml).toContain('待核对（未配置）');
+    expect(rulesHtml).toContain('暂无已核验启用规则');
     expect(rulesHtml).toContain('核验状态');
     const overviewHtml = articleOrganizerContent(data, 'csrf-fixture', 'overview');
     expect(overviewHtml).toContain('命中率下限');

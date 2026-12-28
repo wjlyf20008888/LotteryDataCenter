@@ -14,6 +14,7 @@ vi.mock('../src/draw-sync', () => ({ syncLotteryDraws: vi.fn() }));
 const origin = 'https://admin.test';
 const session = { adminId: 1, username: 'admin', expiresAt: 9999999999, tokenHash: 'a'.repeat(64) };
 const summary = { checkedIssues: 10, skippedIssues: 0, updated: 2, supplementalUpdated: 3, provisionalUpdated: 1,
+  pendingRecords: false, failedRecords: 0, failedIssues: 0, remainingIssues: 0, processedRecords: 6,
   unresolvedLegacyRecords: 0, corroboratedIssues: 2, conflictingCorroborationIssues: 1, unknownCorroborationIssues: 3 };
 
 function fixture() {

@@ -141,6 +141,19 @@ export function buildCurrentNumberFrequency(
   const signatures = new Map<number, string>();
   const recordOwners = new Map<number, number>();
   const evidenceOwners = new Map<number, { seriesId: number; signature: string }>();
+  // Ownership conflicts remain conflicts even if one copy has missing or
+  // malformed evidence. Otherwise the valid-looking copy could be counted
+  // solely because the other copy was rejected earlier in the loop.
+  const recordClaims = new Map<number, Set<number>>();
+  for (const row of targetRows) {
+    if (!positiveId(row.recordId) || !positiveId(row.seriesId)) continue;
+    const owners = recordClaims.get(row.recordId) ?? new Set<number>();
+    owners.add(row.seriesId);
+    recordClaims.set(row.recordId, owners);
+  }
+  for (const owners of recordClaims.values()) {
+    if (owners.size > 1) for (const id of owners) reject(id, 'record_id_collision');
+  }
   for (const row of targetRows) {
     const numbers = parseNumbers(row.numbersJson);
     if (row.mark === 'conflict') { reject(row.seriesId, 'conflicting_records'); continue; }

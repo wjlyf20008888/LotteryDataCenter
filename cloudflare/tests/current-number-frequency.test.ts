@@ -138,6 +138,9 @@ describe('current number frequency', () => {
     expect(result.rejected.map(row => row.seriesId)).toEqual([1, 2]);
     const sameEvidence = { ...b, evidence: [{ ...b.evidence[0], id: a.evidence[0].id }] };
     expect(buildCurrentNumberFrequency([a, sameEvidence], 362).entries).toEqual([]);
+    for (const rows of [[a, { ...sameRecord, evidence: [] }], [{ ...sameRecord, evidence: [] }, a]]) {
+      expect(buildCurrentNumberFrequency(rows, 362).entries).toEqual([]);
+    }
   });
 
   it('never merges identical issue numbers from different years', () => {

@@ -7,6 +7,7 @@ import type {
   PredictionRecord,
   VerificationResult,
 } from './lottery-verification-model';
+import { resolveVerificationTiming } from './lottery-verification-rules';
 
 const MAX_NUMBER = 49;
 const DRAW_NUMBER_COUNT = 7;
@@ -137,13 +138,21 @@ export function toDrawRecord(input: {
 function selectedDrawNumbers(draw: DrawRecord, scope: DrawScope): number[] | undefined {
   if (draw.drawStatus !== 'confirmed' || !draw.identityReliable) return undefined;
   if (!draw.positioned) return undefined;
+  if (draw.orderedNumbers.length !== DRAW_NUMBER_COUNT || !hasValidPredictionNumbers(draw.orderedNumbers)
+    || !draw.frontSix || draw.frontSix.length !== FRONT_NUMBER_COUNT
+    || !draw.frontSix.every((number, index) => number === draw.orderedNumbers[index])
+    || draw.specialNumber !== draw.orderedNumbers[FRONT_NUMBER_COUNT]) return undefined;
   if (scope === 'front_six') return draw.frontSix;
-  if (scope === 'seventh') return draw.specialNumber === undefined ? undefined : [draw.specialNumber];
-  return draw.orderedNumbers.length === DRAW_NUMBER_COUNT ? draw.orderedNumbers : undefined;
+  if (scope === 'seventh') return [draw.specialNumber];
+  return scope === 'all_7' ? draw.orderedNumbers : undefined;
+}
+
+function predictionTiming(prediction: PredictionRecord): CollectionTiming {
+  return prediction.timingEvidence === undefined ? prediction.collectionTiming ?? 'unknown' : resolveVerificationTiming(prediction.timingEvidence, prediction);
 }
 
 function pendingResult(prediction: PredictionRecord, drawStatus: DrawStatus, reason: string): VerificationResult {
-  const timing = prediction.collectionTiming ?? 'unknown';
+  const timing = predictionTiming(prediction);
   return {
     issueKey: prediction.issueKey,
     issueNo: prediction.issueNo,
@@ -155,11 +164,8 @@ function pendingResult(prediction: PredictionRecord, drawStatus: DrawStatus, rea
     collectionTiming: timing,
     postDrawCollected: timing === 'post_draw',
     eligibleForRate: false,
+    ...(prediction.ruleFingerprint ? { ruleFingerprint: prediction.ruleFingerprint } : {}),
   };
-}
-
-function resolveExpectedHit(prediction: PredictionRecord): number {
-  return Math.max(1, Math.min(prediction.numbers.length || 1, prediction.requiredHitCount ?? 1));
 }
 
 function hasValidPredictionNumbers(numbers: readonly number[]): boolean {
@@ -174,11 +180,12 @@ function sameIssue(prediction: PredictionRecord, draw: DrawRecord): boolean {
 }
 
 export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord): VerificationResult {
-  const timing = prediction.collectionTiming ?? 'unknown';
+  const timing = predictionTiming(prediction);
   const postDrawCollected = timing === 'post_draw';
-  if (prediction.currentPrediction) return {
+  if (prediction.currentPrediction || prediction.recordStatus === 'prediction') return {
     issueKey: prediction.issueKey, issueNo: prediction.issueNo, checkStatus: 'not_applicable', drawStatus: draw?.drawStatus ?? 'not_drawn', drawScope: prediction.drawScope,
     checkedNumbers: [], verificationReason: '当期预测不参与历史核对', collectionTiming: timing, postDrawCollected, eligibleForRate: false,
+    ...(prediction.ruleFingerprint ? { ruleFingerprint: prediction.ruleFingerprint } : {}),
   };
   if (prediction.conflict) return { ...pendingResult(prediction, draw?.drawStatus ?? 'unknown', '证据冲突，保留冲突状态'), checkStatus: 'conflict' };
   if (prediction.recordStatus === 'gap') return pendingResult(prediction, draw?.drawStatus ?? 'unknown', `记录缺失：${prediction.missingKind ?? '未分类'}`);
@@ -187,13 +194,18 @@ export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord
   if (!sameIssue(prediction, draw)) return pendingResult(prediction, draw.drawStatus, '预测记录与开奖记录不是同一期，拒绝交叉核对');
   if (draw.drawStatus === 'not_drawn') return pendingResult(prediction, draw.drawStatus, '该期尚未开奖');
   if (draw.drawStatus !== 'confirmed') return pendingResult(prediction, draw.drawStatus, '开奖记录未确认或格式无效');
-  if (!hasValidPredictionNumbers(prediction.numbers) || prediction.direction === '待核') return pendingResult(prediction, draw.drawStatus, '预测号码或玩法方向尚未核验');
+  if (!hasValidPredictionNumbers(prediction.numbers) || !['正选', '排除', '不中'].includes(prediction.direction)) return pendingResult(prediction, draw.drawStatus, '预测号码或玩法方向尚未核验');
   const drawn = selectedDrawNumbers(draw, prediction.drawScope);
   if (!drawn) return pendingResult(prediction, draw.drawStatus, `开奖数据无法按${prediction.drawScope}定位`);
 
   const hitCount = prediction.numbers.filter((number) => drawn.includes(number)).length;
-  const expectedHitCount = resolveExpectedHit(prediction);
+  const expectedHitCount = prediction.requiredHitCount ?? 1;
   const isExclusion = prediction.direction === '排除' || prediction.direction === '不中';
+  if (!Number.isSafeInteger(expectedHitCount) || expectedHitCount < 1 || expectedHitCount > Math.min(prediction.numbers.length, drawn.length)
+    || (isExclusion && expectedHitCount !== 1)
+    || (prediction.selectionCount != null && (!Number.isSafeInteger(prediction.selectionCount) || prediction.selectionCount !== prediction.numbers.length))) {
+    return pendingResult(prediction, draw.drawStatus, '玩法选择数量或命中阈值无效，需核验规则');
+  }
   const hit = isExclusion ? hitCount === 0 : hitCount >= expectedHitCount;
   return {
     issueKey: prediction.issueKey,
@@ -210,6 +222,7 @@ export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord
     // Post-draw or unknown-timing records may be displayed as an observed
     // result, but never contribute to the historical hit-rate denominator.
     eligibleForRate: timing === 'pre_draw',
+    ...(prediction.ruleFingerprint ? { ruleFingerprint: prediction.ruleFingerprint } : {}),
   };
 }
 

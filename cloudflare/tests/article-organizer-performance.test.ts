@@ -149,7 +149,7 @@ describe('article organizer local resource regression', () => {
       for (let issue = 347; issue <= 356; issue += 1) {
         const number = (series + issue) % 49 + 1;
         const sourceArticleId = `series-${series}-issue-${issue}`;
-        const body = `${issue}期：性能系列${series}\n${issue}期 性能系列${series}：【${number}尾】开 ${issue === 356 ? '??' : String(number).padStart(2, '0')}`;
+        const body = `${issue}期：性能系列${series}\n${issue}期 性能系列${series}：【${number % 10}尾】开 ${issue === 356 ? '??' : String(number).padStart(2, '0')}`;
         statements.push(env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
           VALUES('new_macau_mark_six',?,?,?,?,?,?,?,?,?,?,?,'approved',1,0,?)`).bind(sourceId, '2026-12-22', issue, sourceArticleId, `${issue}期：性能系列${series}`, `<p>${body}</p>`, body, `https://performance.test/${sourceArticleId}`, now, now, `hash-${sourceArticleId}`, columnId));
       }
@@ -165,7 +165,10 @@ describe('article organizer local resource regression', () => {
     expect(first.completed).toBe(true);
     expect(unchanged.completed).toBe(true);
     const frequencyData = await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'));
-    expect(frequencyData.currentFrequency?.status).toBe('ok');
+    expect(frequencyData.currentFrequency?.status, JSON.stringify({ currentIssue: frequencyData.currentIssue,
+      frequencyIssue: frequencyData.frequencyIssue, frequency: frequencyData.currentFrequency?.rejected,
+      series: (await env.DB.prepare('SELECT recognition_status,is_ready,real_count,window_span,gameplay,sub_play,reason FROM article_organizer_series LIMIT 3').all()).results,
+    })).toBe('ok');
     expect(frequencyData.currentFrequency?.entries.length).toBeGreaterThan(0);
     expect(frequencyData.frequency).toEqual(frequencyData.currentFrequency?.entries);
     for (const row of frequencyData.currentFrequency?.series ?? []) expect(row.evidenceIds.length).toBeGreaterThan(0);
@@ -174,7 +177,7 @@ describe('article organizer local resource regression', () => {
 
     const one = await env.DB.prepare(`SELECT id FROM articles WHERE source_column_id=? ORDER BY id LIMIT 1`).bind(columnId).first<{ id: number }>();
     await env.DB.prepare('UPDATE articles SET body_text=?,body_html=?,content_hash=?,updated_at=? WHERE id=?')
-      .bind('356期：性能系列0\n356期 性能系列0：【49尾】开 ??', '<p>changed</p>', 'changed-performance-hash', nowIso(), Number(one?.id)).run();
+      .bind('356期：性能系列0\n356期 性能系列0：【9尾】开 ??', '<p>changed</p>', 'changed-performance-hash', nowIso(), Number(one?.id)).run();
     const updated = await measure(env, 'update_1');
     expect(updated.completed).toBe(true);
     expect(updated.rowsRead).toBeLessThan(first.rowsRead);
