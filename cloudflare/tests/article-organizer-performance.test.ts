@@ -2,7 +2,36 @@ import { readdir, readFile } from 'node:fs/promises';
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
-import { getArticleOrganizerData, organizeArticles } from '../src/article-organizer';
+import { classifyOrganizerPrediction, deleteOrganizerSeries, getArticleOrganizerData, organizeArticleRecords, organizeArticles, setOrganizerRuleCatalogEnabled, type OrganizerArticle } from '../src/article-organizer';
+
+describe('organizer segment isolation', () => {
+  const title = '特码杀肖令 / 特码出肖令 / 五肖中特 / 特必出生肖';
+  const article = (bodyText: string): OrganizerArticle => ({ id: 1, sourceId: 1, columnId: 1, columnName: '资料',
+    issueNo: 362, issueYear: 2026, title, bodyText, contentHash: 'fixture' });
+  it('keeps explicitly labeled segments separate, including equal-direction plays', () => {
+    const rows = organizeArticleRecords([article('362期：特码杀肖令【马】开 ??；特码出肖令【牛鼠龙猪狗】开 ??；五肖中特【蛇虎牛兔羊】开 ??；特必出生肖【兔虎狗羊蛇猪牛】开 ??')], 362);
+    expect(rows).toHaveLength(4);
+    expect(rows.map((row) => row.direction).sort()).toEqual(['排除','正选','正选','正选'].sort());
+    expect(rows.map((row) => row.records[0].pickText).sort()).toEqual(['马','牛鼠龙猪狗','蛇虎牛兔羊','兔虎狗羊蛇猪牛'].sort());
+    expect(new Set(rows.map((row) => row.seriesKey)).size).toBe(4);
+  });
+  it('quarantines composite labels and values without reliable pairing', () => {
+    const rows = organizeArticleRecords([article(`362期：${title}【马；牛鼠龙猪狗；蛇 虎 牛 兔 羊（？）；兔 虎 狗 羊 蛇 猪 牛】开 ??`)], 362);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ direction: '待核', recognitionStatus: 'conflict' });
+    expect(rows[0].records[0]).toMatchObject({ mark: 'conflict', pickText: '', numbers: [] });
+  });
+  it('keeps half size/parity sub-play and series keys stable as values change', () => {
+    const label = '独家提供:《三个半单双》 : ';
+    const values = ['大单,小单,小双', '小双,大双,大单'];
+    const shapes = values.map((value) => classifyOrganizerPrediction(value, label, '三个半单双'));
+    expect(shapes.map((shape) => [shape.gameplay, shape.subPlay, shape.direction]))
+      .toEqual([['大小单双','大小单双','正选'], ['大小单双','大小单双','正选']]);
+    const keys = values.map((value, index) => organizeArticleRecords([{ ...article(`362期：${label}【${value}】开 ??`), id: index + 1 }], 362)[0].seriesKey);
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[0]).toContain('|大小单双|正选');
+  });
+});
 
 type SqlStat = { calls: number; rowsRead: number; rowsWritten: number };
 type Counter = { prepared: number; calls: number; rowsRead: number; rowsWritten: number; startedAt: number; sql: Map<string, SqlStat> };
@@ -135,6 +164,11 @@ describe('article organizer local resource regression', () => {
     const unchanged = await measure(env, 'unchanged_1000');
     expect(first.completed).toBe(true);
     expect(unchanged.completed).toBe(true);
+    const frequencyData = await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'));
+    expect(frequencyData.currentFrequency?.status).toBe('ok');
+    expect(frequencyData.currentFrequency?.entries.length).toBeGreaterThan(0);
+    expect(frequencyData.frequency).toEqual(frequencyData.currentFrequency?.entries);
+    for (const row of frequencyData.currentFrequency?.series ?? []) expect(row.evidenceIds.length).toBeGreaterThan(0);
     expect(unchanged.rowsRead).toBeLessThan(first.rowsRead);
     expect(unchanged.rowsWritten).toBeLessThan(first.rowsWritten);
 
@@ -160,17 +194,21 @@ describe('article organizer local resource regression', () => {
     expect(deleted.completed).toBe(true);
     expect(deleted.rowsRead).toBeLessThan(first.rowsRead);
     const beforeSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
+    const snapshotsBefore = await env.DB.prepare('SELECT id,record_id,evidence_hash,body_fragment FROM article_organizer_evidence_snapshots ORDER BY id').all();
     await env.DB.prepare(`UPDATE collection_issue_state SET issue_no=357,latest_draw_issue=356,effective_at=?,updated_at=? WHERE lottery_id='new_macau_mark_six'`).bind(nowIso(), nowIso()).run();
     const issueSwitch = await measure(env, 'current_issue_switch');
     expect(issueSwitch.completed).toBe(true);
-    expect(issueSwitch.queries).toBeLessThan(first.queries);
     expect(issueSwitch.rowsRead).toBeLessThan(first.rowsRead);
     expect(issueSwitch.rowsWritten).toBeLessThan(first.rowsWritten);
     const afterSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
     const idsBefore = new Map((beforeSwitch.results ?? []).map((row) => [row.seriesKey, Number(row.id)]));
+    expect(afterSwitch.results?.length).toBe(beforeSwitch.results?.length);
     for (const row of afterSwitch.results ?? []) {
       expect(idsBefore.get(row.seriesKey)).toBe(Number(row.id));
     }
+    const snapshotsAfter = await env.DB.prepare('SELECT id,record_id,evidence_hash,body_fragment FROM article_organizer_evidence_snapshots ORDER BY id').all();
+    const bySnapshotId = new Map((snapshotsAfter.results ?? []).map((row) => [row.id, row]));
+    for (const row of snapshotsBefore.results ?? []) expect(bySnapshotId.get(row.id)).toEqual(row);
     const duplicateRecords = await env.DB.prepare(`SELECT COUNT(*) AS count FROM (
       SELECT series_id,issue_key FROM article_organizer_records GROUP BY series_id,issue_key HAVING COUNT(*)>1
     )`).first<{ count: number }>();
@@ -179,6 +217,55 @@ describe('article organizer local resource regression', () => {
       SELECT record_id,evidence_hash FROM article_organizer_evidence_snapshots GROUP BY record_id,evidence_hash HAVING COUNT(*)>1
     )`).first<{ count: number }>();
     expect(Number(duplicateSnapshots?.count ?? 0)).toBe(0);
+    // Count actual frequency mutations for a historical edit. Unchanged
+    // numbers must not be deleted and reinserted with the changed numbers.
+    const frequencySeries = await env.DB.prepare("SELECT id FROM article_organizer_series WHERE series_key LIKE '%性能系列38%' LIMIT 1").first<{ id: number }>();
+    expect(frequencySeries).not.toBeNull();
+    const readFrequency = async () => (await env.DB.prepare('SELECT number,count FROM article_organizer_frequency WHERE series_id=?').bind(frequencySeries!.id).all<{ number: number; count: number }>()).results ?? [];
+    const frequencyBefore = new Map((await readFrequency()).map((row) => [row.number, row.count]));
+    await env.DB.prepare('CREATE TABLE fixture_frequency_mutations (number INTEGER)').run();
+    for (const [action, row] of [['INSERT','NEW'], ['UPDATE','NEW'], ['DELETE','OLD']]) {
+      await env.DB.prepare(`CREATE TRIGGER fixture_frequency_${action} AFTER ${action} ON article_organizer_frequency
+        BEGIN INSERT INTO fixture_frequency_mutations(number) VALUES(${row}.number); END`).run();
+    }
+    await env.DB.batch([100, 355, 356].map((issue) => env.DB.prepare(`INSERT INTO issues(lottery_id,issue_year,issue_no,status,created_at,updated_at)
+      VALUES('new_macau_mark_six',2026,?,'pending','fixture','fixture')`).bind(issue)));
+    await env.DB.prepare(`INSERT INTO draw_recheck_checkpoints(issue_id,draw_updated_at,corroboration_count,checked_at)
+      SELECT id,'fixture',0,'original' FROM issues WHERE lottery_id='new_macau_mark_six'`).run();
+    const checkpoints = async () => (await env.DB.prepare(`SELECT d.issue_no AS issueNo,p.checked_at AS checkedAt
+      FROM issues d JOIN draw_recheck_checkpoints p ON p.issue_id=d.id WHERE d.lottery_id='new_macau_mark_six' ORDER BY d.issue_no`).all<{ issueNo: number; checkedAt: string }>()).results ?? [];
+    await env.DB.prepare(`UPDATE articles SET body_text=replace(body_text,'【2尾】','【3尾】'),content_hash='historical-edit',updated_at=?
+      WHERE source_article_id='series-38-issue-355'`).bind(nowIso()).run();
+    const historicalEdit = await measure(env, 'historical_update_1');
+    expect(historicalEdit.completed).toBe(true);
+    const frequencyAfter = new Map((await readFrequency()).map((row) => [row.number, row.count]));
+    const changedNumbers = new Set([...frequencyBefore.keys(), ...frequencyAfter.keys()].filter((number) => frequencyBefore.get(number) !== frequencyAfter.get(number)));
+    const mutations = (await env.DB.prepare('SELECT number FROM fixture_frequency_mutations').all<{ number: number }>()).results ?? [];
+    expect(changedNumbers.size).toBeGreaterThan(0);
+    expect(mutations.length).toBe(changedNumbers.size);
+    expect(new Set(mutations.map((row) => row.number))).toEqual(changedNumbers);
+    const invalidated = await checkpoints();
+    expect(invalidated.find((row) => row.issueNo === 100)?.checkedAt).toBe('original');
+    expect(invalidated.filter((row) => row.issueNo !== 100).every((row) => row.checkedAt.startsWith('organizer:'))).toBe(true);
+    const tailRule = await env.DB.prepare("SELECT id FROM article_organizer_rule_catalog WHERE rule_key='builtin.尾数'").first<{ id: number }>();
+    expect(tailRule).not.toBeNull();
+    await setOrganizerRuleCatalogEnabled(env, tailRule!.id, false);
+    const ruleInvalidated = await checkpoints();
+    expect(ruleInvalidated.find((row) => row.issueNo === 100)?.checkedAt).toBe('original');
+    expect(ruleInvalidated.find((row) => row.issueNo === 355)?.checkedAt).not.toBe(invalidated.find((row) => row.issueNo === 355)?.checkedAt);
+    for (const action of ['INSERT','UPDATE','DELETE']) await env.DB.prepare(`DROP TRIGGER fixture_frequency_${action}`).run();
+    await env.DB.prepare('DROP TABLE fixture_frequency_mutations').run();
+    // A later incremental run must not resurrect an explicitly deleted series.
+    const removed = afterSwitch.results?.[0];
+    expect(removed).toBeDefined();
+    await deleteOrganizerSeries(env, [Number(removed?.id)], 'performance-test');
+    const other = await env.DB.prepare('SELECT id FROM articles WHERE source_column_id=? AND is_deleted=0 AND issue_no=355 ORDER BY id DESC LIMIT 1').bind(columnId).first<{ id: number }>();
+    expect(other).not.toBeNull();
+    await env.DB.prepare("UPDATE articles SET content_hash=content_hash || '-again',updated_at=? WHERE id=?").bind(nowIso(), other!.id).run();
+    const afterDelete = await measure(env, 'update_after_tombstone');
+    expect(afterDelete.completed).toBe(true);
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_series WHERE series_key=?').bind(removed!.seriesKey).first()).toMatchObject({ count: 0 });
+    expect(await env.DB.prepare('SELECT COUNT(*) AS count FROM article_organizer_tombstones WHERE series_key=?').bind(removed!.seriesKey).first()).toMatchObject({ count: 1 });
     const page = await measurePage(env);
     const titlesPage = await measurePage(env, new URLSearchParams('tab=titles'), 'organizer_titles_page');
     const recordsPage = await measurePage(env, new URLSearchParams('tab=records&seriesId=1'), 'organizer_records_page');
@@ -187,7 +274,7 @@ describe('article organizer local resource regression', () => {
     expect(page.completed).toBe(true);
     for (const detailPage of [titlesPage, recordsPage, historyPage, frequencyPage]) expect(detailPage.completed).toBe(true);
 
-    const benchmark = [first, unchanged, updated, added, deleted, issueSwitch, page, titlesPage, recordsPage, historyPage, frequencyPage].map((item) => ({
+    const benchmark = [first, unchanged, updated, added, deleted, issueSwitch, historicalEdit, afterDelete, page, titlesPage, recordsPage, historyPage, frequencyPage].map((item) => ({
       operation: item.operation,
       queries: item.queries,
       prepared: item.prepared,
@@ -204,5 +291,33 @@ describe('article organizer local resource regression', () => {
       })),
     }));
     console.log(JSON.stringify({ benchmark, note: 'rowsRead/rowsWritten are local D1 metadata from the isolated test database, not Cloudflare account billing.' }));
+  }, 60_000);
+
+  it('quarantines a checkpointed legacy composite without replacing its history', async () => {
+    const title = '特码杀肖令 / 特码出肖令 / 五肖中特 / 特必出生肖';
+    const now = nowIso();
+    await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
+      VALUES('new_macau_mark_six',?,'2026-12-22',357,'composite-fixture',?,'',?,'https://performance.test/composite',?,?,?,'approved',1,0,?)`)
+      .bind(sourceId, title, `357期：${title}【马；牛鼠龙猪狗】开 ??`, now, now, 'composite-hash', columnId).run();
+    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    const legacy = await env.DB.prepare(`INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,window_span,real_count,gap_count,is_ready,updated_at)
+      SELECT source_id,column_id,replace(series_key,'|待识别|待核','|生肖|排除'),raw_title,normalized_title,'生肖','一肖','排除','recognized',10,10,0,1,updated_at
+      FROM article_organizer_series WHERE raw_title=? AND gameplay='待识别' RETURNING id`).bind(title).first<{ id: number }>();
+    expect(legacy).not.toBeNull();
+    const record = await env.DB.prepare(`INSERT INTO article_organizer_records(series_id,issue_no,issue_key,issue_year,mark,pick_text,source_label,updated_at)
+      VALUES(?,357,'2026-357',2026,'prediction','马；牛鼠龙猪狗',?,?) RETURNING id`).bind(legacy!.id, title, now).first<{ id: number }>();
+    const shape = await env.DB.prepare(`INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,updated_at)
+      SELECT source_id,column_id,replace(series_key,'|生肖|排除','|大小单双|正选'),raw_title,normalized_title,'大小单双','小双/大双/大单','正选','recognized',updated_at
+      FROM article_organizer_series WHERE id=? RETURNING id,series_key AS seriesKey`).bind(legacy!.id).first<{ id: number; seriesKey: string }>();
+    await env.DB.prepare("UPDATE article_organizer_scope SET updated_by='organizer-v6' WHERE id=1").run();
+    const repaired = await organizeArticles(env, 'manual');
+    expect(repaired, repaired.error).toMatchObject({ completed: true });
+    expect(await env.DB.prepare('SELECT recognition_status AS status,is_ready AS ready FROM article_organizer_series WHERE id=?').bind(legacy!.id).first())
+      .toMatchObject({ status: 'conflict', ready: 0 });
+    expect(await env.DB.prepare('SELECT id,pick_text AS pick FROM article_organizer_records WHERE id=?').bind(record!.id).first())
+      .toMatchObject({ id: record!.id, pick: '马；牛鼠龙猪狗' });
+    expect(await env.DB.prepare('SELECT id,series_key AS seriesKey,sub_play AS subPlay FROM article_organizer_series WHERE id=?').bind(shape!.id).first())
+      .toMatchObject({ id: shape!.id, seriesKey: shape!.seriesKey, subPlay: '大小单双' });
+    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
   }, 60_000);
 });

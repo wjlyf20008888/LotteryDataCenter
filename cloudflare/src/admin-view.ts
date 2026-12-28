@@ -6,6 +6,7 @@ import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
 import { ORGANIZER_RULE_CATEGORIES, type OrganizerData } from './article-organizer';
+import type { CurrentNumberFrequency } from './current-number-frequency';
 import type { ResourceUsageSnapshot } from './resource-monitor';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
@@ -1139,11 +1140,56 @@ function organizerNumbers(value: unknown): number[] {
 }
 
 function organizerStatus(value: unknown): string {
-  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失计入未中', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', unverified: '待核验', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中' };
+  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失记录', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', not_applicable: '不适用历史核对', unverified: '待核验', verified: '已核验', disabled: '已停用', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中', completed: '已完成', failed: '失败', unknown: '未确认' };
   return labels[String(value ?? '')] ?? String(value ?? '—');
 }
 
-export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = ''): string {
+const organizerRecordFilters = ['issueNo', 'issueYear', 'issueKey', 'mark', 'missingKind', 'verificationStatus', 'drawTiming'] as const;
+const organizerSeriesFilters = ['q', 'sourceId', 'columnId', 'completeness', 'hits', 'misses', 'gaps', 'hitRateMin', 'hitRateMax', 'currentIssue'];
+export const organizerStatisticFilters = ['hits', 'misses', 'gaps', 'hitRateMin', 'hitRateMax'] as const;
+
+/** The read model binds URL values as text. Compare numeric aggregates here
+ * until the read model accepts numeric bindings for these filters. */
+export function filterOrganizerSeriesStatistics(rows: OrganizerData['series'], search: URLSearchParams): OrganizerData['series'] {
+  return rows.filter((row) => organizerStatisticFilters.every((key) => {
+    const raw = search.get(key);
+    if (!raw) return true;
+    const isRate = key === 'hitRateMin' || key === 'hitRateMax';
+    if (!(isRate ? /^\d+(?:\.\d+)?$/u : /^\d+$/u).test(raw)) return false;
+    const target = Number(raw);
+    if (!Number.isFinite(target) || isRate && target > 100) return false;
+    const field = { hits: 'hitCount', misses: 'missCount', gaps: 'historyGapCount', hitRateMin: 'hitRate', hitRateMax: 'hitRate' }[key];
+    const value = row[field];
+    if (value == null || value === '' || !Number.isFinite(Number(value))) return false;
+    return key === 'hitRateMin' ? Number(value) >= target : key === 'hitRateMax' ? Number(value) <= target : Number(value) === target;
+  }));
+}
+
+/** Record queries currently return series and record rows separately. Apply the
+ * remaining view filters here as well, including the exact issue in evidence links. */
+export function filterOrganizerRecordRows(data: OrganizerData, tab: string, search: URLSearchParams): Array<Record<string, unknown>> {
+  const seriesIds = organizerSeriesFilters.some((key) => Boolean(search.get(key)))
+    ? new Set(data.series.map((row) => Number(row.id))) : null;
+  const seriesId = search.get('seriesId');
+  const number = search.get('number');
+  return data.records.filter((row) => {
+    if (tab === 'history' && (row.mark === 'prediction' || row.verificationStatus === 'not_applicable')) return false;
+    if (seriesIds && !seriesIds.has(Number(row.seriesId))) return false;
+    if (seriesId && (!/^[1-9]\d*$/u.test(seriesId) || Number(row.seriesId) !== Number(seriesId))) return false;
+    for (const key of organizerRecordFilters) {
+      const selected = search.get(key);
+      if (!selected) continue;
+      const field = key === 'drawTiming' ? 'drawCheckTiming' : key;
+      if (key === 'issueNo' || key === 'issueYear') {
+        if (!/^[1-9]\d*$/u.test(selected) || Number(row[field]) !== Number(selected)) return false;
+      } else if (String(row[field] ?? '') !== selected) return false;
+    }
+    if (number && (!/^[1-9]\d*$/u.test(number) || !organizerNumbers(row.numbersJson).includes(Number(number)))) return false;
+    return true;
+  });
+}
+
+export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams()): string {
   const tabs = [
     ['overview', '玩法总览'], ['titles', '栏目与标题'], ['records', '十期记录'], ['history', '历史核对'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
   ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
@@ -1203,25 +1249,70 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const catalogForms = catalog.map((row) => `<tr><td>${escapeHtml(row.categoryKey)}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.version)}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}</td><td>${row.isEnabled ? '启用' : '停用'}</td><td>${escapeHtml(row.sourceReference || '—')}</td><td><a class="button-link secondary" href="/admin/article-organizer?tab=rules&catalogId=${Number(row.id ?? 0)}">编辑</a><form class="inline-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}<input type="hidden" name="action" value="${row.isEnabled ? 'disable' : 'enable'}"><input type="hidden" name="ruleId" value="${Number(row.id ?? 0)}"><button class="secondary" type="submit">${row.isEnabled ? '停用' : '启用'}</button></form></td></tr>`).join('');
     body = `<section class="panel"><h2>统一玩法规则库</h2><p class="muted">规则目录由固定公式、年度映射和来源自定义规则组成。待核验或停用规则只展示，不参与文章识别和号码派生；规则变化后由增量整理标记受影响系列。</p><div class="table-wrap"><table><thead><tr><th>规则类别</th><th>范围说明</th><th>规则数</th><th>启用数</th><th>使用系列数</th><th>待核验数</th><th>状态</th></tr></thead><tbody>${categoryRows}</tbody></table></div></section><section class="panel"><h2>01–49 号码属性总表</h2><form class="actions" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="rules"><label>适用年份<input name="ruleYear" type="number" min="2000" max="2100" value="${escapeHtml(numberYear)}" placeholder="不填则不套用年度映射"></label><button type="submit">查看</button><small>固定算术属性可直接计算；生肖、波色、五行等没有经过核验的年度/来源映射显示为“待核验”。</small></form><div class="table-wrap"><table><thead><tr>${numberHeader}</tr></thead><tbody>${numberRows || '<tr><td colspan="17">尚未加载号码属性。</td></tr>'}</tbody></table></div><h3>新增年度/来源号码属性</h3><form class="config-form" method="post" action="/admin/article-organizer/rule-value">${csrfField(csrf)}<div class="form-grid"><label>规则目录<select name="ruleId" required>${catalogOptions || '<option value="">请先新增规则库条目</option>'}</select></label><label>适用年份<input name="year" type="number" min="2000" max="2100"></label><label>号码<input name="number" type="number" min="1" max="49"></label><label>属性值<input name="value" maxlength="80" required placeholder="例如：鼠、红波"></label><label>生效期号<input name="issueFrom" type="number" min="1"></label><label>失效期号<input name="issueTo" type="number" min="1"></label><label>生效日期<input name="dateFrom" type="date"></label><label>失效日期<input name="dateTo" type="date"></label><label>核验状态<select name="verificationStatus"><option value="pending_review">待核验</option><option value="verified">已核验</option><option value="disabled">停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" required placeholder="已核验时必填"></label><label>说明<textarea name="notes" maxlength="1000"></textarea></label></div><button type="submit">保存号码属性</button></form></section><section class="panel"><h2>${editCatalog ? '修改规则库条目' : '新增规则库条目'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}${editCatalog ? `<input type="hidden" name="ruleId" value="${Number(editCatalog.id ?? 0)}">` : ''}<div class="form-grid"><label>规则键<input name="ruleKey" required maxlength="120" value="${escapeHtml(catalogValue('ruleKey'))}" placeholder="例如：source.amzc.wave"></label><label>规则类别<select name="categoryKey">${scopeOptions}</select></label><label>显示名称<input name="name" required maxlength="120" value="${escapeHtml(catalogValue('name'))}"></label><label>规则类型<select name="kind"><option value="fixed"${catalogValue('kind') === 'fixed' ? ' selected' : ''}>固定规则</option><option value="annual"${catalogValue('kind') === 'annual' ? ' selected' : ''}>年度变化规则</option><option value="source_custom"${catalogValue('kind') === 'source_custom' ? ' selected' : ''}>来源自定义规则</option></select></label><label>版本<input name="version" required maxlength="40" value="${escapeHtml(catalogValue('version') || 'v1')}"></label><label>核验状态<select name="verificationStatus"><option value="pending_review"${catalogValue('verificationStatus') !== 'verified' && catalogValue('verificationStatus') !== 'disabled' ? ' selected' : ''}>待核验</option><option value="verified"${catalogValue('verificationStatus') === 'verified' ? ' selected' : ''}>已核验</option><option value="disabled"${catalogValue('verificationStatus') === 'disabled' ? ' selected' : ''}>停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" value="${escapeHtml(catalogValue('sourceReference'))}" placeholder="必须能追溯到可靠来源"></label><label>说明<textarea name="notes" maxlength="1000">${escapeHtml(catalogValue('notes'))}</textarea></label><label><input type="checkbox" name="isEnabled" value="1"${editCatalog?.isEnabled ? ' checked' : ''}> 允许规则参与计算（仅已核验状态生效）</label></div><div class="actions"><button type="submit">${editCatalog ? '保存规则库条目' : '新增规则库条目'}</button>${editCatalog ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section><section class="panel table-wrap"><h2>规则库历史与条目</h2><table><thead><tr><th>类别</th><th>名称</th><th>类型</th><th>版本</th><th>核验</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>${catalogForms || '<tr><td colspan="8">暂无规则库条目；请先应用规则库迁移。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>文本同义词与标题归集规则</h2><table><thead><tr><th>类别</th><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>核验</th><th>启用</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rules || '<tr><td colspan="9">暂无自定义文本规则。</td></tr>'}</tbody></table></section><section class="panel"><h2>${editRule ? '修改文本规则' : '新增文本规则'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}${editRule ? `<input type="hidden" name="ruleId" value="${editRuleId}">` : ''}<div class="form-grid"><label>规则类别<select name="ruleScope"><option value="custom">自定义/待核对</option>${scopeOptions}</select></label><label>规则类型<select name="ruleType"><option value="gameplay_alias"${ruleValue('ruleType') === 'gameplay_alias' ? ' selected' : ''}>玩法同义词</option><option value="title_alias"${ruleValue('ruleType') === 'title_alias' ? ' selected' : ''}>标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200" value="${escapeHtml(ruleValue('pattern'))}" placeholder="例如：平肖|平特肖"></label><label>替换内容<input name="replacement" required maxlength="200" value="${escapeHtml(ruleValue('replacement'))}" placeholder="统一玩法名称或标题片段"></label><label>玩法标识<input name="gameplay" maxlength="100" value="${escapeHtml(ruleValue('gameplay'))}" placeholder="可留空，待识别规则不强行归类"></label><label>核验状态<select name="verificationStatus">${verificationOptions}</select></label></div><div class="actions"><button type="submit">${editRule ? '保存修改' : '保存规则'}</button>${editRule ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section>`;
   } else if (tab === 'records' || tab === 'history') {
-    const records = data.records.filter((row) => tab === 'history' ? String(row.verificationStatus) !== 'not_applicable' : true);
-    const rows = records.map((row) => {
+    const records = filterOrganizerRecordRows(data, tab, search);
+    const historical = records.filter((row) => row.mark === 'observed');
+    const hits = historical.filter((row) => row.verificationStatus === 'verified_hit').length;
+    const misses = historical.filter((row) => row.verificationStatus === 'verified_miss').length;
+    const gaps = records.filter((row) => row.mark === 'missing').length;
+    const pending = historical.filter((row) => row.verificationStatus === 'unverified').length;
+    const conflicts = records.filter((row) => row.mark === 'conflict' || row.verificationStatus === 'conflict').length;
+    const supplementalCount = records.filter((row) => Boolean(row.drawCheckStatus)).length;
+    const rate = hits + misses ? `${(100 * hits / (hits + misses)).toFixed(1)}%` : '待核验';
+    const pageSize = 50;
+    const requestedPage = Number(search.get('page') ?? 1);
+    const pages = Math.max(1, Math.ceil(records.length / pageSize));
+    const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? Math.min(requestedPage, pages) : 1;
+    const pageLink = (target: number, label: string) => {
+      const params = new URLSearchParams(search);
+      params.set('tab', tab);
+      params.set('page', String(target));
+      return `<a class="secondary button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}">${label}</a>`;
+    };
+    const options = (key: string, values: Array<[string, string]>) => values.map(([value, label]) =>
+      `<option value="${value}"${search.get(key) === value ? ' selected' : ''}>${label}</option>`).join('');
+    const input = (key: string, type = 'text', min = '') => `<input name="${key}" type="${type}"${min ? ` min="${min}"` : ''} value="${escapeHtml(search.get(key) ?? '')}">`;
+    const filters = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab}"><div class="form-grid">
+      <label>标题或玩法${input('q')}</label><label>来源 ID${input('sourceId', 'number', '1')}</label><label>栏目<select name="columnId"><option value="">全部栏目</option>${(data.availableColumns ?? []).map((column) => `<option value="${column.id}"${search.get('columnId') === String(column.id) ? ' selected' : ''}>${escapeHtml(column.name)}</option>`).join('')}</select></label>
+      <label>系列 ID${input('seriesId', 'number', '1')}</label><label>期号${input('issueNo', 'number', '1')}</label><label>年份${input('issueYear', 'number', '2000')}</label><label>号码${input('number', 'number', '1')}</label>
+      <label>记录状态<select name="mark"><option value="">全部状态</option>${options('mark', [['prediction', '当期预测'], ['observed', '历史记录'], ['missing', '缺失记录'], ['conflict', '内容冲突'], ['unverified', '待核验']])}</select></label>
+      <label>缺失原因<select name="missingKind"><option value="">全部原因</option>${options('missingKind', [['not_collected', '未采集'], ['collection_failure', '采集失败或未完成'], ['source_omission', '来源漏期']])}</select></label>
+      <label>核对状态<select name="verificationStatus"><option value="">全部核对状态</option>${options('verificationStatus', [['verified_hit', '核对命中'], ['verified_miss', '核对未中'], ['unverified', '待核验'], ['conflict', '内容冲突'], ['not_applicable', '不适用历史核对']])}</select></label>
+      <label>补充核对时点<select name="drawTiming"><option value="">全部时点</option>${options('drawTiming', [['pre_draw', '开奖前'], ['post_draw', '事后'], ['unknown', '时点未确认']])}</select></label>
+      </div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=${tab}">清除筛选</a></div></form></section>`;
+    const stats = `<section class="panel"><h2>筛选结果统计</h2><div class="metrics">${[['记录', records.length], ['核对命中', hits], ['核对未中', misses], ['核对命中率', rate], ['缺失', gaps], ['待核验历史', pending], ['内容冲突', conflicts], ['补充核对', supplementalCount]].map(([label, value]) => `<div class="metric"><span>${label}</span><b>${value}</b></div>`).join('')}</div>
+      <p class="muted">命中率仅按已核对的历史命中和未中计算。缺失、待核验、当期预测及补充比对不计入此比率。</p></section>`;
+    const rows = records.slice((page - 1) * pageSize, page * pageSize).map((row) => {
       const snapshot = row.snapshotBodyFragment ? `<details><summary>历史证据快照${Number(row.snapshotRawArticleDeleted ?? 0) === 1 ? '（原文已删除）' : ''}</summary><pre class="organizer-evidence-snapshot">${escapeHtml(String(row.snapshotBodyFragment))}</pre></details>` : '';
-      const supplemental = row.drawCheckStatus ? `<br><small>${row.drawCheckTiming === 'pre_draw' ? '开奖前记录' : row.drawCheckTiming === 'post_draw' ? '事后核对' : '采集时点未确认'}${Number(row.drawCheckSourceUnverified) === 1 ? ' · 开奖来源未核验' : ''} · ${escapeHtml(organizerStatus(row.drawCheckStatus))}（不计历史命中率）</small>` : '';
-      return `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${row.issueKey ? escapeHtml(row.issueKey) : row.issueNo ?? '—'}</td><td>${organizerStatus(row.mark)}${row.missingKind ? ` / ${organizerStatus(row.missingKind)}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}${snapshot}</td><td>${organizerStatus(row.verificationStatus)}${supplemental}</td><td>${row.verifiedHitCount ?? (row.drawCheckHitCount == null ? '—' : `${Number(row.drawCheckHitCount)} / ${Number(row.drawCheckExpectedHitCount)}`)}</td></tr>`;
+      const supplemental = row.drawCheckStatus ? `<br><small>补充比对 · ${row.drawCheckTiming === 'pre_draw' ? '开奖前记录' : row.drawCheckTiming === 'post_draw' ? '事后核对' : '采集时点未确认'} · ${Number(row.drawCheckSourceUnverified) === 1 ? '开奖来源未核验' : '来源标记已核验'} · ${escapeHtml(organizerStatus(row.drawCheckStatus))}${row.drawCheckHitCount == null ? '' : `（${Number(row.drawCheckHitCount)} / ${Number(row.drawCheckExpectedHitCount)}）`}（不计历史命中率）</small>` : '';
+      const hitCount = row.verifiedHitCount == null ? '—' : escapeHtml(row.verifiedHitCount);
+      return `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${row.issueKey ? escapeHtml(row.issueKey) : escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(organizerStatus(row.mark))}${row.missingKind ? ` / ${escapeHtml(organizerStatus(row.missingKind))}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}${snapshot}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}${supplemental}</td><td>${hitCount}</td></tr>`;
     }).join('');
-    const detailNotice = data.query?.number ? `<p class="notice success">正在查看号码 ${String(data.query.number).padStart(2, '0')} 的文章证据。</p>` : '';
-    body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
+    const detailNotice = search.get('number') ? `<p class="notice success">正在查看号码 ${escapeHtml(String(search.get('number')).padStart(2, '0'))} 的文章证据。</p>` : '';
+    body = `${filters}${stats}<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">来源文章自称命中不覆盖开奖核对。事后或来源未核验的比对单独展示。公开网页交叉核对不代表官方认证。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无符合条件的整理记录。</td></tr>'}</tbody></table><div class="actions pagination"><span>第 ${page} / ${pages} 页，共 ${records.length} 条</span>${page > 1 ? pageLink(page - 1, '上一页') : ''}${page < pages ? pageLink(page + 1, '下一页') : ''}</div></section>`;
   } else if (tab === 'frequency') {
-    const frequencyIssue = Number(data.frequencyIssue ?? data.currentIssue ?? 0);
+    const checkedFrequency = (data as OrganizerData & { currentFrequency?: CurrentNumberFrequency }).currentFrequency;
+    const frequencyIssue = Number(checkedFrequency?.issueNo ?? data.frequencyIssue ?? 0);
     const currentIssue = Number(data.currentIssue ?? 0);
     const frequencyIssueNotice = frequencyIssue > 0 && currentIssue > 0 && frequencyIssue !== currentIssue
       ? `<p class="notice" role="status">当前有效期为第${currentIssue}期，但该期尚未完成文章整理；以下显示最近已完成整理的第${frequencyIssue}期号码次数，不将上一期冒充当前期。</p>`
       : '';
-    const readySeries = data.series.filter((row) => Number(row.isReady ?? 0) === 1 && Number(row.realCount ?? 0) === 10 && Number(row.windowSpan ?? 0) === 10);
+    const checkedSeries = new Map((checkedFrequency?.status === 'ok' ? checkedFrequency.series : []).map((row) => [row.seriesId, row]));
+    const readySeries = checkedFrequency
+      ? [...checkedSeries.values()].map((row) => {
+          const metadata = data.series.find((series) => Number(series.id) === row.seriesId);
+          return { ...metadata, id: row.seriesId, sourceName: metadata?.sourceName ?? `来源 ${row.sourceId}`,
+            columnName: metadata?.columnName ?? `栏目 ${row.columnId}`, title: row.seriesTitle,
+            gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction, realCount: 10 };
+        })
+      : data.series.filter((row) => Number(row.isReady ?? 0) === 1 && Number(row.realCount ?? 0) === 10 && Number(row.windowSpan ?? 0) === 10 && String(row.recognitionStatus ?? '') === 'recognized');
     const readyIds = new Set(readySeries.map((row) => Number(row.id ?? 0)));
     type FrequencyEntry = { seriesId: number; gameplay: string; subPlay: string; direction: string; number: number; count: number };
     const entryByKey = new Map<string, FrequencyEntry>();
-    for (const row of data.frequency) {
+    const frequencyRows: Array<Record<string, unknown>> = checkedFrequency
+      ? checkedFrequency.status === 'ok' ? checkedFrequency.entries.map((row) => ({ ...row })) : []
+      : data.frequency;
+    for (const row of frequencyRows) {
+      if (row.issueNo != null && Number(row.issueNo) !== frequencyIssue) continue;
       const entry = { seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) };
       if (!readyIds.has(entry.seriesId) || !Number.isInteger(entry.number) || entry.number < 1 || entry.number > 49 || !Number.isInteger(entry.count) || entry.count <= 0) continue;
       const key = `${entry.seriesId}|${entry.gameplay}|${entry.subPlay}|${entry.direction}|${entry.number}`;
@@ -1229,9 +1320,12 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     }
     const entries: FrequencyEntry[] = [...entryByKey.values()];
     const numberLink = (number: number, seriesId?: number): string => {
-      const suffix = seriesId ? `&seriesId=${seriesId}` : '';
-      const issueSuffix = frequencyIssue ? `&issueNo=${frequencyIssue}` : '';
-      return `<a href="/admin/article-organizer?tab=records&number=${number}${suffix}${issueSuffix}" title="查看${frequencyIssue ? `第${frequencyIssue}期` : ''}期号${number.toString().padStart(2, '0')}的证据">${number.toString().padStart(2, '0')}</a>`;
+      const params = new URLSearchParams({ tab: 'records', number: String(number), mark: 'prediction' });
+      if (seriesId) params.set('seriesId', String(seriesId));
+      if (frequencyIssue) params.set('issueNo', String(frequencyIssue));
+      const issueKey = seriesId ? checkedSeries.get(seriesId)?.issueKey : checkedFrequency?.issueKey;
+      if (issueKey) params.set('issueKey', issueKey);
+      return `<a href="/admin/article-organizer?${escapeHtml(params.toString())}" title="查看号码${number.toString().padStart(2, '0')}的整理记录">${number.toString().padStart(2, '0')}</a>`;
     };
     const frequencyNumbersBySeries = new Map<number, number[]>();
     for (const entry of entries) {
@@ -1239,9 +1333,21 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       if (!numbers.includes(entry.number)) numbers.push(entry.number);
       frequencyNumbersBySeries.set(entry.seriesId, numbers);
     }
-    const currentBySeries = new Map(data.currentPredictions
+    const currentBySeries = new Map((checkedFrequency ? [...checkedSeries.values()].map((row) => ({
+      seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
+    })) : data.currentPredictions)
       .filter((row) => !frequencyIssue || Number(row.issueNo) === frequencyIssue)
       .map((row) => [Number(row.seriesId), row]));
+    const seriesById = new Map<number, Record<string, unknown>>(readySeries.map((row) => [Number(row.id), row]));
+    const numberEvidence = (number: number, seriesIds: Iterable<number>): string => {
+      const items = [...seriesIds].sort((a, b) => a - b).map((id) => {
+        const series = seriesById.get(id);
+        const current = currentBySeries.get(id);
+        const evidenceIds = checkedSeries.get(id)?.evidenceIds ?? [];
+        return `<li>${escapeHtml(series?.sourceName ?? '来源未提供')} / ${escapeHtml(series?.columnName ?? '栏目未提供')} · ${escapeHtml(series?.title ?? '标题未提供')} · ${escapeHtml(current?.pickText ?? '内容未提供')}${evidenceIds.length ? ` · 证据 ID ${evidenceIds.join('、')}` : ''} · ${numberLink(number, id)} <a href="/admin/article-organizer?tab=records&amp;seriesId=${id}">十期记录</a></li>`;
+      }).join('');
+      return `<details class="number-count"><summary>${number.toString().padStart(2, '0')}</summary><ul>${items}</ul></details>`;
+    };
     const seriesRows = readySeries.flatMap((series) => {
       const seriesId = Number(series.id ?? 0);
       const current = currentBySeries.get(seriesId);
@@ -1250,14 +1356,11 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       const displayNumbers = numbers.length ? numbers : fallbackNumbers;
       if (!displayNumbers.length) return [];
       const groupedNumbers = `${frequencyIssue ? `第${frequencyIssue}期` : '已整理期'}：${displayNumbers.map((number) => numberLink(number, seriesId)).join('、')}`;
-      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&seriesId=${seriesId}${frequencyIssue ? `&issueNo=${frequencyIssue}` : ''}">查看十期依据</a></td></tr>`];
+      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&amp;seriesId=${seriesId}">查看十期记录</a></td></tr>`];
     }).join('');
     const aggregate = new Map<string, { gameplay: string; direction: string; subPlays: Set<string>; numbers: Map<number, number>; seriesIds: Map<number, Set<number>> }>();
     for (const entry of entries) {
-      // Sub-play text is a prediction value (for example a specific zodiac or
-      // head/tail). It must not split the gameplay aggregate into separate
-      // rows. Keep it only as an explanatory label.
-      const key = `${entry.gameplay}|${entry.subPlay}|${entry.direction}`;
+      const key = JSON.stringify([entry.gameplay, entry.subPlay, entry.direction]);
       const group = aggregate.get(key) ?? { gameplay: entry.gameplay, direction: entry.direction, subPlays: new Set<string>(), numbers: new Map<number, number>(), seriesIds: new Map<number, Set<number>>() };
       if (entry.subPlay) group.subPlays.add(entry.subPlay);
       (group.seriesIds.get(entry.number) ?? (group.seriesIds.set(entry.number, new Set<number>()), group.seriesIds.get(entry.number)!)).add(entry.seriesId);
@@ -1267,7 +1370,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const aggregateRows = [...aggregate.values()].sort((a, b) => `${a.gameplay}|${a.direction}`.localeCompare(`${b.gameplay}|${b.direction}`, 'zh-Hans')).map((group) => {
       const byCount = new Map<number, number[]>();
       for (const [number, count] of group.numbers) (byCount.get(count) ?? (byCount.set(count, []), byCount.get(count)!)).push(number);
-      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => [...(group.seriesIds.get(number) ?? [])].map((seriesId) => numberLink(number, seriesId)).join('、')).join('、')}`).join('<br>');
+      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => numberEvidence(number, group.seriesIds.get(number) ?? [])).join(' ')}`).join('<br>');
       const subPlays = [...group.subPlays].sort((a, b) => a.localeCompare(b, 'zh-Hans')).join('、') || '—';
       return `<tr><td>${escapeHtml(group.gameplay)}</td><td>${escapeHtml(subPlays)}</td><td>${escapeHtml(group.direction)}</td><td>${groupedNumbers}</td></tr>`;
     }).join('');
@@ -1275,9 +1378,15 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     for (const entry of entries) (allCurrentSeries.get(entry.number) ?? (allCurrentSeries.set(entry.number, new Set<number>()), allCurrentSeries.get(entry.number)!)).add(entry.seriesId);
     const allNumberCells = Array.from({ length: 49 }, (_, index) => {
       const number = index + 1;
-      return `<span class="number-count"><a href="/admin/article-organizer?tab=records&number=${number}${frequencyIssue ? `&issueNo=${frequencyIssue}` : ''}" title="查看${frequencyIssue ? `第${frequencyIssue}期` : ''}期号${number.toString().padStart(2, '0')}的证据">${number.toString().padStart(2, '0')}</a>：${allCurrentSeries.get(number)?.size ?? 0}</span>`;
+      const count = allCurrentSeries.get(number)?.size ?? 0;
+      return `<span class="number-count">${count ? numberLink(number) : number.toString().padStart(2, '0')}：${count}</span>`;
     }).join('　');
-    body = `${frequencyIssueNotice}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>当期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的当期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>当期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同当期系列数量；点击号码可查看对应当期证据。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的当期十期资料。</td></tr>'}</tbody></table><h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p></section>`;
+    const frequencyWarning = !checkedFrequency && entries.length
+      ? '<p class="notice" role="status">当前仅提供整理记录，原文证据尚未核验。</p>'
+      : checkedFrequency && checkedFrequency.status !== 'ok'
+      ? '<p class="notice" role="status">当期期号未确认或存在冲突，暂不统计号码次数。</p>'
+      : checkedFrequency?.rejected.length ? `<p class="notice" role="status">有 ${checkedFrequency.rejected.length} 个系列的当期证据不匹配或不完整，已排除。</p>` : '';
+    body = `${frequencyIssueNotice}${frequencyWarning}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>当期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的当期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>当期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同当期系列数量；展开号码可查看系列和整理记录。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的当期十期资料。</td></tr>'}</tbody></table><h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p></section>`;
   } else {
     const query = data.query?.q ?? '';
     const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';
@@ -1291,7 +1400,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       const hitRate = row.hitRate === null || row.hitRate === undefined || row.hitRate === ''
         ? '待核验'
         : Number.isFinite(Number(row.hitRate)) ? `${Number(row.hitRate).toFixed(1)}%` : '待核验';
-      return `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${seriesLink}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(currentContent)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${row.hitCount ?? 0}</td><td>${row.missCount ?? 0}</td><td>${hitRate}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`;
+      return `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${seriesLink}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(currentContent)}</td><td>${escapeHtml(row.direction)}</td><td>${escapeHtml(row.windowSpan ?? 0)}</td><td>${escapeHtml(row.realCount ?? 0)}</td><td>${escapeHtml(row.historyGapCount ?? row.gapCount ?? 0)}</td><td>${escapeHtml(row.hitCount ?? 0)}</td><td>${escapeHtml(row.missCount ?? 0)}</td><td>${hitRate}</td><td>${Number(row.isReady ?? 0) ? '可统计' : escapeHtml(organizerStatus(row.recognitionStatus))} · <a href="/admin/article-organizer?tab=history&amp;seriesId=${Number(row.id ?? 0)}">历史核对</a></td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`;
     }).join('');
     const deletePanel = tab === 'overview' ? `<form id="organizer-delete-form" class="inline-form" method="post" action="/admin/article-organizer/delete" onsubmit="return confirm('确认删除所选整理系列？原始文章不会删除。')">${csrfField(csrf)}<button class="danger" type="submit">物理删除选中系列</button></form>` : '';
     const selectedColumn = data.query?.columnId ?? '';
@@ -1299,7 +1408,9 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const qv = (key: keyof NonNullable<OrganizerData['query']>): string => String(data.query?.[key] ?? '');
     body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(qv('sourceId'))}"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columnOptions}</select></label><label>完整度<select name="completeness"><option value="">全部</option><option value="complete"${qv('completeness') === 'complete' ? ' selected' : ''}>实际完整十期</option><option value="window"${qv('completeness') === 'window' ? ' selected' : ''}>窗口覆盖十期</option><option value="incomplete"${qv('completeness') === 'incomplete' ? ' selected' : ''}>不足十期</option><option value="gaps"${qv('completeness') === 'gaps' ? ' selected' : ''}>含漏期</option></select></label><label>命中次数<input name="hits" type="number" min="0" value="${escapeHtml(qv('hits'))}"></label><label>未中次数<input name="misses" type="number" min="0" value="${escapeHtml(qv('misses'))}"></label><label>漏期数量<input name="gaps" type="number" min="0" value="${escapeHtml(qv('gaps'))}"></label><label>命中率下限<input name="hitRateMin" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMin'))}"></label><label>命中率上限<input name="hitRateMax" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMax'))}"></label><label>当前期号<input name="currentIssue" type="number" min="1" value="${escapeHtml(qv('currentIssue'))}" placeholder="有当期预测"></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=${tab === 'titles' ? 'titles' : 'overview'}">清除筛选</a></div></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>当期内容 / 号码归集</th><th>方向</th><th>窗口覆盖</th><th>真实记录</th><th>缺失</th><th>命中</th><th>未中</th><th>命中率</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 15 : 14}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
   }
-  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${body}`;
+  const statisticsNote = tab === 'overview' || tab === 'titles'
+    ? '<p class="muted">命中与未中仅统计已核对的历史记录，命中率以两者之和为分母。缺失和补充比对单独展示。</p>' : '';
+  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${body}`;
 }
 
 export function settingsContent(session: AdminSession): string {
@@ -1317,9 +1428,27 @@ export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string
       const parsed = JSON.parse(String(row.numbersJson ?? '')) as unknown;
       numbers = Array.isArray(parsed) ? parsed.map((value) => String(value).padStart(2, '0')).join('、') : '—';
     } catch { /* keep malformed source data visible as an audit row */ }
-    return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}${row.drawTime ? `<br><small>${escapeHtml(adminDate(String(row.drawTime)))}</small>` : ''}</td><td>${escapeHtml(numbers)}</td><td>${escapeHtml(row.status ?? 'unknown')}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
+      const sourceStatus = row.sourceVerified == null ? '来源未提供核验标记' : Number(row.sourceVerified) === 1 ? '来源标记已核验' : '来源标记未核验';
+      let evidence = '';
+      try {
+        const parsed = JSON.parse(String(row.publicEvidenceJson ?? '[]')) as unknown;
+        if (Array.isArray(parsed)) evidence = parsed.flatMap((item: unknown) => {
+          if (!item || typeof item !== 'object') return [];
+          const entry = item as Record<string, unknown>;
+          try {
+            const url = new URL(String(entry.url ?? ''));
+            if (url.protocol !== 'https:' || url.username || url.password) return [];
+            return [`<li><a href="${escapeHtml(url.href)}" rel="noreferrer noopener" target="_blank">${escapeHtml(url.hostname)}</a> · ${escapeHtml(entry.reviewedAt ?? '时间未记录')}</li>`];
+          } catch { return []; }
+        }).join('');
+      } catch { /* Unreadable evidence is never presented as corroboration. */ }
+      const publicLabel = row.publicEvidenceStatus === 'corroborated' ? '公开网页交叉核对一致'
+        : row.publicEvidenceStatus === 'conflict' ? '公开网页交叉核对冲突' : '公开网页交叉核对未确认';
+      const publicStatus = Number(row.publicEvidenceAvailable ?? 0) !== 1 ? '交叉核对记录未提供'
+        : `${publicLabel}${evidence ? `<ul>${evidence}</ul>` : ''}`;
+      return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}${row.drawTime ? `<br><small>${escapeHtml(adminDate(String(row.drawTime)))}</small>` : ''}</td><td>${escapeHtml(numbers)}</td><td>${sourceStatus}</td><td>${publicStatus}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
   }).join('');
-  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">D1中已确认的开奖记录只用于历史核对。备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝，不会伪造结果。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>状态</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="5">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;
+    return `${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝。来源核验标记由来源提供；公开网页交叉核对仅表示所核对号码一致，不代表官方认证。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>来源核验标记</th><th>公开网页交叉核对</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="6">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;
 }
 
 export function adminStylesheet(): Response {
@@ -1341,6 +1470,11 @@ export function adminStylesheet(): Response {
     button { cursor: pointer; color: #fff; background: var(--primary); border: 1px solid var(--primary);
       padding: .55rem .9rem; border-radius: .45rem; font-weight: 650; }
     :focus-visible { outline: 3px solid #349780; outline-offset: 2px; }
+    .number-count { display: inline-block; padding: .12rem .3rem; }
+    details.number-count { vertical-align: top; }
+    details.number-count summary { cursor: pointer; color: var(--primary); text-decoration: underline; }
+    details.number-count[open] { display: block; }
+    details.number-count ul { margin: .35rem 0; padding-left: 1.4rem; }
     .muted { color: var(--muted); }
     .brand { font-weight: 750; letter-spacing: -.025em; }
     .login { min-height: 100vh; display: grid; place-items: center; padding: 1.25rem;
