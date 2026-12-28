@@ -68,16 +68,26 @@ async function readStates(db: Database, issues: readonly AffectedDrawIssue[]): P
 async function startProgress(db: Database, row: DrawState): Promise<void> {
   // The generation comparison prevents a concurrent initializer from replacing
   // newer progress. The final checkpoint also fences the draw and evidence.
-  await db.prepare(`INSERT INTO draw_recheck_progress
+  // Input invalidation triggers update existing checkpoints. Install a
+  // non-success marker for the first scan so those triggers can fence it too.
+  const result = await db.batch([
+    db.prepare(`INSERT INTO draw_recheck_checkpoints
+      (issue_id,draw_updated_at,corroboration_count,corroboration_updated_at,checked_at)
+      SELECT id,'in_progress',0,NULL,? FROM issues WHERE id=?
+      ON CONFLICT(issue_id) DO NOTHING`).bind(`start:${token()}`, row.id),
+    db.prepare(`INSERT INTO draw_recheck_progress
     (issue_id,issue_no,generation,cursor_id,upper_id,draw_updated_at,corroboration_count,corroboration_updated_at,checkpoint_at)
-    VALUES(?,?,?,0,COALESCE((SELECT max(id) FROM article_organizer_records),0),?,?,?,?)
+    VALUES(?,?,?,0,COALESCE((SELECT max(id) FROM article_organizer_records),0),?,?,?,
+      (SELECT checked_at FROM draw_recheck_checkpoints WHERE issue_id=?))
     ON CONFLICT(issue_id) DO UPDATE SET generation=excluded.generation,cursor_id=0,upper_id=excluded.upper_id,
       draw_updated_at=excluded.draw_updated_at,corroboration_count=excluded.corroboration_count,
       corroboration_updated_at=excluded.corroboration_updated_at,checkpoint_at=excluded.checkpoint_at,
       lease_owner=NULL,lease_until=0,attempts=0,retry_at=0,state='pending'
     WHERE draw_recheck_progress.generation=? AND draw_recheck_progress.lease_until<=?`)
-    .bind(row.id, row.issueNo, token(), row.updatedAt, row.evidenceCount, row.evidenceUpdatedAt,
-      row.checkpointAt, row.generation, Date.now()).run();
+      .bind(row.id, row.issueNo, token(), row.updatedAt, row.evidenceCount, row.evidenceUpdatedAt,
+        row.id, row.generation, Date.now()),
+  ]);
+  if (result.some((r) => !r.success)) throw new Error('draw_recheck_start_failed');
 }
 
 async function releaseFailure(db: Database, id: number, generation: string, owner: string): Promise<void> {
@@ -109,6 +119,47 @@ async function finishProgress(db: Database, id: number, generation: string, owne
       .bind(id, generation, owner, id, checkedAt),
   ]);
   if (result.some((r) => !r.success || r.meta.changes !== 1)) throw new Error('draw_recheck_checkpoint_changed');
+}
+
+// Organizer triggers also invalidate checkpoints for our own identity
+// backfills. Adopt those changes only inside the same atomic D1 batch that
+// made them, and only if the checkpoint matched the lease beforehand.
+function leasedRecheckDatabase(db: Database, id: number, generation: string, owner: string): Database {
+  return {
+    prepare: db.prepare.bind(db),
+    async batch(statements: D1PreparedStatement[]) {
+      const batchOwner = `${owner}:batch:${token()}`;
+      let results: D1Result[];
+      try {
+        results = await db.batch([
+        // A failed guard must abort the batch. A zero-row UPDATE would allow
+        // the following statements to commit after a lost lease.
+        db.prepare(`INSERT INTO draw_recheck_progress
+          (issue_id,issue_no,generation,upper_id,draw_updated_at,corroboration_count,state,lease_owner)
+          VALUES(?,0,?,0,'guard',0,CASE WHEN EXISTS (
+            SELECT 1 FROM draw_recheck_progress p WHERE p.issue_id=? AND p.generation=? AND p.lease_owner=?
+              AND p.lease_until>? AND p.checkpoint_at IS (
+                SELECT checked_at FROM draw_recheck_checkpoints WHERE issue_id=p.issue_id)
+          ) THEN 'pending' ELSE 'invalid' END,?)
+          ON CONFLICT(issue_id) DO UPDATE SET lease_owner=excluded.lease_owner`)
+          .bind(id, generation, id, generation, owner, Date.now(), batchOwner),
+        ...statements,
+        db.prepare(`UPDATE draw_recheck_progress SET lease_owner=?,
+          checkpoint_at=(SELECT checked_at FROM draw_recheck_checkpoints WHERE issue_id=?)
+          WHERE issue_id=? AND generation=? AND lease_owner=?`)
+          .bind(owner, id, id, generation, batchOwner),
+        ]);
+      } catch (error) {
+        if (error instanceof Error && /CHECK constraint failed:.*state/iu.test(error.message))
+          throw new Error('draw_recheck_checkpoint_changed', { cause: error });
+        throw error;
+      }
+      if (!results[0]?.success || results[0].meta.changes !== 1
+        || !results[results.length - 1]?.success || results[results.length - 1].meta.changes !== 1)
+        throw new Error('draw_recheck_checkpoint_changed');
+      return results.slice(1, -1);
+    },
+  } as Database;
 }
 
 function addSummary(total: DrawReverificationSummary, part: DrawReverificationSummary): void {
@@ -175,7 +226,8 @@ async function recheckScope(
       const ids = allIds.slice(0, limit);
       examined += ids.length;
       if (ids.length) {
-        const part = await reverifyAffectedDraws(db, [state], { recordIds: ids });
+        const leasedDb = leasedRecheckDatabase(db, state.id, state.generation, owner);
+        const part = await reverifyAffectedDraws(leasedDb, [state], { recordIds: ids });
         if (!part.recordBatch) throw new Error('draw_recheck_missing_batch_result');
         addSummary(summary, part);
         processedRecords += part.recordBatch.processedIds.length;
@@ -210,7 +262,10 @@ async function recheckScope(
     }
   }
   const final = await readStates(db, unique);
-  const pending = final.filter((r) => currentProgress(r) && r.progressState === 'pending');
+  // A stale generation may still be leased by another request. It remains
+  // pending until that lease expires and the changed inputs can be captured.
+  const pending = final.filter((r) => (currentProgress(r) && r.progressState === 'pending')
+    || (!currentProgress(r) && !currentCheckpoint(r)));
   const failedIssues = final.filter((r) => currentProgress(r) && r.progressState === 'failed').length;
   const failedQueue = unique.length ? await db.prepare(`SELECT COALESCE(sum(failed_count),0) AS n
     FROM draw_recheck_queue_counts WHERE issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?))`)
@@ -223,12 +278,23 @@ async function recheckScope(
 /** Resume captured ranges even after they leave the recent draw window. */
 export async function resumeDrawRecheckProgress(db: Database, options: DrawRecheckOptions = {}) {
   const budget = drawRecheckBudget(options.recordBudget);
+  // A draw that is no longer valid cannot be rechecked. Retain its progress
+  // as failed for inspection instead of repeatedly selecting it on every tick.
+  await db.prepare(`UPDATE draw_recheck_progress SET state='failed',lease_owner=NULL,lease_until=0
+    WHERE issue_id IN (SELECT g.issue_id FROM draw_recheck_progress g JOIN issues i ON i.id=g.issue_id
+      WHERE g.state='pending' AND g.lease_until<=? AND i.lottery_id=?
+        AND NOT EXISTS (SELECT 1 FROM draw_results d WHERE d.id=g.issue_id)
+      LIMIT 10)`).bind(Date.now(), LOTTERY_ID).run();
   const rows = await db.prepare(`SELECT d.issue_year AS issueYear,d.issue_no AS issueNo FROM draw_recheck_progress g
     JOIN issues d ON d.id=g.issue_id WHERE g.state='pending' AND g.retry_at<=? AND g.lease_until<=?
       AND d.lottery_id=? AND d.issue_year BETWEEN 2000 AND 2100
     ORDER BY g.retry_at,g.issue_id LIMIT 10`).bind(Date.now(), Date.now(), LOTTERY_ID)
     .all<AffectedDrawIssue>();
-  return recheckScope(db, rows.results ?? [], false, { recordBudget: budget });
+  const result = await recheckScope(db, rows.results ?? [], false, { recordBudget: budget });
+  const counts = await db.prepare(`SELECT COALESCE(sum(state='pending'),0) AS pending,
+    COALESCE(sum(state='failed'),0) AS failed FROM draw_recheck_progress`)
+    .first<{ pending: number; failed: number }>();
+  return { ...result, globalPending: (counts?.pending ?? 0) > 0, globalFailed: (counts?.failed ?? 0) > 0 };
 }
 
 /** The existing sync schedule drains both older progress and organizer work.
@@ -252,6 +318,26 @@ export async function recheckStoredDraws(
   }
   if (queue?.summary) addSummary(result, queue.summary);
   result.processedRecords += queue?.processedRecords ?? 0;
-  return { ...result, drainPending: result.pendingRecords || Boolean(resumed?.pendingRecords) || Boolean(queue?.pendingRecords),
-    drainFailed: Boolean(result.failedIssues || result.failedRecords || resumed?.failedIssues || queue?.failedRecords || queue?.error) };
+  return { ...result, drainPending: result.pendingRecords || Boolean(resumed?.globalPending) || Boolean(queue?.pendingRecords),
+    drainFailed: Boolean(result.failedIssues || result.failedRecords || resumed?.globalFailed || queue?.failedRecords || queue?.error) };
+}
+
+/** Bounded manual recheck. The cursor is exclusive and applies to one issue.
+ * Each page uses the normal input fences. No full-issue checkpoint is written
+ * from a partial traversal, so a changed earlier page remains eligible for recheck. */
+export async function recheckStoredDrawPage(db: Database, issue: AffectedDrawIssue, afterRecordId = 0) {
+  if (!Number.isSafeInteger(issue.issueYear) || issue.issueYear < 2000 || issue.issueYear > 2100
+    || !Number.isSafeInteger(issue.issueNo) || issue.issueNo < 1 || issue.issueNo > 9999
+    || !Number.isSafeInteger(afterRecordId) || afterRecordId < 0) throw new Error('invalid_draw_recheck_scope');
+  const [draw] = await readStates(db, [issue]);
+  if (!draw) throw new Error('draw_recheck_draw_missing');
+  const page = await db.prepare(`SELECT id FROM article_organizer_records WHERE issue_no=? AND id>?
+    ORDER BY id LIMIT 11`).bind(issue.issueNo, afterRecordId).all<{ id: number }>();
+  const ids = (page.results ?? []).map((row) => row.id);
+  const hasMore = ids.length > 10;
+  const through = ids[Math.min(ids.length, 10) - 1] ?? afterRecordId;
+  const summary = await reverifyAffectedDraws(db, ids.length ? [issue] : [], { recordRange: { after: afterRecordId, through } });
+  const retry = summary.concurrentChanges > 0;
+  return { summary, hasMore: retry || hasMore, retry,
+    nextAfterRecordId: retry ? afterRecordId : hasMore ? through : null };
 }

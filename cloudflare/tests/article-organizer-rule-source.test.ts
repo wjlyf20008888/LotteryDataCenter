@@ -8,6 +8,8 @@ import type { Env } from '../src/domain';
 function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   const migration = (name: string) => sqlite.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
+  sqlite.exec(`CREATE TABLE audit_logs(id INTEGER PRIMARY KEY,action TEXT NOT NULL,actor TEXT NOT NULL,
+    target_type TEXT,target_id TEXT,detail_json TEXT,created_at TEXT NOT NULL)`);
   migration('0029_article_organizer_rule_library.sql');
   sqlite.exec(`UPDATE article_organizer_rule_catalog SET verification_status='verified',is_enabled=1
     WHERE rule_key IN ('builtin.前后肖','builtin.号码段','builtin.波色','builtin.生肖');`);
@@ -28,7 +30,18 @@ function fixture() {
       return { success: true, meta: { changes: Number(result.changes) } };
     }
   }
-  const DB = { prepare: (sql: string) => new Statement(sql) } as unknown as Env['DB'];
+  const DB = { prepare: (sql: string) => new Statement(sql), async batch(statements: Statement[]) {
+    sqlite.exec('BEGIN');
+    try {
+      const results = statements.map(({ sql, params }) => {
+        const rows = sqlite.prepare(sql).all(...params);
+        const changes = Number(sqlite.prepare('SELECT changes() AS n').get()?.n);
+        return { success: true, results: rows, meta: { changes } };
+      });
+      sqlite.exec('COMMIT');
+      return results;
+    } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+  } } as unknown as Env['DB'];
   return { sqlite, migration, id, DB };
 }
 

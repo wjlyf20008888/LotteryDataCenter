@@ -142,6 +142,24 @@ describe('bounded draw recheck and organizer queue', () => {
     } finally { local.sqlite.close(); }
   });
 
+  it('restarts the first in-progress range when earlier evidence changes', async () => {
+    const local = migrated();
+    try {
+      seed(local.sqlite, 3);
+      local.sqlite.exec(`INSERT INTO article_organizer_evidence_snapshots
+        (record_id,source_id,column_id,issue_key,issue_no,issue_year,raw_title,body_fragment,pick_text,numbers_json,direction,evidence_hash,captured_at)
+        VALUES(1,1,1,'2026-361',361,2026,'2026年361期','2026年361期','49','[49]','正选','proof','2026-12-20T00:00:00Z')`);
+      await recheckStoredDraws(local.db, [issue], false, { recordBudget: 1 });
+      const before = local.sqlite.prepare('SELECT generation,cursor_id FROM draw_recheck_progress').get();
+      expect(before?.cursor_id).toBe(1);
+      local.sqlite.exec("UPDATE article_organizer_evidence_snapshots SET body_fragment='changed' WHERE record_id=1");
+      await recheckStoredDraws(local.db, [issue], false, { recordBudget: 1 });
+      const after = local.sqlite.prepare('SELECT generation,cursor_id FROM draw_recheck_progress').get();
+      expect(after?.generation).not.toBe(before?.generation);
+      expect(after?.cursor_id).toBe(1);
+    } finally { local.sqlite.close(); }
+  });
+
   it('does not acknowledge a refreshed queue entry, even with the same timestamp', async () => {
     const local = migrated();
     try {
@@ -253,7 +271,10 @@ c.close()`;
       const sql = new DatabaseSync(path);
       try {
         sql.exec('PRAGMA temp_store=MEMORY');
-        for (const name of ['0034_draw_year_evidence_cache.sql', '0035_draw_recheck_progress.sql'])
+        const additions = readdirSync(migrations).filter((name) => name.endsWith('.sql') && Number(name.slice(0, 4)) > 32).sort();
+        expect(additions.some((name) => name.endsWith('_draw_year_evidence_cache.sql'))).toBe(true);
+        expect(additions.some((name) => name.endsWith('_draw_recheck_progress.sql'))).toBe(true);
+        for (const name of additions)
           sql.exec(readFileSync(new URL(name, migrations), 'utf8'));
       } finally { sql.close(); }
     }

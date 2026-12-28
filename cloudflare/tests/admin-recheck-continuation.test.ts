@@ -58,8 +58,8 @@ describe('draw recheck continuation', () => {
       const scope = location.searchParams.get('drawRecheckScope')!;
       expect(scope.split(',')).toHaveLength(10);
       expect(location.searchParams.get('drawRecheckOlder')).toBe('2026:3');
-      expect(drawRecheckPanel('csrf', location.searchParams)).toContain('继续核对本批');
-      expect(drawRecheckPanel('csrf', location.searchParams)).toContain('本次处理 5 条记录');
+      expect(drawRecheckPanel('csrf', location.searchParams, [])).toContain('继续核对本批');
+      expect(drawRecheckPanel('csrf', location.searchParams, [])).toContain('本次处理 5 条记录');
       await post(env, { mode: 'continue', scope });
       const calls = vi.mocked(recheckStoredDraws).mock.calls;
       expect(calls[0][2]).toBe(true);
@@ -76,14 +76,14 @@ describe('draw recheck continuation', () => {
       vi.mocked(getAdminSession).mockResolvedValue(session);
       vi.mocked(recheckStoredDraws).mockResolvedValue({ ...result, pendingRecords: false, failedRecords: 2, failedIssues: 1 } as unknown as Awaited<ReturnType<typeof recheckStoredDraws>>);
       const failed = new URL((await post(env)).headers.get('location')!, origin);
-      const panel = drawRecheckPanel('csrf', failed.searchParams);
+      const panel = drawRecheckPanel('csrf', failed.searchParams, []);
       expect(panel).toContain('续跑已停止');
       expect(panel).toContain('手动重试本批');
       expect(panel).not.toContain('继续核对本批');
       expect(panel).not.toContain('核对更早一期组');
       vi.mocked(recheckStoredDraws).mockResolvedValue({ ...result, pendingRecords: false, failedRecords: 0 } as unknown as Awaited<ReturnType<typeof recheckStoredDraws>>);
       const complete = new URL((await post(env, { mode: 'retry', scope: failed.searchParams.get('drawRecheckScope')! })).headers.get('location')!, origin);
-      expect(drawRecheckPanel('csrf', complete.searchParams)).toContain('核对更早一期组');
+      expect(drawRecheckPanel('csrf', complete.searchParams, [])).toContain('核对更早一期组');
       const next = await post(env, { mode: 'next', before: complete.searchParams.get('drawRecheckOlder')! });
       expect(new URL(next.headers.get('location')!, origin).searchParams.get('drawRecheckScope')).toBe('2026:2,2026:1');
       expect(vi.mocked(recheckStoredDraws).mock.calls[1][2]).toBe(true);

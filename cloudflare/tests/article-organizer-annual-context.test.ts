@@ -113,14 +113,41 @@ describe('local incremental contract checkpoint', () => {
     expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v6');
     await env.DB.prepare('DROP TRIGGER fail_scope_cursor').run();
     expect(await runManual(env)).toMatchObject({ completed: true });
-    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toContain(':cursor:');
+    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v)
+      .toMatch(/^organizer-v9-ordered-window:cursor:\d+$/u);
     expect(await runManual(env)).toMatchObject({ completed: true });
-    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v9-evidence-pairs');
+    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v9-ordered-window');
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM article_organizer_records WHERE issue_key='2026-1'").first<{ n: number }>())?.n).toBe(34);
     const before = await env.DB.prepare('SELECT updated_at AS t FROM article_organizer_series ORDER BY id LIMIT 1').first<{ t: string }>();
     expect(await runManual(env)).toMatchObject({ completed: true });
     const after = await env.DB.prepare('SELECT updated_at AS t FROM article_organizer_series ORDER BY id LIMIT 1').first<{ t: string }>();
     expect(after?.t).toBe(before?.t);
+  }, 30_000);
+
+  it('repairs only mismatched current frequencies after the ordered-window cursor completes', async () => {
+    const now = nowIso();
+    const article = await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted)
+      VALUES('new_macau_mark_six',?,?,'2026-12-31',1,'frequency-repair','频次修复尾数','','1期 频次修复尾数：【3尾】开 ??','https://example.test/frequency',?,?,'frequency-hash','approved',1,0) RETURNING id`)
+      .bind(sourceId,columnId,now,now).first<{ id: number }>();
+    await runManual(env);
+    const target = await env.DB.prepare('SELECT id FROM article_organizer_series WHERE current_article_id=?')
+      .bind(article!.id).first<{ id: number }>();
+    expect(target).not.toBeNull();
+    const untouched = await env.DB.prepare('SELECT id,updated_at AS updatedAt FROM article_organizer_series WHERE id<>? ORDER BY id LIMIT 1')
+      .bind(target!.id).first<{ id: number; updatedAt: string }>();
+    await env.DB.prepare('UPDATE article_organizer_frequency SET count=2 WHERE series_id=?').bind(target!.id).run();
+    await env.DB.prepare("UPDATE article_organizer_series SET frequency_json=json_set(frequency_json,'$[0].count',2) WHERE id=?")
+      .bind(target!.id).run();
+    await env.DB.prepare("UPDATE article_organizer_scope SET updated_by='organizer-v9-ordered-window' WHERE id=1").run();
+    await runManual(env);
+    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v)
+      .toBe('organizer-v9-ordered-window:current-frequency');
+    const counts = await env.DB.prepare('SELECT count FROM article_organizer_frequency WHERE series_id=?').bind(target!.id).all<{ count: number }>();
+    expect(counts.results?.length).toBeGreaterThan(0);
+    expect(counts.results?.every((row) => row.count === 1)).toBe(true);
+    const same = await env.DB.prepare('SELECT updated_at AS updatedAt FROM article_organizer_series WHERE id=?')
+      .bind(untouched!.id).first<{ updatedAt: string }>();
+    expect(same?.updatedAt).toBe(untouched!.updatedAt);
   }, 30_000);
 
   it('recomputes only affected series when a rule value changes without raw changes', async () => {

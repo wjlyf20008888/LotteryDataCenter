@@ -3,6 +3,7 @@ import { persistCurrentIssueState } from './current-issue';
 import { fetchDrawHistory, fetchLatestDraw, type DrawFeedOptions, type DrawFeedRecord } from './draw-feed';
 import { persistDrawResult } from './draw-persistence';
 import { recheckStoredDraws } from './draw-recheck';
+import type { AffectedDrawIssue } from './draw-reverification';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 
 export interface DrawSyncResult {
@@ -22,6 +23,8 @@ export interface DrawSyncResult {
   unverifiedDrawRecords: number;
   unprovenTiming: number;
   unresolvedLegacyRecords: number;
+  /** Durable progress can also be inspected using the manual page endpoint. */
+  recheckContinuation?: AffectedDrawIssue & { afterRecordId: number };
   errors: string[];
   rowsRead: number;
   rowsWritten: number;
@@ -90,6 +93,9 @@ export async function syncLotteryDraws(
       if (!candidate) throw new Error('draw_feed_no_completed_draw');
       latest = candidate;
     } catch (historyError) {
+      // The durable local queue can still make progress when both feeds are
+      // unavailable. Preserve the feed error if the independent drain fails.
+      try { await recheckStoredDraws(db, [], false, { drainQueue: true }); } catch { /* retried on the next schedule */ }
       // Preserve both safe stage codes when neither source can supply a draw.
       throw new Error(`${errors[0]}__${feedFailure('history', historyError).slice('draw_sync_'.length)}`);
     }
@@ -173,8 +179,12 @@ export async function syncLotteryDraws(
   result.unverifiedDrawRecords = verification.unverifiedDrawRecords;
   result.unprovenTiming = verification.unprovenTiming;
   result.unresolvedLegacyRecords = verification.unresolvedLegacyRecords;
-  if ('drainPending' in verification && verification.drainPending) errors.push('draw_recheck_pending');
-  if ('drainFailed' in verification && verification.drainFailed) errors.push('draw_recheck_failed');
+  if (verification.nextCursor) {
+    const cursor = /^(\d+)-(\d+):(\d+)$/u.exec(verification.nextCursor);
+    if (cursor) result.recheckContinuation = { issueYear: Number(cursor[1]), issueNo: Number(cursor[2]), afterRecordId: Number(cursor[3]) };
+  }
+  if (verification.drainPending || verification.pendingRecords) errors.push('draw_recheck_pending');
+  if (verification.drainFailed || verification.failedIssues || verification.failedRecords) errors.push('draw_recheck_failed');
   if (errors.length || result.conflicts || [...wanted].some((key) => !saved.has(key))) result.status = 'partial';
   const usage = summarizeD1Usage(tracker.results);
   result.rowsRead = usage.rowsRead;

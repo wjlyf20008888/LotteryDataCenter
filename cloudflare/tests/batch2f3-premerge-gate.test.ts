@@ -9,6 +9,7 @@ import { sha256Hex, type Env } from '../src/domain';
 
 const token = 'batch2f3-premerge-gate-token';
 const origin = 'https://batch2f3-premerge-gate.example.test';
+const issueEpochMigration = '0016_issue_epoch_and_run_finalization.sql';
 
 describe('Batch2-F3 pre-merge D1 safety gate', () => {
   let local: PlatformProxy<Env>;
@@ -18,12 +19,14 @@ describe('Batch2-F3 pre-merge D1 safety gate', () => {
   let currentIssue = 346;
   const originalFetch = globalThis.fetch;
 
-  async function applyMigrations(target: PlatformProxy<Env>, include0016 = true): Promise<void> {
+  async function applyMigrations(target: PlatformProxy<Env>, phase: 'all' | 'before0016' | 'from0016' = 'all'): Promise<void> {
     const migrationDir = new URL('../migrations/', import.meta.url);
     const files = (await readdir(migrationDir))
-      .filter((name) => name.endsWith('.sql') && (include0016 || name !== '0016_issue_epoch_and_run_finalization.sql'))
+      .filter((name) => name.endsWith('.sql'))
       .sort();
-    for (const file of files) {
+    if (!files.includes(issueEpochMigration)) throw new Error('Missing 0016 issue epoch migration');
+    for (const file of files.filter((name) => phase === 'all'
+      || (phase === 'before0016' ? name < issueEpochMigration : name >= issueEpochMigration))) {
       const sql = await readFile(new URL(file, migrationDir), 'utf8');
       await target.env.DB.batch(unstable_splitSqlQuery(sql).map((statement) => target.env.DB.prepare(statement)));
     }
@@ -118,7 +121,7 @@ describe('Batch2-F3 pre-merge D1 safety gate', () => {
   it('preserves legacy Task/Run, article, image, link and partial state during 0016 upgrade', async () => {
     const legacy = await getPlatformProxy<Env>({ configPath: 'wrangler.collector-local.toml', persist: false, remoteBindings: false });
     try {
-      await applyMigrations(legacy, false);
+      await applyMigrations(legacy, 'before0016');
       const now = '2026-12-14T10:00:00.000Z';
       const imageHash = 'c'.repeat(64);
       await legacy.env.DB.batch([
@@ -135,8 +138,7 @@ describe('Batch2-F3 pre-merge D1 safety gate', () => {
         legacy.env.DB.prepare("INSERT INTO collector_runs(run_id,task_id,status,statistics_json,resume_state_json,created_at,updated_at) VALUES('legacy-run',1,'partial','{\"articles\":1}','{\"page\":2}',?,?)").bind(now, now),
       ]);
       await legacy.env.DB.prepare('INSERT INTO article_images(article_id,image_id,sort_order) VALUES(1,1,0)').run();
-      const migration = await readFile(new URL('../migrations/0016_issue_epoch_and_run_finalization.sql', import.meta.url), 'utf8');
-      await legacy.env.DB.batch(unstable_splitSqlQuery(migration).map((statement) => legacy.env.DB.prepare(statement)));
+      await applyMigrations(legacy, 'from0016');
       expect(await legacy.env.DB.prepare('SELECT COUNT(*) AS count FROM articles').first<number>('count')).toBe(1);
       expect(await legacy.env.DB.prepare('SELECT COUNT(*) AS count FROM images').first<number>('count')).toBe(1);
       expect(await legacy.env.DB.prepare('SELECT COUNT(*) AS count FROM article_images').first<number>('count')).toBe(1);

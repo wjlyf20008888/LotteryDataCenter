@@ -19,6 +19,7 @@ import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCl
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
+import { executeOrganizerClosureMerge, planOrganizerClosureMerge, rollbackOrganizerClosureMerge } from './organizer-closure-merge';
 import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
@@ -26,7 +27,7 @@ import { syncLotteryDraws } from './draw-sync';
 import { probeDrawFeeds } from './draw-feed-diagnostics';
 import { persistDrawResult } from './draw-persistence';
 import { resolveDrawCorroboration, reverifyAffectedDraws } from './draw-reverification';
-import { recheckStoredDraws } from './draw-recheck';
+import { recheckStoredDrawPage, recheckStoredDraws } from './draw-recheck';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, filterOrganizerSeriesStatistics, organizerStatisticFilters, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
@@ -566,6 +567,19 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     let detail: Record<string, unknown> = {};
     let selected = scope ?? [];
     try {
+      if (!form.has('mode') && form.has('issueYear')) {
+        const year = form.get('issueYear'), no = form.get('issueNo'), cursor = form.get('afterRecordId') ?? '0';
+        if (!year || !/^\d{4}$/u.test(year) || !no || !/^\d{1,4}$/u.test(no) || !/^\d{1,15}$/u.test(cursor)
+          || Number(year) < 2000 || Number(year) > 2100 || Number(no) < 1) return errorResponse('期号或游标无效。', 400);
+        const result = await recheckStoredDrawPage(tracker.db, { issueYear: Number(year), issueNo: Number(no) }, Number(cursor));
+        status = result.retry ? 'failed' : result.hasMore ? 'partial' : 'completed';
+        detail = { issueYear: Number(year), issueNo: Number(no), updated: result.summary.updated,
+          supplementalUpdated: result.summary.supplementalUpdated, hasMore: result.hasMore };
+        const usage = summarizeD1Usage(tracker.results);
+        const summary = `本页历史更新 ${result.summary.updated} 条，补充核对 ${result.summary.supplementalUpdated} 条；D1读取 ${usage.rowsRead} 行、写入 ${usage.rowsWritten} 行。${result.retry ? '请从原游标重试。' : result.hasMore ? '请继续下一页。' : '本轮游标遍历结束。'}`;
+        return redirect(`/admin/issues?${new URLSearchParams({ drawRecheck: summary, recheckYear: year, recheckIssue: no,
+          recheckAfter: String(result.nextAfterRecordId ?? 0) })}`);
+      }
       const olderThan = before?.[0];
       if (!scope) {
         const rows = await tracker.db.prepare(`SELECT issue_year AS issueYear,issue_no AS issueNo FROM issues
@@ -626,7 +640,13 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     try {
       const result = await syncLotteryDraws(env, new Date());
       const summary = `${result.status === 'completed' ? '完成' : '部分完成'}，最近 ${result.latestIssue}，新增 ${result.inserted} 条，未变化 ${result.unchanged} 条，冲突 ${result.conflicts} 条；匹配历史记录 ${result.verificationMatched} 条，核对更新 ${result.verificationUpdated} 条，暂比对 ${result.provisionalUpdated} 条，其他补充核对 ${result.supplementalUpdated - result.provisionalUpdated} 条，匹配后跳过 ${result.verificationSkipped} 条，年份未确认 ${result.unresolvedLegacyRecords} 条${result.sourceVerified !== true ? '，开奖来源尚未标记核验' : ''}；D1 读取 ${result.rowsRead} 行、写入 ${result.rowsWritten} 行，${result.durationMs} 毫秒${result.errors.length ? '，错误 ' + result.errors.join('、') : ''}`;
-      return redirect(`/admin/issues?${new URLSearchParams({ drawSync: summary })}`);
+      const query = new URLSearchParams({ drawSync: summary });
+      if (result.recheckContinuation) {
+        query.set('recheckYear', String(result.recheckContinuation.issueYear));
+        query.set('recheckIssue', String(result.recheckContinuation.issueNo));
+        query.set('recheckAfter', String(result.recheckContinuation.afterRecordId));
+      }
+      return redirect(`/admin/issues?${query}`);
     } catch (error) {
         const rawMessage = error instanceof Error ? error.message : '';
         const message = /^draw_[a-z0-9_]+$/u.test(rawMessage) ? rawMessage : '开奖源或数据库请求失败';
@@ -964,7 +984,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : drawSyncError ? `开奖同步失败：${drawSyncError}` : drawSync ? `开奖同步结果：${drawSync}` : url.searchParams.has('imported')
         ? `开奖资料导入完成：更新 ${Number.isFinite(imported) ? imported : 0} 条，拒绝 ${Number.isFinite(failed) ? failed : 0} 条${url.searchParams.get('error') ? `；${url.searchParams.get('error')}` : ''}`
         : '';
-      content = drawRecheckPanel(csrf, url.searchParams) + issuesContent(rows, csrf, notice);
+      content = drawRecheckPanel(csrf, url.searchParams, rows) + issuesContent(rows, csrf, notice);
       break;
     }
     case '/admin/comments': {
@@ -1079,6 +1099,71 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     if (!await verifySessionCsrf(env, origin, session.tokenHash, request.headers.get('x-csrf-token') ?? '')) {
       return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    }
+  }
+  if (path === '/api/admin/issues/recheck') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const text = await smallBody(request, 'application/json');
+    let body: { issueYear?: unknown; issueNo?: unknown; afterRecordId?: unknown } | null;
+    try { body = text === null ? null : JSON.parse(text); } catch { return errorResponse('请求不是有效的 JSON。', 400); }
+    if (!body || !Number.isSafeInteger(body.issueYear) || Number(body.issueYear) < 2000 || Number(body.issueYear) > 2100
+      || !Number.isSafeInteger(body.issueNo) || Number(body.issueNo) < 1 || Number(body.issueNo) > 9999
+      || !Number.isSafeInteger(body.afterRecordId ?? 0) || Number(body.afterRecordId ?? 0) < 0)
+      return errorResponse('期号或游标无效。', 400);
+    const tracker = createD1UsageTracker(env.DB);
+    const started = new Date().toISOString();
+    let status = 'failed';
+    try {
+      const result = await recheckStoredDrawPage(tracker.db, { issueYear: Number(body.issueYear), issueNo: Number(body.issueNo) }, Number(body.afterRecordId ?? 0));
+      let continuation = result.hasMore ? { issueYear: Number(body.issueYear), issueNo: Number(body.issueNo),
+        afterRecordId: result.nextAfterRecordId ?? Number(body.afterRecordId ?? 0) } : null;
+      if (!result.hasMore) {
+        const recent = await tracker.db.prepare(`SELECT issue_year AS issueYear,issue_no AS issueNo FROM draw_results
+          WHERE lottery_id=? ORDER BY issue_year DESC,issue_no DESC LIMIT 10`).bind(LOTTERY_ID).all<{ issueYear: number; issueNo: number }>();
+        const issues = recent.results ?? [];
+        const index = issues.findIndex(i => i.issueYear === body!.issueYear && i.issueNo === body!.issueNo);
+        const next = index >= 0 ? issues[index + 1] : undefined;
+        if (next) continuation = { ...next, afterRecordId: 0 };
+      }
+      status = result.retry ? 'failed' : continuation ? 'partial' : 'completed';
+      return jsonResponse({ ...result, continuation, usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 200, { 'cache-control': 'private, no-store' });
+    } catch (error) {
+      const missing = error instanceof Error && error.message === 'draw_recheck_draw_missing';
+      return errorResponse(missing ? '已保存的开奖不存在。' : '本页核对失败，请从原游标重试。', missing ? 404 : 409);
+    } finally {
+      await recordResourceUsage(env, 'lottery.draw.recheck', tracker.results, started, status);
+    }
+  }
+  if (path === '/api/admin/article-organizer/closure-merge') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    const input = await smallBody(request, 'application/json');
+    let body: { action?: unknown; targetId?: unknown; duplicateId?: unknown; planHash?: unknown; operationId?: unknown } | null;
+    try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。', 400); }
+    if (!body || !['plan', 'execute', 'rollback'].includes(String(body.action))) return errorResponse('操作无效。', 400);
+    const tracker = createD1UsageTracker(env.DB);
+    const started = new Date().toISOString();
+    let status = 'failed';
+    try {
+      let result: unknown;
+      if (body.action === 'rollback') {
+        if (typeof body.operationId !== 'string') return errorResponse('操作编号无效。', 400);
+        result = await rollbackOrganizerClosureMerge(tracker.db, { operationId: body.operationId });
+      } else {
+        if (typeof body.targetId !== 'number' || typeof body.duplicateId !== 'number') return errorResponse('系列编号无效。', 400);
+        const pair = { targetId: body.targetId, duplicateId: body.duplicateId };
+        if (body.action === 'plan') result = await planOrganizerClosureMerge(tracker.db, [pair]);
+        else {
+          if (typeof body.planHash !== 'string') return errorResponse('缺少预览校验值。', 400);
+          result = await executeOrganizerClosureMerge(tracker.db, { ...pair, planHash: body.planHash });
+        }
+      }
+      status = 'completed';
+      return jsonResponse({ result, usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 200, { 'cache-control': 'private, no-store' });
+    } catch (error) {
+      const message = error instanceof Error && /^[a-z_]+$/u.test(error.message) ? error.message : 'closure_merge_failed';
+      return jsonResponse({ error: message, usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 409, { 'cache-control': 'private, no-store' });
+    } finally {
+      await recordResourceUsage(env, 'organizer.closure.' + String(body.action), tracker.results, started, status);
     }
   }
   if (path === '/api/admin/articles') {

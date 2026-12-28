@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { articleOrganizerContent } from '../src/admin-view';
 import { buildCurrentNumberFrequency, type CurrentFrequencyRecord } from '../src/current-number-frequency';
 import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle, type OrganizerData } from '../src/article-organizer';
-import { lotteryManagerBaselineAttributes } from '../src/article-organizer-rule-library';
+import { buildDefaultRuleCatalog, lotteryManagerBaselineAttributes } from '../src/article-organizer-rule-library';
 import { recognizeOrganizerRuleEvidence } from '../src/article-organizer-rule-recognition';
+
+const fixedRuleContext = { entries: [], fixedCatalog: buildDefaultRuleCatalog() };
 
 function article(id: number, issueNo: number, entries: Array<[number, string]>, columnId = 39, title = '【样例】平特一尾'): OrganizerArticle {
   const body = [
@@ -183,7 +185,7 @@ describe('article organizer rules', () => {
   it('keeps a ten-issue window, records missing periods, and excludes the current prediction from verification', () => {
     const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
     const prior = article(2, 355, [[355, '7尾'], [353, '4尾'], [346, '9尾']]);
-    const [result] = organizeArticleRecords([current, prior, current, prior], 356);
+    const [result] = organizeArticleRecords([current, prior, current, prior], 356, [], new Map(), new Map(), [], fixedRuleContext);
     expect(result.windowSpan).toBe(10);
     expect(result.realCount).toBe(3);
     expect(result.gapCount).toBe(7);
@@ -259,8 +261,9 @@ describe('article organizer rules', () => {
     const current = { ...withSourceYear(article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '平码尾数'), 2026),
       collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
     const draws = new Map([['2026-355', { regularNumbers: [7, 18, 22, 31, 40, 45], specialNumber: 49,
-      allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, drawDate: '2026-12-21' }]]);
-    const [result] = organizeArticleRecords([current], 356, [], draws);
+      allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, sourceVerified: true, drawDate: '2026-12-21',
+      drawTime: '2026-12-21T20:00:00+08:00', drawSource: 'https://macaumarksix.com/api/macaujc2.com' }]]);
+    const [result] = organizeArticleRecords([current], 356, [], draws, new Map(), [], fixedRuleContext);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(1);
   });
@@ -269,8 +272,9 @@ describe('article organizer rules', () => {
     const excluded = { ...withSourceYear(article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀平码一尾'), 2026),
       collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
     const draws = new Map([['2026-355', { regularNumbers: [1, 2, 3, 5, 6, 8], specialNumber: 49,
-      allNumbers: [1, 2, 3, 5, 6, 8, 49], positioned: true, drawDate: '2026-12-21' }]]);
-    const [result] = organizeArticleRecords([excluded], 356, [], draws);
+      allNumbers: [1, 2, 3, 5, 6, 8, 49], positioned: true, sourceVerified: true, drawDate: '2026-12-21',
+      drawTime: '2026-12-21T20:00:00+08:00', drawSource: 'https://macaumarksix.com/api/macaujc2.com' }]]);
+    const [result] = organizeArticleRecords([excluded], 356, [], draws, new Map(), [], fixedRuleContext);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(0);
 
@@ -301,7 +305,7 @@ describe('article organizer rules', () => {
 
   it('keeps historical numbers out of the current prediction frequency', () => {
     const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
-    const [result] = organizeArticleRecords([current], 356);
+    const [result] = organizeArticleRecords([current], 356, [], new Map(), new Map(), [], fixedRuleContext);
     expect(result.records[0]).toMatchObject({ mark: 'prediction', numbers: [3, 13, 23, 33, 43] });
     expect(result.frequency.find((item) => item.number === 3)).toMatchObject({ count: 1 });
     expect(result.frequency.find((item) => item.number === 7)).toMatchObject({ count: 0 });

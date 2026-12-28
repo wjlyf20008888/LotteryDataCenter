@@ -348,11 +348,8 @@ describe('article organizer local resource regression', () => {
     expect(shape?.seriesKey).toMatch(/\|大小单双\|正选$/u);
     // The version repair is cursor-bounded. Start immediately before this
     // legacy row so this run actually visits the checkpointed series.
-    const scope = await env.DB.prepare('SELECT updated_by AS version FROM article_organizer_scope WHERE id=1').first<{ version: string }>();
-    const version = String(scope?.version ?? '').split(':cursor:')[0];
-    expect(version).toMatch(/^organizer-v\d+-/u);
     await env.DB.prepare('UPDATE article_organizer_scope SET updated_by=? WHERE id=1')
-      .bind(`${version}:cursor:${legacy!.id - 1}`).run();
+      .bind(`organizer-v9-ordered-window:cursor:${legacy!.id - 1}`).run();
     const repaired = await organizeArticles(env, 'manual');
     expect(repaired, repaired.error).toMatchObject({ completed: true });
     expect(await env.DB.prepare('SELECT recognition_status AS status,is_ready AS ready FROM article_organizer_series WHERE id=?').bind(legacy!.id).first())

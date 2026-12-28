@@ -8,7 +8,7 @@ import type { Env } from '../src/domain';
 
 vi.mock('../src/draw-persistence', () => ({ persistDrawResult: vi.fn() }));
 vi.mock('../src/current-issue', () => ({ persistCurrentIssueState: vi.fn() }));
-vi.mock('../src/draw-recheck', () => ({ recheckStoredDraws: vi.fn() }));
+vi.mock('../src/draw-recheck', () => ({ recheckStoredDraws: vi.fn(), recheckStoredDrawPage: vi.fn() }));
 vi.mock('../src/resource-monitor', () => ({
   createD1UsageTracker: (db: unknown) => ({ db, results: [], calls: 0 }),
   summarizeD1Usage: () => ({ rowsRead: 0, rowsWritten: 0 }),
@@ -21,7 +21,8 @@ const row = {
   openCode: '01,02,03,04,05,06,49', verify: false,
 };
 const now = new Date('2026-12-24T15:00:00Z');
-const env = { DB: {} } as Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>;
+const pendingRows: Array<{ issueYear: number; issueNo: number; candidates: number }> = [];
+const env = { DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: pendingRows }) }) }) } } as unknown as Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>;
 const json = (value: unknown) => new Response(JSON.stringify(value));
 const options = (fetchImpl: typeof fetch): DrawFeedOptions => ({
   fetchImpl, latestUrl: fixtureUrl, historyUrl: 'https://example.test/history/{year}',
@@ -31,6 +32,7 @@ const secretError = () => new Error(`D1 failed with credentials ${fixtureUrl}`);
 
 beforeEach(() => {
   vi.resetAllMocks();
+  pendingRows.length = 0;
   vi.mocked(persistDrawResult).mockResolvedValue({ status: 'inserted', issueKey: 'test' });
   vi.mocked(recheckStoredDraws).mockResolvedValue({
     checkedIssues: 1, skippedIssues: 0,
@@ -43,6 +45,15 @@ beforeEach(() => {
 });
 
 describe('sanitized draw feed diagnostics', () => {
+  it('returns partial and a cursor when a draw exceeds the verification budget', async () => {
+    const summary = await recheckStoredDraws(env.DB, []);
+    vi.mocked(recheckStoredDraws).mockClear();
+    vi.mocked(recheckStoredDraws).mockResolvedValue({ ...summary, drainPending: true, nextCursor: '2026-363:42' });
+    const result = await syncLotteryDraws(env, now, options(healthy));
+    expect(result).toMatchObject({ status: 'partial', recheckContinuation: { issueYear: 2026, issueNo: 363, afterRecordId: 42 }, errors: ['draw_recheck_pending'] });
+    expect(recheckStoredDraws).toHaveBeenCalledWith(env.DB, [{ issueYear: 2026, issueNo: 363 }], false, { drainQueue: true });
+  });
+
   it('uses Workers-compatible manual redirects and rejects redirect responses', async () => {
     const redirect: typeof fetch = async (_url, init) => {
       expect(init?.redirect).toBe('manual');

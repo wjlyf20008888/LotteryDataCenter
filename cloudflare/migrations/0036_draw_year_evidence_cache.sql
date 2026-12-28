@@ -6,7 +6,8 @@ CREATE TABLE article_organizer_year_evidence_cache (
   issue_no INTEGER NOT NULL,
   resolved_year INTEGER CHECK(resolved_year BETWEEN 2000 AND 2100),
   valid INTEGER NOT NULL CHECK(valid IN (0,1)),
-  sequence_checked INTEGER NOT NULL DEFAULT 0 CHECK(sequence_checked IN (0,1))
+  sequence_checked INTEGER NOT NULL DEFAULT 0 CHECK(sequence_checked IN (0,1)),
+  revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_organizer_year_evidence_issue ON article_organizer_year_evidence_cache(issue_no);
 CREATE INDEX idx_organizer_records_article_evidence ON article_organizer_records(article_id);
@@ -15,15 +16,15 @@ CREATE INDEX idx_organizer_records_article_evidence ON article_organizer_records
 -- invalid entries so a cached NULL is distinguishable from an uncomputed row.
 CREATE TRIGGER organizer_year_snapshot_insert AFTER INSERT ON article_organizer_evidence_snapshots
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE record_id=NEW.record_id;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE record_id=NEW.record_id;
 END;
 CREATE TRIGGER organizer_year_snapshot_update AFTER UPDATE ON article_organizer_evidence_snapshots
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE record_id IN (OLD.record_id,NEW.record_id);
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE record_id IN (OLD.record_id,NEW.record_id);
 END;
 CREATE TRIGGER organizer_year_snapshot_delete AFTER DELETE ON article_organizer_evidence_snapshots
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE record_id=OLD.record_id;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE record_id=OLD.record_id;
 END;
 CREATE TRIGGER organizer_year_record_update AFTER UPDATE OF
   series_id,issue_no,issue_key,issue_year,issue_epoch,article_id,pick_text,numbers_json ON article_organizer_records
@@ -32,50 +33,50 @@ WHEN OLD.series_id IS NOT NEW.series_id OR OLD.issue_no IS NOT NEW.issue_no
   OR NOT (NEW.issue_year IS NOT NULL AND NEW.issue_key=printf('%d-%d',NEW.issue_year,NEW.issue_no)
     AND NEW.issue_year IS (SELECT resolved_year FROM article_organizer_year_evidence_cache WHERE record_id=NEW.id AND valid=1))
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0,issue_no=NEW.issue_no WHERE record_id=NEW.id;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1,issue_no=NEW.issue_no WHERE record_id=NEW.id;
 END;
 CREATE TRIGGER organizer_year_series_update AFTER UPDATE OF
   source_id,column_id,direction,gameplay,sub_play,normalized_title,recognition_status,updated_at ON article_organizer_series
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE record_id IN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE record_id IN
     (SELECT id FROM article_organizer_records WHERE series_id=NEW.id);
 END;
 CREATE TRIGGER organizer_year_article_update AFTER UPDATE OF source_id,source_column_id,source_article_id,source_url,issue_no,title,
   lottery_id,body_text,content_hash,collected_at,updated_at ON articles
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE record_id IN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE record_id IN
     (SELECT id FROM article_organizer_records WHERE article_id=NEW.id);
 END;
 CREATE TRIGGER organizer_year_article_delete AFTER DELETE ON articles
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE record_id IN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE record_id IN
     (SELECT id FROM article_organizer_records WHERE article_id=OLD.id);
 END;
 -- Dated source lines are matched to the stored draw date. Invalidate by issue
 -- number across years when that date or its identity can change.
 CREATE TRIGGER organizer_year_draw_insert AFTER INSERT ON issues
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE issue_no=NEW.issue_no;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE issue_no=NEW.issue_no;
 END;
 CREATE TRIGGER organizer_year_draw_update AFTER UPDATE OF lottery_id,issue_year,issue_no,draw_date,numbers_json,status ON issues
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE issue_no IN (OLD.issue_no,NEW.issue_no);
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE issue_no IN (OLD.issue_no,NEW.issue_no);
 END;
 CREATE TRIGGER organizer_year_draw_delete AFTER DELETE ON issues
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE issue_no=OLD.issue_no;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE issue_no=OLD.issue_no;
 END;
 CREATE TRIGGER organizer_year_corroboration_insert AFTER INSERT ON draw_source_corroborations
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE issue_no=NEW.issue_no;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE issue_no=NEW.issue_no;
 END;
 CREATE TRIGGER organizer_year_corroboration_update AFTER UPDATE ON draw_source_corroborations
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE issue_no IN (OLD.issue_no,NEW.issue_no);
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE issue_no IN (OLD.issue_no,NEW.issue_no);
 END;
 CREATE TRIGGER organizer_year_corroboration_delete AFTER DELETE ON draw_source_corroborations
 BEGIN
-  UPDATE article_organizer_year_evidence_cache SET valid=0 WHERE issue_no=OLD.issue_no;
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE issue_no=OLD.issue_no;
 END;
 
 -- Evidence for a result admitted to the original hit rate is stored separately
@@ -164,3 +165,57 @@ WHERE c.evidence_valid=1
       AND e.captured_at=c.timing_captured_at AND e.pick_text=r.pick_text
       AND e.numbers_json=r.numbers_json AND e.direction=s.direction
   ));
+
+-- Adjacent sequence proofs depend on the confirmed collection state and on
+-- each intervening dated draw, not just on the target draw. A revision change
+-- also fences an in-flight sequence resolution.
+CREATE TRIGGER organizer_year_state_insert AFTER INSERT ON collection_issue_state
+BEGIN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1
+    WHERE valid=1 AND (resolved_year IS NULL OR sequence_checked=1);
+END;
+CREATE TRIGGER organizer_year_state_update AFTER UPDATE OF lottery_id,issue_no,latest_draw_issue,open_time,observed_at,status,source ON collection_issue_state
+WHEN OLD.lottery_id IS NOT NEW.lottery_id OR OLD.issue_no IS NOT NEW.issue_no
+  OR OLD.latest_draw_issue IS NOT NEW.latest_draw_issue OR OLD.open_time IS NOT NEW.open_time
+  OR OLD.status IS NOT NEW.status OR OLD.source IS NOT NEW.source
+  OR (OLD.observed_at IS NOT NEW.observed_at AND (
+    julianday(OLD.observed_at) IS NULL OR julianday(NEW.observed_at) IS NULL
+    OR substr(OLD.observed_at,11,1)<>'T' OR substr(NEW.observed_at,11,1)<>'T'
+    OR NOT (substr(OLD.observed_at,-1)='Z' OR (substr(OLD.observed_at,-6,1) IN ('+','-') AND substr(OLD.observed_at,-3,1)=':'))
+    OR NOT (substr(NEW.observed_at,-1)='Z' OR (substr(NEW.observed_at,-6,1) IN ('+','-') AND substr(NEW.observed_at,-3,1)=':'))
+    OR julianday(NEW.observed_at)<julianday(OLD.observed_at)))
+BEGIN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1
+    WHERE valid=1 AND (resolved_year IS NULL OR sequence_checked=1);
+END;
+CREATE TRIGGER organizer_year_state_delete AFTER DELETE ON collection_issue_state
+BEGIN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1
+    WHERE valid=1 AND (resolved_year IS NULL OR sequence_checked=1);
+END;
+CREATE TRIGGER organizer_year_neighbor_insert AFTER INSERT ON issues
+BEGIN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1
+    WHERE valid=1 AND (resolved_year IS NULL OR sequence_checked=1)
+      AND issue_no BETWEEN NEW.issue_no AND NEW.issue_no+9;
+END;
+CREATE TRIGGER organizer_year_neighbor_update AFTER UPDATE OF
+  lottery_id,issue_year,issue_no,draw_date,draw_time,numbers_json,source_ref,status ON issues
+WHEN OLD.lottery_id IS NOT NEW.lottery_id OR OLD.issue_year IS NOT NEW.issue_year
+  OR OLD.issue_no IS NOT NEW.issue_no OR OLD.draw_date IS NOT NEW.draw_date
+  OR OLD.draw_time IS NOT NEW.draw_time OR OLD.numbers_json IS NOT NEW.numbers_json
+  OR OLD.source_ref IS NOT NEW.source_ref OR OLD.status IS NOT NEW.status
+BEGIN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1
+    WHERE valid=1 AND (resolved_year IS NULL OR sequence_checked=1)
+      AND (issue_no BETWEEN OLD.issue_no AND OLD.issue_no+9
+        OR issue_no BETWEEN NEW.issue_no AND NEW.issue_no+9);
+  DELETE FROM draw_year_contexts WHERE record_id IN (
+    SELECT id FROM article_organizer_records WHERE issue_no IN (OLD.issue_no,NEW.issue_no));
+END;
+CREATE TRIGGER organizer_year_neighbor_delete AFTER DELETE ON issues
+BEGIN
+  UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1
+    WHERE valid=1 AND (resolved_year IS NULL OR sequence_checked=1)
+      AND issue_no BETWEEN OLD.issue_no AND OLD.issue_no+9;
+END;

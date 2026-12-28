@@ -67,6 +67,8 @@ export interface NumberAttributeRow {
   number: number;
   values: Record<string, string>;
   statuses: Record<string, RuleCatalogStatus>;
+  /** Verified issue identity year used to build this table, when available. */
+  ruleYear?: number;
 }
 
 /** The reference fixture covers 2026 only. Its year is not an issue/date boundary. */
@@ -263,7 +265,13 @@ function validDate(value: string | undefined): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContext): 'yes' | 'no' | 'unknown' {
+export type RuleApplicability = 'yes' | 'no' | 'unknown';
+
+export type RuleValidityScope = Pick<RuleCatalogEntry,
+  'categoryKey' | 'effectiveYear' | 'effectiveIssueFrom' | 'effectiveIssueTo' |
+  'effectiveDateFrom' | 'effectiveDateTo' | 'sourceKey'>;
+
+function appliesToContext(entry: RuleValidityScope, context: RuleEvaluationContext): RuleApplicability {
   // These definitions vary by source. An unscoped row cannot establish one.
   if (['前后肖', '号码段'].includes(entry.categoryKey) && !entry.sourceKey?.trim()) return 'no';
   if (entry.sourceKey != null && (!entry.sourceKey.trim() || entry.sourceKey !== context.sourceKey)) return 'no';
@@ -287,6 +295,22 @@ function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContex
   return unknown ? 'unknown' : 'yes';
 }
 
+/** Match an identified issue against a rule's declared validity. Unknown means
+ * the evidence is insufficient to apply the rule. It can still require a
+ * targeted recheck when a rule changes. */
+export function evaluateOrganizerRuleValidity(
+  entry: RuleValidityScope, year: number | null | undefined, context: RuleEvaluationContext = {},
+): RuleApplicability {
+  if (!isOrganizerRuleYear(year)) return 'unknown';
+  if (entry.effectiveYear != null) {
+    if (!isOrganizerRuleYear(entry.effectiveYear)) return 'unknown';
+    if (entry.effectiveYear !== year) return 'no';
+  }
+  const date = context.effectiveDate ?? context.date;
+  if (date != null && (!validDate(date) || Number(date.slice(0, 4)) !== year)) return 'unknown';
+  return appliesToContext(entry, context);
+}
+
 function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluationContext): Map<string, string | null> {
   const map = new Map<string, string | null>();
   for (const entry of entries) {
@@ -294,7 +318,7 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
         !Number.isSafeInteger(entry.number) || Number(entry.number) < 1 || Number(entry.number) > 49 ||
         !entry.sourceReference.trim() || !entry.name.trim() || entry.name.trim() === '待核验') continue;
     const key = `${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`;
-    const applicability = appliesToContext(entry, context);
+    const applicability = evaluateOrganizerRuleValidity(entry, entry.effectiveYear, context);
     if (applicability === 'no') continue;
     if (applicability === 'unknown') { map.set(key, null); continue; }
     const value = entry.name.trim();
@@ -305,11 +329,47 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
   return map;
 }
 
+/** An explicitly supplied fixed catalog is authoritative, including an empty one.
+ * Without a catalog, the legacy arithmetic-only API remains available.
+ */
+export interface RuleAttributeContext extends RuleEvaluationContext {
+  fixedCatalog?: readonly RuleCatalogEntry[];
+}
+
+const FIXED_ATTRIBUTE_CATEGORIES = new Set(['单双', '头数', '尾数', '合数', '合数单双']);
+
+function fixedCatalogStatus(
+  category: string, entries: readonly RuleCatalogEntry[], year: number | undefined, context: RuleAttributeContext,
+): RuleCatalogStatus {
+  const definitions = (context.fixedCatalog ?? entries).filter((entry) =>
+    entry.kind === 'fixed' && entry.number == null && entry.categoryKey === category);
+  if (!definitions.length) return context.fixedCatalog === undefined ? 'verified' : 'pending_review';
+  let enabled = false, disabled = false, uncertain = false;
+  for (const entry of definitions) {
+    const scoped = entry.effectiveYear != null || entry.effectiveIssueFrom != null || entry.effectiveIssueTo != null
+      || entry.effectiveDateFrom != null || entry.effectiveDateTo != null || entry.sourceKey != null;
+    if (entry.sourceKey != null && context.sourceKey != null && entry.sourceKey !== context.sourceKey) continue;
+    const missingSource = entry.sourceKey != null && (!entry.sourceKey.trim() || !context.sourceKey?.trim());
+    const applicability = scoped ? evaluateOrganizerRuleValidity(entry, year,
+      missingSource ? { ...context, sourceKey: entry.sourceKey } : context) : 'yes';
+    if (applicability === 'no') continue;
+    if (applicability === 'unknown' || missingSource) { uncertain = true; continue; }
+    if (isVerifiedRule(entry) && !!entry.sourceReference.trim() && !!entry.version.trim()) enabled = true;
+    else if (!entry.isEnabled || entry.verificationStatus === 'disabled') disabled = true;
+    else uncertain = true;
+  }
+  if (uncertain || enabled && disabled) return 'pending_review';
+  if (enabled) return 'verified';
+  return disabled ? 'disabled' : 'pending_review';
+}
+
 /** Build the 01–49 table without inventing annual or source-specific values. */
-export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleEvaluationContext = {}): NumberAttributeRow[] {
+export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleAttributeContext = {}): NumberAttributeRow[] {
   const date = context.effectiveDate ?? context.date;
   const validContext = date == null || (validDate(date) && Number(date.slice(0, 4)) === year);
   const lookup = valueLookup(validContext && isOrganizerRuleYear(year) ? entries : [], context);
+  const fixedStatuses = new Map([...FIXED_ATTRIBUTE_CATEGORIES].map((category) =>
+    [category, fixedCatalogStatus(category, entries, year, context)] as const));
   return Array.from({ length: 49 }, (_, index) => {
     const number = index + 1;
     const values: Record<string, string> = {};
@@ -317,15 +377,16 @@ export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = 
     for (const column of NUMBER_ATTRIBUTE_COLUMNS) {
       const fixed = resolveFixedAttribute(column, number);
       if (fixed !== undefined) {
-        values[column] = fixed;
-        statuses[column] = 'verified';
+        const status = fixedStatuses.get(column) ?? 'pending_review';
+        values[column] = status === 'verified' ? fixed : '待核验';
+        statuses[column] = status;
         continue;
       }
       const value = isOrganizerRuleYear(year) ? lookup.get(`${column}|${year}|${number}`) : undefined;
       values[column] = value ?? '待核验';
       statuses[column] = value != null ? 'verified' : 'pending_review';
     }
-    return { number, values, statuses };
+    return { number, values, statuses, ...(isOrganizerRuleYear(year) ? { ruleYear: year } : {}) };
   });
 }
 
@@ -334,16 +395,17 @@ export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = 
  * A year on its own does not prove an annual mapping's effective boundary.
  * In particular, the 2026 reference cannot establish a 2027 transition.
  */
-export function buildVerificationAttributeRows(entries: readonly RuleCatalogEntry[], year?: number, context: RuleEffectiveContext = {}): NumberAttributeRow[] {
+export function buildVerificationAttributeRows(entries: readonly RuleCatalogEntry[], year?: number, context: RuleAttributeContext = {}): NumberAttributeRow[] {
   const validIdentity = Number.isSafeInteger(year) && year! >= 2000 && year! <= 2100
     && (context.issue == null || (Number.isSafeInteger(context.issue) && context.issue >= 1 && context.issue <= 9999))
     && (context.date == null || (validDate(context.date) && Number(context.date.slice(0, 4)) === year));
-  const scoped = entries.filter(entry => validIdentity && entry.version?.trim()
-    && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null));
+  const scoped = entries.filter(entry => (entry.kind === 'fixed' && entry.number == null)
+    || validIdentity && entry.version?.trim() && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null));
   const rows = buildNumberAttributeRows(scoped, year, context);
   // A partial table cannot establish the complete set of numbers for a value.
   for (const category of NUMBER_ATTRIBUTE_COLUMNS) {
     if (rows.every(row => row.statuses[category] === 'verified')) continue;
+    if (rows.every(row => row.statuses[category] === 'disabled')) continue;
     for (const row of rows) {
       row.values[category] = '待核验';
       row.statuses[category] = 'pending_review';

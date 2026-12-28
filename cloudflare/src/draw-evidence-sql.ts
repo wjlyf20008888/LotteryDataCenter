@@ -74,14 +74,24 @@ export const SNAPSHOT_KEY = (alias: string) => `(+${alias}.issue_key=r.issue_key
   AND (${alias}.issue_key=CAST(r.issue_no AS TEXT) OR
     (r.issue_epoch IS NOT NULL AND ${alias}.issue_key=printf('epoch-%d-%d',r.issue_epoch,r.issue_no)))))`;
 
+// D1 limits GLOB pattern length, so validate timestamp components separately.
+export const zonedTimestampSql = (column: string) => `
+  substr(${column},1,4) GLOB '[0-9][0-9][0-9][0-9]'
+  AND substr(${column},5,1)='-' AND substr(${column},6,2) GLOB '[0-9][0-9]'
+  AND substr(${column},8,1)='-' AND substr(${column},9,2) GLOB '[0-9][0-9]'
+  AND substr(${column},11,1)='T' AND substr(${column},12,2) GLOB '[0-9][0-9]'
+  AND substr(${column},14,1)=':' AND substr(${column},15,2) GLOB '[0-9][0-9]'
+  AND substr(${column},17,1)=':' AND substr(${column},18,2) GLOB '[0-9][0-9]'
+  AND (substr(${column},-1)='Z' OR
+    (substr(${column},-6,1) IN ('+','-') AND substr(${column},-3,1)=':'))
+  AND julianday(${column}) IS NOT NULL`;
+
 // An exact draw time is usable only for a verified source and the same
 // Beijing calendar date. Otherwise use the whole day as an uncertain interval.
 export const verifiedDrawTimeSql = (alias: string) => `(${alias}.source_verified=1
-  AND ${alias}.draw_time GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*'
-  AND (substr(${alias}.draw_time,-1)='Z' OR
-    (substr(${alias}.draw_time,-6,1) IN ('+','-') AND substr(${alias}.draw_time,-3,1)=':'))
+  AND ${zonedTimestampSql(`${alias}.draw_time`)}
   AND date(${alias}.draw_time,'+8 hours')=${alias}.draw_date
-  AND julianday(${alias}.draw_time) IS NOT NULL)`;
+  )`;
 
 export const drawBeforeCutoffSql = (alias: string) => `CASE WHEN ${verifiedDrawTimeSql(alias)}
   THEN ${alias}.draw_time ELSE ${alias}.draw_date || 'T00:00:00+08:00' END`;
