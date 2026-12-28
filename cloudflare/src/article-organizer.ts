@@ -3394,7 +3394,12 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
       catch { return await env.DB.prepare('SELECT id,rule_type AS ruleType,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_type,sort_order,id').all<Record<string, unknown>>(); }
     })(),
     getOrganizerAutomaticSetting(env),
-    shouldReadCurrentPredictions
+    tab === 'frequency' && frequencyRead.currentFrequency
+      ? Promise.resolve({ results: frequencyRead.currentFrequency.series.map(row => ({
+        seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
+        gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction,
+      })) })
+      : shouldReadCurrentPredictions
       ? readOrganizerCurrentPredictions(env, predictionsIssue, tab === 'frequency').then((results) => ({ results }))
 
       : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),

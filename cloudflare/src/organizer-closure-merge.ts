@@ -316,10 +316,11 @@ function prepare(pair: ClosurePair, read: Awaited<ReturnType<typeof readSnapshot
   if (new Set(window.map(r => r.issue_no)).size !== window.length || window.length > span)
     throw new Error('ambiguous_window');
   const real = window.filter(r => r.mark !== 'missing').length, gap = window.length - real;
-  const freq = Array.from({ length: 49 }, (_, i) => ({ number: i+1,
-    count: window.filter(r => r.mark !== 'missing' && r.mark !== 'prediction' && numbers(r).includes(i+1)).length }))
-    .sort((x,y) => y.count-x.count || x.number-y.number);
   const current = window.find(r => r.issue_no === last && r.mark === 'prediction' && numbers(r).length > 0);
+  const currentNumbers = new Set(current ? numbers(current) : []);
+  const freq = Array.from({ length: 49 }, (_, i) => ({ number: i+1,
+    count: Number(currentNumbers.has(i+1)) }))
+    .sort((x,y) => y.count-x.count || x.number-y.number);
   // Historical copies do not change the target's current window or frequency.
   // In particular, legacy rows without a proven year cannot promote readiness.
   const metadata: Row = windowChanged ? {

@@ -4,7 +4,8 @@
  * for review instead of being silently discarded.
  */
 export async function hasOrganizerClosureView(db: Pick<D1Database, 'prepare'>): Promise<boolean> {
-  return Boolean(await db.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='article_organizer_closure_hidden_series'").first());
+  const result = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='article_organizer_closure_hidden_series'").bind().all();
+  return Boolean(result.results?.length);
 }
 
 const fields = {

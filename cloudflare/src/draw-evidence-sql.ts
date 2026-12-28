@@ -144,3 +144,13 @@ export const PROVEN_YEAR = `(WITH evidence AS MATERIALIZED (
       AND (NOT ${KEY_HAS_YEAR} OR (CAST(substr(r.issue_key,1,4) AS INTEGER)=low
         AND CAST(substr(r.issue_key,6) AS INTEGER)=r.issue_no))
     THEN low END FROM bounds)`;
+
+// A cached sequence applies only to the exact snapshots it was proven from.
+// A negative context year remains a veto in the same aggregate as headers.
+export const PROVEN_YEAR_WITH_CONTEXT = PROVEN_YEAR.replace(
+  `${snapshotContextYear('e')} AS context_year`,
+  `COALESCE((SELECT c.issue_year FROM draw_year_contexts c WHERE c.record_id=r.id
+    AND c.token='ready' AND c.sequence_dependencies IS NOT NULL
+    AND EXISTS (SELECT 1 FROM json_each(c.snapshot_ids) j WHERE j.value=e.id)),
+    ${snapshotContextYear('e')}) AS context_year`,
+);

@@ -227,13 +227,14 @@ async function baselineRechecker() {
   return (await import(/* @vite-ignore */ url)).recheckStoredDraws as typeof recheckStoredDraws;
 }
 
-const replayPython = `
-import json, sqlite3, sys, time
+const replayPython = String.raw`
+import json, sqlite3, sys, time, hashlib, re
 c = sqlite3.connect(':memory:', isolation_level=None)
 with open(sys.argv[1], 'rb') as f: c.deserialize(f.read())
 c.execute('PRAGMA temp_store=MEMORY')
 c.execute('PRAGMA foreign_keys=ON')
 steps = 0
+groups = {}
 def tick():
  global steps
  steps += 1000
@@ -242,9 +243,19 @@ c.set_progress_handler(tick, 1000)
 start = time.perf_counter()
 with open(sys.argv[2], encoding='utf8') as f:
  for q in json.load(f):
+  before_changes, before_steps = c.total_changes, steps
   c.execute(q['sql'], q['args']).fetchall()
+  sql = q['sql']
+  key = hashlib.sha256(sql.encode()).hexdigest()[:12]
+  target = re.match(r'\s*(INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+(\w+)', sql, re.I)
+  label = ' '.join(target.groups()) if target else 'read'
+  group = groups.setdefault(key, dict(sqlHash=key, target=label, calls=0, changedRows=0, vmStepsApprox=0))
+  group['calls'] += 1
+  group['changedRows'] += c.total_changes-before_changes
+  group['vmStepsApprox'] += steps-before_steps
 c.set_progress_handler(None, 0)
-print(json.dumps(dict(vmStepsApprox=steps, changedRows=c.total_changes, replayMs=round((time.perf_counter()-start)*1000))))
+top = sorted(groups.values(), key=lambda g: (g['changedRows'],g['vmStepsApprox']), reverse=True)[:8]
+print(json.dumps(dict(vmStepsApprox=steps, changedRows=c.total_changes, replayMs=round((time.perf_counter()-start)*1000), topStatements=top)))
 c.close()
 `;
 

@@ -22,7 +22,7 @@ function fixture() {
   const addRecord = db.prepare(`INSERT INTO article_organizer_records
     (id,series_id,issue_no,issue_key,issue_year,mark,numbers_json,pick_text,source_label,updated_at)
     VALUES(?,1,?,?,?,'observed','[49]','49','特码','t')`);
-  const addContext = db.prepare("INSERT INTO draw_year_contexts VALUES(?,2026,'[]','ready')");
+  const addContext = db.prepare("INSERT INTO draw_year_contexts(record_id,issue_year,snapshot_ids,token) VALUES(?,2026,'[]','ready')");
   const addCache = db.prepare(`INSERT INTO article_organizer_year_evidence_cache
     (record_id,issue_no,resolved_year,valid,sequence_checked) VALUES(?,?,2026,1,1)`);
   const addCheckpoint = db.prepare(`INSERT INTO draw_recheck_checkpoints
@@ -42,7 +42,42 @@ function fixture() {
   return { db, cache, checkpoint };
 }
 
-describe('0037 evidence invalidation', () => {
+describe('0037/0038 evidence invalidation and recheck progress', () => {
+  it('upgrades a populated 0036 database without rerunning or replacing its dependency indexes', () => {
+    const db = new DatabaseSync(':memory:');
+    const dir = new URL('../migrations/', import.meta.url);
+    try {
+      const files = readdirSync(dir).filter(name => name.endsWith('.sql')).sort();
+      const baseline = '0036_draw_sequence_dependencies.sql';
+      expect(files).toContain(baseline);
+      for (const name of files.filter(name => name <= baseline)) db.exec(readFileSync(new URL(name, dir), 'utf8'));
+      db.exec(`INSERT INTO sources(id,source_key,name,base_url,lottery_id,created_at,updated_at)
+        VALUES(1,'fixture','fixture','https://example.test','new_macau_mark_six','t','t');
+        INSERT INTO source_columns(id,source_id,column_key,name,list_url,rules_json,created_at,updated_at)
+        VALUES(1,1,'fixture','fixture','https://example.test','{}','t','t');
+        INSERT INTO article_organizer_series(id,source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,updated_at)
+        VALUES(1,1,1,'fixture','fixture','fixture','号码','号码','正选','t');
+        INSERT INTO article_organizer_records(id,series_id,issue_no,issue_key,mark,numbers_json,pick_text,source_label,updated_at)
+        VALUES(1,1,360,'360','observed','[49]','49','号码','t');
+        INSERT INTO issues(id,lottery_id,issue_year,issue_no,created_at,updated_at)
+        VALUES(1,'new_macau_mark_six',2026,360,'t','t');
+        INSERT INTO draw_year_contexts(record_id,issue_year,snapshot_ids,token,sequence_dependencies)
+        VALUES(1,2026,'[]','ready','[{"issueId":1,"issueNo":360}]');`);
+      const before = db.prepare('SELECT * FROM draw_year_context_dependencies').all();
+      for (const name of ['0037_draw_year_evidence_cache.sql', '0038_draw_recheck_progress.sql']) {
+        expect(files).toContain(name);
+        db.exec(readFileSync(new URL(name, dir), 'utf8'));
+      }
+      expect(db.prepare('SELECT * FROM draw_year_context_dependencies').all()).toEqual(before);
+      expect(db.prepare('SELECT token FROM draw_year_contexts WHERE record_id=1').get()).toMatchObject({ token: 'ready' });
+      expect(db.prepare("SELECT name FROM sqlite_master WHERE type='trigger' AND name='draw_context_issue_update'").get()).toBeUndefined();
+      db.exec("UPDATE issues SET draw_date='2026-12-10' WHERE id=1");
+      expect(db.prepare('SELECT * FROM draw_year_context_dependencies').all()).toEqual([]);
+      expect(db.prepare('SELECT * FROM draw_year_contexts').all()).toEqual([]);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+    } finally { db.close(); }
+  });
+
   it('preserves established proofs on observation refresh and retries only newly eligible unresolved records', () => {
     const f = fixture();
     try {
@@ -142,7 +177,9 @@ describe('0037 evidence invalidation', () => {
       expect(f.checkpoint(360)).toBe('original-360');
       expect(f.checkpoint(359)).toBeUndefined();
       f.db.exec("UPDATE issues SET draw_date='2026-12-11' WHERE id=900");
-      expect(f.cache(360)).toMatchObject({ valid: 1, revision: 0 });
+      // 0036 conservatively invalidates legacy NULL-dependency contexts by issue number.
+      expect(f.cache(360)).toMatchObject({ valid: 0, revision: 1 });
+      f.db.exec('UPDATE article_organizer_year_evidence_cache SET valid=1,revision=0 WHERE record_id=360');
       expect(f.checkpoint(360)).toBe('original-360');
       const otherCheckpoint = f.checkpoint(900);
       expect(otherCheckpoint).toMatch(/^inputs:/);

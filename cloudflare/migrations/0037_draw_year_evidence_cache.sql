@@ -10,7 +10,6 @@ CREATE TABLE article_organizer_year_evidence_cache (
   revision INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX idx_organizer_year_evidence_issue ON article_organizer_year_evidence_cache(issue_no);
-CREATE INDEX idx_organizer_records_article_evidence ON article_organizer_records(article_id);
 
 -- Snapshot changes may establish or contradict an earlier resolution. Keep
 -- invalid entries so a cached NULL is distinguishable from an uncomputed row.

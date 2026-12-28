@@ -1,5 +1,6 @@
 import { LOTTERY_ID } from './domain';
 import { reverifyAffectedDraws, type DrawReverificationSummary } from './draw-reverification';
+import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 
 type Database = Pick<D1Database, 'prepare' | 'batch'>;
 interface QueueRow { recordId: number; issueNo: number; queueToken: string }
@@ -12,11 +13,12 @@ export function drawRecheckBudget(value = 100): number {
 
 // Match the verifier's candidate eligibility before resolving year evidence.
 // The alias is supplied only by our SQL builders.
-export function eligibleDrawRecheckRecord(alias: 'r'): string {
+export function eligibleDrawRecheckRecord(alias: 'r', hasClosure = false): string {
   return `${alias}.mark='observed' AND ${alias}.verification_status IN ('unverified','verified_hit','verified_miss')
     AND EXISTS (SELECT 1 FROM article_organizer_series s JOIN sources src ON src.id=s.source_id
       LEFT JOIN articles a ON a.id=${alias}.article_id AND a.source_id=s.source_id
-      WHERE s.id=${alias}.series_id AND s.recognition_status='recognized' AND COALESCE(a.lottery_id,src.lottery_id)=?)`;
+      WHERE s.id=${alias}.series_id AND s.recognition_status='recognized' AND COALESCE(a.lottery_id,src.lottery_id)=?
+        AND ${visibleOrganizerSeries('s', hasClosure)})`;
 }
 
 const leaseMs = 120_000;
@@ -54,8 +56,9 @@ export async function consumeDrawRecheckQueue(db: Database, options: { recordBud
     const retry = new Set<number>();
     const completed = new Set<number>();
     try {
+      const hasClosure = await hasOrganizerClosureView(db);
       const eligible = await db.prepare(`SELECT r.id,r.issue_no AS issueNo FROM article_organizer_records r
-        WHERE r.id IN (SELECT value FROM json_each(?)) AND ${eligibleDrawRecheckRecord('r')}`)
+        WHERE r.id IN (SELECT value FROM json_each(?)) AND ${eligibleDrawRecheckRecord('r', hasClosure)}`)
         .bind(JSON.stringify(rows.map((r) => r.recordId)), LOTTERY_ID).all<{ id: number; issueNo: number }>();
       if (!eligible.success) throw new Error('draw_recheck_queue_eligibility_failed');
       const eligibleRows = eligible.results ?? [];

@@ -12,9 +12,9 @@ function fixture() {
       source_column_id INTEGER,issue_no INTEGER,title TEXT,source_article_id TEXT,source_url TEXT,body_text TEXT DEFAULT '2026年361期');
     CREATE TABLE article_organizer_series(id INTEGER PRIMARY KEY,source_id INTEGER,column_id INTEGER,gameplay TEXT,sub_play TEXT,direction TEXT,normalized_title TEXT,recognition_status TEXT,updated_at TEXT);
     CREATE TABLE article_organizer_records(id INTEGER PRIMARY KEY,series_id INTEGER,issue_key TEXT,issue_no INTEGER,issue_year INTEGER,issue_epoch INTEGER,mark TEXT,numbers_json TEXT,pick_text TEXT,source_label TEXT,evidence_json TEXT,verification_status TEXT,verified_hit_count INTEGER,article_id INTEGER,updated_at TEXT);
-    CREATE TABLE article_organizer_evidence_snapshots(id INTEGER PRIMARY KEY,record_id INTEGER,source_id INTEGER,column_id INTEGER,issue_key TEXT,issue_no INTEGER,issue_year INTEGER,pick_text TEXT,numbers_json TEXT,direction TEXT,captured_at TEXT,raw_title TEXT,body_fragment TEXT,article_id INTEGER);
+    CREATE TABLE article_organizer_evidence_snapshots(id INTEGER PRIMARY KEY,record_id INTEGER,source_id INTEGER,column_id INTEGER,issue_key TEXT,issue_no INTEGER,issue_year INTEGER,issue_epoch INTEGER,pick_text TEXT,numbers_json TEXT,direction TEXT,captured_at TEXT,raw_title TEXT,body_fragment TEXT,article_id INTEGER);
     CREATE TABLE article_organizer_evidence(id INTEGER PRIMARY KEY,record_id INTEGER,payload TEXT);
-    CREATE TABLE issues(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT,status TEXT,draw_time TEXT,source_verified INTEGER,numbers_json TEXT,source_ref TEXT,updated_at TEXT,source_id INTEGER);
+    CREATE TABLE issues(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT,status TEXT,draw_time TEXT,source_verified INTEGER,numbers_json TEXT,source_ref TEXT,updated_at TEXT,source_id INTEGER,created_at TEXT);
     CREATE TABLE collection_issue_state(lottery_id TEXT PRIMARY KEY,issue_no INTEGER,latest_draw_issue INTEGER,
       open_time TEXT,observed_at TEXT,status TEXT,source TEXT);
     CREATE TABLE draw_results(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT,numbers_json TEXT,source_ref TEXT,updated_at TEXT,source_verified INTEGER,draw_time TEXT,UNIQUE(lottery_id,issue_year,issue_no));
@@ -28,10 +28,11 @@ function fixture() {
   const contextStart = contextMigration.indexOf('-- Source-context cache.');
   if (contextStart < 0) throw new Error('draw_context_migration_missing');
   sqlite.exec(contextMigration.slice(contextStart));
-  sqlite.exec(readFileSync(new URL('../migrations/0036_draw_year_evidence_cache.sql', import.meta.url), 'utf8'));
-  sqlite.exec(readFileSync(new URL('../migrations/0037_draw_recheck_progress.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0036_draw_sequence_dependencies.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0037_draw_year_evidence_cache.sql', import.meta.url), 'utf8'));
+  sqlite.exec(readFileSync(new URL('../migrations/0038_draw_recheck_progress.sql', import.meta.url), 'utf8'));
   sqlite.prepare('INSERT INTO sources VALUES(1,?)').run(LOTTERY_ID);
-  sqlite.prepare('INSERT INTO articles(id,lottery_id,collected_at,updated_at,content_hash,source_id) VALUES(1,?,?,?,?,1)').run(LOTTERY_ID, '2026-12-20T01:00:00Z', '2026-12-20T01:00:00Z', 'hash');
+  sqlite.prepare(`INSERT INTO articles(id,lottery_id,collected_at,updated_at,content_hash,source_id,title,source_column_id,source_article_id) VALUES(1,?,?,?,?,1,'fixture',1,'article-1')`).run(LOTTERY_ID, '2026-12-20T01:00:00Z', '2026-12-20T01:00:00Z', 'hash');
   let nextId = 0;
   function record(options: { year?: number | null; no?: number; label?: string; gameplay?: string; direction?: string; numbers?: number[]; mark?: string; article?: number | null; status?: string } = {}) {
     const id = ++nextId;
@@ -47,7 +48,7 @@ function fixture() {
     return id;
   }
   function addSnapshot(id: number, year: number, capturedAt: string, snapshotId: number) {
-    sqlite.prepare(`INSERT INTO article_organizer_evidence_snapshots
+    sqlite.prepare(`INSERT INTO article_organizer_evidence_snapshots(id,record_id,source_id,column_id,issue_key,issue_no,issue_year,pick_text,numbers_json,direction,captured_at,raw_title,body_fragment,article_id)
       SELECT ?,r.id,1,1,r.issue_key,r.issue_no,?,r.pick_text,r.numbers_json,s.direction,?,'',CAST(? AS INTEGER) || '年' || r.issue_no || '期',r.article_id
       FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id WHERE r.id=?`)
       .run(snapshotId, year, capturedAt, year, id);
@@ -157,25 +158,39 @@ describe('affected draw reverification', () => {
         raw_title='',body_fragment='pick',article_id=1 WHERE record_id=?`).run(id);
       f.sqlite.prepare('UPDATE articles SET body_text=? WHERE id=1').run('2026年361期: pick');
       f.draw(2026, 361);
-      expect(await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }]))
-        .toMatchObject({ identityBackfilled: 1, updated: 1, concurrentChanges: 0 });
+      expect(await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }])).toMatchObject({ identityBackfilled: 1, updated: 1, concurrentChanges: 0 });
       expect(f.sqlite.prepare('SELECT source_kind,valid FROM article_organizer_draw_pre_evidence WHERE record_id=?').get(id))
         .toMatchObject({ source_kind: 'snapshot', valid: 1 });
     } finally { f.sqlite.close(); }
   });
-  it('claims only the selected nonadjacent records in one context batch', async () => {
+  it('claims only the selected nonadjacent records in bounded context batches', async () => {
     const f = fixture();
     try {
       const all = Array.from({ length: 40 }, () => f.record());
       const selected = all.filter((_, index) => index % 2 === 0);
       f.draw(2026, 361);
       await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }], { recordIds: selected });
-      expect(f.contextClaims()).toBe(1);
+      expect(f.contextClaims()).toBe(2);
       const cached = f.sqlite.prepare('SELECT record_id FROM draw_year_contexts ORDER BY record_id').all()
         .map((row) => row.record_id);
       expect(cached).toEqual(selected);
     } finally { f.sqlite.close(); }
   });
+  it('limits sparse ranges to their exact IDs, including context writes', async () => {
+    const f = fixture();
+    try {
+      const first = f.record(), outside = f.record(), last = f.record();
+      f.draw(2026, 361);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      const result = await reverifyAffectedDraws(f.db, issues, { recordRange: { after: 0, through: last, ids: [first, last] } });
+      expect(result.matchedRecords).toBe(2);
+      expect(f.sqlite.prepare('SELECT count(*) AS n FROM draw_year_contexts WHERE record_id=?').get(outside)?.n).toBe(0);
+      expect(f.result(outside)?.verification_status).toBe('unverified');
+      await expect(reverifyAffectedDraws(f.db, issues, { recordRange: { after: 0, through: last, ids: [first, first] } }))
+        .rejects.toThrow('invalid_draw_record_ids');
+    } finally { f.sqlite.close(); }
+  });
+
   it('uses only the unique matching issue section of the same source article for year context', async () => {
     const f = fixture();
     try {

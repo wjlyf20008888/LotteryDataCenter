@@ -92,32 +92,8 @@ BEGIN
   UPDATE article_organizer_year_evidence_cache SET valid=0,revision=revision+1 WHERE valid=1 AND record_id IN (OLD.record_id);
 END;
 
--- Context resolution reads draw dates for this lottery only.
-DROP TRIGGER IF EXISTS draw_context_issue_insert;
-DROP TRIGGER IF EXISTS draw_context_issue_update;
-DROP TRIGGER IF EXISTS draw_context_issue_delete;
-CREATE TRIGGER draw_context_issue_insert AFTER INSERT ON issues
-WHEN NEW.lottery_id='new_macau_mark_six'
-BEGIN
-  DELETE FROM draw_year_contexts WHERE record_id IN
-    (SELECT id FROM article_organizer_records WHERE issue_no=NEW.issue_no);
-END;
-CREATE TRIGGER draw_context_issue_update AFTER UPDATE ON issues
-WHEN (OLD.lottery_id,OLD.issue_no,OLD.issue_year,OLD.draw_date)
-  IS NOT (NEW.lottery_id,NEW.issue_no,NEW.issue_year,NEW.draw_date)
-BEGIN
-  DELETE FROM draw_year_contexts WHERE record_id IN (
-    SELECT id FROM article_organizer_records
-    WHERE (OLD.lottery_id='new_macau_mark_six' AND issue_no=OLD.issue_no)
-       OR (NEW.lottery_id='new_macau_mark_six' AND issue_no=NEW.issue_no)
-  );
-END;
-CREATE TRIGGER draw_context_issue_delete AFTER DELETE ON issues
-WHEN OLD.lottery_id='new_macau_mark_six'
-BEGIN
-  DELETE FROM draw_year_contexts WHERE record_id IN
-    (SELECT id FROM article_organizer_records WHERE issue_no=OLD.issue_no);
-END;
+-- 0036 already invalidates declared draw-context dependencies and legacy NULL contexts.
+-- Keep its indexed triggers in place.
 
 -- Replace the earlier exact-issue invalidators here, leaving the applied
 -- 0035 and 0036 migration files unchanged. Sequence evidence depends on the
@@ -245,6 +221,11 @@ BEGIN
   UPDATE article_organizer_draw_checks SET evidence_valid=0
     WHERE lottery_id=NEW.lottery_id AND issue_year=NEW.issue_year AND issue_no=NEW.issue_no AND evidence_valid=1;
 END;
+
+-- Replace the preliminary 0037 state invalidators with scoped versions.
+DROP TRIGGER organizer_year_state_insert;
+DROP TRIGGER organizer_year_state_update;
+DROP TRIGGER organizer_year_state_delete;
 
 -- Sequence proofs also depend on the confirmed collection state. Only the
 -- old and new ten-issue windows can have been resolved by this state.

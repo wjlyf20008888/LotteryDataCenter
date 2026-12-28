@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   planOrganizerClosureMerge, executeOrganizerClosureMerge, rollbackOrganizerClosureMerge,
 } from '../src/organizer-closure-merge';
+import { visibleOrganizerSeries } from '../src/organizer-closure-visibility';
 
 const migration = (name: string) => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8');
 function fixture() {
@@ -102,13 +103,17 @@ describe('organizer closure merge', () => {
       expect(op).toMatchObject({ state: 'active', idempotent: false });
       expect(f.raw.prepare('SELECT duplicate_id,target_id,state FROM article_organizer_closure_hidden_series').get())
         .toMatchObject({ duplicate_id: 2, target_id: 1, state: 'active' });
+      expect(f.raw.prepare(`SELECT s.id FROM article_organizer_series s WHERE ${visibleOrganizerSeries('s', true)} ORDER BY s.id`)
+        .all().map(row => row.id)).toEqual([1]);
       expect(f.raw.prepare('SELECT id,mark FROM article_organizer_records WHERE series_id=1 AND issue_no=361').get())
         .toMatchObject({ id: 103, mark: 'observed' });
       expect(f.raw.prepare('SELECT count(*) n FROM article_organizer_records WHERE series_id=2').get()).toMatchObject({ n: 3 });
-      // Current ten-issue window only. The current prediction is excluded.
+      // Only the current prediction contributes to the series frequency.
       const freq = JSON.parse(String(f.raw.prepare('SELECT frequency_json FROM article_organizer_series WHERE id=1').get()?.frequency_json));
-      expect(freq.find((x: {number: number}) => x.number === 4).count).toBe(2);
-      expect(freq.find((x: {number: number}) => x.number === 1).count).toBe(0);
+      expect(freq.filter((x: {count: number}) => x.count > 0)).toEqual([{ number: 1, count: 1 }, { number: 2, count: 1 }]);
+      expect(freq.find((x: {number: number}) => x.number === 4).count).toBe(0);
+      expect(f.raw.prepare('SELECT number,count FROM article_organizer_frequency WHERE series_id=1 ORDER BY number').all())
+        .toEqual([{ number: 1, count: 1 }, { number: 2, count: 1 }]);
       expect(await executeOrganizerClosureMerge(f.db,p)).toMatchObject({ operationId: op.operationId, idempotent: true });
       expect(await rollbackOrganizerClosureMerge(f.db,op)).toMatchObject({ state: 'rolled_back' });
       expect(f.state()).toEqual(before);
@@ -133,9 +138,14 @@ describe('organizer closure merge', () => {
       const p = await plan(f.db), op = await executeOrganizerClosureMerge(f.db,p);
       f.raw.exec("UPDATE article_organizer_records SET pick_text='newer' WHERE id=101");
       expect(f.raw.prepare('SELECT state FROM article_organizer_closure_hidden_series').get()).toMatchObject({ state: 'stale' });
+      const visible = () => f.raw.prepare(`SELECT s.id FROM article_organizer_series s WHERE ${visibleOrganizerSeries('s', true)} ORDER BY s.id`)
+        .all().map(row => row.id);
+      expect(visible()).toEqual([1]);
       await expect(rollbackOrganizerClosureMerge(f.db,op)).rejects.toThrow('rollback_stale');
       expect(f.raw.prepare('SELECT pick_text FROM article_organizer_records WHERE id=101').get()).toMatchObject({ pick_text: 'newer' });
       expect((await planOrganizerClosureMerge(f.db,[pair])).blocked[0].reason).toBe('series_already_in_merge');
+      f.raw.exec("UPDATE article_organizer_records SET pick_text='changed duplicate' WHERE id=102");
+      expect(visible()).toEqual([1, 2]);
     } finally { f.raw.close(); }
   });
   it.each([

@@ -1,6 +1,7 @@
 import { LOTTERY_ID } from './domain';
 import { reverifyAffectedDraws, type AffectedDrawIssue, type DrawReverificationSummary } from './draw-reverification';
 import { consumeDrawRecheckQueue, drawRecheckBudget, eligibleDrawRecheckRecord } from './draw-recheck-queue';
+import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 
 type Database = Pick<D1Database, 'prepare' | 'batch'>;
 export interface DrawRecheckOptions { recordBudget?: number; drainQueue?: boolean }
@@ -186,6 +187,7 @@ async function recheckScope(
   let processedRecords = 0;
   let examined = 0;
   const states = await readStates(db, unique);
+  const hasClosure = states.length > 0 && await hasOrganizerClosureView(db);
   skippedIssues = unique.length - states.length;
   for (const row of states) {
     const active = currentProgress(row);
@@ -195,6 +197,9 @@ async function recheckScope(
         WHERE issue_id=? AND generation=? AND lease_until<=?`).bind(row.id, row.generation, Date.now()).run();
       continue;
     }
+    // An invalidated generation already makes the work durable. Defer
+    // rebuilding it until this request can actually examine its records.
+    if (examined >= budget && row.generation) continue;
     if (!active) await startProgress(db, row);
     if (active && force && (row.progressState === 'failed' || (row.attempts ?? 0) > 0)) {
       // Explicit retry preserves the last durable cursor.
@@ -219,7 +224,7 @@ async function recheckScope(
       const idsResult = await db.prepare(`SELECT r.id,q.queue_token AS queueToken FROM article_organizer_records r
         LEFT JOIN draw_recheck_pending_records q ON q.record_id=r.id AND (q.lease_owner IS NULL OR q.lease_until<=?)
         WHERE r.issue_no=? AND r.id>? AND r.id<=? AND (r.issue_year=? OR r.issue_year IS NULL)
-          AND ${eligibleDrawRecheckRecord('r')}
+          AND ${eligibleDrawRecheckRecord('r', hasClosure)}
         ORDER BY r.id LIMIT ?`).bind(Date.now(), state.issueNo, state.cursorId ?? 0, state.upperId ?? 0, state.issueYear, LOTTERY_ID, limit + 1)
         .all<{ id: number; queueToken: string | null }>();
       const allIds = (idsResult.results ?? []).map((r) => r.id);
@@ -331,12 +336,16 @@ export async function recheckStoredDrawPage(db: Database, issue: AffectedDrawIss
     || !Number.isSafeInteger(afterRecordId) || afterRecordId < 0) throw new Error('invalid_draw_recheck_scope');
   const [draw] = await readStates(db, [issue]);
   if (!draw) throw new Error('draw_recheck_draw_missing');
-  const page = await db.prepare(`SELECT id FROM article_organizer_records WHERE issue_no=? AND id>?
-    ORDER BY id LIMIT 11`).bind(issue.issueNo, afterRecordId).all<{ id: number }>();
+  const visible = visibleOrganizerSeries('s', await hasOrganizerClosureView(db));
+  const page = await db.prepare(`SELECT r.id FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id
+    WHERE r.issue_no=? AND r.id>? AND ${visible} ORDER BY r.id LIMIT 11`)
+    .bind(issue.issueNo, afterRecordId).all<{ id: number }>();
   const ids = (page.results ?? []).map((row) => row.id);
   const hasMore = ids.length > 10;
   const through = ids[Math.min(ids.length, 10) - 1] ?? afterRecordId;
-  const summary = await reverifyAffectedDraws(db, ids.length ? [issue] : [], { recordRange: { after: afterRecordId, through } });
+  const summary = await reverifyAffectedDraws(db, ids.length ? [issue] : [], {
+    recordRange: ids.length ? { after: afterRecordId, through, ids: ids.slice(0, 10) } : undefined,
+  });
   const retry = summary.concurrentChanges > 0;
   return { summary, hasMore: retry || hasMore, retry,
     nextAfterRecordId: retry ? afterRecordId : hasMore ? through : null };
