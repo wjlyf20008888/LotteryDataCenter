@@ -1085,6 +1085,28 @@ export function adminScript(): Response {
     const stop = document.getElementById('draw-recheck-stop');
     const output = document.getElementById('draw-recheck-progress');
     const csrf = drawPanel.getAttribute('data-csrf') || '';
+    const retry = document.getElementById('draw-multiline-retry');
+    const retryStatus = document.getElementById('draw-multiline-status');
+    retry?.addEventListener('click', async () => {
+      retry.disabled = true;
+      let processed = 0, identities = 0, updates = 0, supplemental = 0, read = 0, written = 0;
+      try {
+        for (let batch = 1; batch <= 10; batch++) {
+          const response = await fetch('/api/admin/issues/recheck', { method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ mode: 'multiline_retry' }) });
+          const data = await response.json();
+          if (!response.ok || data.error) throw new Error(data.error || ('HTTP ' + response.status));
+          processed += data.processedRecords; identities += data.summary?.identityBackfilled ?? 0;
+          updates += data.summary?.updated ?? 0; supplemental += data.summary?.supplementalUpdated ?? 0;
+          read += data.usage.rowsRead; written += data.usage.rowsWritten;
+          retryStatus.textContent = '已处理 ' + processed + ' 条，补齐年份 ' + identities + ' 条，历史更新 ' + updates
+            + ' 条，补充核对 ' + supplemental + ' 条。D1 读取 ' + read + ' 行、写入 ' + written + ' 行。'
+            + (data.pendingRecords ? ' 队列仍有待处理记录。' : ' 本队列处理结束。');
+          if (!data.pendingRecords || !data.processedRecords || data.failedRecords) break;
+        }
+      } catch (error) { retryStatus.textContent += ' 已暂停：' + error.message + '。已完成的批次保留。'; }
+      finally { retry.disabled = false; }
+    });
     let busy = false, stopping = false, cursor = null;
     const storageKey = () => 'draw-recheck:' + select.value;
     const validCursor = (value) => value && Number.isSafeInteger(value.issueYear) && value.issueYear >= 2000 && value.issueYear <= 2100
@@ -1764,7 +1786,9 @@ function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string
       <label>开奖期号<select id="draw-recheck-issue">${options ? '<option value="all">最近十期全部</option>' + options : '<option value="">暂无可核对开奖</option>'}</select></label>
     <div class="actions"><button type="button" id="draw-recheck-start"${options ? '' : ' disabled'}>开始或继续核对</button>
       <button type="button" class="secondary" id="draw-recheck-reset">从头核对</button><button type="button" class="secondary" id="draw-recheck-stop" disabled>本页后暂停</button></div>
-    <p id="draw-recheck-progress" role="status" aria-live="polite">选择期号后开始核对。</p></section>`;
+    <p id="draw-recheck-progress" role="status" aria-live="polite">选择期号后开始核对。</p>
+    <div class="actions"><button type="button" class="secondary" id="draw-multiline-retry">处理多行证据待核对队列</button></div>
+    <p id="draw-multiline-status" role="status" aria-live="polite">只处理已标记的多行证据，最多十批。</p></section>`;
 }
 
 export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string, notice = ''): string {
