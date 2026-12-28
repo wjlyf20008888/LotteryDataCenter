@@ -1111,10 +1111,10 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
       const tracker = createD1UsageTracker(env.DB), started = new Date().toISOString();
       let status = 'failed';
       try {
-        const result = await consumeDrawRecheckQueue(tracker.db, { recordBudget: 100, reason: 'multiline_year_context_retry' });
+        const result = await consumeDrawRecheckQueue(tracker.db, { recordBudget: 20, reason: 'multiline_year_context_retry' });
         status = result.error ? 'failed' : result.pendingRecords ? 'partial' : 'completed';
         return jsonResponse({ processedRecords: result.processedRecords, pendingRecords: result.pendingRecords,
-          failedRecords: result.failedRecords, error: result.error, summary: result.summary ?? null,
+          failedRecords: result.failedRecords, error: result.error, failureCode: result.failureCode, summary: result.summary ?? null,
           usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 200, { 'cache-control': 'private, no-store' });
       } catch {
         return errorResponse('多行历史证据重核失败，已保留队列及重试状态。', 409);

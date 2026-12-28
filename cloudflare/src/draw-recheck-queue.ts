@@ -24,6 +24,17 @@ export function eligibleDrawRecheckRecord(alias: 'r', hasClosure = false): strin
 const leaseMs = 120_000;
 const maxAttempts = 5;
 
+// Return a bounded diagnostic category without exposing SQL, evidence or tokens.
+function recheckFailureCode(cause: unknown): string {
+  const message = cause instanceof Error ? cause.message : String(cause);
+  if (/quota|daily.*limit|rows.*limit/i.test(message)) return 'd1_quota';
+  if (/too many|exceed|limit|subrequest/i.test(message)) return 'runtime_limit';
+  if (/timeout|timed out|deadline/i.test(message)) return 'timeout';
+  if (/constraint|unique|foreign key/i.test(message)) return 'data_constraint';
+  if (/^draw_[a-z_]+$/.test(message)) return message;
+  return 'recheck_failed';
+}
+
 async function queueCounts(db: Database) {
   const row = await db.prepare(`SELECT
     COALESCE(sum(pending_count>0),0) AS remainingIssues,
@@ -52,6 +63,7 @@ export async function consumeDrawRecheckQueue(db: Database, options: { recordBud
   let processedRecords = 0;
   let summary: DrawReverificationSummary | undefined;
   let error = false;
+  let failureCode: string | null = null;
   if (rows.length) {
     const retry = new Set<number>();
     const completed = new Set<number>();
@@ -82,8 +94,9 @@ export async function consumeDrawRecheckQueue(db: Database, options: { recordBud
         for (const id of [...summary.recordBatch.processedIds, ...summary.recordBatch.missingIds]) completed.add(id);
         for (const id of summary.recordBatch.retryIds) retry.add(id);
       }
-    } catch {
+    } catch (cause) {
       error = true;
+      failureCode = recheckFailureCode(cause);
       for (const row of rows) retry.add(row.recordId);
       completed.clear();
     }
@@ -115,5 +128,5 @@ export async function consumeDrawRecheckQueue(db: Database, options: { recordBud
     .first<{ pendingCount: number; failedRecords: number; remainingIssues: number }>() ??
     { pendingCount: 0, failedRecords: 0, remainingIssues: 0 } : await queueCounts(db);
   return { summary, processedRecords, pendingRecords: counts.pendingCount > 0,
-    remainingIssues: counts.remainingIssues, failedRecords: counts.failedRecords, error };
+    remainingIssues: counts.remainingIssues, failedRecords: counts.failedRecords, error, failureCode };
 }

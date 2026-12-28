@@ -1092,17 +1092,20 @@ export function adminScript(): Response {
       retryStatus.textContent = '正在处理已标记的多行证据…';
       let processed = 0, identities = 0, updates = 0, supplemental = 0, read = 0, written = 0;
       try {
-        for (let batch = 1; batch <= 10; batch++) {
+        for (let batch = 1; batch <= 16; batch++) {
           const response = await fetch('/api/admin/issues/recheck', { method: 'POST', credentials: 'same-origin',
             headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ mode: 'multiline_retry' }) });
           const data = await response.json();
-          if (!response.ok || data.error) throw new Error(data.error || ('HTTP ' + response.status));
+          if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
           processed += data.processedRecords; identities += data.summary?.identityBackfilled ?? 0;
           updates += data.summary?.updated ?? 0; supplemental += data.summary?.supplementalUpdated ?? 0;
           read += data.usage.rowsRead; written += data.usage.rowsWritten;
           retryStatus.textContent = '已处理 ' + processed + ' 条，补齐年份 ' + identities + ' 条，历史更新 ' + updates
             + ' 条，补充核对 ' + supplemental + ' 条。D1 读取 ' + read + ' 行、写入 ' + written + ' 行。'
-            + (data.pendingRecords ? ' 队列仍有待处理记录。' : ' 本队列处理结束。');
+            + (data.error ? ' 已暂停，原因：' + (data.failureCode || 'recheck_failed') + '。'
+              : data.failedRecords ? ' 存在 ' + data.failedRecords + ' 条失败记录，请检查队列。'
+              : data.pendingRecords ? ' 队列仍有待处理记录。' : ' 本队列处理结束。');
+          if (data.error) break;
           if (!data.pendingRecords || !data.processedRecords || data.failedRecords) break;
         }
       } catch (error) { retryStatus.textContent += ' 已暂停：' + error.message + '。已完成的批次保留。'; }
@@ -1789,7 +1792,7 @@ function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string
       <button type="button" class="secondary" id="draw-recheck-reset">从头核对</button><button type="button" class="secondary" id="draw-recheck-stop" disabled>本页后暂停</button></div>
     <p id="draw-recheck-progress" role="status" aria-live="polite">选择期号后开始核对。</p>
     <div class="actions"><button type="button" class="secondary" id="draw-multiline-retry">处理多行证据待核对队列</button></div>
-    <p id="draw-multiline-status" role="status" aria-live="polite">只处理已标记的多行证据，最多十批。</p></section>`;
+    <p id="draw-multiline-status" role="status" aria-live="polite">只处理已标记的多行证据，每批20条，最多十六批。</p></section>`;
 }
 
 export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string, notice = ''): string {
