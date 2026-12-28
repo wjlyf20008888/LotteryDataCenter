@@ -375,7 +375,7 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
           AND EXISTS (SELECT 1 FROM article_organizer_series s JOIN sources src ON src.id=s.source_id
             LEFT JOIN articles a ON a.id=r.article_id AND a.source_id=s.source_id
             WHERE s.id=r.series_id AND s.recognition_status='recognized' AND COALESCE(a.lottery_id,src.lottery_id)=?)
-          AND EXISTS (SELECT 1 FROM draw_results d WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=?)`)
+          AND EXISTS (SELECT 1 FROM draw_results d WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=?) RETURNING id`)
         .bind(row.resolvedYear, `${row.resolvedYear}-${row.issueNo}`, new Date().toISOString(),
           row.id, row.seriesId, row.issueKey, row.issueYear, row.issueEpoch, row.issueNo, row.numbersJson, row.pickText,
           row.updatedAt, row.resolvedYear, row.resolvedYear, row.resolvedYear, LOTTERY_ID, LOTTERY_ID, row.resolvedYear, row.issueNo));
@@ -383,7 +383,7 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
     for (let start = 0; start < statements.length; start += 50) {
       for (const write of await db.batch(statements.slice(start, start + 50))) {
         if (!write.success) throw new Error('draw_identity_backfill_failed');
-        if (write.meta.changes === 1) result.updated++;
+        if (write.results?.length === 1) result.updated++;
         else result.concurrentChanges++;
       }
     }
@@ -598,7 +598,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             .bind(row.id, ...guardParams, ...timingParams) });
         } else {
           updates.push({ kind: 'original', statement: db.prepare(`UPDATE article_organizer_records AS r
-            SET verification_status=?,verified_hit_count=?,updated_at=? WHERE ${guard}`)
+            SET verification_status=?,verified_hit_count=?,updated_at=? WHERE ${guard} RETURNING id`)
             .bind(result.checkStatus, count, new Date().toISOString(), ...guardParams, ...timingParams) });
         }
       } else {
@@ -629,7 +629,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             expected_hit_count=excluded.expected_hit_count,collection_timing=excluded.collection_timing,source_unverified=excluded.source_unverified,
             record_updated_at=excluded.record_updated_at,series_updated_at=excluded.series_updated_at,
             draw_updated_at=excluded.draw_updated_at,article_id=excluded.article_id,article_collected_at=excluded.article_collected_at,
-            article_updated_at=excluded.article_updated_at,article_content_hash=excluded.article_content_hash,checked_at=excluded.checked_at`)
+            article_updated_at=excluded.article_updated_at,article_content_hash=excluded.article_content_hash,checked_at=excluded.checked_at RETURNING record_id`)
           .bind(LOTTERY_ID, row.resolvedYear, row.issueNo, result.drawScope, checkStatus, count, result.expectedHitCount,
             timing, Number(sourceUnverified), row.recordUpdatedAt, row.seriesUpdatedAt, row.drawUpdatedAt, row.articleId, row.articleCollectedAt,
             row.articleUpdatedAt, row.articleHash, now, ...guardParams,
@@ -645,7 +645,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     for (const [index, result] of results.entries()) {
       if (!result.success) throw new Error('draw_reverification_update_failed');
       if (batch[index].kind === 'cleanup') continue;
-      if (result.meta.changes === 1) {
+      if (result.results?.length === 1) {
         if (batch[index].kind === 'original') summary.updated++;
         else {
           summary.supplementalUpdated++;

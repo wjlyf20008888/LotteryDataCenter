@@ -53,7 +53,12 @@ function fixture() {
         if (statements.some((s) => s.query.includes('UPDATE draw_year_contexts SET'))) hook?.();
         sql.exec('BEGIN');
         try {
-          const result = statements.map((s) => ({ success: true, meta: { changes: Number(sql.prepare(s.query).run(...s.params).changes) } }));
+          const result = statements.map((s) => {
+            const before = Number(sql.prepare('SELECT total_changes() AS n').get()?.n);
+            const results = sql.prepare(s.query).all(...s.params);
+            const changes = Number(sql.prepare('SELECT total_changes() AS n').get()?.n) - before;
+            return { success: true, results, meta: { changes } };
+          });
           sql.exec('COMMIT');
           return result;
         } catch (e) { sql.exec('ROLLBACK'); throw e; }
@@ -67,6 +72,20 @@ function fixture() {
 }
 
 describe('draw sequence integration on migrated SQLite', () => {
+  it('publishes the returned context even when triggers add changes', async () => {
+    const f = fixture();
+    try {
+      f.sql.exec(`CREATE TABLE context_audit (record_id INTEGER);
+        CREATE TRIGGER audit_context_claim AFTER INSERT ON draw_year_contexts
+        BEGIN INSERT INTO context_audit VALUES(NEW.record_id),(NEW.record_id); END;
+        CREATE TRIGGER audit_context_update AFTER UPDATE ON draw_year_contexts
+        BEGIN INSERT INTO context_audit VALUES(NEW.record_id),(NEW.record_id); END;`);
+      await f.run();
+      expect(f.context()).toMatchObject({ token: 'ready', issue_year: 2026 });
+      expect(Number(f.sql.prepare('SELECT count(*) AS n FROM context_audit').get()?.n)).toBeGreaterThanOrEqual(4);
+    } finally { f.sql.close(); }
+  });
+
   it('rechecks legacy NULL dependencies and indexes every same-number ID, including the pending target', async () => {
     const f = fixture();
     try {

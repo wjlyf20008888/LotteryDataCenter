@@ -48,6 +48,7 @@ function fixture() {
   }
   let beforeBatch: (() => void) | undefined;
   let reads = 0;
+  const writes: Array<{ sql: string; changes: number; rows: number }> = [];
   const db = {
     prepare(sql: string) {
       return { bind(...params: SQLInputValue[]) { return { sql, params, async all() {
@@ -58,17 +59,43 @@ function fixture() {
       if (statements.some(({ sql }) => /(?:UPDATE article_organizer_records AS r|INSERT INTO article_organizer_draw_checks|DELETE FROM article_organizer_draw_checks)/u.test(sql))) beforeBatch?.();
       sqlite.exec('BEGIN');
       try {
-        const result = statements.map(({ sql, params }) => ({ success: true, meta: { changes: Number(sqlite.prepare(sql).run(...params).changes) } }));
+        const result = statements.map(({ sql, params }) => {
+          // D1 change metadata may include trigger writes. RETURNING only
+          // contains rows affected directly by the statement.
+          const before = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n);
+          const results = sqlite.prepare(sql).all(...params);
+          const changes = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n) - before;
+          writes.push({ sql, changes, rows: results.length });
+          return { success: true, results, meta: { changes } };
+        });
         sqlite.exec('COMMIT');
         return result;
       } catch (error) { sqlite.exec('ROLLBACK'); throw error; }
     },
   } as unknown as Pick<D1Database, 'prepare' | 'batch'>;
   const result = (id: number) => sqlite.prepare('SELECT verification_status,verified_hit_count,evidence_json,issue_year FROM article_organizer_records WHERE id=?').get(id);
-  return { sqlite, db, record, snapshot, addSnapshot, draw, result, reads: () => reads, onBatch: (fn: () => void) => { beforeBatch = fn; } };
+  return { sqlite, db, record, snapshot, addSnapshot, draw, result, writes, reads: () => reads, onBatch: (fn: () => void) => { beforeBatch = fn; } };
 }
 
 describe('affected draw reverification', () => {
+  it('counts the returned record once even when a trigger adds changes', async () => {
+    const f = fixture();
+    try {
+      const id = f.record();
+      f.draw(2026, 361);
+      f.sqlite.exec(`CREATE TABLE verification_audit (record_id INTEGER);
+        CREATE TRIGGER audit_verification AFTER UPDATE OF verification_status ON article_organizer_records
+        BEGIN INSERT INTO verification_audit VALUES(NEW.id),(NEW.id); END;`);
+      expect(await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }]))
+        .toMatchObject({ updated: 1, concurrentChanges: 0 });
+      expect(f.result(id)?.verification_status).toBe('verified_hit');
+      const write = f.writes.find((w) => w.sql.includes('SET verification_status='));
+      expect(write).toMatchObject({ rows: 1 });
+      expect(write!.changes).toBeGreaterThan(1);
+      expect(f.sqlite.prepare('SELECT count(*) AS n FROM verification_audit').get()?.n).toBe(2);
+    } finally { f.sqlite.close(); }
+  });
+
   it('limits sparse pages to exact record IDs, including year context writes', async () => {
     const f = fixture();
     try {

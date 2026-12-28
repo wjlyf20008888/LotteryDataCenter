@@ -44,10 +44,10 @@ async function writeCheckpoints(db: Database, rows: CheckpointRow[], token: stri
         AND (SELECT checked_at FROM draw_recheck_checkpoints WHERE issue_id=d.id) IS ?
       ON CONFLICT(issue_id) DO UPDATE SET draw_updated_at=excluded.draw_updated_at,
         corroboration_count=excluded.corroboration_count,corroboration_updated_at=excluded.corroboration_updated_at,
-        checked_at=excluded.checked_at`).bind(claiming ? 'checking' : row.updatedAt, row.evidenceCount, row.evidenceUpdatedAt,
+        checked_at=excluded.checked_at RETURNING issue_id`).bind(claiming ? 'checking' : row.updatedAt, row.evidenceCount, row.evidenceUpdatedAt,
       claiming ? token : new Date().toISOString(), row.id, row.updatedAt, row.evidenceCount, row.evidenceUpdatedAt,
       claiming ? row.checkpointAt : token)));
-  if (writes.some((result) => !result.success || result.meta.changes !== 1)) throw new Error('draw_recheck_checkpoint_changed');
+  if (writes.some((result) => !result.success || result.results?.length !== 1)) throw new Error('draw_recheck_checkpoint_changed');
 }
 
 /** Recheck already stored draws. Successful unchanged draws are skipped on sync.

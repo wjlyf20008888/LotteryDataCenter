@@ -6,6 +6,14 @@ type Database = Pick<D1Database, 'prepare' | 'batch'>;
 interface Issue { issueYear: number; issueNo: number }
 export interface RecordRange { after: number; through: number; ids?: readonly number[] }
 
+// D1's change metadata can include writes performed by triggers. RETURNING
+// identifies only the rows affected by this statement's compare-and-swap.
+function sameReturnedIds(rows: unknown[] | undefined, ids: readonly number[]): boolean {
+  if (!rows || rows.length !== ids.length) return false;
+  const returned = new Set(rows.map((row) => (row as { record_id?: number }).record_id));
+  return returned.size === ids.length && ids.every((id) => returned.has(id));
+}
+
 /** A page may contain sparse IDs. Restrict expensive evidence work to those
  * exact records instead of every record between its first and last ID. */
 export function recordIdsPredicate(range?: RecordRange): string {
@@ -173,14 +181,26 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
   const nos = JSON.stringify([...new Set(issues.map((i) => i.issueNo))]);
   let after = 0;
   for (;;) {
-    const candidates = await db.prepare(`SELECT r.id FROM article_organizer_records r
+    // Estimate the JSON payload before claiming a page. Evidence can repeat
+    // article bodies, so a fixed large row count can exceed the D1 row limit.
+    const candidates = await db.prepare(`SELECT r.id, 2*(4096+length(json_quote(coalesce(a.body_text,'')))+
+      coalesce((SELECT sum(2048+length(json_quote(coalesce(e.body_fragment,'')))+
+        length(json_quote(coalesce(e.raw_title,'')))+length(json_quote(coalesce(ea.body_text,''))))
+        FROM article_organizer_evidence_snapshots e LEFT JOIN articles ea ON ea.id=e.article_id
+        WHERE e.record_id=r.id),0)) AS estimated_size FROM article_organizer_records r
       JOIN article_organizer_series s ON s.id=r.series_id JOIN sources src ON src.id=s.source_id
       LEFT JOIN articles a ON a.id=r.article_id AND a.source_id=s.source_id
       WHERE r.id>? AND r.id<=? ${exactIds} AND r.mark='observed' AND r.issue_no IN (SELECT value FROM json_each(?)) AND ${visible}
         AND COALESCE(a.lottery_id,src.lottery_id)=? AND NOT EXISTS (
           SELECT 1 FROM draw_year_contexts c WHERE c.record_id=r.id AND c.token='ready' AND c.sequence_dependencies IS NOT NULL)
-      ORDER BY r.id LIMIT 10`).bind(Math.max(after, range?.after ?? 0), range?.through ?? Number.MAX_SAFE_INTEGER, nos, LOTTERY_ID).all<{ id: number }>();
-    const ids = (candidates.results ?? []).map((r) => r.id);
+      ORDER BY r.id LIMIT 50`).bind(Math.max(after, range?.after ?? 0), range?.through ?? Number.MAX_SAFE_INTEGER, nos, LOTTERY_ID).all<{ id: number; estimated_size: number }>();
+    const ids: number[] = [];
+    let estimated = 0;
+    for (const row of candidates.results ?? []) {
+      if (ids.length && estimated + row.estimated_size > 700_000) break;
+      ids.push(row.id);
+      estimated += row.estimated_size;
+    }
     if (ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) throw new Error('invalid_draw_context_record_id');
     if (!ids.length) break;
     after = ids[ids.length - 1];
@@ -188,8 +208,8 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
     const [claim] = await db.batch([db.prepare(`INSERT INTO draw_year_contexts(record_id,issue_year,snapshot_ids,token,sequence_dependencies)
       SELECT r.id,NULL,'[]',?,NULL FROM article_organizer_records r JOIN json_each(?) j ON r.id=j.value WHERE 1
       ON CONFLICT(record_id) DO UPDATE SET issue_year=NULL,snapshot_ids='[]',token=excluded.token,sequence_dependencies=NULL
-        WHERE draw_year_contexts.token<>'ready' OR draw_year_contexts.sequence_dependencies IS NULL`).bind(token, JSON.stringify(ids))]);
-    if (!claim.success || claim.meta.changes !== ids.length) throw new Error('draw_year_context_claim_changed');
+        WHERE draw_year_contexts.token<>'ready' OR draw_year_contexts.sequence_dependencies IS NULL RETURNING record_id`).bind(token, JSON.stringify(ids))]);
+    if (!claim.success || !sameReturnedIds(claim.results, ids)) throw new Error('draw_year_context_claim_changed');
 
     const recordSql = recordStateSql(ids, visible);
     const recordRead = await db.prepare(`SELECT ${recordSql} AS state`).bind().all<{ state: string }>();
@@ -281,8 +301,8 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
       snapshot_ids=(SELECT json_extract(j.value,'$[2]') FROM json_each(?) j WHERE json_extract(j.value,'$[0]')=record_id),
       sequence_dependencies=(SELECT json_extract(j.value,'$[3]') FROM json_each(?) j WHERE json_extract(j.value,'$[0]')=record_id),
       token=(SELECT json_extract(j.value,'$[4]') FROM json_each(?) j WHERE json_extract(j.value,'$[0]')=record_id)
-      WHERE token=? AND ${drawSql}=? AND ${evidenceSql}=? AND ${recordSql}=?`)
+      WHERE token=? AND ${drawSql}=? AND ${evidenceSql}=? AND ${recordSql}=? RETURNING record_id`)
       .bind(payload, payload, payload, payload, token, drawState, evidenceState, recordState)]);
-    if (!write.success || write.meta.changes !== ids.length) throw new Error('draw_year_context_changed');
+    if (!write.success || !sameReturnedIds(write.results, ids)) throw new Error('draw_year_context_changed');
   }
 }
