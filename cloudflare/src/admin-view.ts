@@ -1089,6 +1089,7 @@ export function adminScript(): Response {
     const retryStatus = document.getElementById('draw-multiline-status');
     retry?.addEventListener('click', async () => {
       retry.disabled = true;
+      retryStatus.textContent = '正在处理已标记的多行证据…';
       let processed = 0, identities = 0, updates = 0, supplemental = 0, read = 0, written = 0;
       try {
         for (let batch = 1; batch <= 10; batch++) {
@@ -1774,7 +1775,7 @@ export function drawRecheckPanel(csrf: string, search: URLSearchParams, rows: Ar
   return `<section class="panel"><h2>开奖同步与核对</h2><p class="muted">同步会访问开奖源。已保存开奖核对按期分组，使用本地记录；每次请求处理有界批次，失败后停止。</p>
     ${progress}<div class="actions"><form method="post" action="/admin/issues/sync">${csrfField(csrf)}<button type="submit">同步最近开奖并核对历史</button></form>
     ${form('start', '从最新一期开始核对')}${continuation}<a href="/admin/issues/diagnostics">检查开奖源连接</a></div>
-    <p class="muted">继续本批会使用服务端保存的进度。手动重试失败范围时仍受服务端退避限制。年份未确认的开奖不会自动归入任何年份。</p></section>` + drawRecheckPagePanel(rows, csrf);
+    <p class="muted">继续本批会使用服务端保存的进度。手动重试失败范围时仍受服务端退避限制。年份未确认的开奖不会自动归入任何年份。</p></section>` + drawRecheckPagePanel(rows, csrf) + '<script src="/admin/app.js" defer></script>';
 }
 
 function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string): string {
