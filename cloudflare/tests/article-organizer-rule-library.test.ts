@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { classifyOrganizerPrediction, normalizeOrganizerTitle } from '../src/article-organizer';
-import { buildDefaultRuleCatalog, buildNumberAttributeRows, canonicalGameplayName, RULE_LIBRARY_CATEGORIES, resolveFixedAttribute, type RuleCatalogEntry } from '../src/article-organizer-rule-library';
+import { buildDefaultRuleCatalog, buildNumberAttributeRows, canonicalGameplayName, RULE_LIBRARY_CATEGORIES, resolveFixedAttribute, projectLotteryManagerZodiac, lotteryManagerBaselineAttributes, type RuleCatalogEntry } from '../src/article-organizer-rule-library';
+import { recognizeOrganizerRuleShape, resolveOrganizerRuleShape, summarizeRuleImpact } from '../src/article-organizer-rule-recognition';
 
 describe('article organizer unified rule library', () => {
   it('declares the complete rule catalog without treating pending mappings as active', () => {
@@ -57,6 +58,9 @@ describe('article organizer unified rule library', () => {
     expect(excluded).toMatchObject({ gameplay: '号码', direction: '排除' });
     expect(canonicalGameplayName('杀码')).toBe('号码');
     expect(canonicalGameplayName('杀号码段')).toBe('号码段');
+    expect(canonicalGameplayName('前肖')).toBe('前后肖');
+    expect(canonicalGameplayName('生肖组合')).toBe('生肖号码组合');
+    expect(canonicalGameplayName('半单双')).toBe('大小单双');
   });
 
   it('recognizes fixed 合数单双 values without treating them as unknown gameplay', () => {
@@ -78,6 +82,62 @@ describe('article organizer unified rule library', () => {
     const result = classifyOrganizerPrediction('01至09段', '必杀特段', '361期必杀特段');
     expect(result).toMatchObject({ gameplay: '号码段', subPlay: '01至09段', direction: '排除', numbers: [] });
     expect(result.reason).toContain('号码段映射');
+  });
+
+  it('projects the reference zodiac cycle without confirming 2027', () => {
+    const baseline = projectLotteryManagerZodiac(2026);
+    expect(baseline.confirmed).toBe(true);
+    expect(baseline.rows).toHaveLength(49);
+    expect(baseline.rows[0].zodiac).toBe('马');
+    expect(baseline.rows[48].zodiac).toBe('马');
+    const candidate = projectLotteryManagerZodiac(2027);
+    expect(candidate.confirmed).toBe(false);
+    expect(candidate.rows[0].zodiac).toBe('待核验');
+    expect(lotteryManagerBaselineAttributes(2027)[0].values.生肖).toBe('待核验');
+    expect(lotteryManagerBaselineAttributes(2027)[0].statuses.生肖).toBe('pending_review');
+  });
+
+  it('keeps changing prediction values out of the stable rule key', () => {
+    const first = recognizeOrganizerRuleShape('前肖', '鼠', '某资料 第361期');
+    const second = recognizeOrganizerRuleShape('前肖', '羊', '某资料 第362期');
+    expect(first).toMatchObject({ gameplay: '前后肖', subPlay: '前肖', direction: '正选', status: 'pending_review' });
+    expect(second.stableKey).toBe(first.stableKey);
+    expect(first.values).toEqual(['鼠']);
+    expect(second.values).toEqual(['羊']);
+  });
+
+  it('recognizes exclusion, range, five-elements and zodiac-number shapes as pending', () => {
+    const excludedTail = recognizeOrganizerRuleShape('杀一尾', '狗', '某资料');
+    const segment = recognizeOrganizerRuleShape('必杀特段', '01至09段', '某资料');
+    const fiveElements = recognizeOrganizerRuleShape('五行', '金、木', '某资料');
+    const combination = recognizeOrganizerRuleShape('生肖号码组合', '鼠+07', '某资料');
+    expect(excludedTail).toMatchObject({ gameplay: '尾数', subPlay: '一尾', direction: '排除', status: 'recognized' });
+    expect(segment).toMatchObject({ gameplay: '号码段', subPlay: '号码段', direction: '排除', status: 'pending_review' });
+    expect(fiveElements).toMatchObject({ gameplay: '五行', subPlay: '五行', status: 'pending_review' });
+    expect(combination).toMatchObject({ gameplay: '生肖号码组合', subPlay: '生肖号码组合', status: 'pending_review' });
+    expect(segment.stableKey).not.toContain('01');
+    expect(combination.stableKey).not.toContain('鼠');
+  });
+
+  it('resolves fixed attributes and refuses unresolved mappings', () => {
+    const fixed = recognizeOrganizerRuleShape('合数', '3合', '某资料');
+    const fixedResolution = resolveOrganizerRuleShape(fixed);
+    expect(fixedResolution.status).toBe('resolved');
+    expect(fixedResolution.numbers).toEqual([3, 12, 21, 30]);
+    const pending = recognizeOrganizerRuleShape('前肖', '鼠', '某资料');
+    expect(resolveOrganizerRuleShape(pending).status).toBe('pending_review');
+  });
+
+  it('limits rule changes to matching stable shapes and reports pending shapes', () => {
+    const shapes = [
+      recognizeOrganizerRuleShape('前肖', '鼠', 'A'),
+      recognizeOrganizerRuleShape('五行', '金', 'B'),
+      recognizeOrganizerRuleShape('平码', '01、02', 'C'),
+    ];
+    const impact = summarizeRuleImpact({ ruleKey: 'builtin.五行', categoryKey: '五行' }, shapes);
+    expect(impact).toMatchObject({ ruleKey: 'builtin.五行', categoryKey: '五行' });
+    expect(impact.pendingStableKeys).toEqual(['五行|五行|正选']);
+    expect(impact.affectedStableKeys).toEqual([]);
   });
 
   it('does not apply pending title aliases to stable title grouping', () => {

@@ -1211,37 +1211,56 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const detailNotice = data.query?.number ? `<p class="notice success">正在查看号码 ${String(data.query.number).padStart(2, '0')} 的文章证据。</p>` : '';
     body = `<section class="panel table-wrap"><h2>${tab === 'history' ? '历史开奖核对' : '最近十期记录'}</h2><p class="muted">缺失期数保留为“缺失计入未中”，来源文章自称命中或准确不会覆盖真实开奖核对。当前预测不参与历史统计。</p>${detailNotice}<table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>期号</th><th>记录状态</th><th>预测内容</th><th>核对</th><th>命中数</th></tr></thead><tbody>${rows || '<tr><td colspan="9">暂无整理记录。</td></tr>'}</tbody></table></section>`;
   } else if (tab === 'frequency') {
+    const frequencyIssue = Number(data.frequencyIssue ?? data.currentIssue ?? 0);
+    const currentIssue = Number(data.currentIssue ?? 0);
+    const frequencyIssueNotice = frequencyIssue > 0 && currentIssue > 0 && frequencyIssue !== currentIssue
+      ? `<p class="notice" role="status">当前有效期为第${currentIssue}期，但该期尚未完成文章整理；以下显示最近已完成整理的第${frequencyIssue}期号码次数，不将上一期冒充当前期。</p>`
+      : '';
     const readySeries = data.series.filter((row) => Number(row.isReady ?? 0) === 1 && Number(row.realCount ?? 0) === 10 && Number(row.windowSpan ?? 0) === 10);
     const readyIds = new Set(readySeries.map((row) => Number(row.id ?? 0)));
     type FrequencyEntry = { seriesId: number; gameplay: string; subPlay: string; direction: string; number: number; count: number };
-    const entries: FrequencyEntry[] = data.frequency
-      .map((row) => ({ seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) }))
-      .filter((row) => readyIds.has(row.seriesId) && Number.isInteger(row.number) && row.number >= 1 && row.number <= 49 && Number.isInteger(row.count) && row.count > 0);
+    const entryByKey = new Map<string, FrequencyEntry>();
+    for (const row of data.frequency) {
+      const entry = { seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) };
+      if (!readyIds.has(entry.seriesId) || !Number.isInteger(entry.number) || entry.number < 1 || entry.number > 49 || !Number.isInteger(entry.count) || entry.count <= 0) continue;
+      const key = `${entry.seriesId}|${entry.gameplay}|${entry.subPlay}|${entry.direction}|${entry.number}`;
+      if (!entryByKey.has(key)) entryByKey.set(key, { ...entry, count: 1 });
+    }
+    const entries: FrequencyEntry[] = [...entryByKey.values()];
     const numberLink = (number: number, seriesId?: number): string => {
       const suffix = seriesId ? `&seriesId=${seriesId}` : '';
-      return `<a href="/admin/article-organizer?tab=records&number=${number}${suffix}">${number.toString().padStart(2, '0')}</a>`;
+      const issueSuffix = frequencyIssue ? `&issueNo=${frequencyIssue}` : '';
+      return `<a href="/admin/article-organizer?tab=records&number=${number}${suffix}${issueSuffix}" title="查看${frequencyIssue ? `第${frequencyIssue}期` : ''}期号${number.toString().padStart(2, '0')}的证据">${number.toString().padStart(2, '0')}</a>`;
     };
-    const bySeries = new Map<number, FrequencyEntry[]>();
-    for (const entry of entries) (bySeries.get(entry.seriesId) ?? (bySeries.set(entry.seriesId, []), bySeries.get(entry.seriesId)!)).push(entry);
-    const currentBySeries = new Map(data.currentPredictions.map((row) => [Number(row.seriesId), row]));
+    const frequencyNumbersBySeries = new Map<number, number[]>();
+    for (const entry of entries) {
+      const numbers = frequencyNumbersBySeries.get(entry.seriesId) ?? [];
+      if (!numbers.includes(entry.number)) numbers.push(entry.number);
+      frequencyNumbersBySeries.set(entry.seriesId, numbers);
+    }
+    const currentBySeries = new Map(data.currentPredictions
+      .filter((row) => !frequencyIssue || Number(row.issueNo) === frequencyIssue)
+      .map((row) => [Number(row.seriesId), row]));
     const seriesRows = readySeries.flatMap((series) => {
       const seriesId = Number(series.id ?? 0);
       const current = currentBySeries.get(seriesId);
       const numbers = organizerNumbers(current?.numbersJson);
-      if (!numbers.length) return [];
-      const groupedNumbers = `当期：${numbers.map((number) => numberLink(number, seriesId)).join('、')}`;
-      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&seriesId=${seriesId}">查看十期依据</a></td></tr>`];
+      const fallbackNumbers = frequencyNumbersBySeries.get(seriesId) ?? [];
+      const displayNumbers = numbers.length ? numbers : fallbackNumbers;
+      if (!displayNumbers.length) return [];
+      const groupedNumbers = `${frequencyIssue ? `第${frequencyIssue}期` : '已整理期'}：${displayNumbers.map((number) => numberLink(number, seriesId)).join('、')}`;
+      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&seriesId=${seriesId}${frequencyIssue ? `&issueNo=${frequencyIssue}` : ''}">查看十期依据</a></td></tr>`];
     }).join('');
     const aggregate = new Map<string, { gameplay: string; direction: string; subPlays: Set<string>; numbers: Map<number, number>; seriesIds: Map<number, Set<number>> }>();
     for (const entry of entries) {
       // Sub-play text is a prediction value (for example a specific zodiac or
       // head/tail). It must not split the gameplay aggregate into separate
       // rows. Keep it only as an explanatory label.
-      const key = `${entry.gameplay}|${entry.direction}`;
+      const key = `${entry.gameplay}|${entry.subPlay}|${entry.direction}`;
       const group = aggregate.get(key) ?? { gameplay: entry.gameplay, direction: entry.direction, subPlays: new Set<string>(), numbers: new Map<number, number>(), seriesIds: new Map<number, Set<number>>() };
       if (entry.subPlay) group.subPlays.add(entry.subPlay);
-      group.numbers.set(entry.number, (group.numbers.get(entry.number) ?? 0) + entry.count);
       (group.seriesIds.get(entry.number) ?? (group.seriesIds.set(entry.number, new Set<number>()), group.seriesIds.get(entry.number)!)).add(entry.seriesId);
+      group.numbers.set(entry.number, group.seriesIds.get(entry.number)?.size ?? 0);
       aggregate.set(key, group);
     }
     const aggregateRows = [...aggregate.values()].sort((a, b) => `${a.gameplay}|${a.direction}`.localeCompare(`${b.gameplay}|${b.direction}`, 'zh-Hans')).map((group) => {
@@ -1251,13 +1270,13 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       const subPlays = [...group.subPlays].sort((a, b) => a.localeCompare(b, 'zh-Hans')).join('、') || '—';
       return `<tr><td>${escapeHtml(group.gameplay)}</td><td>${escapeHtml(subPlays)}</td><td>${escapeHtml(group.direction)}</td><td>${groupedNumbers}</td></tr>`;
     }).join('');
-    const allCurrentCounts = new Map<number, number>();
-    for (const entry of entries) allCurrentCounts.set(entry.number, (allCurrentCounts.get(entry.number) ?? 0) + entry.count);
+    const allCurrentSeries = new Map<number, Set<number>>();
+    for (const entry of entries) (allCurrentSeries.get(entry.number) ?? (allCurrentSeries.set(entry.number, new Set<number>()), allCurrentSeries.get(entry.number)!)).add(entry.seriesId);
     const allNumberCells = Array.from({ length: 49 }, (_, index) => {
       const number = index + 1;
-      return `<span class="number-count"><a href="/admin/article-organizer?tab=records&number=${number}">${number.toString().padStart(2, '0')}</a>：${allCurrentCounts.get(number) ?? 0}</span>`;
+      return `<span class="number-count"><a href="/admin/article-organizer?tab=records&number=${number}${frequencyIssue ? `&issueNo=${frequencyIssue}` : ''}" title="查看${frequencyIssue ? `第${frequencyIssue}期` : ''}期号${number.toString().padStart(2, '0')}的证据">${number.toString().padStart(2, '0')}</a>：${allCurrentSeries.get(number)?.size ?? 0}</span>`;
     }).join('　');
-    body = `<section class="panel table-wrap"><h2>当期号码次数（第${Number(data.currentIssue ?? 0)}期）</h2><p class="muted">仅统计当前有效期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>当期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的当期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>当期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同当期系列数量；点击号码可查看对应当期证据。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的当期十期资料。</td></tr>'}</tbody></table><h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p></section>`;
+    body = `${frequencyIssueNotice}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>当期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的当期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>当期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同当期系列数量；点击号码可查看对应当期证据。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的当期十期资料。</td></tr>'}</tbody></table><h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p></section>`;
   } else {
     const query = data.query?.q ?? '';
     const selectionHeader = tab === 'overview' ? '<th>选择</th>' : '';
@@ -1268,7 +1287,9 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       const currentNumbers = organizerNumbers(current?.numbersJson).map((number) => number.toString().padStart(2, '0')).join('、');
       const currentContent = [current?.pickText ? String(current.pickText) : '', currentNumbers ? `号码：${currentNumbers}` : ''].filter(Boolean).join('；') || '—';
       const seriesLink = `<a href="/admin/article-organizer?tab=records&seriesId=${Number(row.id ?? 0)}">${escapeHtml(row.title)}</a>`;
-      const hitRate = Number.isFinite(Number(row.hitRate)) ? `${Number(row.hitRate).toFixed(1)}%` : '—';
+      const hitRate = row.hitRate === null || row.hitRate === undefined || row.hitRate === ''
+        ? '待核验'
+        : Number.isFinite(Number(row.hitRate)) ? `${Number(row.hitRate).toFixed(1)}%` : '待核验';
       return `<tr>${selectionRows(row)}<td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${seriesLink}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)}</td><td>${escapeHtml(currentContent)}</td><td>${escapeHtml(row.direction)}</td><td>${row.windowSpan ?? 0}</td><td>${row.realCount ?? 0}</td><td>${row.gapCount ?? 0}</td><td>${row.hitCount ?? 0}</td><td>${row.missCount ?? 0}</td><td>${hitRate}</td><td>${Number(row.isReady ?? 0) ? '可统计' : organizerStatus(row.recognitionStatus)}</td><td>${escapeHtml(row.reason ?? '—')}</td></tr>`;
     }).join('');
     const deletePanel = tab === 'overview' ? `<form id="organizer-delete-form" class="inline-form" method="post" action="/admin/article-organizer/delete" onsubmit="return confirm('确认删除所选整理系列？原始文章不会删除。')">${csrfField(csrf)}<button class="danger" type="submit">物理删除选中系列</button></form>` : '';
@@ -1286,6 +1307,18 @@ export function settingsContent(session: AdminSession): string {
   }).format(new Date(session.expiresAt * 1_000));
   return `<section class="panel"><dl><dt>当前管理员</dt><dd>${escapeHtml(session.username)}</dd>
     <dt>会话到期（北京时间）</dt><dd>${escapeHtml(expiry)}</dd></dl></section>`;
+}
+
+export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string, notice = ''): string {
+  const tableRows = rows.map((row) => {
+    let numbers = '—';
+    try {
+      const parsed = JSON.parse(String(row.numbersJson ?? '')) as unknown;
+      numbers = Array.isArray(parsed) ? parsed.map((value) => String(value).padStart(2, '0')).join('、') : '—';
+    } catch { /* keep malformed source data visible as an audit row */ }
+    return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}</td><td>${escapeHtml(numbers)}</td><td>${escapeHtml(row.status ?? 'unknown')}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
+  }).join('');
+  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">D1中已确认的开奖记录只用于历史核对。备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝，不会伪造结果。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>状态</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="5">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;
 }
 
 export function adminStylesheet(): Response {

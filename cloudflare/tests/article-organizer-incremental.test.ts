@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
-import { deleteOrganizerSeries, organizeArticles } from '../src/article-organizer';
+import { classifyOrganizerPrediction, deleteOrganizerSeries, organizeArticles } from '../src/article-organizer';
 import { backfillOrganizerEvidenceSnapshots, ensureOrganizerEvidenceSnapshotsForArticles } from '../src/article-organizer-snapshots';
 import { purgeArchiveDate } from '../src/lifecycle';
 
@@ -52,6 +52,14 @@ describe('article organizer incremental persistence', () => {
     return Number(result?.id);
   }
 
+  it('uses the shared recognizer for a newly recognized shape while keeping pending mappings explicit', () => {
+    const classification = classifyOrganizerPrediction('红蓝', '波色提示', '自定义资料');
+    expect(classification.gameplay).toBe('波色');
+    expect(classification.direction).toBe('正选');
+    expect(classification.numbers).toEqual([]);
+    expect(classification.reason).toContain('波色映射规则未核验');
+  });
+
   it('backfills durable snapshots in resumable batches and blocks deletion on failure', async () => {
     const organized = await organizeArticles(env, 'manual');
     expect(organized.completed).toBe(true);
@@ -98,6 +106,9 @@ describe('article organizer incremental persistence', () => {
     const noChange = await organizeArticles(env, 'manual');
     expect(noChange.completed).toBe(true);
     expect(noChange.seriesCount).toBe(2);
+    expect(Number(noChange.changeSummary?.skippedSeries ?? 0)).toBeGreaterThan(0);
+    expect(Number(noChange.changeSummary?.skippedSeries ?? 0)).toBeLessThanOrEqual(noChange.seriesCount);
+    expect(Number(noChange.rowsWritten ?? 0)).toBeLessThanOrEqual(Number(first.rowsWritten ?? 0));
     const afterNoChange = await env.DB.prepare('SELECT id,updated_at AS updatedAt FROM article_organizer_series ORDER BY id').all<{ id: number; updatedAt: string }>();
     expect(afterNoChange.results?.map((row) => row.id)).toEqual(before.results?.map((row) => row.id));
 
@@ -112,6 +123,7 @@ describe('article organizer incremental persistence', () => {
     expect(preserved?.updatedAt).toBe(unaffected?.updatedAt);
     const changed = after.results?.find((row) => row.seriesKey.includes('增量系列'));
     expect(changed?.id).toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.id);
+    expect(changed?.seriesKey).toBe(before.results?.find((row) => row.seriesKey.includes('增量系列'))?.seriesKey);
     const frequency = await env.DB.prepare(`SELECT f.number,f.count FROM article_organizer_frequency f JOIN article_organizer_series s ON s.id=f.series_id WHERE s.series_key LIKE '%增量系列%' AND f.number IN (5,13,3,7) ORDER BY f.number`).all<{ number: number; count: number }>();
     // 5尾 belongs to the current prediction and must not inflate the
     // historical frequency table; 7尾 is the historical evidence.
@@ -119,6 +131,10 @@ describe('article organizer incremental persistence', () => {
     expect(frequency.results?.some((row) => Number(row.number) === 7 && Number(row.count) > 0)).toBe(true);
     const current = await env.DB.prepare(`SELECT r.pick_text AS pickText,r.mark FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id WHERE s.series_key LIKE '%增量系列%' AND r.issue_no=356`).first<{ pickText: string; mark: string }>();
     expect(current).toMatchObject({ pickText: '5尾', mark: 'prediction' });
+    const duplicateSnapshots = await env.DB.prepare(`SELECT COUNT(*) AS count FROM (
+      SELECT record_id,evidence_hash FROM article_organizer_evidence_snapshots GROUP BY record_id,evidence_hash HAVING COUNT(*)>1
+    )`).first<{ count: number }>();
+    expect(Number(duplicateSnapshots?.count ?? 0)).toBe(0);
   });
 
   it('keeps organizer history when the raw article is deleted', async () => {

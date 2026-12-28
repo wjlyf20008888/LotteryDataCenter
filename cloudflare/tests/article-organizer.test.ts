@@ -44,12 +44,17 @@ describe('article organizer rules', () => {
     const data = {
       currentIssue: 356,
       lastRun: null,
-      series: [{ id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' }],
+      series: [
+        { id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' },
+        { id: 8, sourceName: '来源', columnName: '栏目', title: '系列标题二', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 21, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' },
+      ],
       records: [],
       frequency: [
         { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 1, count: 2 },
         { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 11, count: 2 },
         { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 21, count: 1 },
+        { seriesId: 8, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 1, count: 1 },
+        { seriesId: 8, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 11, count: 1 },
       ],
       rules: [],
       currentPredictions: [],
@@ -63,6 +68,26 @@ describe('article organizer rules', () => {
     expect(html).toContain('11');
     expect(html).toContain('21');
     expect(html).toContain('seriesId=7');
+  });
+
+  it('shows the latest organized issue when the control-plane issue has not been organized yet', () => {
+    const data = {
+      currentIssue: 356,
+      frequencyIssue: 355,
+      lastRun: null,
+      series: [{ id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '尾数', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' }],
+      records: [],
+      frequency: [{ seriesId: 7, gameplay: '尾数', subPlay: '一尾', direction: '正选', number: 7, count: 1 }],
+      rules: [],
+      currentPredictions: [{ seriesId: 7, issueNo: 355, pickText: '7尾', numbersJson: '[7,17,27,37,47]' }],
+      automaticEnabled: false,
+      scopeStats: { rawMaterials: 1, validTextMaterials: 1, excludedImageMaterials: 0, excludedCommentMaterials: 0, recognizedGameplayCount: 1, seriesCount: 1, readySeriesCount: 1, insufficientSeriesCount: 0, pendingRecognitionSeriesCount: 0 },
+    } as OrganizerData;
+    const html = articleOrganizerContent(data, 'csrf-fixture', 'frequency');
+    expect(html).toContain('当前有效期为第356期');
+    expect(html).toContain('最近已完成整理的第355期');
+    expect(html).toContain('号码次数（第355期）');
+    expect(html).toContain('7尾');
   });
 
   it('keeps a ten-issue window, records missing periods, and excludes the current prediction from verification', () => {
@@ -148,15 +173,28 @@ describe('article organizer rules', () => {
     expect(result.records[1].verifiedHitCount).toBe(1);
   });
 
-  it('uses the seventh draw number for positioned 平特肖/平特尾 predictions', () => {
+  it('applies exclusion direction as a no-hit condition and preserves conflicts', () => {
+    const excluded = article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀一尾');
+    const draws = new Map([[355, [1, 2, 3, 5, 6, 8, 49]]]);
+    const [result] = organizeArticleRecords([excluded], 356, [], draws);
+    expect(result.records[1].verificationStatus).toBe('verified_hit');
+    expect(result.records[1].verifiedHitCount).toBe(0);
+
+    const conflicting = article(3, 356, [[356, '3尾'], [355, '7尾']], 39, '【同系列资料】');
+    const conflictingAgain = article(4, 355, [[355, '8尾'], [354, '4尾']], 39, '【同系列资料】');
+    const [conflictResult] = organizeArticleRecords([conflicting, conflictingAgain], 356, [], new Map([[355, [7, 18, 22, 31, 40, 45, 49]]]));
+    expect(conflictResult.records.find((record) => record.issueNo === 355)?.verificationStatus).toBe('conflict');
+  });
+
+  it('does not guess a draw scope for positioned 平特肖/平特尾 predictions', () => {
     const current = article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '【样例】平特一尾');
     const draws = new Map([[355, {
       regularNumbers: [1, 2, 3, 4, 5, 6], specialNumber: 47,
       allNumbers: [1, 2, 3, 4, 5, 6, 47], positioned: true,
     }]]);
     const [result] = organizeArticleRecords([current], 356, [], draws);
-    expect(result.records[1].verificationStatus).toBe('verified_hit');
-    expect(result.records[1].verifiedHitCount).toBe(1);
+    expect(result.records[1].verificationStatus).toBe('unverified');
+    expect(result.records[1].verifiedHitCount).toBeUndefined();
   });
 
   it('keeps current prediction numbers out of historical frequency counts', () => {
@@ -220,5 +258,9 @@ describe('article organizer rules', () => {
     expect(overviewHtml).toContain('完整度');
     expect(overviewHtml).toContain('命中');
     expect(overviewHtml).toContain('66.7%');
+
+    const noSampleHtml = articleOrganizerContent({ ...data, series: [{ ...data.series[0], hitCount: 0, missCount: 0, hitRate: null }] }, 'csrf-fixture', 'overview');
+    expect(noSampleHtml).toContain('待核验');
+    expect(noSampleHtml).not.toContain('0.0%');
   });
 });

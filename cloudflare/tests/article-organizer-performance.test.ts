@@ -159,9 +159,26 @@ describe('article organizer local resource regression', () => {
     const deleted = await measure(env, 'delete_10');
     expect(deleted.completed).toBe(true);
     expect(deleted.rowsRead).toBeLessThan(first.rowsRead);
+    const beforeSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
     await env.DB.prepare(`UPDATE collection_issue_state SET issue_no=357,latest_draw_issue=356,effective_at=?,updated_at=? WHERE lottery_id='new_macau_mark_six'`).bind(nowIso(), nowIso()).run();
     const issueSwitch = await measure(env, 'current_issue_switch');
     expect(issueSwitch.completed).toBe(true);
+    expect(issueSwitch.queries).toBeLessThan(first.queries);
+    expect(issueSwitch.rowsRead).toBeLessThan(first.rowsRead);
+    expect(issueSwitch.rowsWritten).toBeLessThan(first.rowsWritten);
+    const afterSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
+    const idsBefore = new Map((beforeSwitch.results ?? []).map((row) => [row.seriesKey, Number(row.id)]));
+    for (const row of afterSwitch.results ?? []) {
+      expect(idsBefore.get(row.seriesKey)).toBe(Number(row.id));
+    }
+    const duplicateRecords = await env.DB.prepare(`SELECT COUNT(*) AS count FROM (
+      SELECT series_id,issue_key FROM article_organizer_records GROUP BY series_id,issue_key HAVING COUNT(*)>1
+    )`).first<{ count: number }>();
+    expect(Number(duplicateRecords?.count ?? 0)).toBe(0);
+    const duplicateSnapshots = await env.DB.prepare(`SELECT COUNT(*) AS count FROM (
+      SELECT record_id,evidence_hash FROM article_organizer_evidence_snapshots GROUP BY record_id,evidence_hash HAVING COUNT(*)>1
+    )`).first<{ count: number }>();
+    expect(Number(duplicateSnapshots?.count ?? 0)).toBe(0);
     const page = await measurePage(env);
     const titlesPage = await measurePage(env, new URLSearchParams('tab=titles'), 'organizer_titles_page');
     const recordsPage = await measurePage(env, new URLSearchParams('tab=records&seriesId=1'), 'organizer_records_page');

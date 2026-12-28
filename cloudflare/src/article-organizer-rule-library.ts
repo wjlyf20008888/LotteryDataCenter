@@ -67,6 +67,66 @@ export interface NumberAttributeRow {
   statuses: Record<string, RuleCatalogStatus>;
 }
 
+/** Normalize rule labels while preserving separators that carry value boundaries. */
+export function normalizeRuleText(value: string): string {
+  return value.normalize('NFKC')
+    .replace(/[碼玛瑪]/g, '码')
+    .replace(/殺/g, '杀')
+    .replace(/俏/g, '肖')
+    .replace(/頭/g, '头')
+    .replace(/單/g, '单')
+    .replace(/雙/g, '双')
+    .replace(/[龍馬雞豬]/g, (char) => '龙马鸡猪'['龍馬雞豬'.indexOf(char)] ?? char)
+    .replace(/\s+/g, '')
+    .trim();
+}
+
+/** LotteryManager NumberAttributeEngine projection. Only the 2026 baseline
+ * is confirmed by that project. Dates and issue boundaries require source review. */
+export function projectLotteryManagerZodiac(year: number): {
+  confirmed: boolean; rows: Array<{ number: number; zodiac: string; animalKind: string }>;
+} {
+  if (!Number.isInteger(year) || year < 1900 || year > 2200) throw new RangeError('年份超出范围');
+  if (year !== 2026) {
+    return {
+      confirmed: false,
+      rows: Array.from({ length: 49 }, (_, i) => ({ number: i + 1, zodiac: '待核验', animalKind: '待核验' })),
+    };
+  }
+  const cycle = [...'鼠牛虎兔龙蛇马羊猴鸡狗猪'];
+  const domestic = new Set([...'牛马羊鸡狗猪']);
+  const mod = (n: number) => ((n % 12) + 12) % 12;
+  return {
+    confirmed: year === 2026,
+    rows: Array.from({ length: 49 }, (_, i) => {
+      const zodiac = cycle[mod(6 + year - 2026 - i)];
+      return { number: i + 1, zodiac, animalKind: domestic.has(zodiac) ? '家禽' : '野兽' };
+    }),
+  };
+}
+
+/** Read-only reference projection for comparison and integration. No database writes. */
+export function lotteryManagerBaselineAttributes(year: number): NumberAttributeRow[] {
+  const zodiac = projectLotteryManagerZodiac(year);
+  if (!zodiac.confirmed) return buildNumberAttributeRows([], year);
+  const red = new Set([1, 2, 7, 8, 12, 13, 18, 19, 23, 24, 29, 30, 34, 35, 40, 45, 46]);
+  const blue = new Set([3, 4, 9, 10, 14, 15, 20, 25, 26, 31, 36, 37, 41, 42, 47, 48]);
+  return zodiac.rows.map(({ number, zodiac: animal, animalKind }) => {
+    const wave = red.has(number) ? '红' : blue.has(number) ? '蓝' : '绿';
+    const size = number <= 24 ? '小' : '大';
+    const parity = number % 2 ? '单' : '双';
+    const values: Record<string, string> = {
+      生肖: animal, 家禽野兽: animalKind, 波色: `${wave}波`, 大小: size, 单双: parity,
+      头数: String(Math.floor(number / 10)), 尾数: String(number % 10),
+      合数: String(Math.floor(number / 10) + number % 10),
+      合数单双: resolveFixedAttribute('合数单双', number)!, 半波: wave + parity,
+      波色大小: wave + size, 半半波: wave + size + parity, 大小单双: size + parity,
+    };
+    const statuses = Object.fromEntries(Object.keys(values).map(key => [key, zodiac.confirmed ? 'verified' : 'pending_review'])) as Record<string, RuleCatalogStatus>;
+    return { number, values, statuses };
+  });
+}
+
 /**
  * Resolve an article value only from an enabled, verified rule row.  An empty
  * result is different from an unresolved result: callers must keep unresolved
@@ -108,7 +168,7 @@ function valueLookup(entries: readonly RuleCatalogEntry[]): Map<string, RuleCata
   const map = new Map<string, RuleCatalogEntry>();
   for (const entry of entries) {
     if (!entry.isEnabled || entry.effectiveYear == null) continue;
-  if (entry.number != null) map.set(`${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`, entry);
+    if (entry.number != null) map.set(`${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`, entry);
   }
   return map;
 }
@@ -155,14 +215,18 @@ export function buildDefaultRuleCatalog(): RuleCatalogEntry[] {
 }
 
 export function canonicalGameplayName(gameplay: string): string {
-  const value = gameplay.trim();
+  const value = normalizeRuleText(gameplay).replace(/[·・]/g, '');
   const aliases: Record<string, string> = {
-    '平特肖': '生肖', '杀肖': '生肖', '生肖加码': '生肖',
-    '平特尾': '尾数', '杀尾': '尾数',
+    '平特肖': '生肖', '平肖': '生肖', '正肖': '生肖', '一肖': '生肖', '杀肖': '生肖', '杀一肖': '生肖', '生肖加码': '生肖',
+    '平特尾': '尾数', '平尾': '尾数', '正尾': '尾数', '特尾': '尾数', '一尾': '尾数', '杀尾': '尾数', '杀一尾': '尾数',
     '杀头数': '头数', '头数单双': '头数',
     '杀码': '号码', '号码直列': '号码', '平码直列': '号码', '平码组合': '号码', '不中': '号码',
-    '杀号码段': '号码段', '杀合数': '合数', '杀单双': '单双', '杀大小': '大小',
-    '杀码波色': '波色', '杀五行': '五行', '杀前后肖': '前后肖', '杀家禽野兽': '家禽野兽',
+    '号段': '号码段', '特段': '号码段', '号码分段': '号码段', '杀号码段': '号码段',
+    '杀合数': '合数', '杀单双': '单双', '杀大小': '大小',
+    '杀码波色': '波色', '单波': '波色', '双波': '波色', '杀五行': '五行', '五行组合': '五行', '五行单双': '五行',
+    '杀前后肖': '前后肖', '前肖': '前后肖', '后肖': '前后肖',
+    '杀家禽野兽': '家禽野兽', '生肖组合': '生肖号码组合', '生肖号码': '生肖号码组合', '肖码组合': '生肖号码组合',
+    '大小单双': '大小单双', '半单双': '大小单双',
   };
   return aliases[value] ?? value;
 }

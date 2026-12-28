@@ -1,4 +1,4 @@
-import { beijingDate, beijingDayUtcRange, nowIso, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
+import { beijingDate, beijingDayUtcRange, nowIso, LOTTERY_ID, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
 import { cleanupArchiveDate, cleanupExpiredArchives, forceWithdraw } from './lifecycle';
@@ -20,9 +20,11 @@ import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, org
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
+import { parseDrawNumbersJson } from './lottery-verification';
+import { parseManualDrawImport } from './lottery-draw-source';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, commentAdminContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
+  articleOrganizerContent, commentAdminContent, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -465,6 +467,33 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/issues/import') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded', 64 * 1024);
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const imported = parseManualDrawImport(form.get('payload') ?? '');
+    const errors = [...imported.errors];
+    const statements = imported.rows.flatMap((row) => {
+      const issueNo = Number(row.issueNo);
+      const drawDate = typeof row.drawDate === 'string' ? row.drawDate.trim() : '';
+      const parsed = parseDrawNumbersJson(row.numbersJson);
+      const status = String(row.status ?? 'confirmed');
+      if (!Number.isSafeInteger(issueNo) || issueNo <= 0 || !drawDate || status !== 'confirmed' || parsed.status !== 'confirmed' || !parsed.positioned) {
+        errors.push(`第${issueNo || '?'}期缺少可靠日期或严格7位开奖号码，已跳过`);
+        return [];
+      }
+      const now = nowIso();
+      return [env.DB.prepare(`INSERT INTO issues(lottery_id,issue_no,draw_date,numbers_json,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?) ON CONFLICT(lottery_id,issue_no) DO UPDATE SET draw_date=excluded.draw_date,numbers_json=excluded.numbers_json,status=excluded.status,updated_at=excluded.updated_at`)
+        .bind(LOTTERY_ID, issueNo, drawDate, JSON.stringify(parsed.orderedNumbers), 'confirmed', now, now)];
+    });
+    if (statements.length) await env.DB.batch(statements);
+    const params = new URLSearchParams({ imported: String(statements.length), failed: String(errors.length) });
+    if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
+    return redirect(`/admin/issues?${params.toString()}`);
+  }
   if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -716,6 +745,17 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       content = collectionContent(rows.results ?? [], csrf, taskDeleteNotice);
       break;
     }
+    case '/admin/issues': {
+      const rows = await env.DB.prepare(`SELECT issue_no AS issueNo,draw_date AS drawDate,numbers_json AS numbersJson,status,updated_at AS updatedAt
+        FROM issues WHERE lottery_id=? ORDER BY issue_no DESC,id DESC LIMIT 50`).bind(LOTTERY_ID).all<Record<string, unknown>>();
+      const imported = Number(url.searchParams.get('imported') ?? 0);
+      const failed = Number(url.searchParams.get('failed') ?? 0);
+      const notice = url.searchParams.has('imported')
+        ? `开奖资料导入完成：更新 ${Number.isFinite(imported) ? imported : 0} 条，拒绝 ${Number.isFinite(failed) ? failed : 0} 条${url.searchParams.get('error') ? `；${url.searchParams.get('error')}` : ''}`
+        : '';
+      content = issuesContent(rows.results ?? [], csrf, notice);
+      break;
+    }
     case '/admin/comments': {
       const commentQuery = parseCommentListQuery(url.searchParams);
       const cleanupId = url.searchParams.get('cleanupId');
@@ -793,9 +833,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     }
     case '/admin/settings': content = settingsContent(session); break;
     default: {
-      const [query, emptyMessage] = moduleStatus[page.path];
-      const row = await env.DB.prepare(query).first();
-      content = moduleStatusContent(row !== null, emptyMessage);
+      content = moduleStatusContent(false, '后台页面不可用。');
       break;
     }
   }
