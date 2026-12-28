@@ -59,8 +59,8 @@ function seedLegacyCases(sqlite: DatabaseSync) {
     (id,series_id,issue_no,issue_key,issue_year,mark,numbers_json,pick_text,source_label,evidence_json,updated_at)
     VALUES(?,?,?,?,?,'observed','[49]','49','特码','{}','t')`);
   const snapshot = sqlite.prepare(`INSERT INTO article_organizer_evidence_snapshots
-    (id,record_id,source_id,column_id,issue_key,issue_no,issue_year,raw_title,pick_text,numbers_json,direction,evidence_hash,captured_at)
-    VALUES(?,?,?,1,?,?,?,'title',?,?,'正选',?,?)`);
+    (id,record_id,source_id,column_id,issue_key,issue_no,issue_year,raw_title,body_fragment,pick_text,numbers_json,direction,evidence_hash,captured_at)
+    VALUES(?,?,?,1,?,?,?,'title',?,?,?,'正选',?,?)`);
   const cases: Array<[number, number, number | null, number]> = [
     [1, 361, null, 1], // Consistent legacy year with matching evidence.
     [2, 361, null, 1], // Conflicting explicit years.
@@ -81,12 +81,13 @@ function seedLegacyCases(sqlite: DatabaseSync) {
   let sid = 0;
   const add = (recordId: number, no: number, year: number | null, pick = '49', sourceId = 1, date = '2026-12-20T00:00:00Z') => {
     sid++;
-    snapshot.run(sid, recordId, sourceId, `issue-${no}`, no, year, pick, '[49]', `hash-${sid}`, date);
+    snapshot.run(sid, recordId, sourceId, `issue-${no}`, no, year, year === null ? '' : `${year}年${no}期`, pick, '[49]', `hash-${sid}`, date);
   };
   add(1, 361, 2026);
   add(2, 361, 2026); add(2, 361, 2025);
   add(3, 361, 2026, 'different');
-  add(5, 361, null);
+  add(5, 361, 2026, '49', 1, '2026-12-20 00:00:00');
+  add(6, 361, 2025);
   add(7, 361, 2026, '49', 1, '2026-12-28T00:00:00Z');
   add(8, 361, 2024);
   add(10, 360, 2025, '49', 1, '2025-12-20T00:00:00Z');
@@ -123,7 +124,7 @@ describe('draw reverification candidate query', () => {
       expect(optimized).toEqual(rows(originalQuery(query)));
       expect(optimized.map((row) => [row.id, row.resolvedYear, row.timingSnapshotId])).toEqual([
         [1, 2026, 1], [2, null, null], [3, null, null], [4, null, null],
-        [5, 2026, 5], [7, 2026, null], [10, 2025, 8], [11, null, null],
+        [5, 2026, null], [7, 2026, null], [10, 2025, 9], [11, null, null],
       ]);
     } finally { sqlite.close(); }
   });

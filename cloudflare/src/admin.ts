@@ -19,16 +19,17 @@ import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCl
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
-import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
+import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
 import { probeDrawFeeds } from './draw-feed-diagnostics';
 import { persistDrawResult } from './draw-persistence';
-import { reverifyAffectedDraws } from './draw-reverification';
+import { resolveDrawCorroboration, reverifyAffectedDraws } from './draw-reverification';
+import { recheckStoredDraws } from './draw-recheck';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, commentAdminContent, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
+  articleOrganizerContent, filterOrganizerSeriesStatistics, organizerStatisticFilters, commentAdminContent, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -475,6 +476,33 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (request.method !== 'GET') return methodNotAllowed('GET');
     return jsonResponse(await probeDrawFeeds({ latestUrl: env.CURRENT_ISSUE_API_URL }), 200, { 'cache-control': 'private, no-store' });
   }
+  if (path === '/admin/issues/recheck') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const started = new Date().toISOString();
+    const tracker = createD1UsageTracker(env.DB);
+    let status = 'failed';
+    let detail: Record<string, unknown> = {};
+    try {
+      const rows = await tracker.db.prepare(`SELECT issue_year AS issueYear,issue_no AS issueNo FROM issues
+        WHERE lottery_id=? AND issue_year BETWEEN 2000 AND 2100 AND issue_no BETWEEN 1 AND 9999
+        ORDER BY issue_year DESC,issue_no DESC LIMIT 10`).bind(LOTTERY_ID).all<{ issueYear: number; issueNo: number }>();
+      const result = await recheckStoredDraws(tracker.db, rows.results ?? [], true);
+      status = 'completed';
+      detail = { checkedIssues: result.checkedIssues, skippedIssues: result.skippedIssues, updated: result.updated,
+        corroboratedIssues: result.corroboratedIssues, conflictingCorroborationIssues: result.conflictingCorroborationIssues };
+      const usage = summarizeD1Usage(tracker.results);
+      const summary = `已核对 ${result.checkedIssues} 期，跳过 ${result.skippedIssues} 期；历史更新 ${result.updated} 条，补充核对 ${result.supplementalUpdated} 条（暂比对 ${result.provisionalUpdated} 条），公开网页交叉核对一致 ${result.corroboratedIssues} 期、冲突 ${result.conflictingCorroborationIssues} 期、未确认 ${result.unknownCorroborationIssues} 期，补齐年份 ${result.identityBackfilled} 条、身份冲突 ${result.identityCollisions} 条、年份未确认 ${result.unresolvedLegacyRecords} 条；D1读取 ${usage.rowsRead} 行、写入 ${usage.rowsWritten} 行。`;
+      return redirect(`/admin/issues?${new URLSearchParams({ drawRecheck: summary })}`);
+    } catch {
+      return redirect(`/admin/issues?${new URLSearchParams({ drawRecheckError: '已保存开奖核对失败，请检查本地数据及迁移状态后重试。' })}`);
+    } finally {
+      await recordResourceUsage(env, 'lottery.draw.recheck', tracker.results, started, status, detail);
+    }
+  }
   if (path === '/admin/issues/sync') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -781,19 +809,44 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       break;
     }
     case '/admin/issues': {
-      const rows = await env.DB.prepare(`SELECT printf('%04d-%03d',issue_year,issue_no) AS issueNo,
-        draw_date AS drawDate,draw_time AS drawTime,numbers_json AS numbersJson,
-        CASE source_verified WHEN 1 THEN '来源已核验' WHEN 0 THEN '来源标记未核验' ELSE '来源未提供核验标记' END AS status,
-        updated_at AS updatedAt FROM draw_results WHERE lottery_id=? ORDER BY draw_date DESC LIMIT 50`)
-        .bind(LOTTERY_ID).all<Record<string, unknown>>();
+      const drawFields = `SELECT printf('%04d-%03d',d.issue_year,d.issue_no) AS issueNo,
+        d.lottery_id AS lotteryId,d.issue_year AS issueYear,d.issue_no AS issueNumber,
+        d.draw_date AS drawDate,d.draw_time AS drawTime,d.numbers_json AS numbersJson,
+        d.source_verified AS sourceVerified,d.source_ref AS sourceRef,d.updated_at AS updatedAt`;
+      const drawFrom = ` FROM draw_results d WHERE d.lottery_id=? ORDER BY d.draw_date DESC LIMIT 50`;
+      let rows: Array<Record<string, unknown>>;
+      try {
+        const result = await env.DB.prepare(`${drawFields},
+          (SELECT json_group_array(json_object('lotteryId',c.lottery_id,'issueYear',c.issue_year,
+            'issueNo',c.issue_no,'drawDate',c.draw_date,'numbersJson',c.numbers_json,
+            'url',c.evidence_url,'kind',c.evidence_kind,'reviewedAt',c.reviewed_at))
+            FROM (SELECT * FROM draw_source_corroborations WHERE issue_id=d.id ORDER BY evidence_url LIMIT 17) c) AS publicEvidenceJson,
+          1 AS publicEvidenceAvailable${drawFrom}`).bind(LOTTERY_ID).all<Record<string, unknown>>();
+        rows = (result.results ?? []).map((row) => {
+          const evidence = JSON.parse(String(row.publicEvidenceJson ?? '[]')) as Parameters<typeof resolveDrawCorroboration>[1];
+          const publicEvidenceStatus = resolveDrawCorroboration({
+            lotteryId: String(row.lotteryId), issueYear: Number(row.issueYear), issueNo: Number(row.issueNumber),
+            drawDate: String(row.drawDate ?? ''), numbersJson: String(row.numbersJson ?? ''),
+          }, evidence);
+          return { ...row, publicEvidenceStatus };
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/no such table: (?:\w+\.)?draw_source_corroborations/i.test(message)) throw error;
+        const result = await env.DB.prepare(`${drawFields},0 AS publicEvidenceAvailable${drawFrom}`)
+          .bind(LOTTERY_ID).all<Record<string, unknown>>();
+        rows = result.results ?? [];
+      }
       const imported = Number(url.searchParams.get('imported') ?? 0);
       const failed = Number(url.searchParams.get('failed') ?? 0);
       const drawSync = url.searchParams.get('drawSync');
       const drawSyncError = url.searchParams.get('drawSyncError');
-      const notice = drawSyncError ? `开奖同步失败：${drawSyncError}` : drawSync ? `开奖同步结果：${drawSync}` : url.searchParams.has('imported')
+      const notice = url.searchParams.has('drawRecheckError') ? String(url.searchParams.get('drawRecheckError'))
+        : url.searchParams.has('drawRecheck') ? `已保存开奖核对结果：${url.searchParams.get('drawRecheck')}`
+        : drawSyncError ? `开奖同步失败：${drawSyncError}` : drawSync ? `开奖同步结果：${drawSync}` : url.searchParams.has('imported')
         ? `开奖资料导入完成：更新 ${Number.isFinite(imported) ? imported : 0} 条，拒绝 ${Number.isFinite(failed) ? failed : 0} 条${url.searchParams.get('error') ? `；${url.searchParams.get('error')}` : ''}`
         : '';
-      content = `<section class="panel"><h2>开奖源同步</h2><p class="muted">从已配置的开奖源获取近期真实开奖，并核对受影响的历史记录。</p><form method="post" action="/admin/issues/sync"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">同步最近开奖并核对历史</button> <a href="/admin/issues/diagnostics">检查开奖源连接</a></form></section>` + issuesContent(rows.results ?? [], csrf, notice);
+      content = `<section class="panel"><h2>开奖同步与核对</h2><p class="muted">同步会访问开奖源。核对已保存开奖仅使用本地保存的最近10期，不访问开奖源。</p><div class="actions"><form method="post" action="/admin/issues/sync"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">同步最近开奖并核对历史</button></form><form method="post" action="/admin/issues/recheck"><input type="hidden" name="csrf" value="${csrf}"><button class="secondary" type="submit">核对已保存开奖</button></form><a href="/admin/issues/diagnostics">检查开奖源连接</a></div></section>` + issuesContent(rows, csrf, notice);
       break;
     }
     case '/admin/comments': {
@@ -813,7 +866,16 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     case '/admin/article-organizer': {
       let data: OrganizerData;
       try {
-        data = await getArticleOrganizerData(env, url.searchParams);
+        const tab = url.searchParams.get('tab') ?? 'overview';
+        const readParams = new URLSearchParams(url.searchParams);
+        if (tab === 'overview' || tab === 'titles') {
+          for (const key of organizerStatisticFilters) readParams.delete(key);
+        }
+        data = await getArticleOrganizerData(env, readParams);
+        if ((tab === 'overview' || tab === 'titles') && data.query) {
+          data.series = filterOrganizerSeriesStatistics(data.series, url.searchParams);
+          for (const key of organizerStatisticFilters) data.query[key] = url.searchParams.get(key) ?? '';
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error('article_organizer_page_failed', error);
@@ -826,7 +888,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
         : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}`
         : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：本批尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
-      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice);
+      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams);
       break;
     }
     case '/admin/articles': {

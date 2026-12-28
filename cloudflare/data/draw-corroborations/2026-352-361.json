@@ -1,0 +1,21 @@
+{
+  "lotteryId": "new_macau_mark_six",
+  "reviewedAt": "2026-12-28T08:32:02.000Z",
+  "method": "Manual comparison of year, issue, calendar date and seven numbers in displayed draw order. Publication time and independent official provenance are not established.",
+  "evidenceUrls": [
+    "https://1386668.com/history/",
+    "https://711kj.cc/lottery/XOMLHC?panel=history"
+  ],
+  "draws": [
+    { "year": 2026, "issue": 361, "date": "2026-12-27", "numbers": [5,31,24,6,17,12,30] },
+    { "year": 2026, "issue": 360, "date": "2026-12-26", "numbers": [7,13,27,14,18,11,17] },
+    { "year": 2026, "issue": 359, "date": "2026-12-25", "numbers": [11,12,46,19,25,30,20] },
+    { "year": 2026, "issue": 358, "date": "2026-12-24", "numbers": [23,47,46,20,2,44,11] },
+    { "year": 2026, "issue": 357, "date": "2026-12-23", "numbers": [2,24,25,27,14,44,45] },
+    { "year": 2026, "issue": 356, "date": "2026-12-22", "numbers": [39,24,37,26,41,33,40] },
+    { "year": 2026, "issue": 355, "date": "2026-12-21", "numbers": [5,12,21,20,42,1,6] },
+    { "year": 2026, "issue": 354, "date": "2026-12-20", "numbers": [6,41,2,49,23,45,24] },
+    { "year": 2026, "issue": 353, "date": "2026-12-19", "numbers": [34,46,43,16,42,31,21] },
+    { "year": 2026, "issue": 352, "date": "2026-12-18", "numbers": [31,2,23,12,44,17,16] }
+  ]
+}

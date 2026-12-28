@@ -1,6 +1,7 @@
 import {
   canonicalGameplayName,
   hasVerifiedAttribute,
+  normalizeAttributeValue,
   normalizeRuleText,
   numbersForVerifiedAttribute,
   resolveFixedAttribute,
@@ -20,6 +21,14 @@ export interface OrganizerRuleShape {
   values: string[];
   stableKey: string;
   reason?: string;
+  /** The source contains an uncertainty marker or contradictory evidence. */
+  evidenceUncertain?: boolean;
+}
+
+export interface OrganizerRuleEvidence {
+  label: string;
+  pickText: string;
+  shape: OrganizerRuleShape;
 }
 export interface RuleShapeResolution {
   numbers: number[];
@@ -64,7 +73,13 @@ function countLabel(text: string, unit: string): string | undefined {
 }
 
 function stableSubPlay(gameplay: string, label: string, text: string): string {
-  if (gameplay === '前后肖') return /后肖/u.test(text) ? '后肖' : '前肖';
+  if (gameplay === '前后肖') {
+    const source = /前肖|后肖|前后肖/u.test(label) ? label : text;
+    const separate = source.replace(/前后肖/gu, '');
+    const front = /前肖/u.test(separate);
+    const back = /后肖/u.test(separate);
+    return front === back ? '前后肖' : front ? '前肖' : '后肖';
+  }
   if (gameplay === '号码段') return '号码段';
   if (gameplay === '五行') return '五行';
   if (gameplay === '生肖号码组合') return '生肖号码组合';
@@ -75,45 +90,71 @@ function stableSubPlay(gameplay: string, label: string, text: string): string {
   if (gameplay === '合数') return '合数';
   if (gameplay === '合数单双') return '合数单双';
   if (gameplay === '号码') {
+    const missed = label.match(/[一二三四五六七八九十0-9]+不中/u)?.[0];
     const combo = label.match(/[一二三四五六七八九十0-9]+中[一二三四五六七八九十0-9]+/u)?.[0];
-    return combo ?? countLabel(label, '码') ?? '号码';
+    return missed ?? combo ?? countLabel(label, '码') ?? '号码';
   }
   return gameplay || '待识别';
 }
 
-function detectGameplay(text: string, pickText: string): string {
+function detectGameplay(text: string, pickText = ''): string {
   if (/大小单双|半单双/u.test(text)) return '大小单双';
   if (/半半波/u.test(text)) return '半半波';
   if (/半波/u.test(text)) return '半波';
   if (/波色大小|波大|波小/u.test(text)) return '波色大小';
   if (/前肖|后肖|前后肖/u.test(text)) return '前后肖';
-  if (/(?:生肖|肖).*(?:号|码)|(?:号|码).*(?:生肖|肖)|肖码|生肖组合/u.test(text)) return '生肖号码组合';
-  if (/号码段|特段|号段|分段|\d+段/u.test(text)) return '号码段';
-  if (/五行|金木水火土/u.test(text)) return '五行';
+  if (/(?:生肖|肖)(?:号码|号|码|组合)|(?:号码|号码?)(?:生肖|肖)|肖码/u.test(text)) return '生肖号码组合';
+  if (/号码段|特号段|特段|号段|分段|\d+(?:至|[-~—])\d+段|\d+段/u.test(text)) return '号码段';
+  if (/五行|[金木水火土]行|行中特|金木水火土/u.test(text)) return '五行';
   if (/家禽|野兽/u.test(text)) return '家禽野兽';
   if (/合数单双|合[单双]/u.test(text)) return '合数单双';
   if (/合数|\d+合/u.test(text)) return '合数';
-  if (/头数|[一二三四五六七八九十0-9]+头/u.test(text)) return '头数';
-  if (/尾数|特尾|[一二三四五六七八九十0-9]+尾/u.test(text)) return '尾数';
+  if (/头数单双|头数|[一二三四五六七八九十0-9]+头/u.test(text)) return '头数';
+  if (/尾数单双|尾数|特尾|[一二三四五六七八九十0-9]+尾/u.test(text)) return '尾数';
   if (/波色|红波|蓝波|绿波|[红蓝绿]波/u.test(text)) return '波色';
   if (/单双|单数|双数/u.test(text)) return '单双';
   if (/大小/u.test(text)) return '大小';
   if (/肖|生肖/u.test(text) || new RegExp(`^[${ZODIAC}]+$`, 'u').test(pickText)) return '生肖';
-  if (/号码|平码|特码|\d+码|中[一二三四五六七八九十0-9]/u.test(text) || /^\d/u.test(pickText)) return '号码';
+  if (/号码|平码|特码|特中码|中码|\d+码|中[一二三四五六七八九十0-9]/u.test(text) || /^\d/u.test(pickText)) return '号码';
   return '待识别';
 }
 
-function extractValues(pickText: string): string[] {
-  return normalizeRuleText(pickText)
-    .split(/[，,、/+／|｜\s]+/u)
-    .map((value) => value.trim())
-    .filter(Boolean);
+function detectPickGameplay(text: string): string {
+  const tokens = text.split(/[，,、/+／|｜]+/u).filter(Boolean);
+  if (tokens.length && tokens.every((token) => /^[红蓝绿]波?[大小][单双]$/u.test(token))) return '半半波';
+  if (tokens.length && tokens.every((token) => /^[红蓝绿]波?[大小]$/u.test(token))) return '波色大小';
+  if (tokens.length && tokens.every((token) => /^[红蓝绿]波?[单双]$/u.test(token))) return '半波';
+  if (tokens.length && tokens.every((token) => /^[大小][单双]$/u.test(token))) return '大小单双';
+  if (new RegExp(`^[${ZODIAC}]+[+／/]\\d{1,2}$`, 'u').test(text)) return '生肖号码组合';
+  return detectGameplay(text, text);
+}
+
+function extractValues(pickText: string, gameplay: string): string[] {
+  const text = pickText.normalize('NFKC').replace(/\s*\(\s*\?+\s*\)\s*$/u, '');
+  // A combination or a range is a single piece of evidence until its semantics
+  // are explicitly defined by the source.
+  const separator = gameplay === '生肖号码组合' ? /[，,、；;|｜\s]+/u : /[，,、；;/+／|｜\s]+/u;
+  const tokens = text.split(separator).map(normalizeRuleText).filter(Boolean);
+  return tokens.flatMap((token) => {
+    if (gameplay === '生肖' || gameplay === '前后肖') {
+      if (new RegExp(`^[${ZODIAC}]+$`, 'u').test(token)) return [...token];
+    }
+    if (gameplay === '五行' && /^[金木水火土]+$/u.test(token)) return [...token];
+    if (gameplay === '号码' && /^\d{1,2}(?:[.·]\d{1,2})+$/u.test(token)) return token.split(/[.·]/u);
+    return [token];
+  });
 }
 
 function statusForGameplay(gameplay: string, verifiedCategories: ReadonlySet<string>): { status: RuleRecognitionStatus; reason?: string } {
   if (gameplay === '待识别') return { status: 'unknown', reason: '未识别为受支持的玩法' };
   if (FIXED_CATEGORIES.has(gameplay) || verifiedCategories.has(gameplay)) return { status: 'recognized' };
   return { status: 'pending_review', reason: PENDING_MAPPING_REASONS[gameplay] ?? '规则映射尚未核验' };
+}
+
+function isSeoLabel(label: string): boolean {
+  const normalized = normalizeRuleText(label);
+  return /心水|心经|救世|公式|攻特料|奉送|点将/u.test(normalized)
+    || (normalized.length > 32 && /肖|码|波|尾|头|单双|大小/u.test(normalized));
 }
 
 /**
@@ -127,23 +168,70 @@ export function recognizeOrganizerRuleShape(
   title = '',
   verifiedCategories: ReadonlySet<string> = new Set(),
 ): OrganizerRuleShape {
+  if (!pickText.trim()) {
+    return { gameplay: '待识别', subPlay: '待识别', direction: '待核', status: 'unknown', values: [],
+      stableKey: '待识别|待识别|待核', reason: '正文缺少预测值' };
+  }
   const normalizedLabel = normalizeRuleText(label);
-  const normalizedPick = normalizeRuleText(pickText);
-  const normalizedText = normalizeRuleText(`${title}${label}${pickText}`);
-  const gameplay = canonicalGameplayName(detectGameplay(normalizedText, normalizedPick));
-  const direction = directionForText(normalizedText);
-  const subPlay = stableSubPlay(gameplay, normalizedLabel || normalizedText, normalizedText);
-  const values = extractValues(pickText);
+  const normalizedPick = normalizeRuleText(pickText).replace(/\(\?+\)$/u, '');
+  // A title may contain unrelated search terms. Only a local label and the
+  // prediction value can establish the gameplay and its direction.
+  const pickGameplay = detectPickGameplay(normalizedPick);
+  const specificPick = ['合数单双', '半半波', '半波', '波色大小', '前后肖', '生肖号码组合', '号码段', '大小单双'].includes(pickGameplay);
+  const mixedLabels = /[\/／|｜；;]/u.test(label) && !/^家禽\s*[/／]\s*野兽$/u.test(label);
+  const seoLabel = isSeoLabel(label);
+  const labelGameplay = mixedLabels || seoLabel ? '待识别' : detectGameplay(normalizedLabel);
+  const detected = specificPick ? pickGameplay : labelGameplay !== '待识别' ? labelGameplay : pickGameplay;
+  const gameplay = canonicalGameplayName(detected);
+  const direction = mixedLabels || seoLabel ? '待核' : directionForText(normalizedLabel);
+  const subPlay = stableSubPlay(gameplay, labelGameplay === '待识别' ? '' : normalizedLabel, normalizedPick);
+  const values = extractValues(pickText, gameplay);
   const shapeStatus = statusForGameplay(gameplay, verifiedCategories);
+  const compatible = labelGameplay === pickGameplay || pickGameplay === '待识别'
+    || (labelGameplay === '前后肖' && pickGameplay === '生肖')
+    || (labelGameplay === '合数' && pickGameplay === '合数单双')
+    || (labelGameplay === '波色' && ['半波', '波色大小', '半半波'].includes(pickGameplay))
+    || /^\d{1,2}$/u.test(normalizedPick);
+  const conflicting = labelGameplay !== '待识别' && !compatible;
+  const uncertain = /[?？]/u.test(pickText) || mixedLabels || seoLabel || conflicting;
+  // Keep the argument for API compatibility. Titles are never prediction evidence.
+  void title;
   return {
     gameplay,
     subPlay,
-    direction,
-    status: direction === '待核' ? 'unknown' : shapeStatus.status,
+    direction: gameplay === '待识别' ? '待核' : direction,
+    status: uncertain && gameplay !== '待识别' ? 'pending_review' : shapeStatus.status,
     values,
-    stableKey: `${gameplay}|${subPlay}|${direction}`,
-    reason: shapeStatus.reason,
+    stableKey: `${gameplay}|${subPlay}|${gameplay === '待识别' ? '待核' : direction}`,
+    reason: uncertain ? '预测值或标签存在歧义，需核验正文证据' : shapeStatus.reason,
+    ...(uncertain ? { evidenceUncertain: true } : {}),
   };
+}
+
+/** Pair independently labelled body predictions only when their boundaries align.
+ * Slash-separated titles alone never produce multiple plays.
+ */
+export function recognizeOrganizerRuleEvidence(
+  label: string, pickText: string, title = '', verifiedCategories: ReadonlySet<string> = new Set(),
+): OrganizerRuleEvidence[] {
+  const labels = label.split(/\s*[/／|｜；;]\s*/u).map((part) => part.trim()).filter(Boolean);
+  const picks = pickText.split(/\s*[；;\r\n]+\s*/u).map((part) => part.trim()).filter(Boolean);
+  const knownLabels = labels.map((part) => detectGameplay(normalizeRuleText(part)) !== '待识别' || /不中/u.test(part));
+  const localLabels = labels.every((part, index) => !isSeoLabel(part) && part.length <= 32
+    && (knownLabels[index] || /^(?:[鼠牛虎兔龙蛇马羊猴鸡狗猪]+|\d{1,2}(?:[、,，]\d{1,2})*)$/u.test(normalizeRuleText(picks[index] ?? '').replace(/\(\?+\)$/u, ''))));
+  const enoughLabels = knownLabels.filter(Boolean).length >= 2;
+  if (labels.length < 2 || picks.length < 2 || labels.length !== picks.length || !localLabels || !enoughLabels) {
+    return [{ label, pickText, shape: recognizeOrganizerRuleShape(label, pickText, title, verifiedCategories) }];
+  }
+  return labels.map((localLabel, index) => {
+    const shape = recognizeOrganizerRuleShape(localLabel, picks[index], '', verifiedCategories);
+    if (!knownLabels[index]) {
+      // Preserve the paired evidence while leaving an opaque label's direction unconfirmed.
+      return { label: localLabel, pickText: picks[index], shape: { ...shape, direction: '待核', status: 'pending_review',
+        stableKey: `${shape.gameplay}|${shape.subPlay}|待核`, evidenceUncertain: true, reason: '正文标签方向未核验' } };
+    }
+    return { label: localLabel, pickText: picks[index], shape };
+  });
 }
 
 function parseNumberValues(values: readonly string[]): number[] {
@@ -160,29 +248,63 @@ function parseNumberValues(values: readonly string[]): number[] {
 function resolveFixedValues(category: string, values: readonly string[]): number[] | undefined {
   if (!['单双', '头数', '尾数', '合数', '合数单双'].includes(category)) return undefined;
   if (!values.length) return [];
+  const predicates: Array<(number: number) => boolean> = [];
+  for (const value of values) {
+    if (category === '单双' || category === '合数单双') {
+      const match = value.match(category === '单双' ? /^([单双])(?:数)?$/u : /^(?:合(?:数)?)?([单双])$/u);
+      if (!match) return [];
+      predicates.push((number) => resolveFixedAttribute(category, number) === match[1]);
+      continue;
+    }
+    if (category === '合数') {
+      const match = value.match(/^(?:合)?(\d{1,2})(?:合)?$/u);
+      if (!match || Number(match[1]) < 1 || Number(match[1]) > 13) return [];
+      predicates.push((number) => resolveFixedAttribute(category, number) === String(Number(match[1])));
+      continue;
+    }
+    const unit = category === '头数' ? '头' : '尾';
+    const match = value.match(new RegExp(`^(\\d)(?:${unit})?([单双])?$`, 'u'));
+    if (!match || Number(match[1]) > (category === '头数' ? 4 : 9)) return [];
+    predicates.push((number) => resolveFixedAttribute(category, number) === match[1]
+      && (!match[2] || resolveFixedAttribute('单双', number) === match[2]));
+  }
   return Array.from({ length: 49 }, (_, index) => index + 1)
-    .filter((number) => values.some((value) => {
-      if (category === '单双') return resolveFixedAttribute(category, number) === value;
-      if (category === '头数') return value.replace(/头$/u, '') === resolveFixedAttribute(category, number);
-      if (category === '尾数') return value.replace(/尾$/u, '') === resolveFixedAttribute(category, number);
-      if (category === '合数') return value.replace(/合$/u, '') === resolveFixedAttribute(category, number);
-      return value.replace(/^合/u, '') === resolveFixedAttribute(category, number);
-    }));
+    .filter((number) => predicates.some((predicate) => predicate(number)));
 }
 
 /** Resolve values only when the supplied rows are explicitly verified. */
 export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: readonly NumberAttributeRow[] = []): RuleShapeResolution {
+  if (shape.evidenceUncertain || shape.direction === '待核') {
+    return { numbers: [], status: shape.evidenceUncertain ? 'pending_review' : 'invalid', reason: shape.reason ?? '预测证据尚未确认' };
+  }
   if (shape.status === 'unknown') return { numbers: [], status: 'invalid', reason: shape.reason ?? '玩法未知' };
   if (shape.gameplay === '号码') {
     const numbers = parseNumberValues(shape.values);
     return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'invalid', reason: '号码为空、越界或格式不正确' };
   }
   const fixed = resolveFixedValues(shape.gameplay, shape.values);
-  if (fixed !== undefined) return { numbers: fixed, status: 'resolved' };
+  if (fixed !== undefined) return fixed.length
+    ? { numbers: fixed, status: 'resolved' }
+    : { numbers: [], status: 'invalid', reason: '属性值为空、越界或格式不正确' };
   if (!hasVerifiedAttribute(rows, shape.gameplay)) {
     return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] ?? '规则映射尚未核验' };
   }
-  const numbers = [...new Set(shape.values.flatMap((value) => numbersForVerifiedAttribute(rows, shape.gameplay, value) ?? []))].sort((a, b) => a - b);
+  if (shape.gameplay === '前后肖' && (shape.subPlay === '前肖' || shape.subPlay === '后肖')
+    && shape.values.length && shape.values.every((value) => new RegExp(`^[${ZODIAC}]$`, 'u').test(value))) {
+    const group = numbersForVerifiedAttribute(rows, '前后肖', shape.subPlay);
+    const zodiacs = shape.values.map((value) => numbersForVerifiedAttribute(rows, '生肖', value));
+    if (!group || zodiacs.some((numbers) => !numbers)) {
+      return { numbers: [], status: 'pending_review', reason: '前肖/后肖边界或年度生肖映射未核验' };
+    }
+    const selected = new Set(zodiacs.flatMap((numbers) => numbers ?? []));
+    return { numbers: group.filter((number) => selected.has(number)), status: 'resolved' };
+  }
+  // Every requested value needs evidence. A partial match must remain pending.
+  const matches = shape.values.map((value) => numbersForVerifiedAttribute(rows, shape.gameplay, normalizeAttributeValue(shape.gameplay, value)));
+  if (matches.some((match) => !match)) {
+    return { numbers: [], status: 'pending_review', reason: '规则值尚未在已核验号码属性表中找到' };
+  }
+  const numbers = [...new Set(matches.flatMap((match) => match ?? []))].sort((a, b) => a - b);
   return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'pending_review', reason: '规则值尚未在已核验号码属性表中找到' };
 }
 

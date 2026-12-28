@@ -2,7 +2,7 @@ import { beijingDate, LOTTERY_ID, type Env } from './domain';
 import { persistCurrentIssueState } from './current-issue';
 import { fetchDrawHistory, fetchLatestDraw, type DrawFeedOptions, type DrawFeedRecord } from './draw-feed';
 import { persistDrawResult } from './draw-persistence';
-import { reverifyAffectedDraws } from './draw-reverification';
+import { recheckStoredDraws } from './draw-recheck';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 
 export interface DrawSyncResult {
@@ -146,9 +146,10 @@ export async function syncLotteryDraws(
   const recent = [...window.values()].sort((a, b) => Date.parse(b.openTime) - Date.parse(a.openTime)).slice(0, 10);
   for (const draw of recent) await save(draw);
   const wanted = new Set(recent.map((draw) => `${draw.issueYear}-${draw.issueNo}`));
-  // Include unchanged stored draws so a previous interrupted recheck can resume.
+  // Checkpoints retain interrupted work while avoiding repeated scans for
+  // unchanged draws that were already checked successfully.
   const affected = [...saved.values()].map((draw) => ({ issueNo: draw.issueNo, issueYear: draw.issueYear }));
-  const verification = await databaseStage('reverification', () => reverifyAffectedDraws(db, affected));
+  const verification = await databaseStage('reverification', () => recheckStoredDraws(db, affected));
   result.verificationUpdated = verification.updated;
   result.supplementalUpdated = verification.supplementalUpdated;
   result.provisionalUpdated = verification.provisionalUpdated;

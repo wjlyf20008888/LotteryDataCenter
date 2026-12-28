@@ -34,7 +34,7 @@ describe('official resource monitor authentication boundary', () => {
     const config = await readFile(new URL('../wrangler.admin-preview.toml', import.meta.url), 'utf8');
     expect(source).toContain('CF_MONITOR_API_TOKEN');
     expect(source).toContain("RESOURCE_MONITOR_CRON = '*/30 * * * *'");
-    expect(index).toContain('await runOfficialResourceMonitor(env, now);\n      return;');
+    expect(index.replace(/\r\n/g, '\n')).toContain('await runOfficialResourceMonitor(env, now);\n      return;');
     expect(source).not.toContain('monitor-token.dpapi');
     expect(source).not.toContain('deploy-token.dpapi');
     expect(source).not.toContain('SCHEDULED_JOBS_ENABLED');
