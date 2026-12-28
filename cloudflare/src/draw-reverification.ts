@@ -25,6 +25,12 @@ function prepareScopedRecheck(db: Pick<D1Database, 'prepare'>, recordIds: readon
   return prepareRecheck(db, sql, recordIds);
 }
 
+type RecheckStep = 'year_context' | 'year_evidence' | 'identity' | 'candidates' | 'corroboration' | 'writes';
+async function inRecheckStep<T>(step: RecheckStep, action: () => Promise<T>): Promise<T> {
+  try { return await action(); }
+  catch (cause) { throw new Error(`draw_recheck_step_${step}`, { cause }); }
+}
+
 // Split only top-level conjunctions. Indentation also occurs inside correlated
 // subqueries, where splitting would change the SQL expression and its binds.
 function topLevelConjunctions(sql: string): string[] {
@@ -374,16 +380,16 @@ const articleProofWithContext = ARTICLE_PROOF.replace(/\)\s*$/u, ` AND ${timingY
 // Resolve once per changed record, including negative results. Triggers in
 // 0033 invalidate the cache on changes to any input used by PROVEN_YEAR.
 async function ensureYearEvidence(db: Database, scope: ReturnType<typeof candidateScope>): Promise<void> {
-  await prepareDrawYearContexts(db, scope.issues, scope.range, resolveDrawCorroboration);
-  const result = await db.batch([prepareScopedRecheck(db, scope.ids, `INSERT INTO article_organizer_year_evidence_cache
+  await inRecheckStep('year_context', () => prepareDrawYearContexts(db, scope.issues, scope.range, resolveDrawCorroboration));
+  const result = await inRecheckStep('year_evidence', () => db.batch([prepareScopedRecheck(db, scope.ids, `INSERT INTO article_organizer_year_evidence_cache
       (record_id,issue_no,resolved_year,valid)
     SELECT r.id,r.issue_no,${provenYearWithContext},1 FROM article_organizer_records r
     WHERE ${scope.sql} AND ${eligibleRecord}
       AND NOT EXISTS (SELECT 1 FROM article_organizer_year_evidence_cache y WHERE y.record_id=r.id AND y.valid=1)
     ON CONFLICT(record_id) DO UPDATE SET issue_no=excluded.issue_no,resolved_year=excluded.resolved_year,valid=1,sequence_checked=0`)
-    .bind(...scope.values, LOTTERY_ID)]);
+    .bind(...scope.values, LOTTERY_ID)]));
   if (!result[0]?.success) throw new Error('draw_year_evidence_resolution_failed');
-  await resolveSequenceYears(db, scope);
+  await inRecheckStep('year_evidence', () => resolveSequenceYears(db, scope));
 }
 
 interface SequenceSnapshot {
@@ -628,6 +634,7 @@ function evaluate(row: StoredRow, issue: AffectedDrawIssue, corroborated: boolea
  */
 export async function reverifyAffectedDraws(db: Database, affectedIssues: readonly AffectedDrawIssue[], options: DrawReverificationOptions = {}): Promise<DrawReverificationSummary> {
   const issues = validateIssues(affectedIssues);
+  recordIdsPredicate(options.recordRange);
   const ids = validateRecordIds(options.recordIds ?? options.recordRange?.ids);
   const summary: DrawReverificationSummary = {
     requestedIssues: issues.length, matchedRecords: 0, updated: 0, unchanged: 0, skipped: 0, concurrentChanges: 0,
@@ -641,7 +648,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
   if (ids?.length === 0) return summary;
   const hasClosure = await hasOrganizerClosureView(db);
   const backfill = options.skipIdentityBackfill ? { updated: 0, collisions: 0, concurrentChanges: 0, retryIds: [] as number[] }
-    : await backfillProvenDrawIdentities(db, issues, options);
+    : await inRecheckStep('identity', () => backfillProvenDrawIdentities(db, issues, options));
   summary.identityBackfilled = backfill.updated;
   summary.identityCollisions = backfill.collisions;
   summary.concurrentChanges = backfill.concurrentChanges;
@@ -657,7 +664,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     await ensureYearEvidence(db, scope);
     // Materialize the bounded issue candidates so the legacy-year aggregate
     // is evaluated once per record instead of being expanded at each join.
-    const rows = await prepareScopedRecheck(db, ids, `WITH candidates AS MATERIALIZED (
+    const rows = await inRecheckStep('candidates', () => prepareScopedRecheck(db, ids, `WITH candidates AS MATERIALIZED (
       SELECT r.*,y.resolved_year FROM article_organizer_records r
       JOIN article_organizer_year_evidence_cache y ON y.record_id=r.id AND y.valid=1
       WHERE ${scope.sql} AND ${eligibleRecord})
@@ -693,10 +700,10 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         SELECT json_extract(value,'$.issueYear'),json_extract(value,'$.issueNo') FROM json_each(?)))` : `r.issue_no IN (
         SELECT json_extract(value,'$.issueNo') FROM json_each(?))`}
         AND COALESCE(a.lottery_id,src.lottery_id)=?`)
-      .bind(...scope.values, LOTTERY_ID, LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID).all<StoredRow>();
+      .bind(...scope.values, LOTTERY_ID, LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID).all<StoredRow>());
     const drawIds = [...new Set((rows.results ?? []).filter((row) => row.drawId !== null && row.drawSourceVerified !== 1)
       .map((row) => row.drawId!))];
-    const evidenceById = await readCorroborations(db, drawIds);
+    const evidenceById = await inRecheckStep('corroboration', () => readCorroborations(db, drawIds));
     for (const row of rows.results ?? []) {
       if (seen.has(row.id)) continue;
       seen.add(row.id);
@@ -903,7 +910,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     if (updates[end - 1].kind === 'proof') end--;
     const batch = updates.slice(offset, end);
     offset = end;
-    const results = await db.batch(batch.map((update) => update.statement));
+    const results = await inRecheckStep('writes', () => db.batch(batch.map((update) => update.statement)));
     for (const [index, result] of results.entries()) {
       if (!result.success) throw new Error('draw_reverification_update_failed');
       if (batch[index].kind === 'cleanup') continue;

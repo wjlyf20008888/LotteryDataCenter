@@ -5,7 +5,13 @@ import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-clo
 type Database = Pick<D1Database, 'prepare' | 'batch'>;
 interface QueueRow { recordId: number; issueNo: number; queueToken: string }
 type FailureStage = 'claim' | 'eligibility' | 'draw_read' | 'verify' | 'acknowledge' | 'counts' | 'queue';
-type FailureCategory = 'd1_quota' | 'runtime_limit' | 'timeout' | 'data_constraint' | 'data_conflict' | 'data_limit' | 'invalid_result' | 'unknown';
+type FailureCategory = 'd1_quota' | 'd1_error' | 'd1_type_error' | 'd1_exec_error'
+  | 'runtime_limit' | 'timeout' | 'data_constraint' | 'data_conflict' | 'data_limit' | 'invalid_result'
+  | 'sqlite_constraint' | 'sqlite_constraint_unique' | 'sqlite_constraint_foreign_key' | 'sqlite_constraint_not_null'
+  | 'sqlite_constraint_check' | 'sqlite_busy' | 'sqlite_locked' | 'sqlite_readonly' | 'sqlite_full' | 'sqlite_ioerr'
+  | 'sqlite_corrupt' | 'sqlite_cantopen' | 'sqlite_schema' | 'sqlite_mismatch' | 'sqlite_range' | 'sqlite_interrupt'
+  | 'sqlite_nomem' | 'sqlite_auth' | 'sqlite_no_table' | 'sqlite_no_column' | 'sqlite_syntax' | 'sqlite_error'
+  | 'js_type_error' | 'js_range_error' | 'js_syntax_error' | 'js_reference_error' | 'js_uri_error' | 'js_eval_error' | 'unknown';
 
 /** One request may attempt at most 100 records, including conflicts. */
 export function drawRecheckBudget(value = 100): number {
@@ -28,35 +34,122 @@ const maxAttempts = 5;
 
 class InvalidQueueResult extends Error {}
 
-// Inspect wrapped D1 errors, but publish only a fixed set of categories.
-function recheckFailureCategory(cause: unknown): FailureCategory {
-  if (cause instanceof InvalidQueueResult) return 'invalid_result';
-  const messages: string[] = [];
-  let current: unknown = cause;
-  for (let depth = 0; depth < 4 && current != null; depth++) {
-    messages.push(current instanceof Error ? current.message : typeof current === 'string' ? current : '');
-    current = current instanceof Error ? current.cause : undefined;
+// D1 can throw Error instances or objects with a nested cause. Bound traversal
+// and never include messages, SQL, or arbitrary code strings in the result.
+function errorProperty(value: unknown, key: string): unknown {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return undefined;
+  try { return (value as Record<string, unknown>)[key]; } catch { return undefined; }
+}
+
+function errorChain(cause: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  for (let current = cause; current != null && chain.length < 32 && !seen.has(current); current = errorProperty(current, 'cause')) {
+    seen.add(current);
+    chain.push(current);
   }
-  const message = messages.join(' ');
-  if (/\bdraw_year_context_(record|evidence|body|draw|corroboration)_limit\b/.test(message)) return 'data_limit';
-  if (/\bdraw_year_context_(claim_changed|changed)\b/.test(message)) return 'data_conflict';
-  if (/quota|daily.{0,40}(limit|exceed)|rows.{0,20}limit/i.test(message)) return 'd1_quota';
+  return chain;
+}
+
+function sqliteCategory(code: string): FailureCategory | null {
+  const match = /\bSQLITE_([A-Z]+(?:_[A-Z]+)*)\b/i.exec(code);
+  if (!match) return null;
+  const name = match[1].toUpperCase();
+  if (/^CONSTRAINT_(UNIQUE|PRIMARYKEY|ROWID)$/.test(name)) return 'sqlite_constraint_unique';
+  if (name === 'CONSTRAINT_FOREIGNKEY') return 'sqlite_constraint_foreign_key';
+  if (name === 'CONSTRAINT_NOTNULL') return 'sqlite_constraint_not_null';
+  if (name === 'CONSTRAINT_CHECK') return 'sqlite_constraint_check';
+  const categories: Record<string, FailureCategory> = {
+    CONSTRAINT: 'sqlite_constraint', BUSY: 'sqlite_busy', LOCKED: 'sqlite_locked', READONLY: 'sqlite_readonly',
+    FULL: 'sqlite_full', IOERR: 'sqlite_ioerr', CORRUPT: 'sqlite_corrupt', NOTADB: 'sqlite_corrupt',
+    CANTOPEN: 'sqlite_cantopen', SCHEMA: 'sqlite_schema', MISMATCH: 'sqlite_mismatch', RANGE: 'sqlite_range',
+    INTERRUPT: 'sqlite_interrupt', NOMEM: 'sqlite_nomem', AUTH: 'sqlite_auth', ERROR: 'sqlite_error',
+  };
+  return categories[name] ?? categories[name.split('_')[0]] ?? null;
+}
+
+function sqliteNumberCategory(code: number): FailureCategory | null {
+  const extended: Record<number, FailureCategory> = {
+    1555: 'sqlite_constraint_unique', 2067: 'sqlite_constraint_unique', 787: 'sqlite_constraint_foreign_key',
+    1299: 'sqlite_constraint_not_null', 275: 'sqlite_constraint_check',
+  };
+  if (extended[code]) return extended[code];
+  const base: Record<number, string> = { 1: 'ERROR', 5: 'BUSY', 6: 'LOCKED', 7: 'NOMEM', 8: 'READONLY',
+    9: 'INTERRUPT', 10: 'IOERR', 11: 'CORRUPT', 13: 'FULL', 14: 'CANTOPEN', 17: 'SCHEMA',
+    19: 'CONSTRAINT', 20: 'MISMATCH', 23: 'AUTH', 25: 'RANGE', 26: 'NOTADB' };
+  return base[code & 255] ? sqliteCategory(`SQLITE_${base[code & 255]}`) : null;
+}
+
+function classifyError(value: unknown): FailureCategory | null {
+  const rawMessage = typeof value === 'string' ? value : errorProperty(value, 'message');
+  const message = typeof rawMessage === 'string' ? rawMessage.slice(0, 1024) : '';
+  const rawCode = errorProperty(value, 'code');
+  const code = typeof rawCode === 'string' ? rawCode : '';
+  const numeric = errorProperty(value, 'errcode');
+  let numericCategory: FailureCategory | null = null;
+  if (typeof numeric === 'number' && Number.isSafeInteger(numeric)) {
+    numericCategory = sqliteNumberCategory(numeric);
+    if (numericCategory && numericCategory !== 'sqlite_error' && numericCategory !== 'sqlite_constraint') return numericCategory;
+  }
+  const sqlite = sqliteCategory(code) ?? sqliteCategory(message);
+  if (sqlite && sqlite !== 'sqlite_error' && sqlite !== 'sqlite_constraint') return sqlite;
+  if (code === 'ERR_SQLITE_ERROR' && !sqlite && typeof numeric !== 'number' && !message) return 'sqlite_error';
+  if (/\bD1_TYPE_ERROR\b/i.test(code + ' ' + message)) return 'd1_type_error';
+  if (/\bD1_EXEC_ERROR\b/i.test(code + ' ' + message)) return 'd1_exec_error';
+  const name = errorProperty(value, 'name') ?? /^([A-Za-z]+Error):/.exec(message)?.[1];
+  const js: Record<string, FailureCategory> = { TypeError: 'js_type_error', RangeError: 'js_range_error',
+    SyntaxError: 'js_syntax_error', ReferenceError: 'js_reference_error', URIError: 'js_uri_error', EvalError: 'js_eval_error' };
+  if (typeof name === 'string' && Object.hasOwn(js, name)) return js[name];
+  if (/\bquota\b|daily.{0,40}(limit|exceed)|exceed.{0,40}daily|rows.{0,20}limit/i.test(message)) return 'd1_quota';
   if (/timeout|timed out|deadline/i.test(message)) return 'timeout';
-  if (/too many|exceed|limit|subrequest/i.test(message)) return 'runtime_limit';
-  if (/constraint|unique|foreign key/i.test(message)) return 'data_constraint';
-  if (/^draw_(year_context_changed|recheck_record_retry|reverification_concurrent_change)$/i.test(message)) return 'data_conflict';
+  if (/^draw_year_context_(record|evidence|body|draw|corroboration)_limit$/.test(message)) return 'data_limit';
+  if (/^draw_year_context_(claim_changed|changed)$|^draw_(recheck_record_retry|reverification_concurrent_change)$/i.test(message)) return 'data_conflict';
+  if (/no such table\b/i.test(message)) return 'sqlite_no_table';
+  if (/no such column\b|has no column named\b/i.test(message)) return 'sqlite_no_column';
+  if (/unique constraint failed|primary key constraint failed/i.test(message)) return 'sqlite_constraint_unique';
+  if (/foreign key constraint failed/i.test(message)) return 'sqlite_constraint_foreign_key';
+  if (/not null constraint failed/i.test(message)) return 'sqlite_constraint_not_null';
+  if (/check constraint failed/i.test(message)) return 'sqlite_constraint_check';
+  if (/database table is locked/i.test(message)) return 'sqlite_locked';
+  if (/database (?:is )?locked/i.test(message)) return 'sqlite_busy';
+  if (/readonly database|read.only database/i.test(message)) return 'sqlite_readonly';
+  if (/database or disk is full/i.test(message)) return 'sqlite_full';
+  if (/disk i\/o error/i.test(message)) return 'sqlite_ioerr';
+  if (/database disk image is malformed|file is not a database/i.test(message)) return 'sqlite_corrupt';
+  if (/unable to open database/i.test(message)) return 'sqlite_cantopen';
+  if (/syntax error|unrecognized token/i.test(message) && /D1_|SQLITE|near\s+["']|SQL/i.test(message)) return 'sqlite_syntax';
+  if (/\btoo many\b|\bsubrequests?\b|\blimit (exceeded|reached)\b|\b(exceed\w*|reached)\b.{0,40}\blimit\b|\b(resource|runtime|cpu|memory|size|depth) limit\b/i.test(message)) return 'runtime_limit';
+  if (/constraint failed|constraint violation|foreign key violation/i.test(message)) return 'data_constraint';
+  if (sqlite) return sqlite;
+  if (numericCategory) return numericCategory;
+  if (code === 'ERR_SQLITE_ERROR') return 'sqlite_error';
+  if (/\bD1_ERROR\b/i.test(code + ' ' + message) || name === 'D1Error') return 'd1_error';
+  return null;
+}
+
+function recheckFailureCategory(cause: unknown): FailureCategory {
+  for (const item of errorChain(cause).reverse()) {
+    if (item instanceof InvalidQueueResult) return 'invalid_result';
+    const category = classifyError(item);
+    if (category) return category;
+  }
   return 'unknown';
 }
 
-// Only known error names can add detail to the public diagnostic code.
-function verificationStep(cause: unknown): string | null {
-  if (!(cause instanceof Error)) return null;
-  const message = cause.message;
-  if (/^draw_year_context_(claim_changed|changed|(record|evidence|body|draw|corroboration)_limit)$/.test(message)) return 'year_context';
-  if (message === 'draw_year_evidence_resolution_failed') return 'year_evidence';
-  if (/^draw_sequence_evidence_(save|checkpoint)_failed$/.test(message)) return 'sequence_evidence';
-  if (message === 'draw_identity_backfill_failed') return 'identity';
-  if (message === 'draw_reverification_update_failed') return 'update';
+type VerificationStep = 'year_context' | 'year_evidence' | 'identity' | 'candidates' | 'corroboration' | 'writes' | 'sequence_evidence';
+
+function verificationStep(cause: unknown): VerificationStep | null {
+  const messages = errorChain(cause).reverse().map((item) => typeof item === 'string' ? item : errorProperty(item, 'message'));
+  for (const message of messages) {
+    if (typeof message !== 'string') continue;
+    const step = /^draw_recheck_step_(year_context|year_evidence|identity|candidates|corroboration|writes)$/.exec(message);
+    if (step) return step[1] as VerificationStep;
+    if (/^draw_year_context_(claim_changed|changed|(record|evidence|body|draw|corroboration)_limit)$/.test(message)) return 'year_context';
+    if (message === 'draw_year_evidence_resolution_failed') return 'year_evidence';
+    if (/^draw_sequence_evidence_(save|checkpoint)_failed$/.test(message)) return 'sequence_evidence';
+    if (message === 'draw_identity_backfill_failed') return 'identity';
+    if (message === 'draw_reverification_update_failed') return 'writes';
+  }
   return null;
 }
 

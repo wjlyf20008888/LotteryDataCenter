@@ -67,7 +67,7 @@ describe('draw recheck queue recovery', () => {
         return verified(options.recordIds);
       });
       const first = await consumeDrawRecheckQueue(f.db, { recordBudget: 4 });
-      expect(first).toMatchObject({ error: true, failureCode: 'verify_data_constraint', processedRecords: 0 });
+      expect(first).toMatchObject({ error: true, failureCode: 'verify_sqlite_constraint_unique', processedRecords: 0 });
       expect(f.queue().map((r) => r.attempts)).toEqual([1, 1, 1, 1]);
       for (let i = 0; i < 12 && f.queue().some((r) => r.state === 'pending'); i++) {
         f.ready();
@@ -107,13 +107,79 @@ describe('draw recheck queue recovery', () => {
     ['draw_year_context_body_limit', 'verify_year_context_data_limit'],
     ['draw_year_context_changed', 'verify_year_context_data_conflict'],
     ['draw_identity_backfill_failed', 'verify_identity_unknown'],
-    ['draw_reverification_update_failed', 'verify_update_unknown'],
+    ['draw_reverification_update_failed', 'verify_writes_unknown'],
   ])('reports only the known verification step for %s', async (message, code) => {
     const f = fixture(1);
     try {
       verify.mockRejectedValueOnce(new Error(message));
       expect(await consumeDrawRecheckQueue(f.db)).toMatchObject({ error: true, failureStage: 'verify', failureCode: code });
       expect(f.queue()[0]).toMatchObject({ state: 'pending', attempts: 1 });
+    } finally { f.sql.close(); }
+  });
+
+  it.each([
+    [new Error('D1_ERROR: PRIVATE_SECRET SELECT x LIMIT 1'), 'd1_error'],
+    [new Error('D1_TYPE_ERROR: PRIVATE_SECRET'), 'd1_type_error'],
+    [new Error('D1_EXEC_ERROR: PRIVATE_SECRET'), 'd1_exec_error'],
+    [new Error('D1_ERROR: no such table: PRIVATE_SECRET'), 'sqlite_no_table'],
+    [new Error('D1_ERROR: no such column: limit_PRIVATE_SECRET'), 'sqlite_no_column'],
+    [new Error('SQLITE_BUSY_SNAPSHOT: PRIVATE_SECRET'), 'sqlite_busy'],
+    [new Error('SQLITE_LOCKED: PRIVATE_SECRET'), 'sqlite_locked'],
+    [new Error('SQLITE_READONLY: PRIVATE_SECRET'), 'sqlite_readonly'],
+    [new Error('SQLITE_FULL: PRIVATE_SECRET'), 'sqlite_full'],
+    [new Error('SQLITE_IOERR_READ: PRIVATE_SECRET'), 'sqlite_ioerr'],
+    [new Error('SQLITE_CORRUPT: PRIVATE_SECRET'), 'sqlite_corrupt'],
+    [new Error('SQLITE_CANTOPEN: PRIVATE_SECRET'), 'sqlite_cantopen'],
+    [new Error('SQLITE_SCHEMA: PRIVATE_SECRET'), 'sqlite_schema'],
+    [new Error('SQLITE_CONSTRAINT_FOREIGNKEY: PRIVATE_SECRET'), 'sqlite_constraint_foreign_key'],
+    [new Error('SQLITE_CONSTRAINT_NOTNULL: PRIVATE_SECRET'), 'sqlite_constraint_not_null'],
+    [new Error('SQLITE_CONSTRAINT_CHECK: PRIVATE_SECRET'), 'sqlite_constraint_check'],
+    [{ code: 'ERR_SQLITE_ERROR', errcode: 2067, message: 'PRIVATE_SECRET' }, 'sqlite_constraint_unique'],
+    [{ code: 'ERR_SQLITE_ERROR', errcode: 1, message: 'no such table: PRIVATE_SECRET' }, 'sqlite_no_table'],
+    [new Error('D1_ERROR: near "PRIVATE_SECRET": syntax error'), 'sqlite_syntax'],
+    [new TypeError('PRIVATE_SECRET timeout'), 'js_type_error'],
+    [new RangeError('PRIVATE_SECRET'), 'js_range_error'],
+    [new SyntaxError('PRIVATE_SECRET'), 'js_syntax_error'],
+    [new ReferenceError('PRIVATE_SECRET'), 'js_reference_error'],
+    [new URIError('PRIVATE_SECRET'), 'js_uri_error'],
+    [new EvalError('PRIVATE_SECRET'), 'js_eval_error'],
+    ['TypeError: PRIVATE_SECRET', 'js_type_error'],
+    [new Error('PRIVATE_SECRET SELECT x LIMIT 1'), 'unknown'],
+  ])('classifies nested errors using fixed categories and hides their contents', async (cause, category) => {
+    const f = fixture(1);
+    try {
+      verify.mockRejectedValueOnce(new Error('draw_recheck_step_corroboration', { cause }));
+      const result = await consumeDrawRecheckQueue(f.db);
+      expect(result).toMatchObject({ error: true, failureStage: 'verify', failureCode: 'verify_corroboration_' + category });
+      expect(JSON.stringify(result)).not.toContain('PRIVATE_SECRET');
+      expect(JSON.stringify(result)).not.toContain('SELECT');
+    } finally { f.sql.close(); }
+  });
+
+  it.each(['year_context', 'year_evidence', 'identity', 'candidates', 'corroboration', 'writes'])(
+    'uses the deepest recognized %s wrapper and its underlying category', async (step) => {
+      const f = fixture(1);
+      try {
+        const inner = new Error('draw_recheck_step_' + step, { cause: new TypeError('PRIVATE_SECRET') });
+        verify.mockRejectedValueOnce(new Error('draw_recheck_step_writes', { cause: new Error('outer', { cause: inner }) }));
+        const result = await consumeDrawRecheckQueue(f.db);
+        expect(result).toMatchObject({ error: true, failureCode: 'verify_' + step + '_js_type_error' });
+        expect(JSON.stringify(result)).not.toContain('PRIVATE_SECRET');
+      } finally { f.sql.close(); }
+    },
+  );
+
+  it('handles cyclic causes and ignores unrecognized step and code strings', async () => {
+    const f = fixture(1);
+    try {
+      const cause: { message: string; code: string; cause?: unknown } = {
+        message: 'draw_recheck_step_PRIVATE_SECRET', code: 'PRIVATE_SECRET',
+      };
+      cause.cause = cause;
+      verify.mockRejectedValueOnce(cause);
+      const result = await consumeDrawRecheckQueue(f.db);
+      expect(result).toMatchObject({ error: true, failureCode: 'verify_unknown' });
+      expect(JSON.stringify(result)).not.toContain('PRIVATE_SECRET');
     } finally { f.sql.close(); }
   });
 
