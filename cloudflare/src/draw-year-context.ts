@@ -314,8 +314,9 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
       snapshot_ids=(SELECT json_extract(j.value,'$[2]') FROM json_each(?) j WHERE json_extract(j.value,'$[0]')=record_id),
       sequence_dependencies=(SELECT json_extract(j.value,'$[3]') FROM json_each(?) j WHERE json_extract(j.value,'$[0]')=record_id),
       token=(SELECT json_extract(j.value,'$[4]') FROM json_each(?) j WHERE json_extract(j.value,'$[0]')=record_id)
-      WHERE token=? AND ${drawSql}=? AND ${evidenceSql}=? AND ${recordSql}=? RETURNING record_id`)
-      .bind(payload, payload, payload, payload, token, drawState, evidenceState, recordState)]);
+      WHERE record_id IN (SELECT json_extract(value,'$[0]') FROM json_each(?))
+        AND token=? AND ${drawSql}=? AND ${evidenceSql}=? AND ${recordSql}=? RETURNING record_id`)
+      .bind(payload, payload, payload, payload, payload, token, drawState, evidenceState, recordState)]);
     if (!write.success || !sameReturnedIds(write.results, ids)) throw new Error('draw_year_context_changed');
 
   }
