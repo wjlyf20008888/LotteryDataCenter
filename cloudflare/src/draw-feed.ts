@@ -94,7 +94,9 @@ async function readJson(url: string, options: DrawFeedOptions): Promise<unknown>
     let response: Response;
     try {
       response = await (options.fetchImpl ?? fetch)(url, {
-        method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal, redirect: 'error',
+        // Workers without fetch_redirect_error reject redirect: 'error' before
+        // sending the request. Manual mode still prevents following redirects.
+        method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal, redirect: 'manual',
       });
     } catch (error) {
       throw transportError(error);

@@ -41,6 +41,14 @@ beforeEach(() => {
 });
 
 describe('sanitized draw feed diagnostics', () => {
+  it('uses Workers-compatible manual redirects and rejects redirect responses', async () => {
+    const redirect: typeof fetch = async (_url, init) => {
+      expect(init?.redirect).toBe('manual');
+      return new Response(null, { status: 302, headers: { location: 'https://example.test/other' } });
+    };
+    await expect(fetchLatestDraw(options(redirect))).rejects.toThrow(/^draw_feed_http_302$/);
+  });
+
   it('distinguishes network, timeout and malformed JSON without leaking details', async () => {
     const network: typeof fetch = async () => { throw secretError(); };
     const timeout: typeof fetch = async (_url, init) => new Promise((_resolve, reject) => {
