@@ -200,16 +200,32 @@ async function assertIntegrity(db: Env['DB']) {
 }
 
 describe('article organizer D1 parameter boundaries and recovery', () => {
-  it('admits only one concurrent organizer run and retains stale run history', async () => {
+  it('blocks unverified legacy writers and admits only one run after verified retirement', async () => {
     await withFixture(async (fixture) => {
       await seedHistory(fixture, 2, 3);
       await fixture.raw.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at)
         VALUES('stale-fixture','manual','running',355,'2000-01-01T00:00:00.000Z')`).run();
+      const original = await fixture.raw.prepare("SELECT * FROM article_organizer_runs WHERE run_id='stale-fixture'").first();
+      if (!original) throw new Error('Missing legacy fixture');
+      const before = await materializedState(fixture.raw);
+      const blocked = await Promise.all([organizeArticles(fixture.env, 'manual'), organizeArticles(fixture.env, 'manual')]);
+      expect(blocked).toHaveLength(2);
+      for (const result of blocked) expect(result).toMatchObject({ completed: false, error: 'article_organizer_legacy_writer_unverified' });
+      expect(await materializedState(fixture.raw)).toEqual(before);
+      expect(await fixture.raw.prepare("SELECT * FROM article_organizer_runs WHERE run_id='stale-fixture'").first()).toEqual(original);
+      // The fixture simulates an operator who verified the old writer drained
+      // and its version cannot resume. Production requires external evidence.
+      const retirement = await fixture.raw.prepare(`UPDATE article_organizer_runs SET status='failed',finished_at=?,error=?
+        WHERE run_id='stale-fixture' AND mode='manual' AND status='running' AND current_issue=355
+          AND started_at='2000-01-01T00:00:00.000Z' AND finished_at IS NULL AND error IS NULL
+          AND (SELECT COUNT(*) FROM article_organizer_runs WHERE status='running')=1`)
+        .bind(nowIso(), 'local fixture verified drain and disabled version').run();
+      expect(retirement.meta.changes).toBe(1);
       const results = await Promise.all([organizeArticles(fixture.env, 'manual'), organizeArticles(fixture.env, 'manual')]);
       expect(results.filter((result) => result.completed)).toHaveLength(1);
       expect(results.filter((result) => result.error === 'article_organizer_already_running')).toHaveLength(1);
-      const stale = await fixture.raw.prepare(`SELECT status FROM article_organizer_runs WHERE run_id='stale-fixture'`).first<{ status: string }>();
-      expect(stale?.status).toBe('running');
+      const stale = await fixture.raw.prepare(`SELECT * FROM article_organizer_runs WHERE run_id='stale-fixture'`).first();
+      expect(stale).toMatchObject({ ...original, status: 'failed', error: 'local fixture verified drain and disabled version', finished_at: expect.any(String) });
       await assertIntegrity(fixture.raw);
     });
   }, 120_000);
