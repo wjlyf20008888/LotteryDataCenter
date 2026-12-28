@@ -1167,6 +1167,7 @@ export function adminScript(): Response {
     const csrf = closurePanel.getAttribute('data-csrf') || '';
     const input = document.getElementById('organizer-closure-pairs');
     const output = document.getElementById('organizer-closure-result');
+    const reviewButton = document.getElementById('organizer-closure-review');
     const planButton = document.getElementById('organizer-closure-plan');
     const executeButton = document.getElementById('organizer-closure-execute');
     let plans = [];
@@ -1182,19 +1183,38 @@ export function adminScript(): Response {
       return data;
     };
     const busy = (value) => {
-      planButton.disabled = value; input.disabled = value;
+      reviewButton.disabled = value; planButton.disabled = value; input.disabled = value;
       executeButton.disabled = value || !plans.length;
     };
     input.addEventListener('input', () => { plans = []; executeButton.disabled = true; });
+    const parsePairs = () => input.value.split(String.fromCharCode(10)).map(x => x.trim()).filter(Boolean).map(line => {
+      const parts = line.split(',').map(x => Number(x.trim()));
+      return { targetId: parts[0], duplicateId: parts[1], valid: parts.length === 2 && parts.every(x => Number.isSafeInteger(x) && x > 0) && parts[0] !== parts[1] };
+    });
+    const validatePairs = (pairs) => {
+      if (!pairs.length || pairs.length > 200 || pairs.some(x => !x.valid)) { show('请填写1至200组有效编号，每行一组。'); return false; }
+      const ids = pairs.flatMap(x => [x.targetId, x.duplicateId]);
+      if (new Set(ids).size !== ids.length) { show('编号不能在同一批中重复。'); return false; }
+      return true;
+    };
+    reviewButton.addEventListener('click', async () => {
+      plans = []; log = [];
+      const pairs = parsePairs();
+      if (!validatePairs(pairs)) return;
+      busy(true);
+      try {
+        for (const pair of pairs) {
+          const data = await call({ action: 'review', targetId: pair.targetId, duplicateId: pair.duplicateId });
+          log.push({ pair, review: data.result?.[0], usage: data.usage });
+          show('只读核验 ' + log.length + '/' + pairs.length + '。冲突组保持人工待审，未执行写入。');
+        }
+      } catch (error) { show('只读核验中止：' + error.message); }
+      finally { busy(false); }
+    });
     planButton.addEventListener('click', async () => {
       plans = []; log = [];
-      const pairs = input.value.split(String.fromCharCode(10)).map(x => x.trim()).filter(Boolean).map(line => {
-        const parts = line.split(',').map(x => Number(x.trim()));
-        return { targetId: parts[0], duplicateId: parts[1], valid: parts.length === 2 && parts.every(x => Number.isSafeInteger(x) && x > 0) && parts[0] !== parts[1] };
-      });
-      if (!pairs.length || pairs.length > 200 || pairs.some(x => !x.valid)) { show('请填写1至200组有效编号，每行一组。'); return; }
-      const ids = pairs.flatMap(x => [x.targetId, x.duplicateId]);
-      if (new Set(ids).size !== ids.length) { show('编号不能在同一批中重复。'); return; }
+      const pairs = parsePairs();
+      if (!validatePairs(pairs)) return;
       busy(true);
       try {
         for (const pair of pairs) {
@@ -1724,16 +1744,21 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const qv = (key: keyof NonNullable<OrganizerData['query']>): string => String(data.query?.[key] ?? '');
     body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(qv('sourceId'))}"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columnOptions}</select></label><label>完整度<select name="completeness"><option value="">全部</option><option value="complete"${qv('completeness') === 'complete' ? ' selected' : ''}>实际完整十期</option><option value="window"${qv('completeness') === 'window' ? ' selected' : ''}>窗口覆盖十期</option><option value="incomplete"${qv('completeness') === 'incomplete' ? ' selected' : ''}>不足十期</option><option value="gaps"${qv('completeness') === 'gaps' ? ' selected' : ''}>含漏期</option></select></label><label>命中次数<input name="hits" type="number" min="0" value="${escapeHtml(qv('hits'))}"></label><label>未中次数<input name="misses" type="number" min="0" value="${escapeHtml(qv('misses'))}"></label><label>漏期数量<input name="gaps" type="number" min="0" value="${escapeHtml(qv('gaps'))}"></label><label>命中率下限<input name="hitRateMin" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMin'))}"></label><label>命中率上限<input name="hitRateMax" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMax'))}"></label><label>当前期号<input name="currentIssue" type="number" min="1" value="${escapeHtml(qv('currentIssue'))}" placeholder="有当期预测"></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=${tab === 'titles' ? 'titles' : 'overview'}">清除筛选</a></div></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>当期内容 / 号码归集</th><th>方向</th><th>窗口覆盖</th><th>真实记录</th><th>缺失</th><th>命中</th><th>未中</th><th>命中率</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 15 : 14}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
   }
+  const yearControl = data.ruleYearControl;
+  const yearOptions = (yearControl?.candidates ?? []).map((year) => `<option value="${year}"${year === yearControl?.currentYear ? ' selected' : ''}>${year}年</option>`).join('');
+  const historyRows = (yearControl?.history ?? []).map((entry) => `<tr><td>${entry.year}年</td><td>第${entry.effectiveIssue}期</td><td>${escapeHtml(entry.changeReason)}</td><td>${escapeHtml(entry.changedBy)}</td><td>${escapeHtml(adminDate(entry.changedAt))}</td><td><form class="inline-form" method="post" action="/admin/article-organizer/rule-year" onsubmit="return confirm('确认恢复这个年度规则配置？旧版本不会修改。')">${csrfField(csrf)}<input type="hidden" name="action" value="restore"><input type="hidden" name="historyId" value="${entry.id}"><button class="secondary" type="submit">恢复配置</button></form></td></tr>`).join('');
+  const manualYearSection = tab === 'rules' ? `<section class="panel"><h2>手动年度规则切换</h2><p class="muted">当前生效年度：<strong>${yearControl?.currentYear ?? '未确认'}年</strong>${yearControl?.effectiveIssue ? `，指定从第${yearControl.effectiveIssue}期生效` : '，尚未执行手动切换'}。不会按公历或农历自动切换，且不会改写旧期历史记录。</p><form class="config-form" method="post" action="/admin/article-organizer/rule-year" onsubmit="return confirm('确认切换年度规则？旧期历史记录不会修改。')">${csrfField(csrf)}<div class="form-grid"><label>候选年度<select name="year" required>${yearOptions || '<option value="">暂无完整已核验年度</option>'}</select></label><label>指定生效期号<input name="effectiveIssue" type="number" min="1" max="9999" required value="${yearControl?.effectiveIssue ?? ''}"></label></div><div class="actions"><button type="submit"${yearOptions ? '' : ' disabled'}>确认手动切换</button><span class="muted">候选年度必须有完整且已核验的生肖映射，未配置的2027年度不会被创建。</span></div></form><h3>切换版本记录</h3><div class="table-wrap"><table><thead><tr><th>年度</th><th>生效期号</th><th>操作</th><th>操作人</th><th>时间</th><th>操作</th></tr></thead><tbody>${historyRows || '<tr><td colspan="6">暂无手动切换记录。</td></tr>'}</tbody></table></div></section>` : '';
   const statisticsNote = tab === 'overview' || tab === 'titles'
     ? '<p class="muted">命中与未中仅统计已核对的历史记录，命中率以两者之和为分母。缺失和补充比对单独展示。</p>' : '';
+  const annualSafetyNote = tab === 'rules' ? '<p class="muted">不改写旧期记录；年度规则切换只影响后续读取。</p>' : '';
   const closurePanel = tab === 'settings' ? `<section class="panel" id="organizer-closure-panel" data-csrf="${escapeHtml(csrf)}">
-    <h2>定向合并重复系列</h2><p class="muted">输入已核对的系列编号对。先逐组预览身份与证据，执行时再次校验；冲突组会跳过。合并操作保留备份，数据变化后禁止直接回滚。</p>
+    <h2>定向合并重复系列</h2><p class="muted">输入已核对的系列编号对。先进行只读核验证据，再生成合并预览；执行时再次校验，冲突组保持人工待审。合并操作保留备份，数据变化后禁止直接回滚。</p>
     <label>每行填写目标编号、重复编号<textarea id="organizer-closure-pairs" rows="5" placeholder="目标编号,重复编号"></textarea></label>
-    <div class="actions"><button type="button" id="organizer-closure-plan">预览候选</button><button type="button" id="organizer-closure-execute" disabled>执行已通过预览的合并</button></div>
+    <div class="actions"><button type="button" id="organizer-closure-review">只读核验证据</button><button type="button" id="organizer-closure-plan">生成合并预览</button><button type="button" id="organizer-closure-execute" disabled>执行已通过预览的合并</button></div>
     <pre id="organizer-closure-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
     <label>回滚操作编号<input id="organizer-closure-rollback-id" autocomplete="off"></label><button type="button" class="secondary" id="organizer-closure-rollback">回滚该次合并</button>
   </section>` : '';
-  return `<div class="organizer-content">${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${body}${closurePanel}</div>`;
+  return `<div class="organizer-content">${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${body}${closurePanel}</div>`;
 }
 
 export function settingsContent(session: AdminSession): string {

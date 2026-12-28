@@ -16,10 +16,10 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, setOrganizerAutomaticSetting, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
-import { executeOrganizerClosureMerge, planOrganizerClosureMerge, rollbackOrganizerClosureMerge } from './organizer-closure-merge';
+import { executeOrganizerClosureMerge, planOrganizerClosureMerge, reviewOrganizerClosureCandidates, rollbackOrganizerClosureMerge } from './organizer-closure-merge';
 import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
@@ -692,7 +692,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
@@ -762,6 +762,17 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
           verificationStatus: status, sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
         });
         return redirect('/admin/article-organizer?tab=rules&ruleValue=saved');
+      }
+      if (path === '/admin/article-organizer/rule-year') {
+        const action = form.get('action') ?? 'switch';
+        if (action === 'restore') {
+          await restoreOrganizerManualRuleYear(env, Number(form.get('historyId') ?? 0), session.username);
+        } else {
+          const year = Number(form.get('year') ?? 0);
+          const effectiveIssue = Number(form.get('effectiveIssue') ?? 0);
+          await setOrganizerManualRuleYear(env, { year, effectiveIssue, actor: session.username });
+        }
+        return redirect('/admin/article-organizer?tab=rules&ruleYearSaved=1');
       }
       if (form.get('action') === 'disable' || form.get('action') === 'enable') {
         await setOrganizerRuleEnabled(env, Number(form.get('ruleId') ?? 0), form.get('action') === 'enable');
@@ -1153,7 +1164,7 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     const input = await smallBody(request, 'application/json');
     let body: { action?: unknown; targetId?: unknown; duplicateId?: unknown; planHash?: unknown; operationId?: unknown } | null;
     try { body = input === null ? null : JSON.parse(input); } catch { return errorResponse('请求不是有效的 JSON。', 400); }
-    if (!body || !['plan', 'execute', 'rollback'].includes(String(body.action))) return errorResponse('操作无效。', 400);
+    if (!body || !['review', 'plan', 'execute', 'rollback'].includes(String(body.action))) return errorResponse('操作无效。', 400);
     const tracker = createD1UsageTracker(env.DB);
     const started = new Date().toISOString();
     let status = 'failed';
@@ -1165,7 +1176,8 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
       } else {
         if (typeof body.targetId !== 'number' || typeof body.duplicateId !== 'number') return errorResponse('系列编号无效。', 400);
         const pair = { targetId: body.targetId, duplicateId: body.duplicateId };
-        if (body.action === 'plan') result = await planOrganizerClosureMerge(tracker.db, [pair]);
+        if (body.action === 'review') result = await reviewOrganizerClosureCandidates(tracker.db, [pair]);
+        else if (body.action === 'plan') result = await planOrganizerClosureMerge(tracker.db, [pair]);
         else {
           if (typeof body.planHash !== 'string') return errorResponse('缺少预览校验值。', 400);
           result = await executeOrganizerClosureMerge(tracker.db, { ...pair, planHash: body.planHash });

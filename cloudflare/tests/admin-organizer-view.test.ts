@@ -89,4 +89,12 @@ describe('organizer admin view', () => {
     expect(html).toContain('https://example.test/a');
     expect(html).not.toContain('javascript:');
   });
+
+  it('renders read-only conflict review and keeps execution behind a reviewed plan', () => {
+    const html = articleOrganizerContent(fixture(), 'csrf', 'settings');
+    expect(html).toContain('只读核验证据');
+    expect(html).toContain('人工待审');
+    expect(html).toContain('生成合并预览');
+    expect(html).toContain('执行已通过预览的合并');
+  });
 });

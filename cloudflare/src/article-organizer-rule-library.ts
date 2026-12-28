@@ -84,6 +84,49 @@ export const LOTTERY_MANAGER_2026_REFERENCE = {
   annualBoundary: 'unverified',
 } as const;
 
+export const MANUAL_RULE_YEAR_CHANGE_REASON = '手动切换规则年度';
+export const MANUAL_RULE_YEAR_RESTORE_REASON = '恢复年度规则配置';
+
+export interface ManualRuleYearSelection {
+  year: number;
+  effectiveIssue: number;
+  selectedAt: string;
+  selectedBy: string;
+  version: string;
+  source: 'manual' | 'restored';
+}
+
+export interface ManualRuleYearSnapshot extends ManualRuleYearSelection {
+  type: 'manual_rule_year_selection';
+}
+
+export function validateManualRuleYearSelection(year: number, effectiveIssue: number): void {
+  if (!isOrganizerRuleYear(year)) throw new Error('规则年度无效。');
+  if (!Number.isSafeInteger(effectiveIssue) || effectiveIssue < 1 || effectiveIssue > 9999) throw new Error('规则生效期号无效。');
+}
+
+export function buildManualRuleYearSnapshot(input: ManualRuleYearSelection): ManualRuleYearSnapshot {
+  validateManualRuleYearSelection(input.year, input.effectiveIssue);
+  return { type: 'manual_rule_year_selection', ...input };
+}
+
+export function parseManualRuleYearSnapshot(value: unknown): ManualRuleYearSnapshot | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  const year = Number(row.year);
+  const effectiveIssue = Number(row.effectiveIssue);
+  if (row.type !== 'manual_rule_year_selection' || !Number.isSafeInteger(year) || !Number.isSafeInteger(effectiveIssue)) return undefined;
+  try { validateManualRuleYearSelection(year, effectiveIssue); } catch { return undefined; }
+  const selectedAt = typeof row.selectedAt === 'string' ? row.selectedAt : '';
+  const selectedBy = typeof row.selectedBy === 'string' ? row.selectedBy : '';
+  const version = typeof row.version === 'string' ? row.version : '';
+  if (!selectedAt || !selectedBy || !version) return undefined;
+  return {
+    type: 'manual_rule_year_selection', year, effectiveIssue, selectedAt, selectedBy, version,
+    source: row.source === 'restored' ? 'restored' : 'manual',
+  };
+}
+
 export interface RuleEffectiveContext {
   issue?: number;
   /** Beijing calendar date in YYYY-MM-DD form, supplied by the caller. */

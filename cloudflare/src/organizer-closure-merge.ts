@@ -18,6 +18,59 @@ export type ClosureOperation = {
   state: 'active' | 'stale' | 'rolled_back';
   idempotent: boolean;
 };
+export type ClosureEvidenceRecord = {
+  id: number;
+  issueNo: number;
+  issueKey: string;
+  issueEpoch: number | null;
+  issueYear: number | null;
+  mark: string;
+  verificationStatus: string;
+  articleId: number | null;
+  pickText: string;
+  numbersJson: string;
+  sourceLabel: string;
+  evidenceCount: number;
+  evidenceHashes: string[];
+  snapshotCount: number;
+  snapshotHashes: string[];
+  snapshotCapturedAt: string[];
+  snapshotSourceArticleIds: number[];
+  snapshotUrls: string[];
+};
+export type ClosureSeriesEvidence = {
+  id: number;
+  sourceId: number;
+  columnId: number;
+  seriesKey: string;
+  normalizedTitle: string;
+  gameplay: string;
+  subPlay: string;
+  direction: string;
+  recognitionStatus: string;
+  reason: string | null;
+  rawArticleDeleted: number;
+  firstIssue: number;
+  lastIssue: number;
+  windowSpan: number;
+  recordCount: number;
+};
+export type ClosureCandidateReview = ClosurePair & {
+  classification: 'safe_duplicate' | 'manual_pending_conflict' | 'different_identity' | 'already_processed' | 'not_found' | 'unavailable';
+  reviewStatus: 'eligible' | 'manual_pending' | 'not_available';
+  canMerge: boolean;
+  reason: string | null;
+  planHash?: string;
+  target: ClosureSeriesEvidence | null;
+  duplicate: ClosureSeriesEvidence | null;
+  records: { target: ClosureEvidenceRecord[]; duplicate: ClosureEvidenceRecord[] };
+  evidenceComparison: {
+    matchingSnapshotHashes: string[];
+    conflictingIssueKeys: string[];
+    sharedArticleObservations: number;
+    recordsWithoutSnapshot: number[];
+  };
+};
 
 const MAX_PAIRS = 3;
 const MAX_BYTES = 400_000;
@@ -40,6 +93,13 @@ const tables: Record<Section, string> = {
   frequency: 'article_organizer_frequency', checks: 'article_organizer_draw_checks',
   group: 'article_organizer_series', tombstones: 'article_organizer_tombstones',
 };
+const knownReviewReasons = new Set([
+  'scope_too_large','series_already_in_merge','series_not_found','tombstone_present','identity_mismatch',
+  'identity_or_evidence_unproven','ambiguous_series','series_requires_review','window_mismatch',
+  'record_conflict','window_year_unproven','invalid_numbers','invalid_evidence_json','issue_identity_conflict',
+  'missing_record_has_evidence','record_value_conflict','record_evidence_conflict','evidence_hash_conflict',
+  'ambiguous_window',
+]);
 const positive = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n > 0;
 function validatePair(pair: ClosurePair): void {
   if (!pair || !positive(pair.targetId) || !positive(pair.duplicateId) || pair.targetId === pair.duplicateId)
@@ -106,6 +166,65 @@ async function readSnapshot(db: D1Database, pair: ClosurePair) {
   const snapshot = JSON.parse(value.value) as Snapshot;
   if (queries.some(q => snapshot[q.name].length > q.preMax)) throw new Error('scope_too_large');
   return { snapshot, json: value.value, generation: Number(value.generation), busy: Number(value.busy) };
+}
+
+function seriesEvidence(row: Row, recordCount: number): ClosureSeriesEvidence {
+  return {
+    id: num(row, 'id'), sourceId: num(row, 'source_id'), columnId: num(row, 'column_id'),
+    seriesKey: str(row, 'series_key'), normalizedTitle: str(row, 'normalized_title'),
+    gameplay: str(row, 'gameplay'), subPlay: str(row, 'sub_play'), direction: str(row, 'direction'),
+    recognitionStatus: str(row, 'recognition_status'), reason: row.reason === null ? null : str(row, 'reason'),
+    rawArticleDeleted: num(row, 'raw_article_deleted'), firstIssue: num(row, 'first_issue'),
+    lastIssue: num(row, 'last_issue'), windowSpan: num(row, 'window_span'), recordCount,
+  };
+}
+
+function evidenceRecord(row: Row, snapshot: Snapshot): ClosureEvidenceRecord {
+  const recordId = num(row, 'id');
+  const evidence = snapshot.evidence.filter(item => num(item, 'record_id') === recordId);
+  const snapshots = snapshot.snapshots.filter(item => num(item, 'record_id') === recordId);
+  return {
+    id: recordId, issueNo: num(row, 'issue_no'), issueKey: str(row, 'issue_key'),
+    issueEpoch: row.issue_epoch === null ? null : num(row, 'issue_epoch'),
+    issueYear: row.issue_year === null ? null : num(row, 'issue_year'), mark: str(row, 'mark'),
+    verificationStatus: str(row, 'verification_status'), articleId: row.article_id === null ? null : num(row, 'article_id'),
+    pickText: str(row, 'pick_text'), numbersJson: str(row, 'numbers_json'), sourceLabel: str(row, 'source_label'),
+    evidenceCount: evidence.length,
+    evidenceHashes: [...new Set(evidence.map(item => str(item, 'evidence_hash')).filter(Boolean))],
+    snapshotCount: snapshots.length,
+    snapshotHashes: [...new Set(snapshots.map(item => str(item, 'evidence_hash')).filter(Boolean))],
+    snapshotCapturedAt: [...new Set(snapshots.map(item => str(item, 'captured_at')).filter(Boolean))],
+    snapshotSourceArticleIds: [...new Set(snapshots.map(item => num(item, 'article_id')).filter(positive))],
+    snapshotUrls: [...new Set(snapshots.map(item => str(item, 'source_url')).filter(Boolean))],
+  };
+}
+
+function classifyReviewReason(reason: string): ClosureCandidateReview['classification'] {
+  if (reason === 'series_already_in_merge') return 'already_processed';
+  if (reason === 'series_not_found') return 'not_found';
+  if (reason === 'scope_too_large') return 'unavailable';
+  if (reason === 'identity_mismatch') return 'different_identity';
+  return 'manual_pending_conflict';
+}
+
+function compareEvidence(target: ClosureEvidenceRecord[], duplicate: ClosureEvidenceRecord[]) {
+  const targetHashes = new Set(target.flatMap(row => row.snapshotHashes));
+  const duplicateHashes = new Set(duplicate.flatMap(row => row.snapshotHashes));
+  const matchingSnapshotHashes = [...duplicateHashes].filter(hash => targetHashes.has(hash)).sort();
+  const targetByIssue = new Map(target.map(row => [row.issueKey, row]));
+  const conflictingIssueKeys = duplicate.filter(row => {
+    const old = targetByIssue.get(row.issueKey);
+    return Boolean(old && (old.pickText !== row.pickText || old.numbersJson !== row.numbersJson
+      || old.issueYear !== row.issueYear || old.issueEpoch !== row.issueEpoch));
+  }).map(row => row.issueKey).filter((key, index, all) => all.indexOf(key) === index).sort();
+  const sharedArticleObservations = duplicate.reduce((count, row) => count + row.snapshotSourceArticleIds.filter(id =>
+    target.some(old => old.issueKey === row.issueKey && old.snapshotSourceArticleIds.includes(id))).length, 0);
+  return {
+    matchingSnapshotHashes,
+    conflictingIssueKeys,
+    sharedArticleObservations,
+    recordsWithoutSnapshot: [...target, ...duplicate].filter(row => row.snapshotCount === 0).map(row => row.id),
+  };
 }
 async function hash(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
@@ -363,6 +482,82 @@ export async function planOrganizerClosureMerge(db: D1Database, pairs: readonly 
       result.blocked.push({ ...pair, reason });
     }
   }
+  return result;
+}
+
+/**
+ * Read-only evidence review. This deliberately returns a manual-pending
+ * classification for every unsafe pair. It never writes a review flag, changes
+ * visibility, or creates a merge operation. The database already preserves an
+ * unmerged conflict as the durable pending state until an administrator makes
+ * a separate decision.
+ */
+export async function reviewOrganizerClosureCandidate(
+  db: D1Database, pair: ClosurePair,
+): Promise<ClosureCandidateReview> {
+  validatePair(pair);
+  let read: Awaited<ReturnType<typeof readSnapshot>>;
+  try {
+    read = await readSnapshot(db, pair);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'review_unavailable';
+    if (!knownReviewReasons.has(reason)) throw error;
+    return {
+      ...pair,
+      classification: classifyReviewReason(reason),
+      reviewStatus: reason === 'series_not_found' || reason === 'scope_too_large' ? 'not_available' : 'manual_pending',
+      canMerge: false,
+      reason,
+      target: null,
+      duplicate: null,
+      records: { target: [], duplicate: [] },
+      evidenceComparison: { matchingSnapshotHashes: [], conflictingIssueKeys: [], sharedArticleObservations: 0, recordsWithoutSnapshot: [] },
+    };
+  }
+  const targetRow = read.snapshot.series.find(row => num(row, 'id') === pair.targetId);
+  const duplicateRow = read.snapshot.series.find(row => num(row, 'id') === pair.duplicateId);
+  const targetRecords = read.snapshot.records.filter(row => num(row, 'series_id') === pair.targetId).map(row => evidenceRecord(row, read.snapshot));
+  const duplicateRecords = read.snapshot.records.filter(row => num(row, 'series_id') === pair.duplicateId).map(row => evidenceRecord(row, read.snapshot));
+  const base = {
+    ...pair,
+    target: targetRow ? seriesEvidence(targetRow, targetRecords.length) : null,
+    duplicate: duplicateRow ? seriesEvidence(duplicateRow, duplicateRecords.length) : null,
+    records: { target: targetRecords, duplicate: duplicateRecords },
+    evidenceComparison: compareEvidence(targetRecords, duplicateRecords),
+  };
+  try {
+    const prepared = prepare(pair, read);
+    const planHash = await hash(JSON.stringify(['organizer-closure-v1', pair.targetId, pair.duplicateId, read.generation, read.json]));
+    return {
+      ...base,
+      classification: 'safe_duplicate', reviewStatus: 'eligible', canMerge: true, reason: null, planHash,
+    };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : 'review_unavailable';
+    if (!knownReviewReasons.has(reason)) throw error;
+    return {
+      ...base,
+      classification: classifyReviewReason(reason),
+      reviewStatus: reason === 'series_not_found' || reason === 'scope_too_large' ? 'not_available' : 'manual_pending',
+      canMerge: false,
+      reason,
+    };
+  }
+}
+
+/** Read-only review for a bounded set of non-overlapping candidate pairs. */
+export async function reviewOrganizerClosureCandidates(
+  db: D1Database, pairs: readonly ClosurePair[],
+): Promise<ClosureCandidateReview[]> {
+  if (!Array.isArray(pairs) || pairs.length < 1 || pairs.length > MAX_PAIRS) throw new Error('invalid_batch_size');
+  const used = new Set<number>();
+  for (const pair of pairs) {
+    validatePair(pair);
+    if (used.has(pair.targetId) || used.has(pair.duplicateId)) throw new Error('overlapping_pairs');
+    used.add(pair.targetId); used.add(pair.duplicateId);
+  }
+  const result: ClosureCandidateReview[] = [];
+  for (const pair of pairs) result.push(await reviewOrganizerClosureCandidate(db, pair));
   return result;
 }
 

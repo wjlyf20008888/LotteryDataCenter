@@ -186,6 +186,7 @@ describe('article organizer local resource regression', () => {
   it('keeps unchanged and small-change work proportional to affected material', async () => {
     const first = await measure(env, 'initial_1000');
     const unchanged = await measure(env, 'unchanged_1000');
+    console.log('organizer precondition', JSON.stringify({ first: { completed: first.completed, error: first.error }, unchanged: { completed: unchanged.completed, error: unchanged.error } }));
     expect(first.completed).toBe(true);
     expect(unchanged.completed).toBe(true);
     const frequencyData = await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'));

@@ -17,7 +17,11 @@ import {
   type OrganizerKeyIdentity, type OrganizerKeyScope,
 } from './organizer-series-key-reuse';
 import {
+  MANUAL_RULE_YEAR_CHANGE_REASON,
+  MANUAL_RULE_YEAR_RESTORE_REASON,
+  LOTTERY_MANAGER_2026_REFERENCE,
   buildNumberAttributeRows,
+  buildManualRuleYearSnapshot,
   canonicalGameplayName,
   hasCompleteVerifiedAttribute,
   isVerifiedRule,
@@ -25,6 +29,9 @@ import {
   resolveOrganizerAnnualIdentity,
   resolveFixedAttribute,
   RULE_LIBRARY_CATEGORIES,
+  isOrganizerRuleYear,
+  parseManualRuleYearSnapshot,
+  validateManualRuleYearSelection,
   type NumberAttributeRow,
   type RuleCatalogEntry,
   type RuleEvaluationContext,
@@ -155,6 +162,7 @@ export interface OrganizerData {
   rules: Array<Record<string, unknown>>;
   ruleCatalog?: RuleCatalogEntry[];
   numberAttributes?: NumberAttributeRow[];
+  ruleYearControl?: OrganizerRuleYearControl;
   currentPredictions: Array<Record<string, unknown>>;
   query?: {
     q: string;
@@ -185,6 +193,27 @@ export interface OrganizerData {
   automaticEnabled: boolean;
   scopeStats: OrganizerScopeStats;
   message?: string;
+}
+
+export interface OrganizerRuleYearHistoryEntry {
+  id: number;
+  version: string;
+  year: number;
+  effectiveIssue: number;
+  changedBy: string;
+  changedAt: string;
+  changeReason: string;
+}
+
+export interface OrganizerRuleYearControl {
+  currentYear: number;
+  effectiveIssue?: number;
+  explicit: boolean;
+  version: string;
+  selectedAt?: string;
+  selectedBy?: string;
+  candidates: number[];
+  history: OrganizerRuleYearHistoryEntry[];
 }
 
 export interface OrganizerScopeStats {
@@ -1113,10 +1142,103 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
   }));
 }
 
-type OrganizerRuleCatalogRead = { catalog: RuleCatalogEntry[]; entries: RuleCatalogEntry[]; numberAttributes: NumberAttributeRow[] };
+type OrganizerRuleCatalogRead = { catalog: RuleCatalogEntry[]; entries: RuleCatalogEntry[]; numberAttributes: NumberAttributeRow[]; activeYear: number };
+
+const MANUAL_RULE_YEAR_REASONS = [MANUAL_RULE_YEAR_CHANGE_REASON, MANUAL_RULE_YEAR_RESTORE_REASON] as const;
+
+function defaultOrganizerRuleYearControl(): OrganizerRuleYearControl {
+  return { currentYear: LOTTERY_MANAGER_2026_REFERENCE.year, explicit: false,
+    version: `lotterymanager-${LOTTERY_MANAGER_2026_REFERENCE.year}-reference`,
+    candidates: [LOTTERY_MANAGER_2026_REFERENCE.year], history: [] };
+}
+
+function parseRuleYearHistoryRow(row: Record<string, unknown>): OrganizerRuleYearHistoryEntry | undefined {
+  let parsed: unknown;
+  try { parsed = JSON.parse(String(row.snapshotJson ?? '')); } catch { return undefined; }
+  const snapshot = parseManualRuleYearSnapshot(parsed);
+  const id = Number(row.id);
+  if (!snapshot || !Number.isSafeInteger(id) || id <= 0) return undefined;
+  return { id, version: snapshot.version, year: snapshot.year, effectiveIssue: snapshot.effectiveIssue,
+    changedBy: String(row.changedBy ?? snapshot.selectedBy), changedAt: String(row.changedAt ?? snapshot.selectedAt),
+    changeReason: String(row.changeReason ?? MANUAL_RULE_YEAR_CHANGE_REASON) };
+}
+
+export async function readOrganizerRuleYearControl(env: Pick<Env, 'DB'>): Promise<OrganizerRuleYearControl> {
+  const fallback = defaultOrganizerRuleYearControl();
+  try {
+    const candidates = await withD1Retry(() => env.DB.prepare(`
+      SELECT v.effective_year AS year FROM article_organizer_rule_values v
+      JOIN article_organizer_rule_catalog c ON c.id=v.rule_id
+      WHERE c.rule_key='builtin.生肖' AND c.rule_kind='annual'
+        AND c.verification_status='verified' AND c.is_enabled=1
+        AND v.verification_status='verified' AND v.effective_year IS NOT NULL
+        AND v.number BETWEEN 1 AND 49
+      GROUP BY v.effective_year HAVING COUNT(DISTINCT v.number)=49 ORDER BY v.effective_year`).all<Record<string, unknown>>());
+    const years = [...new Set((candidates.results ?? []).map((row) => Number(row.year))
+      .filter((year) => isOrganizerRuleYear(year)))].sort((a, b) => a - b);
+    if (!years.includes(LOTTERY_MANAGER_2026_REFERENCE.year)) years.unshift(LOTTERY_MANAGER_2026_REFERENCE.year);
+    const versions = await withD1Retry(() => env.DB.prepare(`
+      SELECT v.id,v.version,v.snapshot_json AS snapshotJson,v.changed_by AS changedBy,v.changed_at AS changedAt,v.change_reason AS changeReason
+      FROM article_organizer_rule_versions v JOIN article_organizer_rule_catalog c ON c.id=v.rule_id
+      WHERE c.rule_key='builtin.生肖' AND v.change_reason IN (?,?) ORDER BY v.changed_at DESC,v.id DESC LIMIT 30`)
+      .bind(...MANUAL_RULE_YEAR_REASONS).all<Record<string, unknown>>());
+    const history = (versions.results ?? []).map(parseRuleYearHistoryRow)
+      .filter((row): row is OrganizerRuleYearHistoryEntry => !!row);
+    const latest = history[0];
+    if (!latest || !years.includes(latest.year)) return { ...fallback, candidates: years, history };
+    return { currentYear: latest.year, effectiveIssue: latest.effectiveIssue, explicit: true, version: latest.version,
+      selectedAt: latest.changedAt, selectedBy: latest.changedBy, candidates: years, history };
+  } catch (error) {
+    if (/no such table|no such column/i.test(String(error))) return fallback;
+    throw error;
+  }
+}
+
+function manualRuleYearVersion(): string { return `manual-${crypto.randomUUID()}`; }
+
+async function ruleYearCatalogId(db: Pick<Env, 'DB'>['DB']): Promise<number> {
+  const row = await db.prepare("SELECT id FROM article_organizer_rule_catalog WHERE rule_key='builtin.生肖' AND rule_kind='annual' LIMIT 1").first<{ id: number }>();
+  const id = Number(row?.id ?? 0);
+  if (!Number.isSafeInteger(id) || id <= 0) throw new Error('生肖年度规则目录不存在。');
+  return id;
+}
+
+export async function setOrganizerManualRuleYear(env: Pick<Env, 'DB'>, input: { year: number; effectiveIssue: number; actor: string }): Promise<OrganizerRuleYearControl> {
+  validateManualRuleYearSelection(input.year, input.effectiveIssue);
+  const control = await readOrganizerRuleYearControl(env);
+  if (!control.candidates.includes(input.year)) throw new Error('该年度没有完整且已核验的生肖映射，不能切换。');
+  const now = nowIso();
+  const snapshot = buildManualRuleYearSnapshot({ year: input.year, effectiveIssue: input.effectiveIssue, selectedAt: now,
+    selectedBy: input.actor || 'admin', version: manualRuleYearVersion(), source: 'manual' });
+  const ruleId = await ruleYearCatalogId(env.DB);
+  await env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+    VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_CHANGE_REASON).run();
+  return readOrganizerRuleYearControl(env);
+}
+
+export async function restoreOrganizerManualRuleYear(env: Pick<Env, 'DB'>, historyId: number, actor: string): Promise<OrganizerRuleYearControl> {
+  if (!Number.isSafeInteger(historyId) || historyId <= 0) throw new Error('年度规则版本编号无效。');
+  const row = await env.DB.prepare(`SELECT v.snapshot_json AS snapshotJson FROM article_organizer_rule_versions v
+    JOIN article_organizer_rule_catalog c ON c.id=v.rule_id WHERE v.id=? AND c.rule_key='builtin.生肖'
+    AND v.change_reason IN (?,?)`).bind(historyId, ...MANUAL_RULE_YEAR_REASONS).first<{ snapshotJson: string }>();
+  if (!row) throw new Error('年度规则版本不存在。');
+  let value: unknown; try { value = JSON.parse(String(row.snapshotJson)); } catch { throw new Error('年度规则版本内容无效。'); }
+  const source = parseManualRuleYearSnapshot(value);
+  if (!source) throw new Error('年度规则版本内容无效。');
+  const control = await readOrganizerRuleYearControl(env);
+  if (!control.candidates.includes(source.year)) throw new Error('该历史版本的年度映射当前未完整核验，不能恢复。');
+  const now = nowIso();
+  const snapshot = buildManualRuleYearSnapshot({ year: source.year, effectiveIssue: source.effectiveIssue, selectedAt: now,
+    selectedBy: actor || 'admin', version: manualRuleYearVersion(), source: 'restored' });
+  const ruleId = await ruleYearCatalogId(env.DB);
+  await env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+    VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_RESTORE_REASON).run();
+  return readOrganizerRuleYearControl(env);
+}
 
 export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number): Promise<OrganizerRuleCatalogRead> {
   try {
+    const activeYear = year ?? (await readOrganizerRuleYearControl(env)).currentYear;
     const catalogRows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_key AS ruleKey,category_key AS categoryKey,display_name AS name,rule_kind AS kind,verification_status AS verificationStatus,is_enabled AS isEnabled,version,source_reference AS sourceReference,notes,updated_at AS updatedAt FROM article_organizer_rule_catalog ORDER BY category_key,rule_key`).all<Record<string, unknown>>());
     const valueColumns = await withD1Retry(() => env.DB.prepare('PRAGMA table_info(article_organizer_rule_values)').all<{ name: string }>());
     const sourceColumn = (valueColumns.results ?? []).some((column) => column.name === 'source_key') ? 'v.source_key' : 'NULL';
@@ -1144,13 +1266,14 @@ export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: numb
       sourceKey: row.sourceKey == null ? undefined : String(row.sourceKey),
       number: row.number == null ? undefined : Number(row.number),
     }));
-    return { catalog, entries: values, numberAttributes: buildNumberAttributeRows(values, year, { fixedCatalog: catalog }) };
+    return { catalog, entries: values, numberAttributes: buildNumberAttributeRows(values, activeYear, { fixedCatalog: catalog }), activeYear };
   } catch (error) {
     // The read model remains compatible with a local database frozen before
     // 0029, while clearly showing all non-arithmetic attributes as pending.
     const schema = await env.DB.prepare("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name IN ('article_organizer_rule_catalog','article_organizer_rule_values')) AS present").first<{ present: number }>();
     if (Number(schema?.present ?? 0) !== 0) throw error;
-    return { catalog: [], entries: [], numberAttributes: buildNumberAttributeRows([], year, { fixedCatalog: [] }) };
+    const activeYear = year ?? LOTTERY_MANAGER_2026_REFERENCE.year;
+    return { catalog: [], entries: [], numberAttributes: buildNumberAttributeRows([], activeYear, { fixedCatalog: [] }), activeYear };
   }
 }
 
@@ -2839,7 +2962,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     }
     const rules = await readRules(env);
     const ruleCatalogRead = await readOrganizerRuleCatalog(env);
-    const organizerContext: OrganizerRuleContext = { entries: ruleCatalogRead.entries, fixedCatalog: ruleCatalogRead.catalog, windowPredecessor };
+    const organizerContext: OrganizerRuleContext = { entries: ruleCatalogRead.entries, fixedCatalog: ruleCatalogRead.catalog, attributeYear: ruleCatalogRead.activeYear, windowPredecessor };
     const runTargeted = async (affectedSeriesKeys: string[], targetStage: string): Promise<OrganizerRunResult> => {
       const candidates = affectedSeriesKeys.length
         ? await readArticles(env, currentIssue, { seriesKeys: affectedSeriesKeys })
@@ -3405,11 +3528,14 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
       : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
     env.DB.prepare(`SELECT DISTINCT c.id,c.name FROM source_columns c JOIN article_organizer_series s ON s.column_id=c.id WHERE ${visibility} ORDER BY c.name,c.id`).all<Record<string, unknown>>(),
   ]);
+  const ruleYearControl = tab === 'rules' ? await readOrganizerRuleYearControl(env) : undefined;
   const selectedRuleYear = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear)
     ? Number(query.ruleYear)
-    : undefined;
-  const ruleCatalogRead = tab === 'rules' ? await readOrganizerRuleCatalog(env, selectedRuleYear) : { catalog: [], entries: [], numberAttributes: [] };
+    : ruleYearControl?.currentYear;
+  const ruleCatalogRead = tab === 'rules'
+    ? await readOrganizerRuleCatalog(env, selectedRuleYear)
+    : { catalog: [], entries: [], numberAttributes: [], activeYear: LOTTERY_MANAGER_2026_REFERENCE.year };
   const seriesRows = series.results ?? [];
   const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue);
-  return { currentIssue, frequencyIssue: frequencyRead.issueNo, currentFrequency: frequencyRead.currentFrequency, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequencyRead.rows, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
+  return { currentIssue, frequencyIssue: frequencyRead.issueNo, currentFrequency: frequencyRead.currentFrequency, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequencyRead.rows, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, ruleYearControl, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
 }
