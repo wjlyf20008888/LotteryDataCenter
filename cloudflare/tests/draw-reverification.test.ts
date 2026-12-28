@@ -1,5 +1,6 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { LOTTERY_ID } from '../src/domain';
 import { backfillProvenDrawIdentities, resolveReverificationPlay, reverifyAffectedDraws } from '../src/draw-reverification';
@@ -65,7 +66,7 @@ function fixture() {
   let beforeBatch: (() => void) | undefined;
   let reads = 0;
   let contextClaims = 0;
-  const writes: Array<{ sql: string; changes: number; rows: number }> = [];
+  const writes: Array<{ sql: string; params: SQLInputValue[]; changes: number; rows: number }> = [];
 
   const db = {
     prepare(sql: string) {
@@ -82,7 +83,7 @@ function fixture() {
           const before = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n);
           const results = sqlite.prepare(sql).all(...params);
           const changes = Number(sqlite.prepare('SELECT total_changes() AS n').get()?.n) - before;
-          writes.push({ sql, changes, rows: results.length });
+          writes.push({ sql, params, changes, rows: results.length });
           return { success: true, results, meta: { changes } };
         });
         sqlite.exec('COMMIT');
@@ -688,6 +689,100 @@ describe('affected draw reverification', () => {
         .toMatchObject({ supplementalUpdated: 0, concurrentChanges: 1 });
       expect(f.sqlite.prepare('SELECT * FROM article_organizer_draw_checks').all()).toHaveLength(0);
     } finally { f.sqlite.close(); }
+  });
+
+  it.each([1, 0])('blocks a supplemental write when matching pre-draw evidence arrives before the write (source_verified=%s)', async (verified) => {
+    const f = fixture();
+    try {
+      const id = f.record({ article: null });
+      f.draw(2026, 361, [1, 2, 3, 4, 5, 6, 49], verified);
+      const issues = [{ issueYear: 2026, issueNo: 361 }];
+      f.onBatch(() => {
+        f.snapshot(id, 2026);
+        // Keep the year fence valid to exercise the snapshot fence itself.
+        f.sqlite.prepare('UPDATE article_organizer_year_evidence_cache SET valid=1,resolved_year=2026,sequence_checked=1 WHERE record_id=?').run(id);
+      });
+      const first = await reverifyAffectedDraws(f.db, issues);
+      expect(first).toMatchObject({ updated: 0, supplementalUpdated: 0, concurrentChanges: 1 });
+      expect(f.sqlite.prepare('SELECT * FROM article_organizer_draw_checks WHERE record_id=?').get(id)).toBeUndefined();
+      expect(f.result(id)?.verification_status).toBe('unverified');
+      const write = f.writes.find((w) => w.sql.includes('INSERT INTO article_organizer_draw_checks'));
+      expect(write?.sql).toMatch(/pre_draw_snapshots AS MATERIALIZED/u);
+      expect(write?.rows).toBe(0);
+
+      f.onBatch(() => {});
+      const second = await reverifyAffectedDraws(f.db, issues);
+      if (verified === 1) {
+        expect(second).toMatchObject({ updated: 1, supplementalUpdated: 0 });
+        expect(f.result(id)?.verification_status).toBe('verified_hit');
+      } else {
+        expect(second).toMatchObject({ updated: 0, provisionalUpdated: 1 });
+        expect(f.sqlite.prepare('SELECT collection_timing,check_status FROM article_organizer_draw_checks WHERE record_id=?').get(id))
+          .toMatchObject({ collection_timing: 'pre_draw', check_status: 'provisional_hit' });
+      }
+    } finally { f.sqlite.close(); }
+  });
+
+  it.each([
+    ['another source', 'source_id=2'],
+    ['another column', 'column_id=2'],
+    ['another issue', 'issue_no=360'],
+    ['another year', 'issue_year=2025'],
+    ['another key', "issue_key='other'"],
+    ['another pick', "pick_text='other'"],
+    ['other numbers', "numbers_json='[48]'"],
+    ['another direction', "direction='排除'"],
+    ['a post-draw timestamp', "captured_at='2026-12-28T01:00:00Z'"],
+    ['an unzoned timestamp', "captured_at='2026-12-20 01:00:00'"],
+  ])('allows the supplemental write when a late snapshot has %s', async (_name, change) => {
+    const f = fixture();
+    try {
+      const id = f.record({ article: null });
+      f.draw(2026, 361);
+      f.onBatch(() => {
+        f.snapshot(id, 2026);
+        f.sqlite.prepare('UPDATE article_organizer_evidence_snapshots SET ' + change + ' WHERE id=?').run(id * 10 + 1);
+        f.sqlite.prepare('UPDATE article_organizer_year_evidence_cache SET valid=1,resolved_year=2026,sequence_checked=1 WHERE record_id=?').run(id);
+      });
+      expect(await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }]))
+        .toMatchObject({ updated: 0, supplementalUpdated: 1, concurrentChanges: 0 });
+      expect(f.sqlite.prepare('SELECT check_status,collection_timing FROM article_organizer_draw_checks WHERE record_id=?').get(id))
+        .toMatchObject({ check_status: 'verified_hit', collection_timing: 'unknown' });
+      expect(f.result(id)?.verification_status).toBe('unverified');
+    } finally { f.sqlite.close(); }
+  });
+
+  // Python's SQLite exposes sqlite3_limit, which node:sqlite does not.
+  // Opt in with DRAW_RECHECK_SQLITE_DEPTH=1 on Python 3.11 or newer.
+  it.runIf(process.env.DRAW_RECHECK_SQLITE_DEPTH === '1')('executes the write fence with SQLite expression depth limited to 100', async () => {
+    const replay = (f: ReturnType<typeof fixture>) => {
+      const write = f.writes.find((w) => w.sql.includes('INSERT INTO article_organizer_draw_checks'));
+      if (!write) throw new Error('missing_supplemental_write');
+      const serializable = f.sqlite as DatabaseSync & { serialize(): Uint8Array };
+      const input = JSON.stringify({ database: Buffer.from(serializable.serialize()).toString('base64'), sql: write.sql, params: write.params });
+      const script = [
+        'import base64, json, sqlite3, sys',
+        'payload = json.load(sys.stdin.buffer)',
+        "db = sqlite3.connect(':memory:')",
+        "db.deserialize(base64.b64decode(payload['database']))",
+        'db.setlimit(sqlite3.SQLITE_LIMIT_EXPR_DEPTH, 100)',
+        "print(json.dumps(db.execute(payload['sql'], payload['params']).fetchall()))",
+      ].join('\n');
+      return JSON.parse(execFileSync('python', ['-c', script], { input, encoding: 'utf8' })) as number[][];
+    };
+    for (const late of [false, true]) {
+      const f = fixture();
+      try {
+        const id = f.record({ article: null });
+        f.draw(2026, 361);
+        if (late) f.onBatch(() => {
+          f.snapshot(id, 2026);
+          f.sqlite.prepare('UPDATE article_organizer_year_evidence_cache SET valid=1,resolved_year=2026,sequence_checked=1 WHERE record_id=?').run(id);
+        });
+        await reverifyAffectedDraws(f.db, [{ issueYear: 2026, issueNo: 361 }]);
+        expect(replay(f)).toEqual(late ? [] : [[id]]);
+      } finally { f.sqlite.close(); }
+    }
   });
 
   it('stores only provisional comparisons for unverified sources and keeps unknown sources pending', async () => {
