@@ -1,5 +1,5 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { beforeAll, afterAll, describe, expect, it } from 'vitest';
+import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
 import { classifyOrganizerPrediction, deleteOrganizerSeries, getArticleOrganizerData, organizeArticleRecords, organizeArticles, setOrganizerRuleCatalogEnabled, type OrganizerArticle } from '../src/article-organizer';
@@ -94,7 +94,7 @@ function instrumentDatabase(db: Env['DB'], counter: Counter): Env['DB'] {
   }) as Env['DB'];
 }
 
-type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; changeSummary?: Record<string, number>; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
+type Measurement = { operation: string; queries: number; prepared: number; rowsRead: number; rowsWritten: number; elapsedMs: number; completed: boolean; error?: string; changeSummary?: Record<string, number>; sqlBreakdown: Array<{ sql: string; calls: number; rowsRead: number; rowsWritten: number }> };
 
 function measure(env: Env, operation: string): Promise<Measurement> {
   const counter: Counter = { prepared: 0, calls: 0, rowsRead: 0, rowsWritten: 0, startedAt: Date.now(), sql: new Map() };
@@ -106,6 +106,7 @@ function measure(env: Env, operation: string): Promise<Measurement> {
     rowsWritten: counter.rowsWritten,
     elapsedMs: Date.now() - counter.startedAt,
     completed: result.completed,
+    error: result.error,
     changeSummary: result.changeSummary,
     sqlBreakdown: [...counter.sql.entries()]
       .map(([sql, stat]) => ({ sql, ...stat }))
@@ -125,9 +126,31 @@ describe('article organizer local resource regression', () => {
   let sourceId: number;
   let columnId: number;
 
+  // Model committed ingestion, including the control observation that bound
+  // each task to its issue and epoch. Raw articles alone are not proven.
+  async function commitFixtureArticles(issue: number, epoch: number): Promise<void> {
+    const now = nowIso();
+    const openTime = new Date(Date.UTC(2026, 11, issue - 330, 13, 32, 32)).toISOString();
+    const resolution = {
+      targetIssue: issue, latestDrawIssue: issue - 1, issueEpoch: epoch, openTime,
+      basis: 'next-scheduled-after-latest-draw', source: 'https://macaumarksix.com/api/macaujc2.com',
+    };
+    const taskKey = 'performance-issue-' + issue;
+    await env.DB.prepare(`INSERT OR IGNORE INTO collection_tasks(task_key,task_type,source_id,column_id,issue_epoch,payload_json,created_at,updated_at)
+      VALUES(?,'collect',?,?,?,?,?,?)`).bind(taskKey, sourceId, columnId, epoch,
+      JSON.stringify({ currentIssue: issue, currentIssueResolution: resolution }), now, now).run();
+    await env.DB.prepare(`INSERT OR IGNORE INTO collector_ingest_ledger
+      (ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
+      SELECT 'performance:' || a.source_article_id || ':' || a.content_hash,t.id,a.source_id,?,a.source_article_id,a.content_hash,'committed',?,?
+      FROM articles a JOIN collection_tasks t ON t.task_key=?
+      WHERE a.source_id=? AND a.source_column_id=? AND a.issue_no=?`)
+      .bind(columnId, now, now, taskKey, sourceId, columnId, issue).run();
+  }
+
   beforeAll(async () => {
     platform = await getPlatformProxy<Env>({ configPath: 'wrangler.admin-local.toml', persist: false, remoteBindings: false });
-    env = { ...platform.env, CURRENT_ISSUE_API_URL: 'http://127.0.0.1:1/unavailable' };
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
+    env = { ...platform.env, CURRENT_ISSUE_API_URL: undefined };
     const migrations = new URL('../migrations/', import.meta.url);
     const files = (await readdir(migrations)).filter((name) => name.endsWith('.sql')).sort();
     for (const file of files) {
@@ -143,7 +166,7 @@ describe('article organizer local resource regression', () => {
     columnId = Number(column?.id);
     await env.DB.prepare(`INSERT INTO archives(archive_date,lottery_id,updated_at) VALUES(?,?,?)`).bind('2026-12-22', 'new_macau_mark_six', now).run();
     await env.DB.prepare(`INSERT INTO collection_issue_state(lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at)
-      VALUES('new_macau_mark_six',356,1,355,?,?,?,?,?,'confirmed',?)`).bind(now, now, now, 'test', 'performance', now).run();
+      VALUES('new_macau_mark_six',356,10,355,?,?,?,?,?,'confirmed',?)`).bind('2026-12-26T13:32:32.000Z', now, now, 'https://macaumarksix.com/api/macaujc2.com', 'performance', now).run();
     const statements: D1PreparedStatement[] = [];
     for (let series = 0; series < 100; series += 1) {
       for (let issue = 347; issue <= 356; issue += 1) {
@@ -155,9 +178,10 @@ describe('article organizer local resource regression', () => {
       }
     }
     for (let offset = 0; offset < statements.length; offset += 400) await env.DB.batch(statements.slice(offset, offset + 400));
+    for (let issue = 347; issue <= 356; issue++) await commitFixtureArticles(issue, issue - 346);
   }, 30_000);
 
-  afterAll(async () => { await platform?.dispose(); });
+  afterAll(async () => { vi.unstubAllGlobals(); await platform?.dispose(); });
 
   it('keeps unchanged and small-change work proportional to affected material', async () => {
     const first = await measure(env, 'initial_1000');
@@ -189,6 +213,7 @@ describe('article organizer local resource regression', () => {
         VALUES('new_macau_mark_six',?,?,?,?,?,?,?,?,?,?,?,'approved',1,0,?) RETURNING id`).bind(sourceId, '2026-12-22', 356, `added-${series}`, `356期：性能系列${series}`, '<p>new</p>', `356期：性能系列${series}\n356期 性能系列${series}：【1尾】开 ??`, `https://performance.test/added-${series}`, nowIso(), nowIso(), `added-${series}`, columnId).first<{ id: number }>();
       addedIds.push(Number(inserted?.id));
     }
+    await commitFixtureArticles(356, 10);
     const added = await measure(env, 'add_10');
     expect(added.completed).toBe(true);
     expect(added.rowsRead).toBeLessThan(first.rowsRead);
@@ -198,9 +223,11 @@ describe('article organizer local resource regression', () => {
     expect(deleted.rowsRead).toBeLessThan(first.rowsRead);
     const beforeSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
     const snapshotsBefore = await env.DB.prepare('SELECT id,record_id,evidence_hash,body_fragment FROM article_organizer_evidence_snapshots ORDER BY id').all();
-    await env.DB.prepare(`UPDATE collection_issue_state SET issue_no=357,latest_draw_issue=356,effective_at=?,updated_at=? WHERE lottery_id='new_macau_mark_six'`).bind(nowIso(), nowIso()).run();
+    await env.DB.prepare(`UPDATE collection_issue_state SET issue_no=357,issue_epoch=issue_epoch+1,latest_draw_issue=356,
+      open_time='2026-12-27T13:32:32.000Z',effective_at=?,observed_at=?,updated_at=?,status='confirmed'
+      WHERE lottery_id='new_macau_mark_six'`).bind(nowIso(), nowIso(), nowIso()).run();
     const issueSwitch = await measure(env, 'current_issue_switch');
-    expect(issueSwitch.completed).toBe(true);
+    expect(issueSwitch.completed, issueSwitch.error).toBe(true);
     expect(issueSwitch.rowsRead).toBeLessThan(first.rowsRead);
     expect(issueSwitch.rowsWritten).toBeLessThan(first.rowsWritten);
     const afterSwitch = await env.DB.prepare('SELECT id,series_key AS seriesKey FROM article_organizer_series ORDER BY id').all<{ id: number; seriesKey: string }>();
@@ -224,8 +251,8 @@ describe('article organizer local resource regression', () => {
     // numbers must not be deleted and reinserted with the changed numbers.
     const frequencySeries = await env.DB.prepare("SELECT id FROM article_organizer_series WHERE series_key LIKE '%性能系列38%' LIMIT 1").first<{ id: number }>();
     expect(frequencySeries).not.toBeNull();
-    const readFrequency = async () => (await env.DB.prepare('SELECT number,count FROM article_organizer_frequency WHERE series_id=?').bind(frequencySeries!.id).all<{ number: number; count: number }>()).results ?? [];
-    const frequencyBefore = new Map((await readFrequency()).map((row) => [row.number, row.count]));
+    const readFrequency = async () => (await env.DB.prepare('SELECT number,count,gameplay,sub_play,direction FROM article_organizer_frequency WHERE series_id=?').bind(frequencySeries!.id).all<{ number: number; count: number; gameplay: string; sub_play: string; direction: string }>()).results ?? [];
+    const frequencyBefore = new Map((await readFrequency()).map((row) => [row.number, JSON.stringify(row)]));
     await env.DB.prepare('CREATE TABLE fixture_frequency_mutations (number INTEGER)').run();
     for (const [action, row] of [['INSERT','NEW'], ['UPDATE','NEW'], ['DELETE','OLD']]) {
       await env.DB.prepare(`CREATE TRIGGER fixture_frequency_${action} AFTER ${action} ON article_organizer_frequency
@@ -241,10 +268,11 @@ describe('article organizer local resource regression', () => {
       WHERE source_article_id='series-38-issue-355'`).bind(nowIso()).run();
     const historicalEdit = await measure(env, 'historical_update_1');
     expect(historicalEdit.completed).toBe(true);
-    const frequencyAfter = new Map((await readFrequency()).map((row) => [row.number, row.count]));
+    const frequencyAfter = new Map((await readFrequency()).map((row) => [row.number, JSON.stringify(row)]));
     const changedNumbers = new Set([...frequencyBefore.keys(), ...frequencyAfter.keys()].filter((number) => frequencyBefore.get(number) !== frequencyAfter.get(number)));
     const mutations = (await env.DB.prepare('SELECT number FROM fixture_frequency_mutations').all<{ number: number }>()).results ?? [];
-    expect(changedNumbers.size).toBeGreaterThan(0);
+    // Editing a historical prediction must not alter the current issue cache.
+    expect(changedNumbers.size).toBe(0);
     expect(mutations.length).toBe(changedNumbers.size);
     expect(new Set(mutations.map((row) => row.number))).toEqual(changedNumbers);
     const invalidated = await checkpoints();
@@ -302,17 +330,29 @@ describe('article organizer local resource regression', () => {
     await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
       VALUES('new_macau_mark_six',?,'2026-12-22',357,'composite-fixture',?,'',?,'https://performance.test/composite',?,?,?,'approved',1,0,?)`)
       .bind(sourceId, title, `357期：${title}【马；牛鼠龙猪狗】开 ??`, now, now, 'composite-hash', columnId).run();
+    await commitFixtureArticles(357, 11);
     expect((await organizeArticles(env, 'manual')).completed).toBe(true);
-    const legacy = await env.DB.prepare(`INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,window_span,real_count,gap_count,is_ready,updated_at)
-      SELECT source_id,column_id,replace(series_key,'|待识别|待核','|生肖|排除'),raw_title,normalized_title,'生肖','一肖','排除','recognized',10,10,0,1,updated_at
-      FROM article_organizer_series WHERE raw_title=? AND gameplay='待识别' RETURNING id`).bind(title).first<{ id: number }>();
+    // The current parser already quarantines the composite. Recreate the
+    // legacy misclassification on that exact persisted key so the next run
+    // exercises the structural conflict guard and preserves its history.
+    const legacy = await env.DB.prepare(`UPDATE article_organizer_series
+      SET gameplay='生肖',sub_play='生肖·一肖',direction='排除',recognition_status='recognized',
+        reason=NULL,window_span=10,real_count=10,gap_count=0,is_ready=1
+      WHERE raw_title=? AND gameplay='待识别' RETURNING id`).bind(title).first<{ id: number }>();
     expect(legacy).not.toBeNull();
     const record = await env.DB.prepare(`INSERT INTO article_organizer_records(series_id,issue_no,issue_key,issue_year,mark,pick_text,source_label,updated_at)
-      VALUES(?,357,'2026-357',2026,'prediction','马；牛鼠龙猪狗',?,?) RETURNING id`).bind(legacy!.id, title, now).first<{ id: number }>();
+      VALUES(?,356,'2026-356',2026,'prediction','马；牛鼠龙猪狗',?,?) RETURNING id`).bind(legacy!.id, title, now).first<{ id: number }>();
     const shape = await env.DB.prepare(`INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,updated_at)
-      SELECT source_id,column_id,replace(series_key,'|生肖|排除','|大小单双|正选'),raw_title,normalized_title,'大小单双','小双/大双/大单','正选','recognized',updated_at
+      SELECT source_id,column_id,replace(series_key,'|待识别|待核','|大小单双|正选'),raw_title,normalized_title,'大小单双','大小单双','正选','recognized',updated_at
       FROM article_organizer_series WHERE id=? RETURNING id,series_key AS seriesKey`).bind(legacy!.id).first<{ id: number; seriesKey: string }>();
-    await env.DB.prepare("UPDATE article_organizer_scope SET updated_by='organizer-v6' WHERE id=1").run();
+    expect(shape?.seriesKey).toMatch(/\|大小单双\|正选$/u);
+    // The version repair is cursor-bounded. Start immediately before this
+    // legacy row so this run actually visits the checkpointed series.
+    const scope = await env.DB.prepare('SELECT updated_by AS version FROM article_organizer_scope WHERE id=1').first<{ version: string }>();
+    const version = String(scope?.version ?? '').split(':cursor:')[0];
+    expect(version).toMatch(/^organizer-v\d+-/u);
+    await env.DB.prepare('UPDATE article_organizer_scope SET updated_by=? WHERE id=1')
+      .bind(`${version}:cursor:${legacy!.id - 1}`).run();
     const repaired = await organizeArticles(env, 'manual');
     expect(repaired, repaired.error).toMatchObject({ completed: true });
     expect(await env.DB.prepare('SELECT recognition_status AS status,is_ready AS ready FROM article_organizer_series WHERE id=?').bind(legacy!.id).first())

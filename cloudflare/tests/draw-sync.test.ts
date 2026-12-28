@@ -4,6 +4,7 @@ import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wr
 import { shouldSyncLotteryDraws, syncLotteryDraws } from '../src/draw-sync';
 import { LOTTERY_ID } from '../src/domain';
 import { persistCurrentIssueState } from '../src/current-issue';
+import { persistDrawResult } from '../src/draw-persistence';
 
 // Synthetic fixtures exercise the orchestration against an isolated local D1.
 function sample(no: number) {
@@ -52,6 +53,24 @@ describe('draw synchronization', () => {
     expect(stored).toMatchObject({ status: 'source_reported' });
     const mirror = await local.env.DB.prepare('SELECT count(*) AS n FROM issues WHERE lottery_id=?').bind(LOTTERY_ID).first<{ n: number }>();
     expect(mirror?.n).toBe(10);
+  }, 30_000);
+
+  it('keeps the stored draw and current issue unchanged on a D1 conflict', async () => {
+    const seed = await persistDrawResult(local.env.DB, {
+      lotteryId: LOTTERY_ID, issueYear: 2026, issueNo: 364, drawDate: '2026-12-24',
+      drawTime: '2026-12-24T13:30:00.000Z', numbers: [1, 2, 3, 4, 5, 6, 49],
+      source: 'test:isolated', sourceVerified: false,
+    });
+    expect(seed.status).toBe('inserted');
+    const conflicting = { ...sample(364), openCode: '02,01,03,04,05,06,49' };
+    const fetchImpl: typeof fetch = async () => new Response(JSON.stringify([conflicting]));
+    const result = await syncLotteryDraws(local.env, new Date('2026-12-24T15:00:00Z'), { fetchImpl });
+    expect(result).toMatchObject({ status: 'partial', conflicts: 1, inserted: 0 });
+    const stored = await local.env.DB.prepare('SELECT numbers_json,source_ref FROM issues WHERE lottery_id=? AND issue_year=2026 AND issue_no=364')
+      .bind(LOTTERY_ID).first();
+    expect(stored).toMatchObject({ numbers_json: '[1,2,3,4,5,6,49]', source_ref: 'test:isolated' });
+    const state = await local.env.DB.prepare('SELECT issue_no,latest_draw_issue FROM collection_issue_state WHERE lottery_id=?').bind(LOTTERY_ID).first();
+    expect(state).toMatchObject({ issue_no: 364, latest_draw_issue: 363 });
   }, 30_000);
 
   it('advances across a verified Beijing year boundary and rejects stale prior-year observations', async () => {

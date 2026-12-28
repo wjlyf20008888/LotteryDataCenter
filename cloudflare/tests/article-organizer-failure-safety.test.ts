@@ -1,5 +1,5 @@
 import { readFile, readdir } from 'node:fs/promises';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { organizeArticles } from '../src/article-organizer';
 import { nowIso, type Env } from '../src/domain';
@@ -104,7 +104,7 @@ describe('organizer failure safety', () => {
     if (!column) throw new Error('Missing column');
     await db.prepare("INSERT INTO archives(archive_date,lottery_id,updated_at) VALUES('2026-12-22','new_macau_mark_six',?)").bind(now).run();
     await db.prepare(`INSERT INTO collection_issue_state(lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at)
-      VALUES('new_macau_mark_six',356,1,355,?,?,?,?,?,'confirmed',?)`).bind(now, now, now, 'fixture', 'fixture', now).run();
+      VALUES('new_macau_mark_six',356,1,355,?,?,?,?,?,'confirmed',?)`).bind('2026-12-27T13:32:32.000Z', now, now, 'https://macaumarksix.com/api/macaujc2.com', 'fixture', now).run();
     for (const issue of [355, 356]) {
       for (const name of ['甲系列', '乙系列']) {
         const title = issue + '期：' + name;
@@ -118,14 +118,15 @@ describe('organizer failure safety', () => {
       }
     }
     control = instrumentDatabase(db);
-    env = { ...platform.env, DB: control.db, CURRENT_ISSUE_API_URL: 'http://127.0.0.1:1/unavailable' };
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
+    env = { ...platform.env, DB: control.db, CURRENT_ISSUE_API_URL: undefined };
     const initial = await organizeArticles(env, 'manual');
     expect(initial, initial.error).toMatchObject({ completed: true });
     const snapshot = await db.prepare('SELECT id FROM article_organizer_evidence_snapshots ORDER BY id LIMIT 1').first<{ id: number }>();
     expect(snapshot).not.toBeNull();
   }, 120_000);
 
-  afterAll(async () => { await platform?.dispose(); });
+  afterAll(async () => { vi.unstubAllGlobals(); await platform?.dispose(); });
 
   async function changeArticle(pick: number) {
     const body = '356期：甲系列\n356期 甲系列：【' + pick + '尾】开 ??';
@@ -242,6 +243,13 @@ describe('organizer failure safety', () => {
     const result = await organizeArticles(env, 'manual');
     expect(result, result.error).toMatchObject({ completed: true });
     expect(await db.prepare('SELECT * FROM article_organizer_evidence WHERE id=?').bind(evidence.id).first()).toEqual(retainedEvidence);
+    // Incremental runs need not rewrite unrelated snapshots. The read path
+    // resolves a missing raw article immediately, and full processing backfills the flag.
+    expect(await db.prepare(`SELECT s.*,CASE WHEN s.raw_article_deleted=1 OR a.id IS NULL OR a.is_deleted=1 THEN 1 ELSE 0 END AS effective_deleted
+      FROM article_organizer_evidence_snapshots s LEFT JOIN articles a ON a.id=s.article_id WHERE s.id=?`).bind(snapshot.id).first())
+      .toEqual({ ...retainedSnapshot, effective_deleted: 1 });
+    const full = await organizeArticles(env, 'reprocess');
+    expect(full, full.error).toMatchObject({ completed: true });
     expect(await db.prepare('SELECT * FROM article_organizer_evidence_snapshots WHERE id=?').bind(snapshot.id).first())
       .toEqual({ ...retainedSnapshot, raw_article_deleted: 1 });
   }, 120_000);

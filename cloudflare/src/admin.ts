@@ -737,6 +737,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         await upsertOrganizerRuleValue(env, {
           id: numeric('valueId'), ruleId: numeric('ruleId') ?? 0, year: numeric('year'), issueFrom: numeric('issueFrom'), issueTo: numeric('issueTo'),
           dateFrom: form.get('dateFrom') ?? undefined, dateTo: form.get('dateTo') ?? undefined, number: numeric('number'), value: form.get('value') ?? '',
+          sourceKey: form.get('sourceKey') ?? undefined,
           verificationStatus: status, sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
         });
         return redirect('/admin/article-organizer?tab=rules&ruleValue=saved');

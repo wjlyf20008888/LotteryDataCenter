@@ -1,5 +1,6 @@
 import {
   canonicalGameplayName,
+  hasCompleteVerifiedAttribute,
   hasVerifiedAttribute,
   normalizeAttributeValue,
   normalizeRuleText,
@@ -322,6 +323,13 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
   if (fixed !== undefined) return fixed.length
     ? { numbers: fixed, status: 'resolved' }
     : { numbers: [], status: 'invalid', reason: '属性值为空、越界或格式不正确' };
+  // Composite zodiac/number operators require their own verified definition.
+  if (shape.gameplay === '生肖号码组合') {
+    return { numbers: [], status: 'pending_review', reason: PENDING_MAPPING_REASONS[shape.gameplay] };
+  }
+  if (['五行', '前后肖', '号码段'].includes(shape.gameplay) && !hasCompleteVerifiedAttribute(rows, shape.gameplay)) {
+    return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] };
+  }
   if (!hasVerifiedAttribute(rows, shape.gameplay)) {
     return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] ?? '规则映射尚未核验' };
   }
@@ -329,11 +337,15 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
     && shape.values.length && shape.values.every((value) => new RegExp(`^[${ZODIAC}]$`, 'u').test(value))) {
     const group = numbersForVerifiedAttribute(rows, '前后肖', shape.subPlay);
     const zodiacs = shape.values.map((value) => numbersForVerifiedAttribute(rows, '生肖', value));
-    if (!group || zodiacs.some((numbers) => !numbers)) {
+    if (!hasCompleteVerifiedAttribute(rows, '生肖') || !group || zodiacs.some((numbers) => !numbers)) {
       return { numbers: [], status: 'pending_review', reason: '前肖/后肖边界或年度生肖映射未核验' };
     }
     const selected = new Set(zodiacs.flatMap((numbers) => numbers ?? []));
-    return { numbers: group.filter((number) => selected.has(number)), status: 'resolved' };
+    const numbers = group.filter((number) => selected.has(number));
+    return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'pending_review', reason: '前肖/后肖与生肖交集未核验' };
+  }
+  if (shape.gameplay === '前后肖' && !['前肖', '后肖'].includes(shape.subPlay)) {
+    return { numbers: [], status: 'pending_review', reason: PENDING_MAPPING_REASONS[shape.gameplay] };
   }
   // Every requested value needs evidence. A partial match must remain pending.
   const matches = shape.values.map((value) => numbersForVerifiedAttribute(rows, shape.gameplay, normalizeAttributeValue(shape.gameplay, value)));

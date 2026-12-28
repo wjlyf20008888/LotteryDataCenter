@@ -137,6 +137,31 @@ describe('article organizer incremental persistence', () => {
     expect(Number(duplicateSnapshots?.count ?? 0)).toBe(0);
   });
 
+  it('updates only changed historical frequency numbers', async () => {
+    await env.DB.prepare('CREATE TABLE frequency_write_probe(action TEXT,series_id INTEGER,number INTEGER)').run();
+    for (const [event, ref] of [['INSERT','NEW'],['UPDATE','NEW'],['DELETE','OLD']] as const) {
+      await env.DB.prepare(`CREATE TRIGGER frequency_probe_${event} AFTER ${event} ON article_organizer_frequency
+        BEGIN INSERT INTO frequency_write_probe VALUES('${event}',${ref}.series_id,${ref}.number); END`).run();
+    }
+    const original = await env.DB.prepare('SELECT body_text,body_html,content_hash FROM articles WHERE id=?')
+      .bind(firstArticleId).first<{body_text:string;body_html:string;content_hash:string}>();
+    expect(original).toBeTruthy();
+    const body = '356期：增量系列\n356期 增量系列：【5尾】开 ??\n355期 增量系列：【8尾】开 08 准';
+    await env.DB.prepare('UPDATE articles SET body_text=?,content_hash=?,updated_at=? WHERE id=?')
+      .bind(body,'hash-frequency-delta',nowIso(),firstArticleId).run();
+    const result = await organizeArticles(env, 'manual');
+    expect(result.completed, result.error).toBe(true);
+    const writes = (await env.DB.prepare('SELECT action,number FROM frequency_write_probe ORDER BY number').all<{action:string;number:number}>()).results ?? [];
+    expect(writes.length).toBeGreaterThan(0);
+    expect(writes.some((row) => Number(row.number) % 10 === 6)).toBe(false);
+    expect(writes.every((row) => [7,8].includes(Number(row.number) % 10))).toBe(true);
+    for (const event of ['INSERT','UPDATE','DELETE']) await env.DB.prepare(`DROP TRIGGER frequency_probe_${event}`).run();
+    await env.DB.prepare('DROP TABLE frequency_write_probe').run();
+    await env.DB.prepare('UPDATE articles SET body_text=?,body_html=?,content_hash=?,updated_at=? WHERE id=?')
+      .bind(original!.body_text,original!.body_html,original!.content_hash,nowIso(),firstArticleId).run();
+    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+  });
+
   it('keeps organizer history when the raw article is deleted', async () => {
     await env.DB.prepare('UPDATE articles SET is_deleted=1,updated_at=? WHERE id=?').bind(nowIso(), firstArticleId).run();
     const result = await organizeArticles(env, 'manual');

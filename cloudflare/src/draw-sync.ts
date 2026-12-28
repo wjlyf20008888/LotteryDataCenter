@@ -19,6 +19,7 @@ export interface DrawSyncResult {
   provisionalUpdated: number;
   verificationMatched: number;
   verificationSkipped: number;
+  unverifiedDrawRecords: number;
   unprovenTiming: number;
   unresolvedLegacyRecords: number;
   errors: string[];
@@ -97,7 +98,7 @@ export async function syncLotteryDraws(
   const result: DrawSyncResult = {
     status: 'completed', latestIssue: latest.issueKey, latestNumbers: latest.orderedNumbers, sourceVerified: latest.sourceVerified, source: latest.source,
     inserted: 0, unchanged: 0, conflicts: 0, verificationUpdated: 0, supplementalUpdated: 0, provisionalUpdated: 0, verificationMatched: 0,
-    verificationSkipped: 0, unprovenTiming: 0, unresolvedLegacyRecords: 0, errors, rowsRead: 0, rowsWritten: 0, queries: 0, durationMs: 0,
+    verificationSkipped: 0, unverifiedDrawRecords: 0, unprovenTiming: 0, unresolvedLegacyRecords: 0, errors, rowsRead: 0, rowsWritten: 0, queries: 0, durationMs: 0,
   };
   const saved = new Map<string, DrawFeedRecord>();
   async function save(draw: DrawFeedRecord): Promise<void> {
@@ -111,28 +112,31 @@ export async function syncLotteryDraws(
     result[outcome.status === 'inserted' ? 'inserted' : outcome.status === 'unchanged' ? 'unchanged' : 'conflicts']++;
     if (outcome.status !== 'conflict') saved.set(identity, draw);
   }
-  await save(latest);
-
-  // A stale observation or a year boundary must not invent the next issue.
-  const dayDelta = (Date.parse(`${beijingDate(now)}T00:00:00Z`) - Date.parse(`${latest.drawDate}T00:00:00Z`)) / 86_400_000;
-  if (latestFromLive && dayDelta >= 0 && dayDelta <= 2 && Number(beijingDate(now).slice(0, 4)) === latest.issueYear && latest.issueNo < 999) {
-    await databaseStage('current_issue', () => persistCurrentIssueState({ DB: db }, {
-      latestDrawIssue: latest.issueNo, targetIssue: latest.issueNo + 1, openTime: latest.openTime,
-      latestDrawDate: latest.drawDate, resolvedAt: now.toISOString(),
-      basis: 'next-scheduled-after-latest-draw', source: latest.source,
-    }));
-  }
-
   // Request the recent draw window, including the preceding year only when
   // the current year has not yet accumulated ten completed draws.
-  const window = new Map<string, DrawFeedRecord>([[`${latest.issueYear}-${latest.issueNo}`, latest]]);
+  const latestKey = `${latest.issueYear}-${latest.issueNo}`;
+  const window = new Map<string, DrawFeedRecord>([[latestKey, latest]]);
+  let latestConflict = false;
+  let latestStale = false;
   try {
     for (const draw of fallbackHistory ?? await fetchDrawHistory(latest.issueYear, { ...options, limit: 12 })) {
-      if (isPastDraw(draw, now) && Date.parse(draw.openTime) <= Date.parse(latest.openTime)) {
-        const key = `${draw.issueYear}-${draw.issueNo}`;
-        if (key === `${latest.issueYear}-${latest.issueNo}` && draw.orderedNumbers.join() !== latest.orderedNumbers.join()) {
+      const key = `${draw.issueYear}-${draw.issueNo}`;
+      if (key === latestKey) {
+        if (draw.drawDate !== latest.drawDate || draw.orderedNumbers.join() !== latest.orderedNumbers.join()) {
+          latestConflict = true;
+          window.delete(latestKey);
           errors.push('draw_feed_conflicting_sources');
-        } else if (!window.has(key)) window.set(key, draw);
+        }
+        continue;
+      }
+      if (isPastDraw(draw, now) && draw.issueNo > latest.issueNo && !latestStale) {
+        // The history endpoint may have advanced before the latest endpoint.
+        // Keep the observation but do not advance the current issue from it.
+        latestStale = true;
+        errors.push('draw_feed_latest_stale');
+      }
+      if (isPastDraw(draw, now) && Date.parse(draw.openTime) <= Date.parse(latest.openTime)) {
+        if (!window.has(key)) window.set(key, draw);
       }
     }
     if (window.size < 10 && latest.issueNo < 10) {
@@ -145,6 +149,17 @@ export async function syncLotteryDraws(
   }
   const recent = [...window.values()].sort((a, b) => Date.parse(b.openTime) - Date.parse(a.openTime)).slice(0, 10);
   for (const draw of recent) await save(draw);
+  // Advance only after the latest observation has passed source and storage
+  // conflict checks. A stale observation or year boundary must not invent an issue.
+  const dayDelta = (Date.parse(`${beijingDate(now)}T00:00:00Z`) - Date.parse(`${latest.drawDate}T00:00:00Z`)) / 86_400_000;
+  if (latestFromLive && !latestConflict && !latestStale && saved.has(latestKey) && dayDelta >= 0 && dayDelta <= 2
+    && Number(beijingDate(now).slice(0, 4)) === latest.issueYear && latest.issueNo < 999) {
+    await databaseStage('current_issue', () => persistCurrentIssueState({ DB: db }, {
+      latestDrawIssue: latest.issueNo, targetIssue: latest.issueNo + 1, openTime: latest.openTime,
+      latestDrawDate: latest.drawDate, resolvedAt: now.toISOString(),
+      basis: 'next-scheduled-after-latest-draw', source: latest.source,
+    }));
+  }
   const wanted = new Set(recent.map((draw) => `${draw.issueYear}-${draw.issueNo}`));
   // Checkpoints retain interrupted work while avoiding repeated scans for
   // unchanged draws that were already checked successfully.
@@ -155,6 +170,7 @@ export async function syncLotteryDraws(
   result.provisionalUpdated = verification.provisionalUpdated;
   result.verificationMatched = verification.matchedRecords;
   result.verificationSkipped = verification.skipped + verification.concurrentChanges;
+  result.unverifiedDrawRecords = verification.unverifiedDrawRecords;
   result.unprovenTiming = verification.unprovenTiming;
   result.unresolvedLegacyRecords = verification.unresolvedLegacyRecords;
   if ('drainPending' in verification && verification.drainPending) errors.push('draw_recheck_pending');
@@ -167,7 +183,7 @@ export async function syncLotteryDraws(
   result.durationMs = Date.now() - started;
   await recordResourceUsage(env, 'lottery.draw.sync', tracker.results, new Date(started).toISOString(), result.status, {
     latestIssue: result.latestIssue, inserted: result.inserted, conflicts: result.conflicts,
-    verificationUpdated: result.verificationUpdated, sourceVerified: result.sourceVerified,
+    verificationUpdated: result.verificationUpdated, unverifiedDrawRecords: result.unverifiedDrawRecords, sourceVerified: result.sourceVerified,
   });
   return result;
 }
