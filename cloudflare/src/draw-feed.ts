@@ -82,10 +82,25 @@ async function readJson(url: string, options: DrawFeedOptions): Promise<unknown>
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 60_000) throw new Error('draw_feed_invalid_timeout');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
+  // Never propagate fetch, stream or JSON parser messages. They may contain
+  // URLs, credentials, response bodies or platform-specific diagnostics.
+  const transportError = (error: unknown) => {
+    const detail = error && typeof error === 'object' ? error as { name?: unknown; code?: unknown; cause?: { code?: unknown } } : {};
+    const timeoutError = controller.signal.aborted || detail.name === 'TimeoutError' || detail.name === 'AbortError'
+      || detail.code === 'ETIMEDOUT' || detail.cause?.code === 'UND_ERR_CONNECT_TIMEOUT' || detail.cause?.code === 'ETIMEDOUT';
+    return new Error(timeoutError ? 'draw_feed_timeout' : 'draw_feed_network');
+  };
   try {
-    const response = await (options.fetchImpl ?? fetch)(url, {
-      method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal, redirect: 'error',
-    });
+    let response: Response;
+    try {
+      response = await (options.fetchImpl ?? fetch)(url, {
+        // Workers without fetch_redirect_error reject redirect: 'error' before
+        // sending the request. Manual mode still prevents following redirects.
+        method: 'GET', headers: { accept: 'application/json' }, signal: controller.signal, redirect: 'manual',
+      });
+    } catch (error) {
+      throw transportError(error);
+    }
     if (!response.ok) throw new Error(`draw_feed_http_${response.status}`);
     const length = response.headers.get('content-length');
     if (length && Number(length) > maxResponseBytes) throw new Error('draw_feed_response_too_large');
@@ -96,7 +111,12 @@ async function readJson(url: string, options: DrawFeedOptions): Promise<unknown>
     let body = '';
     try {
       for (;;) {
-        const chunk = await reader.read();
+        let chunk: ReadableStreamReadResult<Uint8Array>;
+        try {
+          chunk = await reader.read();
+        } catch (error) {
+          throw transportError(error);
+        }
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
         if (bytes > maxResponseBytes) {
@@ -109,7 +129,11 @@ async function readJson(url: string, options: DrawFeedOptions): Promise<unknown>
     } finally {
       reader.releaseLock();
     }
-    return JSON.parse(body) as unknown;
+    try {
+      return JSON.parse(body) as unknown;
+    } catch {
+      throw new Error('draw_feed_json');
+    }
   } finally {
     clearTimeout(timer);
   }

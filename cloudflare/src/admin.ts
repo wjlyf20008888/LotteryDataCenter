@@ -23,6 +23,7 @@ import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monito
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
+import { probeDrawFeeds } from './draw-feed-diagnostics';
 import { persistDrawResult } from './draw-persistence';
 import { reverifyAffectedDraws } from './draw-reverification';
 import {
@@ -470,6 +471,10 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/issues/diagnostics') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    return jsonResponse(await probeDrawFeeds({ latestUrl: env.CURRENT_ISSUE_API_URL }), 200, { 'cache-control': 'private, no-store' });
+  }
   if (path === '/admin/issues/sync') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -788,7 +793,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       const notice = drawSyncError ? `开奖同步失败：${drawSyncError}` : drawSync ? `开奖同步结果：${drawSync}` : url.searchParams.has('imported')
         ? `开奖资料导入完成：更新 ${Number.isFinite(imported) ? imported : 0} 条，拒绝 ${Number.isFinite(failed) ? failed : 0} 条${url.searchParams.get('error') ? `；${url.searchParams.get('error')}` : ''}`
         : '';
-      content = `<section class="panel"><h2>开奖源同步</h2><p class="muted">从已配置的开奖源获取近期真实开奖，并核对受影响的历史记录。</p><form method="post" action="/admin/issues/sync"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">同步最近开奖并核对历史</button></form></section>` + issuesContent(rows.results ?? [], csrf, notice);
+      content = `<section class="panel"><h2>开奖源同步</h2><p class="muted">从已配置的开奖源获取近期真实开奖，并核对受影响的历史记录。</p><form method="post" action="/admin/issues/sync"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">同步最近开奖并核对历史</button> <a href="/admin/issues/diagnostics">检查开奖源连接</a></form></section>` + issuesContent(rows.results ?? [], csrf, notice);
       break;
     }
     case '/admin/comments': {

@@ -33,9 +33,31 @@ export function shouldSyncLotteryDraws(cron: string): boolean {
   return cron === '36 13 * * *' || cron === '0 18 * * *';
 }
 
-function errorCode(error: unknown): string {
+const feedReasons = new Set([
+  'timeout', 'network', 'json', 'invalid_timeout', 'response_too_large',
+  'empty_response', 'invalid_response', 'upstream_error', 'invalid_record',
+  'invalid_type', 'invalid_issue', 'invalid_time', 'issue_year_mismatch',
+  'invalid_numbers', 'duplicate_issue', 'history_year_mismatch', 'invalid_year',
+  'invalid_limit', 'invalid_history_url', 'future_draw', 'no_completed_draw',
+]);
+
+/** Only known codes can cross the sync boundary. Upstream and DB messages may contain secrets. */
+function feedFailure(stage: 'latest' | 'history', error: unknown): string {
   const message = error instanceof Error ? error.message : '';
-  return /^draw_[a-z_0-9]+$/u.test(message) ? message : 'draw_source_or_database_unavailable';
+  const reason = message.startsWith('draw_feed_') ? message.slice('draw_feed_'.length) : '';
+  const safeReason = feedReasons.has(reason) || /^http_[1-5]\d{2}$/u.test(reason) ? reason : 'unavailable';
+  return `draw_sync_${stage}_${safeReason}`;
+}
+
+async function databaseStage<T>(
+  stage: 'draw' | 'current_issue' | 'reverification',
+  operation: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await operation();
+  } catch {
+    throw new Error(`draw_sync_db_${stage}`);
+  }
 }
 
 function isPastDraw(draw: DrawFeedRecord, now: Date): boolean {
@@ -60,11 +82,16 @@ export async function syncLotteryDraws(
     if (!isPastDraw(latest, now)) throw new Error('draw_feed_future_draw');
   } catch (error) {
     latestFromLive = false;
-    errors.push(errorCode(error));
-    fallbackHistory = await fetchDrawHistory(Number(beijingDate(now).slice(0, 4)), { ...options, limit: 12 });
-    const candidate = fallbackHistory.find((draw) => isPastDraw(draw, now));
-    if (!candidate) throw new Error('draw_feed_no_completed_draw');
-    latest = candidate;
+    errors.push(feedFailure('latest', error));
+    try {
+      fallbackHistory = await fetchDrawHistory(Number(beijingDate(now).slice(0, 4)), { ...options, limit: 12 });
+      const candidate = fallbackHistory.find((draw) => isPastDraw(draw, now));
+      if (!candidate) throw new Error('draw_feed_no_completed_draw');
+      latest = candidate;
+    } catch (historyError) {
+      // Preserve both safe stage codes when neither source can supply a draw.
+      throw new Error(`${errors[0]}__${feedFailure('history', historyError).slice('draw_sync_'.length)}`);
+    }
   }
 
   const result: DrawSyncResult = {
@@ -77,10 +104,10 @@ export async function syncLotteryDraws(
     if (!isPastDraw(draw, now)) return;
     const identity = `${draw.issueYear}-${draw.issueNo}`;
     if (saved.has(identity)) return;
-    const outcome = await persistDrawResult(db, {
+    const outcome = await databaseStage('draw', () => persistDrawResult(db, {
       lotteryId: LOTTERY_ID, issueNo: draw.issueNo, issueYear: draw.issueYear, drawDate: draw.drawDate, drawTime: draw.openTime,
       numbers: draw.orderedNumbers, source: draw.source, sourceVerified: draw.sourceVerified,
-    });
+    }));
     result[outcome.status === 'inserted' ? 'inserted' : outcome.status === 'unchanged' ? 'unchanged' : 'conflicts']++;
     if (outcome.status !== 'conflict') saved.set(identity, draw);
   }
@@ -89,11 +116,11 @@ export async function syncLotteryDraws(
   // A stale observation or a year boundary must not invent the next issue.
   const dayDelta = (Date.parse(`${beijingDate(now)}T00:00:00Z`) - Date.parse(`${latest.drawDate}T00:00:00Z`)) / 86_400_000;
   if (latestFromLive && dayDelta >= 0 && dayDelta <= 2 && Number(beijingDate(now).slice(0, 4)) === latest.issueYear && latest.issueNo < 999) {
-    await persistCurrentIssueState({ DB: db }, {
+    await databaseStage('current_issue', () => persistCurrentIssueState({ DB: db }, {
       latestDrawIssue: latest.issueNo, targetIssue: latest.issueNo + 1, openTime: latest.openTime,
       latestDrawDate: latest.drawDate, resolvedAt: now.toISOString(),
       basis: 'next-scheduled-after-latest-draw', source: latest.source,
-    });
+    }));
   }
 
   // Request the recent draw window, including the preceding year only when
@@ -114,14 +141,14 @@ export async function syncLotteryDraws(
       }
     }
   } catch (error) {
-    errors.push(errorCode(error));
+    errors.push(feedFailure('history', error));
   }
   const recent = [...window.values()].sort((a, b) => Date.parse(b.openTime) - Date.parse(a.openTime)).slice(0, 10);
   for (const draw of recent) await save(draw);
   const wanted = new Set(recent.map((draw) => `${draw.issueYear}-${draw.issueNo}`));
   // Include unchanged stored draws so a previous interrupted recheck can resume.
   const affected = [...saved.values()].map((draw) => ({ issueNo: draw.issueNo, issueYear: draw.issueYear }));
-  const verification = await reverifyAffectedDraws(db, affected);
+  const verification = await databaseStage('reverification', () => reverifyAffectedDraws(db, affected));
   result.verificationUpdated = verification.updated;
   result.supplementalUpdated = verification.supplementalUpdated;
   result.provisionalUpdated = verification.provisionalUpdated;
