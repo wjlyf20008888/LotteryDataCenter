@@ -95,21 +95,29 @@ export async function resolveCurrentIssue(
 export async function persistCurrentIssueState(env: Pick<Env, 'DB'>, resolution: CurrentIssueResolution): Promise<CurrentIssueBinding> {
   const observedAt = resolution.resolvedAt || new Date().toISOString();
   const payloadHash = await sha256Hex(JSON.stringify(resolution));
+  // The feed's draw timestamp establishes the Beijing calendar year. A lower
+  // issue number can advance the state only when that year has advanced.
+  const incomingYear = "strftime('%Y',datetime(excluded.open_time,'+8 hours'))";
+  const storedYear = "strftime('%Y',datetime(collection_issue_state.open_time,'+8 hours'))";
+  const newerYear = `(${incomingYear} IS NOT NULL AND ${storedYear} IS NOT NULL AND ${incomingYear}>${storedYear})`;
+  const sameOrUnknownYear = `(${incomingYear} IS NULL OR ${storedYear} IS NULL OR ${incomingYear}=${storedYear})`;
+  const accept = `(${newerYear} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no))`;
   await env.DB.prepare(`
     INSERT INTO collection_issue_state(
       lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at
     ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(lottery_id) DO UPDATE SET
-      issue_no=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.issue_no ELSE collection_issue_state.issue_no END,
-      issue_epoch=CASE WHEN excluded.issue_no>collection_issue_state.issue_no THEN collection_issue_state.issue_epoch+1 ELSE collection_issue_state.issue_epoch END,
-      latest_draw_issue=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.latest_draw_issue ELSE collection_issue_state.latest_draw_issue END,
-      open_time=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.open_time ELSE collection_issue_state.open_time END,
-      effective_at=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.effective_at ELSE collection_issue_state.effective_at END,
+      issue_no=excluded.issue_no,
+      issue_epoch=CASE WHEN ${newerYear} OR excluded.issue_no>collection_issue_state.issue_no THEN collection_issue_state.issue_epoch+1 ELSE collection_issue_state.issue_epoch END,
+      latest_draw_issue=excluded.latest_draw_issue,
+      open_time=excluded.open_time,
+      effective_at=excluded.effective_at,
       observed_at=excluded.observed_at,
-      source=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.source ELSE collection_issue_state.source END,
-      source_payload_hash=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.source_payload_hash ELSE collection_issue_state.source_payload_hash END,
-      status=CASE WHEN excluded.issue_no>=collection_issue_state.issue_no THEN excluded.status ELSE collection_issue_state.status END,
+      source=excluded.source,
+      source_payload_hash=excluded.source_payload_hash,
+      status=excluded.status,
       updated_at=excluded.updated_at
+    WHERE ${accept}
   `).bind(
     lotteryId, resolution.targetIssue, 1, resolution.latestDrawIssue, resolution.openTime,
     observedAt, observedAt, resolution.source, payloadHash, 'confirmed', observedAt,

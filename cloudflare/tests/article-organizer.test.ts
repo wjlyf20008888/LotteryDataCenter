@@ -166,16 +166,20 @@ describe('article organizer rules', () => {
   });
 
   it('marks historical records against confirmed draw numbers', () => {
-    const current = article(1, 356, [[356, '3尾'], [355, '7尾']]);
-    const draws = new Map([[355, [7, 18, 22, 31, 40, 45, 49]]]);
+    const current = { ...article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '平码尾数'),
+      collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
+    const draws = new Map([[355, { regularNumbers: [7, 18, 22, 31, 40, 45], specialNumber: 49,
+      allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, drawDate: '2026-12-21' }]]);
     const [result] = organizeArticleRecords([current], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(1);
   });
 
   it('applies exclusion direction as a no-hit condition and preserves conflicts', () => {
-    const excluded = article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀一尾');
-    const draws = new Map([[355, [1, 2, 3, 5, 6, 8, 49]]]);
+    const excluded = { ...article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀平码一尾'),
+      collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
+    const draws = new Map([[355, { regularNumbers: [1, 2, 3, 5, 6, 8], specialNumber: 49,
+      allNumbers: [1, 2, 3, 5, 6, 8, 49], positioned: true, drawDate: '2026-12-21' }]]);
     const [result] = organizeArticleRecords([excluded], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(0);
@@ -184,6 +188,14 @@ describe('article organizer rules', () => {
     const conflictingAgain = article(4, 355, [[355, '8尾'], [354, '4尾']], 39, '【同系列资料】');
     const [conflictResult] = organizeArticleRecords([conflicting, conflictingAgain], 356, [], new Map([[355, [7, 18, 22, 31, 40, 45, 49]]]));
     expect(conflictResult.records.find((record) => record.issueNo === 355)?.verificationStatus).toBe('conflict');
+  });
+
+  it('does not count retrospective text as a verified pre-draw prediction', () => {
+    const current = { ...article(7, 356, [[356, '3尾'], [355, '7尾']], 39, '尾数'),
+      collectedAt: '2026-12-22T00:00:00Z', updatedAt: '2026-12-22T00:00:00Z' };
+    const draws = new Map([[355, { regularNumbers: [7, 18, 22, 31, 40, 45], specialNumber: 49,
+      allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, drawDate: '2026-12-21' }]]);
+    expect(organizeArticleRecords([current], 356, [], draws)[0].records[1].verificationStatus).toBe('unverified');
   });
 
   it('does not guess a draw scope for positioned 平特肖/平特尾 predictions', () => {

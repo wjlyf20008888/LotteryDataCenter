@@ -118,8 +118,8 @@ function readRecords(rows: readonly DrawImportRow[], lotteryId: string, limit: n
 
 async function readD1(db: D1Like, lotteryId: string, limit: number, confirmedOnly: boolean): Promise<DrawReadResult> {
   const statusClause = confirmedOnly ? " WHERE lottery_id=? AND status='confirmed'" : ' WHERE lottery_id=?';
-  const result = await db.prepare(`SELECT issue_no AS issueNo,draw_date AS drawDate,numbers_json AS numbersJson,status
-    FROM issues${statusClause} ORDER BY issue_no DESC,id DESC LIMIT ?`).bind(lotteryId, limit).all<IssueRow>();
+  const result = await db.prepare(`SELECT issue_no AS issueNo,issue_year AS issueYear,draw_date AS drawDate,numbers_json AS numbersJson,status
+    FROM issues${statusClause} ORDER BY draw_date DESC,issue_year DESC,issue_no DESC,id DESC LIMIT ?`).bind(lotteryId, limit).all<IssueRow>();
   return readRecords(result.results ?? [], lotteryId, limit);
 }
 
