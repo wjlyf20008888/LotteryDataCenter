@@ -1,5 +1,6 @@
 import { LOTTERY_ID, nowIso, type Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
+import { resolveReverificationPlay } from './draw-reverification';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { D1_SAFE_BATCH_SIZE, prepareD1BoundStatement, safeParameterChunks } from './d1-safe-batch';
@@ -529,6 +530,7 @@ export interface OrganizerDrawResult {
   specialNumber?: number;
   allNumbers: number[];
   positioned: boolean;
+  drawDate?: string;
 }
 
 type OrganizerDrawValue = number[] | OrganizerDrawResult;
@@ -537,7 +539,7 @@ function normalizeDrawValues(values: unknown[]): number[] {
   return [...new Set(values.map(Number).filter((number) => Number.isInteger(number) && number >= 1 && number <= 49))].sort((a, b) => a - b);
 }
 
-function parseDrawResult(value: unknown): OrganizerDrawResult | undefined {
+function parseDrawResult(value: unknown, drawDate?: string): OrganizerDrawResult | undefined {
   const parsed = parseDrawNumbersJson(value);
   if (parsed.status !== 'confirmed' || !parsed.frontSix || parsed.specialNumber === undefined) return undefined;
   return {
@@ -545,6 +547,7 @@ function parseDrawResult(value: unknown): OrganizerDrawResult | undefined {
     specialNumber: parsed.specialNumber,
     allNumbers: [...parsed.orderedNumbers],
     positioned: true,
+    drawDate,
   };
 }
 
@@ -583,14 +586,23 @@ function numbersForDraw(record: OrganizerIssueRecord, drawValue: OrganizerDrawVa
   return drawValue.allNumbers;
 }
 
-function verifyRecord(record: OrganizerIssueRecord, drawValue: OrganizerDrawValue | undefined, gameplay?: string, direction: OrganizerDirection = '正选'): OrganizerIssueRecord {
+function verifyRecord(record: OrganizerIssueRecord, drawValue: OrganizerDrawValue | undefined, gameplay?: string, direction: OrganizerDirection = '正选', article?: OrganizerArticle): OrganizerIssueRecord {
   if (record.mark === 'prediction' || record.mark === 'missing') return record;
   if (record.mark === 'conflict') return { ...record, verificationStatus: 'conflict' };
   if (direction === '待核') return { ...record, verificationStatus: 'unverified' };
-  const drawNumbers = numbersForDraw(record, drawValue, gameplay);
+  const rule = resolveReverificationPlay({ gameplay: gameplay ?? '', subPlay: '', sourceLabel: record.sourceLabel, direction });
+  if (!rule || !drawValue || Array.isArray(drawValue) || !drawValue.positioned) return { ...record, verificationStatus: 'unverified' };
+  // A result only contributes to the historical rate with evidence predating
+  // the draw. Later collected historical text remains unverified for that rate.
+  const cutoff = drawValue.drawDate ? Date.parse(`${drawValue.drawDate}T00:00:00+08:00`) : NaN;
+  const before = (value?: string) => !!value && /(?:Z|[+-]\d{2}:\d{2})$/u.test(value)
+    && Number.isFinite(cutoff) && Date.parse(value) < cutoff;
+  if (!before(article?.collectedAt) || !before(article?.updatedAt)) return { ...record, verificationStatus: 'unverified' };
+  const drawNumbers = rule.scope === 'front_six' ? drawValue.regularNumbers
+    : rule.scope === 'seventh' ? (drawValue.specialNumber === undefined ? [] : [drawValue.specialNumber]) : drawValue.allNumbers;
   if (!drawNumbers.length || !record.numbers.length) return { ...record, verificationStatus: 'unverified' };
   const hitCount = record.numbers.filter((number) => drawNumbers.includes(number)).length;
-  const expectedHit = direction === '排除' || direction === '不中' ? hitCount === 0 : hitCount > 0;
+  const expectedHit = direction === '排除' || direction === '不中' ? hitCount === 0 : hitCount >= rule.requiredHitCount;
   return { ...record, verificationStatus: expectedHit ? 'verified_hit' : 'verified_miss', verifiedHitCount: hitCount };
 }
 
@@ -671,7 +683,9 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       if (candidate) {
         const mark = isCurrent ? 'prediction' : candidate.prediction.mark;
         const verificationStatus = isCurrent ? 'not_applicable' : 'unverified';
-        records.push(verifyRecord({ issueNo: issue.issueNo, issueKey: issue.issueKey, issueEpoch: issue.issueEpoch, issueYear: issue.issueYear, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: candidate.articleIds }, draws.get(issue.issueKey) ?? draws.get(issue.issueNo), candidate.classification.gameplay, candidate.classification.direction));
+        const draw = issue.issueYear === undefined ? draws.get(issue.issueKey) ?? draws.get(issue.issueNo)
+          : draws.get(`${issue.issueYear}-${issue.issueNo}`) ?? draws.get(issue.issueKey);
+        records.push(verifyRecord({ issueNo: issue.issueNo, issueKey: issue.issueKey, issueEpoch: issue.issueEpoch, issueYear: issue.issueYear, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: candidate.articleIds }, draw, candidate.classification.gameplay, candidate.classification.direction, candidate.article));
       } else if (isCurrent) {
         // A new effective issue without a collected article is not a real
         // record. Leave the slot absent so a later collection can add the
@@ -976,13 +990,12 @@ async function readCurrentOrganizerArticleIds(env: Pick<Env, 'DB'>, currentIssue
 }
 
 async function readDraws(env: Pick<Env, 'DB'>, _currentIssue: number): Promise<Map<number | string, OrganizerDrawValue>> {
-  const rows = await withD1Retry(() => env.DB.prepare(`SELECT issue_no AS issueNo,draw_date AS drawDate,numbers_json AS numbersJson FROM issues WHERE lottery_id=? AND status='confirmed' ORDER BY COALESCE(draw_date,updated_at) DESC,id DESC LIMIT 12`).bind(LOTTERY_ID).all<Record<string, unknown>>());
+  const rows = await withD1Retry(() => env.DB.prepare(`SELECT issue_no AS issueNo,issue_year AS issueYear,draw_date AS drawDate,numbers_json AS numbersJson FROM draw_results WHERE lottery_id=? AND source_verified=1 ORDER BY draw_date DESC LIMIT 12`).bind(LOTTERY_ID).all<Record<string, unknown>>());
   const draws = new Map<number | string, OrganizerDrawValue>();
   for (const row of rows.results ?? []) {
-    const issueNo = Number(row.issueNo); const numbers = parseDrawResult(row.numbersJson);
+    const issueNo = Number(row.issueNo); const numbers = parseDrawResult(row.numbersJson, String(row.drawDate ?? ''));
     if (!Number.isSafeInteger(issueNo) || !numbers) continue;
-    draws.set(issueNo, numbers);
-    const year = Number(String(row.drawDate ?? '').slice(0, 4));
+    const year = Number(row.issueYear);
     if (Number.isSafeInteger(year) && year > 0) draws.set(`${year}-${issueNo}`, numbers);
   }
   return draws;
@@ -2164,7 +2177,11 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
       if (query.number) { recordWhere.push('EXISTS (SELECT 1 FROM json_each(r.numbers_json) n WHERE CAST(n.value AS INTEGER)=?)'); recordBinds.push(query.number); }
       const where = `${recordWhere.length ? ` WHERE ${recordWhere.join(' AND ')}` : ''} ORDER BY r.issue_key DESC,r.id DESC`;
       if (await hasOrganizerHistorySchema(env.DB)) {
-        return await env.DB.prepare(`${base},snap.body_fragment AS snapshotBodyFragment,snap.raw_article_deleted AS snapshotRawArticleDeleted${joins} LEFT JOIN article_organizer_evidence_snapshots snap ON snap.record_id=r.id AND snap.id=(SELECT latest.id FROM article_organizer_evidence_snapshots latest WHERE latest.record_id=r.id ORDER BY latest.captured_at DESC,latest.id DESC LIMIT 1)${where}`).bind(...recordBinds).all<Record<string, unknown>>();
+        return await env.DB.prepare(`${base},snap.body_fragment AS snapshotBodyFragment,snap.raw_article_deleted AS snapshotRawArticleDeleted,
+          chk.check_status AS drawCheckStatus,chk.hit_count AS drawCheckHitCount,chk.expected_hit_count AS drawCheckExpectedHitCount,
+          chk.collection_timing AS drawCheckTiming,chk.source_unverified AS drawCheckSourceUnverified${joins}
+          LEFT JOIN article_organizer_evidence_snapshots snap ON snap.record_id=r.id AND snap.id=(SELECT latest.id FROM article_organizer_evidence_snapshots latest WHERE latest.record_id=r.id ORDER BY latest.captured_at DESC,latest.id DESC LIMIT 1)
+          LEFT JOIN article_organizer_draw_check_current chk ON chk.record_id=r.id${where}`).bind(...recordBinds).all<Record<string, unknown>>();
       }
       return await env.DB.prepare(`${base}${joins}${where}`).bind(...recordBinds).all<Record<string, unknown>>();
     })() : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),

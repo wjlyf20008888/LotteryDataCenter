@@ -23,7 +23,12 @@ it('replays the recovered real-scale 362 increment without losing history', asyn
   let calls = 0, maxBatch = 0, fullViewReads = 0, rolloverReads = 0, atomicBatches = 0;
   vi.stubGlobal('fetch', async () => { throw new Error('Network disabled in local replay'); });
   try {
-    sqlite.exec('PRAGMA foreign_keys=OFF'); sqlite.exec(bytes.toString('utf8')); sqlite.exec('PRAGMA foreign_keys=ON');
+    sqlite.exec('PRAGMA foreign_keys=OFF'); sqlite.exec(bytes.toString('utf8'));
+    // The Preview database has since applied 0031. Reproduce that schema only
+    // in this isolated copy; the pinned incident backup remains unchanged.
+    const migration = fileURLToPath(new URL('../migrations/0031_draw_results_by_year.sql', import.meta.url));
+    expect(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name='draw_results'").get()).toBeUndefined();
+    sqlite.exec(readFileSync(migration, 'utf8')); sqlite.exec('PRAGMA foreign_keys=ON');
     function execute(sql: string, params: unknown[]) {
       calls++;
       const before = Number(sqlite.prepare('SELECT total_changes() n').get()?.n ?? 0);

@@ -22,6 +22,9 @@ import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshot
 import { getResourceUsageSnapshot, recordResourceUsage } from './resource-monitor';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
+import { syncLotteryDraws } from './draw-sync';
+import { persistDrawResult } from './draw-persistence';
+import { reverifyAffectedDraws } from './draw-reverification';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, commentAdminContent, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
@@ -467,6 +470,22 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
+  if (path === '/admin/issues/sync') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const form = new URLSearchParams(body ?? '');
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    try {
+      const result = await syncLotteryDraws(env, new Date());
+      const summary = `${result.status === 'completed' ? '完成' : '部分完成'}，最近 ${result.latestIssue}，新增 ${result.inserted} 条，未变化 ${result.unchanged} 条，冲突 ${result.conflicts} 条；核对更新 ${result.verificationUpdated} 条，暂比对 ${result.provisionalUpdated} 条，其他补充核对 ${result.supplementalUpdated - result.provisionalUpdated} 条，待核对 ${result.verificationSkipped} 条${result.sourceVerified !== true ? '，开奖来源尚未标记核验' : ''}；D1 读取 ${result.rowsRead} 行、写入 ${result.rowsWritten} 行，${result.durationMs} 毫秒${result.errors.length ? '，错误 ' + result.errors.join('、') : ''}`;
+      return redirect(`/admin/issues?${new URLSearchParams({ drawSync: summary })}`);
+    } catch (error) {
+        const rawMessage = error instanceof Error ? error.message : '';
+        const message = /^draw_[a-z0-9_]+$/u.test(rawMessage) ? rawMessage : '开奖源或数据库请求失败';
+      return redirect(`/admin/issues?${new URLSearchParams({ drawSyncError: message.slice(0, 300) })}`);
+    }
+  }
   if (path === '/admin/issues/import') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -475,22 +494,33 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     const imported = parseManualDrawImport(form.get('payload') ?? '');
     const errors = [...imported.errors];
-    const statements = imported.rows.flatMap((row) => {
+    if (imported.rows.length > 100) return errorResponse('单次人工导入最多处理100条，请分批导入。', 400);
+    const affected: Array<{ issueNo: number; issueYear: number }> = [];
+    let importedCount = 0;
+    for (const row of imported.rows) {
       const issueNo = Number(row.issueNo);
       const drawDate = typeof row.drawDate === 'string' ? row.drawDate.trim() : '';
+      const issueYear = Number(row.issueYear ?? drawDate.slice(0, 4));
       const parsed = parseDrawNumbersJson(row.numbersJson);
       const status = String(row.status ?? 'confirmed');
       if (!Number.isSafeInteger(issueNo) || issueNo <= 0 || !drawDate || status !== 'confirmed' || parsed.status !== 'confirmed' || !parsed.positioned) {
         errors.push(`第${issueNo || '?'}期缺少可靠日期或严格7位开奖号码，已跳过`);
-        return [];
+        continue;
       }
-      const now = nowIso();
-      return [env.DB.prepare(`INSERT INTO issues(lottery_id,issue_no,draw_date,numbers_json,status,created_at,updated_at)
-        VALUES(?,?,?,?,?,?,?) ON CONFLICT(lottery_id,issue_no) DO UPDATE SET draw_date=excluded.draw_date,numbers_json=excluded.numbers_json,status=excluded.status,updated_at=excluded.updated_at`)
-        .bind(LOTTERY_ID, issueNo, drawDate, JSON.stringify(parsed.orderedNumbers), 'confirmed', now, now)];
-    });
-    if (statements.length) await env.DB.batch(statements);
-    const params = new URLSearchParams({ imported: String(statements.length), failed: String(errors.length) });
+      try {
+        const result = await persistDrawResult(env.DB, { lotteryId: LOTTERY_ID, issueNo, issueYear, drawDate,
+          numbers: parsed.orderedNumbers, source: 'manual:admin' });
+        if (result.status === 'conflict') errors.push(`第${issueNo}期与已保存开奖冲突，未覆盖`);
+        else {
+          if (result.status === 'inserted') importedCount++;
+          affected.push({ issueNo, issueYear });
+        }
+      } catch {
+        errors.push(`第${issueNo}期保存失败，请检查年份及日期`);
+      }
+    }
+    if (affected.length) await reverifyAffectedDraws(env.DB, affected);
+    const params = new URLSearchParams({ imported: String(importedCount), failed: String(errors.length) });
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
@@ -746,14 +776,19 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       break;
     }
     case '/admin/issues': {
-      const rows = await env.DB.prepare(`SELECT issue_no AS issueNo,draw_date AS drawDate,numbers_json AS numbersJson,status,updated_at AS updatedAt
-        FROM issues WHERE lottery_id=? ORDER BY issue_no DESC,id DESC LIMIT 50`).bind(LOTTERY_ID).all<Record<string, unknown>>();
+      const rows = await env.DB.prepare(`SELECT printf('%04d-%03d',issue_year,issue_no) AS issueNo,
+        draw_date AS drawDate,draw_time AS drawTime,numbers_json AS numbersJson,
+        CASE source_verified WHEN 1 THEN '来源已核验' WHEN 0 THEN '来源标记未核验' ELSE '来源未提供核验标记' END AS status,
+        updated_at AS updatedAt FROM draw_results WHERE lottery_id=? ORDER BY draw_date DESC LIMIT 50`)
+        .bind(LOTTERY_ID).all<Record<string, unknown>>();
       const imported = Number(url.searchParams.get('imported') ?? 0);
       const failed = Number(url.searchParams.get('failed') ?? 0);
-      const notice = url.searchParams.has('imported')
+      const drawSync = url.searchParams.get('drawSync');
+      const drawSyncError = url.searchParams.get('drawSyncError');
+      const notice = drawSyncError ? `开奖同步失败：${drawSyncError}` : drawSync ? `开奖同步结果：${drawSync}` : url.searchParams.has('imported')
         ? `开奖资料导入完成：更新 ${Number.isFinite(imported) ? imported : 0} 条，拒绝 ${Number.isFinite(failed) ? failed : 0} 条${url.searchParams.get('error') ? `；${url.searchParams.get('error')}` : ''}`
         : '';
-      content = issuesContent(rows.results ?? [], csrf, notice);
+      content = `<section class="panel"><h2>开奖源同步</h2><p class="muted">从已配置的开奖源获取近期真实开奖，并核对受影响的历史记录。</p><form method="post" action="/admin/issues/sync"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">同步最近开奖并核对历史</button></form></section>` + issuesContent(rows.results ?? [], csrf, notice);
       break;
     }
     case '/admin/comments': {

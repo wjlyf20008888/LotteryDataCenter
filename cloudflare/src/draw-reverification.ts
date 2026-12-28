@@ -1,0 +1,352 @@
+import { LOTTERY_ID } from './domain';
+import { parseDrawNumbersJson, toDrawRecord, verifyPrediction } from './lottery-verification';
+import type { DrawScope, PredictionRecord, VerificationResult } from './lottery-verification-model';
+import { canonicalGameplayName } from './article-organizer-rule-library';
+
+/** Draw identity shared with draw_results. Organizer issue_key formats can differ. */
+export interface AffectedDrawIssue {
+  issueNo: number;
+  issueYear: number;
+}
+
+export interface DrawReverificationSummary {
+  requestedIssues: number;
+  matchedRecords: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+  concurrentChanges: number;
+  unresolvedLegacyRecords: number;
+  unprovenTiming: number;
+  /** Matched observed records skipped because the draw source is unverified. */
+  unverifiedDrawRecords: number;
+  supplementalUpdated: number;
+  supplementalUnchanged: number;
+  provisionalUpdated: number;
+  provisionalUnchanged: number;
+}
+
+interface PlayInput {
+  gameplay: string;
+  subPlay: string;
+  sourceLabel: string;
+  title?: string;
+  direction: string;
+}
+
+interface PlayRule { scope: DrawScope; requiredHitCount: number; selectionCount?: number }
+
+const SIMPLE_PLAYS = new Set([
+  '号码', '号码直列', '平码直列', '杀码', '不中', '生肖', '波色', '单双', '大小',
+  '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小',
+  '大小单双', '前后肖', '号码段', '五行',
+]);
+const COMBINATIONS: Record<string, [number, number]> = {
+  '一中一': [1, 1], '二中一': [2, 1], '二中二': [2, 2], '三中二': [3, 2], '三中三': [3, 3],
+};
+
+/** Resolve only established organizer semantics; ambiguous composite rules stay pending. */
+export function resolveReverificationPlay(input: PlayInput): PlayRule | undefined {
+  if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
+  // The record label takes precedence over the series title, which can mention other plays.
+  const text = [input.sourceLabel, input.subPlay, input.gameplay]
+    .map((value) => value.trim()).filter(Boolean).join(' / ');
+  if (/待识别|生肖号码组合|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
+  const explicitScopes: DrawScope[] = [];
+  if (/特码/u.test(text)) explicitScopes.push('seventh');
+  if (/平码/u.test(text)) explicitScopes.push('front_six');
+  if (/全七位|全部七位|全7位|全部7位|七位开奖号码|七个开奖号码|all_7/u.test(text)) explicitScopes.push('all_7');
+  if (explicitScopes.length > 1) return undefined;
+  const group = text.match(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/u)?.[0];
+  if (group) {
+    const rule = COMBINATIONS[group];
+    // The organizer identifies these as 平码组合; do not assume an unknown combination's scope.
+    if (!rule || !(/平码/u.test(text) || input.gameplay === '平码组合')) return undefined;
+    if (input.direction !== '正选') return undefined;
+    return { scope: 'front_six', requiredHitCount: rule[1], selectionCount: rule[0] };
+  }
+  if (/组合/u.test(input.gameplay) || /组合/u.test(input.subPlay)) return undefined;
+  if (/中[一二三四五六七八九十\d]+/u.test(text) && input.direction !== '不中') return undefined;
+  if (explicitScopes[0] === 'seventh' || explicitScopes[0] === 'front_six') return { scope: explicitScopes[0], requiredHitCount: 1 };
+  if (!SIMPLE_PLAYS.has(input.gameplay) && !SIMPLE_PLAYS.has(canonicalGameplayName(input.gameplay))) return undefined;
+  // A play name or selection count does not establish the draw scope. In
+  // particular, “七码” can mean seven selections rather than seven draws.
+  if (explicitScopes[0] === 'all_7') {
+    return { scope: 'all_7', requiredHitCount: 1 };
+  }
+  return undefined;
+}
+
+interface StoredRow {
+  id: number; seriesId: number; issueKey: string; issueNo: number; issueYear: number | null; issueEpoch: number | null;
+  resolvedYear: number | null;
+  mark: string; numbersJson: string; pickText: string; sourceLabel: string; evidenceJson: string;
+  verificationStatus: string; verifiedHitCount: number | null; recordUpdatedAt: string;
+  gameplay: string; subPlay: string; direction: string; title: string; recognitionStatus: string; seriesUpdatedAt: string;
+  drawDate: string | null; drawSource: string | null; drawSourceVerified: number | null;
+  drawNumbers: string | null; drawUpdatedAt: string | null;
+  articleId: number | null; articleCollectedAt: string | null; articleUpdatedAt: string | null; articleHash: string | null;
+  timingSnapshotId: number | null; timingCapturedAt: string | null;
+  checkRecordId: number | null; checkStatus: string | null; checkHitCount: number | null; checkExpectedHitCount: number | null;
+  checkScope: string | null; checkTiming: string | null; checkRecordUpdatedAt: string | null;
+  checkSourceUnverified: number | null;
+  checkSeriesUpdatedAt: string | null; checkDrawUpdatedAt: string | null;
+  checkArticleId: number | null; checkArticleCollectedAt: string | null; checkArticleUpdatedAt: string | null; checkArticleHash: string | null;
+}
+
+type Database = Pick<D1Database, 'prepare' | 'batch'>;
+
+// A legacy record can inherit a year only from consistent, explicitly dated
+// snapshots belonging to this exact series and issue. Collection dates alone
+// do not establish the year of a historical prediction.
+const LEGACY_YEAR = `(SELECT CASE WHEN count(DISTINCT e.issue_year)=1
+  AND count(CASE WHEN e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=es.direction THEN 1 END)>0
+  THEN min(e.issue_year) END
+  FROM article_organizer_evidence_snapshots e JOIN article_organizer_series es ON es.id=r.series_id
+  WHERE e.record_id=r.id AND e.source_id=es.source_id AND e.column_id=es.column_id
+    AND e.issue_key=r.issue_key AND e.issue_no=r.issue_no AND e.issue_year BETWEEN 2000 AND 2100)`;
+
+// SQLite also accepts timestamps without a timezone. Such values cannot
+// establish whether a prediction was captured before the draw.
+const ZONED_TIMESTAMP = (column: string) => `substr(${column},11,1)='T' AND
+  (substr(${column},-1)='Z' OR (substr(${column},-6,1) IN ('+','-') AND substr(${column},-3,1)=':'))`;
+
+function provenBeforeDraw(timestamp: string | null, drawDate: string): boolean {
+  // Require an explicit timezone. Without a draw time, the start of the
+  // Beijing draw date is the conservative cutoff.
+  if (!timestamp || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(timestamp)) return false;
+  const time = Date.parse(timestamp);
+  const cutoff = Date.parse(`${drawDate}T00:00:00+08:00`);
+  return Number.isFinite(time) && Number.isFinite(cutoff) && time < cutoff;
+}
+
+function provenAfterDraw(timestamp: string | null, drawDate: string): boolean {
+  if (!timestamp || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(timestamp)) return false;
+  const time = Date.parse(timestamp);
+  const cutoff = Date.parse(`${drawDate}T00:00:00+08:00`) + 86_400_000;
+  return Number.isFinite(time) && Number.isFinite(cutoff) && time >= cutoff;
+}
+
+function validateIssues(issues: readonly AffectedDrawIssue[]): AffectedDrawIssue[] {
+  const unique = new Map<string, AffectedDrawIssue>();
+  for (const issue of issues) {
+    if (!Number.isSafeInteger(issue.issueNo) || issue.issueNo < 1 || issue.issueNo > 9999
+      || !Number.isSafeInteger(issue.issueYear) || issue.issueYear < 2000 || issue.issueYear > 2100
+    ) {
+      throw new Error('invalid_affected_draw_identity');
+    }
+    unique.set(`${issue.issueYear}:${issue.issueNo}`, { issueYear: issue.issueYear, issueNo: issue.issueNo });
+  }
+  return [...unique.values()];
+}
+
+function evaluate(row: StoredRow, issue: AffectedDrawIssue): VerificationResult | undefined {
+  if (row.issueNo !== issue.issueNo || row.resolvedYear !== issue.issueYear
+    || row.mark !== 'observed' || row.recognitionStatus !== 'recognized'
+    || !['unverified', 'verified_hit', 'verified_miss'].includes(row.verificationStatus)
+    || (row.drawSourceVerified !== 1 && row.drawSourceVerified !== 0) || !row.drawSource || !row.drawDate
+    || !new RegExp(`^${issue.issueYear}-\\d{2}-\\d{2}$`, 'u').test(row.drawDate)) return undefined;
+  const date = new Date(`${row.drawDate}T00:00:00.000Z`);
+  if (Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== row.drawDate) return undefined;
+  const rule = resolveReverificationPlay(row);
+  if (!rule) return undefined;
+  let numbers: unknown;
+  try { numbers = JSON.parse(row.numbersJson); } catch { return undefined; }
+  if (!Array.isArray(numbers) || numbers.length < rule.requiredHitCount
+    || (rule.selectionCount !== undefined && numbers.length !== rule.selectionCount)) return undefined;
+  const draw = toDrawRecord({ issueKey: row.issueKey, issueNo: issue.issueNo, issueYear: issue.issueYear,
+    drawDate: row.drawDate, status: 'confirmed', numbersJson: row.drawNumbers, identityReliable: true });
+  // Do not replace an existing result when the draw is malformed or cannot be positioned.
+  if (parseDrawNumbersJson(row.drawNumbers).status !== 'confirmed') return undefined;
+  const prediction: PredictionRecord = {
+    issueKey: row.issueKey, issueNo: issue.issueNo, issueYear: issue.issueYear, numbers,
+    direction: row.direction as PredictionRecord['direction'], drawScope: rule.scope,
+    requiredHitCount: rule.requiredHitCount, recordStatus: 'observed', collectionTiming: 'unknown',
+  };
+  const result = verifyPrediction(prediction, draw);
+  return result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss' ? result : undefined;
+}
+
+/**
+ * Recheck only the supplied identities after the draw write succeeds. Pre-draw
+ * evidence updates the existing verification fields. Other results are stored
+ * separately and never enter the existing hit rate. A changed input/draw wins over
+ * this stale calculation. Earlier batches may commit if a later batch fails;
+ * retrying the same identities is safe.
+ */
+export async function reverifyAffectedDraws(db: Database, affectedIssues: readonly AffectedDrawIssue[]): Promise<DrawReverificationSummary> {
+  const issues = validateIssues(affectedIssues);
+  const summary: DrawReverificationSummary = {
+    requestedIssues: issues.length, matchedRecords: 0, updated: 0, unchanged: 0, skipped: 0, concurrentChanges: 0,
+    unresolvedLegacyRecords: 0, unprovenTiming: 0, unverifiedDrawRecords: 0, supplementalUpdated: 0, supplementalUnchanged: 0,
+    provisionalUpdated: 0, provisionalUnchanged: 0,
+  };
+  if (!issues.length) return summary;
+  const byKey = new Map(issues.map((issue) => [`${issue.issueYear}:${issue.issueNo}`, issue]));
+  const updates: Array<{ statement: D1PreparedStatement; kind: 'original' | 'supplemental' | 'provisional' | 'cleanup' }> = [];
+  const seen = new Set<number>();
+  // One JSON parameter per chunk avoids D1's bound parameter limit.
+  for (let offset = 0; offset < issues.length; offset += 100) {
+    const keys = issues.slice(offset, offset + 100);
+    const rows = await db.prepare(`WITH candidates AS (
+      SELECT r.*,COALESCE(r.issue_year,${LEGACY_YEAR}) AS resolved_year FROM article_organizer_records r
+      WHERE r.issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?)))
+      SELECT r.id,r.series_id AS seriesId,r.issue_key AS issueKey,r.issue_no AS issueNo,
+      r.issue_year AS issueYear,r.issue_epoch AS issueEpoch,r.resolved_year AS resolvedYear,r.mark,r.numbers_json AS numbersJson,
+      r.pick_text AS pickText,r.source_label AS sourceLabel,r.evidence_json AS evidenceJson,r.verification_status AS verificationStatus,
+      r.verified_hit_count AS verifiedHitCount,r.updated_at AS recordUpdatedAt,
+      s.gameplay,s.sub_play AS subPlay,s.direction,s.normalized_title AS title,s.recognition_status AS recognitionStatus,s.updated_at AS seriesUpdatedAt,
+      d.draw_date AS drawDate,d.source_ref AS drawSource,d.source_verified AS drawSourceVerified,
+      d.numbers_json AS drawNumbers,d.updated_at AS drawUpdatedAt,
+      a.id AS articleId,a.collected_at AS articleCollectedAt,a.updated_at AS articleUpdatedAt,a.content_hash AS articleHash,
+      e.id AS timingSnapshotId,e.captured_at AS timingCapturedAt,
+      c.record_id AS checkRecordId,c.check_status AS checkStatus,c.hit_count AS checkHitCount,
+      c.expected_hit_count AS checkExpectedHitCount,c.draw_scope AS checkScope,c.collection_timing AS checkTiming,
+      c.source_unverified AS checkSourceUnverified,
+      c.record_updated_at AS checkRecordUpdatedAt,c.series_updated_at AS checkSeriesUpdatedAt,c.draw_updated_at AS checkDrawUpdatedAt,
+      c.article_id AS checkArticleId,c.article_collected_at AS checkArticleCollectedAt,c.article_updated_at AS checkArticleUpdatedAt,
+      c.article_content_hash AS checkArticleHash
+      FROM candidates r JOIN article_organizer_series s ON s.id=r.series_id
+      JOIN sources src ON src.id=s.source_id
+      LEFT JOIN articles a ON a.id=r.article_id AND a.source_id=s.source_id
+      LEFT JOIN draw_results d ON d.lottery_id=? AND d.issue_year=r.resolved_year AND d.issue_no=r.issue_no
+      LEFT JOIN article_organizer_draw_checks c ON c.record_id=r.id AND c.lottery_id=d.lottery_id
+        AND c.issue_year=d.issue_year AND c.issue_no=d.issue_no
+      LEFT JOIN article_organizer_evidence_snapshots e ON e.id=(
+        SELECT x.id FROM article_organizer_evidence_snapshots x WHERE x.record_id=r.id
+          AND x.source_id=s.source_id AND x.column_id=s.column_id AND x.issue_key=r.issue_key
+          AND x.issue_no=r.issue_no AND (x.issue_year IS NULL OR x.issue_year=r.resolved_year)
+          AND x.pick_text=r.pick_text AND x.numbers_json=r.numbers_json AND x.direction=s.direction
+          AND ${ZONED_TIMESTAMP('x.captured_at')}
+          AND julianday(x.captured_at)<julianday(d.draw_date || 'T00:00:00+08:00')
+        ORDER BY julianday(x.captured_at),x.id LIMIT 1)
+      WHERE (r.resolved_year IS NULL OR (r.resolved_year,r.issue_no) IN (
+        SELECT json_extract(value,'$.issueYear'),json_extract(value,'$.issueNo') FROM json_each(?)))
+        AND COALESCE(a.lottery_id,src.lottery_id)=?`)
+      .bind(JSON.stringify(keys), LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID).all<StoredRow>();
+    for (const row of rows.results ?? []) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      if (row.resolvedYear === null) { summary.unresolvedLegacyRecords++; continue; }
+      const issue = byKey.get(`${row.resolvedYear}:${row.issueNo}`);
+      if (!issue) continue;
+      summary.matchedRecords++;
+      if (row.mark === 'observed' && row.recognitionStatus === 'recognized' && row.drawDate !== null && row.drawSourceVerified !== 1) {
+        summary.unverifiedDrawRecords++;
+        if (row.drawSourceVerified !== 0) { summary.skipped++; continue; }
+      }
+      const result = issue && evaluate(row, issue);
+      if (!result) { summary.skipped++; continue; }
+      const snapshotBefore = row.timingSnapshotId !== null && provenBeforeDraw(row.timingCapturedAt, row.drawDate!);
+      const articleBefore = row.articleId !== null && provenBeforeDraw(row.articleCollectedAt, row.drawDate!)
+        && provenBeforeDraw(row.articleUpdatedAt, row.drawDate!);
+      const count = result.hitCount ?? null;
+      const preDraw = snapshotBefore || articleBefore;
+      const sourceUnverified = row.drawSourceVerified === 0;
+      const timing = preDraw ? 'pre_draw' : row.articleId !== null && provenAfterDraw(row.articleCollectedAt, row.drawDate!) ? 'post_draw' : 'unknown';
+      const checkStatus = sourceUnverified ? (result.checkStatus === 'verified_hit' ? 'provisional_hit' : 'provisional_miss') : result.checkStatus;
+      if (!preDraw) summary.unprovenTiming++;
+      const checkCurrent = row.checkRecordId !== null && row.checkRecordUpdatedAt === row.recordUpdatedAt
+        && row.checkSeriesUpdatedAt === row.seriesUpdatedAt && row.checkDrawUpdatedAt === row.drawUpdatedAt
+        && row.checkArticleId === row.articleId && row.checkArticleCollectedAt === row.articleCollectedAt
+        && row.checkArticleUpdatedAt === row.articleUpdatedAt && row.checkArticleHash === row.articleHash;
+      if ((sourceUnverified || !preDraw) && checkCurrent && row.checkSourceUnverified === Number(sourceUnverified)
+        && row.checkStatus === checkStatus && row.checkHitCount === count
+        && row.checkExpectedHitCount === result.expectedHitCount && row.checkScope === result.drawScope && row.checkTiming === timing) {
+        summary.supplementalUnchanged++;
+        if (sourceUnverified) summary.provisionalUnchanged++;
+        continue;
+      }
+      const writeOriginal = preDraw && !sourceUnverified;
+      const originalUnchanged = writeOriginal && row.verificationStatus === result.checkStatus && row.verifiedHitCount === count;
+      if (originalUnchanged && row.checkRecordId === null) { summary.unchanged++; continue; }
+      const timingGuard = snapshotBefore
+        ? `EXISTS (SELECT 1 FROM article_organizer_evidence_snapshots e JOIN article_organizer_series s ON s.id=r.series_id
+            WHERE e.id=? AND e.record_id=r.id AND e.source_id=s.source_id AND e.column_id=s.column_id
+              AND e.issue_key=r.issue_key AND e.issue_no=r.issue_no AND (e.issue_year IS NULL OR e.issue_year=?)
+              AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=s.direction AND e.captured_at=?)`
+        : `EXISTS (SELECT 1 FROM articles a JOIN article_organizer_series s ON s.id=r.series_id AND s.source_id=a.source_id
+            WHERE a.id=r.article_id AND a.id=? AND a.collected_at IS ? AND a.updated_at IS ? AND a.content_hash IS ?)`;
+      const timingParams = snapshotBefore
+        ? [row.timingSnapshotId, row.resolvedYear, row.timingCapturedAt]
+        : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash];
+      const guard = `r.id=? AND r.series_id=? AND r.issue_key=? AND r.issue_no=? AND r.issue_year IS ? AND r.issue_epoch IS ?
+          AND r.mark=? AND r.numbers_json=? AND r.source_label=? AND r.evidence_json=? AND r.pick_text=? AND r.article_id IS ?
+          AND r.verification_status=? AND r.verified_hit_count IS ? AND r.updated_at=?
+          AND COALESCE(r.issue_year,${LEGACY_YEAR})=?
+          AND EXISTS (SELECT 1 FROM article_organizer_series s WHERE s.id=r.series_id
+            AND s.gameplay=? AND s.sub_play=? AND s.direction=? AND s.normalized_title=? AND s.recognition_status=? AND s.updated_at=?
+            AND COALESCE((SELECT a.lottery_id FROM articles a WHERE a.id=r.article_id),
+              (SELECT src.lottery_id FROM sources src WHERE src.id=s.source_id))=?)
+          AND EXISTS (SELECT 1 FROM draw_results d WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=? AND d.source_verified=?
+            AND d.draw_date IS ? AND d.numbers_json IS ? AND d.source_ref IS ? AND d.updated_at IS ?)
+          AND ${timingGuard}`;
+      const guardParams = [row.id, row.seriesId, row.issueKey, row.issueNo, row.issueYear,
+          row.issueEpoch, row.mark, row.numbersJson, row.sourceLabel, row.evidenceJson, row.pickText, row.articleId,
+          row.verificationStatus, row.verifiedHitCount, row.recordUpdatedAt, row.resolvedYear, row.gameplay, row.subPlay, row.direction, row.title,
+          row.recognitionStatus, row.seriesUpdatedAt, LOTTERY_ID, LOTTERY_ID, row.resolvedYear, row.issueNo, row.drawSourceVerified,
+          row.drawDate, row.drawNumbers, row.drawSource, row.drawUpdatedAt];
+      if (writeOriginal) {
+        if (originalUnchanged) {
+          summary.unchanged++;
+          // A newly proven pre-draw record supersedes its derived display result.
+          updates.push({ kind: 'cleanup', statement: db.prepare(`DELETE FROM article_organizer_draw_checks WHERE record_id=?
+            AND EXISTS (SELECT 1 FROM article_organizer_records r WHERE ${guard})`)
+            .bind(row.id, ...guardParams, ...timingParams) });
+        } else {
+          updates.push({ kind: 'original', statement: db.prepare(`UPDATE article_organizer_records AS r
+            SET verification_status=?,verified_hit_count=?,updated_at=? WHERE ${guard}`)
+            .bind(result.checkStatus, count, new Date().toISOString(), ...guardParams, ...timingParams) });
+        }
+      } else {
+        // Prevent a newly captured pre-draw snapshot from racing this write.
+        const noPreSnapshot = `NOT EXISTS (SELECT 1 FROM article_organizer_evidence_snapshots e
+          JOIN article_organizer_series s ON s.id=r.series_id WHERE e.record_id=r.id
+          AND e.source_id=s.source_id AND e.column_id=s.column_id AND e.issue_key=r.issue_key
+          AND e.issue_no=r.issue_no AND (e.issue_year IS NULL OR e.issue_year=?)
+          AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=s.direction
+          AND ${ZONED_TIMESTAMP('e.captured_at')}
+          AND julianday(e.captured_at)<julianday(? || 'T00:00:00+08:00'))`;
+        // Guard the article timestamps even when the article was missing at read time.
+        const articleGuard = `EXISTS (SELECT 1 FROM article_organizer_series s WHERE s.id=r.series_id
+          AND (SELECT a.id FROM articles a WHERE a.id=r.article_id AND a.source_id=s.source_id) IS ?
+          AND (SELECT a.collected_at FROM articles a WHERE a.id=r.article_id AND a.source_id=s.source_id) IS ?
+          AND (SELECT a.updated_at FROM articles a WHERE a.id=r.article_id AND a.source_id=s.source_id) IS ?
+          AND (SELECT a.content_hash FROM articles a WHERE a.id=r.article_id AND a.source_id=s.source_id) IS ?)`;
+        // Use the article guard in place of the pre-draw timing guard.
+        const supplementalGuard = preDraw ? guard : guard.replace(timingGuard, articleGuard);
+        const now = new Date().toISOString();
+        updates.push({ kind: sourceUnverified ? 'provisional' : 'supplemental', statement: db.prepare(`INSERT INTO article_organizer_draw_checks
+          (record_id,lottery_id,issue_year,issue_no,draw_scope,check_status,hit_count,expected_hit_count,collection_timing,
+            source_unverified,record_updated_at,series_updated_at,draw_updated_at,article_id,article_collected_at,article_updated_at,article_content_hash,checked_at)
+          SELECT r.id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM article_organizer_records r WHERE ${supplementalGuard} ${preDraw ? '' : `AND ${noPreSnapshot}`}
+          ON CONFLICT(record_id) DO UPDATE SET lottery_id=excluded.lottery_id,issue_year=excluded.issue_year,issue_no=excluded.issue_no,
+            draw_scope=excluded.draw_scope,check_status=excluded.check_status,hit_count=excluded.hit_count,
+            expected_hit_count=excluded.expected_hit_count,collection_timing=excluded.collection_timing,source_unverified=excluded.source_unverified,
+            record_updated_at=excluded.record_updated_at,series_updated_at=excluded.series_updated_at,
+            draw_updated_at=excluded.draw_updated_at,article_id=excluded.article_id,article_collected_at=excluded.article_collected_at,
+            article_updated_at=excluded.article_updated_at,article_content_hash=excluded.article_content_hash,checked_at=excluded.checked_at`)
+          .bind(LOTTERY_ID, row.resolvedYear, row.issueNo, result.drawScope, checkStatus, count, result.expectedHitCount,
+            timing, Number(sourceUnverified), row.recordUpdatedAt, row.seriesUpdatedAt, row.drawUpdatedAt, row.articleId, row.articleCollectedAt,
+            row.articleUpdatedAt, row.articleHash, now, ...guardParams,
+            ...(preDraw ? timingParams : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash, row.resolvedYear, row.drawDate])) });
+      }
+    }
+  }
+  for (let offset = 0; offset < updates.length; offset += 50) {
+    const batch = updates.slice(offset, offset + 50);
+    const results = await db.batch(batch.map((update) => update.statement));
+    for (const [index, result] of results.entries()) {
+      if (!result.success) throw new Error('draw_reverification_update_failed');
+      if (batch[index].kind === 'cleanup') continue;
+      if (result.meta.changes === 1) {
+        if (batch[index].kind === 'original') summary.updated++;
+        else {
+          summary.supplementalUpdated++;
+          if (batch[index].kind === 'provisional') summary.provisionalUpdated++;
+        }
+      } else summary.concurrentChanges++;
+    }
+  }
+  return summary;
+}
