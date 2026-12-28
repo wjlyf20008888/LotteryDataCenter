@@ -67,6 +67,8 @@ export interface NumberAttributeRow {
   number: number;
   values: Record<string, string>;
   statuses: Record<string, RuleCatalogStatus>;
+  /** Verified issue identity year used to build this table, when available. */
+  ruleYear?: number;
 }
 
 /** The reference fixture covers 2026 only. Its year is not an issue/date boundary. */
@@ -260,7 +262,13 @@ function validDate(value: string | undefined): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContext): 'yes' | 'no' | 'unknown' {
+export type RuleApplicability = 'yes' | 'no' | 'unknown';
+
+export type RuleValidityScope = Pick<RuleCatalogEntry,
+  'categoryKey' | 'effectiveYear' | 'effectiveIssueFrom' | 'effectiveIssueTo' |
+  'effectiveDateFrom' | 'effectiveDateTo' | 'sourceKey'>;
+
+function appliesToContext(entry: RuleValidityScope, context: RuleEvaluationContext): RuleApplicability {
   // These definitions vary by source. An unscoped row cannot establish one.
   if (['前后肖', '号码段'].includes(entry.categoryKey) && !entry.sourceKey?.trim()) return 'no';
   if (entry.sourceKey != null && (!entry.sourceKey.trim() || entry.sourceKey !== context.sourceKey)) return 'no';
@@ -284,6 +292,22 @@ function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContex
   return unknown ? 'unknown' : 'yes';
 }
 
+/** Match an identified issue against a rule's declared validity. Unknown means
+ * the evidence is insufficient to apply the rule. It can still require a
+ * targeted recheck when a rule changes. */
+export function evaluateOrganizerRuleValidity(
+  entry: RuleValidityScope, year: number | null | undefined, context: RuleEvaluationContext = {},
+): RuleApplicability {
+  if (!isOrganizerRuleYear(year)) return 'unknown';
+  if (entry.effectiveYear != null) {
+    if (!isOrganizerRuleYear(entry.effectiveYear)) return 'unknown';
+    if (entry.effectiveYear !== year) return 'no';
+  }
+  const date = context.effectiveDate ?? context.date;
+  if (date != null && (!validDate(date) || Number(date.slice(0, 4)) !== year)) return 'unknown';
+  return appliesToContext(entry, context);
+}
+
 function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluationContext): Map<string, string | null> {
   const map = new Map<string, string | null>();
   for (const entry of entries) {
@@ -291,7 +315,7 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
         !Number.isSafeInteger(entry.number) || Number(entry.number) < 1 || Number(entry.number) > 49 ||
         !entry.sourceReference.trim() || !entry.name.trim() || entry.name.trim() === '待核验') continue;
     const key = `${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`;
-    const applicability = appliesToContext(entry, context);
+    const applicability = evaluateOrganizerRuleValidity(entry, entry.effectiveYear, context);
     if (applicability === 'no') continue;
     if (applicability === 'unknown') { map.set(key, null); continue; }
     const value = entry.name.trim();
@@ -322,7 +346,7 @@ export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = 
       values[column] = value ?? '待核验';
       statuses[column] = value != null ? 'verified' : 'pending_review';
     }
-    return { number, values, statuses };
+    return { number, values, statuses, ...(isOrganizerRuleYear(year) ? { ruleYear: year } : {}) };
   });
 }
 

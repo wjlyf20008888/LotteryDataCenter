@@ -115,7 +115,7 @@ describe('local incremental contract checkpoint', () => {
     expect(await runManual(env)).toMatchObject({ completed: true });
     expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toContain(':cursor:');
     expect(await runManual(env)).toMatchObject({ completed: true });
-    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v8-scoped-segments');
+    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v9-ordered-window');
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM article_organizer_records WHERE issue_key='2026-1'").first<{ n: number }>())?.n).toBe(34);
     const before = await env.DB.prepare('SELECT updated_at AS t FROM article_organizer_series ORDER BY id LIMIT 1').first<{ t: string }>();
     expect(await runManual(env)).toMatchObject({ completed: true });

@@ -1046,6 +1046,129 @@ export function adminScript(): Response {
       }
     });
   }
+  const drawPanel = document.getElementById('draw-recheck-panel');
+  if (drawPanel) {
+    const select = document.getElementById('draw-recheck-issue');
+    const start = document.getElementById('draw-recheck-start');
+    const reset = document.getElementById('draw-recheck-reset');
+    const stop = document.getElementById('draw-recheck-stop');
+    const output = document.getElementById('draw-recheck-progress');
+    const csrf = drawPanel.getAttribute('data-csrf') || '';
+    let busy = false, stopping = false, cursor = null;
+    const storageKey = () => 'draw-recheck:' + select.value;
+    const validCursor = (value) => value && Number.isSafeInteger(value.issueYear) && value.issueYear >= 2000 && value.issueYear <= 2100
+      && Number.isSafeInteger(value.issueNo) && value.issueNo > 0 && value.issueNo <= 9999
+      && Number.isSafeInteger(value.afterRecordId) && value.afterRecordId >= 0;
+    const loadCursor = () => { try { const value = JSON.parse(sessionStorage.getItem(storageKey()) || 'null');
+      return validCursor(value) ? value : null; } catch { return null; } };
+    const saveCursor = (value) => { cursor = value; try { if (value) sessionStorage.setItem(storageKey(), JSON.stringify(value));
+      else sessionStorage.removeItem(storageKey()); } catch {} };
+    const displayCursor = () => { cursor = loadCursor();
+      output.textContent = cursor ? '可从 ' + cursor.issueYear + ' 年第 ' + cursor.issueNo + ' 期记录 ' + cursor.afterRecordId + ' 后继续。' : '选择范围后开始核对。'; };
+    const params = new URLSearchParams(location.search);
+    const requested = params.get('recheckYear') + ':' + params.get('recheckIssue');
+    if ([...select.options].some(option => option.value === requested)) {
+      select.value = requested;
+      const fromSync = Number(params.get('recheckAfter') || 0);
+      if (Number.isSafeInteger(fromSync) && fromSync > 0) saveCursor({ issueYear: Number(params.get('recheckYear')),
+        issueNo: Number(params.get('recheckIssue')), afterRecordId: fromSync });
+    }
+    displayCursor();
+    select.addEventListener('change', displayCursor);
+    reset.addEventListener('click', () => { if (!busy) { saveCursor(null); displayCursor(); } });
+    stop.addEventListener('click', () => { stopping = true; });
+    start.addEventListener('click', async () => {
+      if (busy || !select.value) return;
+      const all = select.value === 'all';
+      const [issueYear, issueNo] = (all ? select.options[1].value : select.value).split(':').map(Number);
+      let next = cursor || { issueYear, issueNo, afterRecordId: 0 };
+      busy = true; stopping = false; select.disabled = start.disabled = reset.disabled = true; stop.disabled = false;
+      let pages = 0, updated = 0, supplemental = 0, matched = 0, read = 0, written = 0;
+      try {
+        while (!stopping) {
+          const response = await fetch('/api/admin/issues/recheck', { method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': csrf },
+            body: JSON.stringify(next) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+          pages++; updated += data.summary.updated; supplemental += data.summary.supplementalUpdated; matched += data.summary.matchedRecords;
+          read += data.usage.rowsRead; written += data.usage.rowsWritten;
+          if (data.retry) { output.textContent = '本页数据发生变化，请从原游标重试。'; break; }
+          if (!data.continuation || (!all && !data.hasMore)) { saveCursor(null);
+            output.textContent = '本轮游标遍历结束。已处理 ' + pages + ' 页，匹配 ' + matched + ' 条，历史更新 ' + updated + ' 条，补充核对 ' + supplemental + ' 条。D1 读取 ' + read + ' 行、写入 ' + written + ' 行。'; break; }
+          if (!validCursor(data.continuation) || (data.continuation.issueYear === next.issueYear
+            && data.continuation.issueNo === next.issueNo && data.continuation.afterRecordId <= next.afterRecordId)) throw new Error('续跑游标无效');
+          next = data.continuation; saveCursor(next);
+          output.textContent = '本次已处理 ' + pages + ' 页，匹配 ' + matched + ' 条，历史更新 ' + updated + ' 条，补充核对 ' + supplemental + ' 条。可继续。';
+        }
+      } catch (error) { output.textContent = '核对暂停：' + error.message + '。可从已保存的游标继续。'; }
+      finally { busy = false; select.disabled = start.disabled = reset.disabled = false; stop.disabled = true; }
+    });
+  }
+  const closurePanel = document.getElementById('organizer-closure-panel');
+  if (closurePanel) {
+    const csrf = closurePanel.getAttribute('data-csrf') || '';
+    const input = document.getElementById('organizer-closure-pairs');
+    const output = document.getElementById('organizer-closure-result');
+    const planButton = document.getElementById('organizer-closure-plan');
+    const executeButton = document.getElementById('organizer-closure-execute');
+    let plans = [];
+    let log = [];
+    const show = (message) => { output.textContent = message + String.fromCharCode(10) + JSON.stringify(log, null, 2); };
+    const call = async (body) => {
+      const response = await fetch('/api/admin/article-organizer/closure-merge', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+      return data;
+    };
+    const busy = (value) => {
+      planButton.disabled = value; input.disabled = value;
+      executeButton.disabled = value || !plans.length;
+    };
+    input.addEventListener('input', () => { plans = []; executeButton.disabled = true; });
+    planButton.addEventListener('click', async () => {
+      plans = []; log = [];
+      const pairs = input.value.split(String.fromCharCode(10)).map(x => x.trim()).filter(Boolean).map(line => {
+        const parts = line.split(',').map(x => Number(x.trim()));
+        return { targetId: parts[0], duplicateId: parts[1], valid: parts.length === 2 && parts.every(x => Number.isSafeInteger(x) && x > 0) && parts[0] !== parts[1] };
+      });
+      if (!pairs.length || pairs.length > 200 || pairs.some(x => !x.valid)) { show('请填写1至200组有效编号，每行一组。'); return; }
+      const ids = pairs.flatMap(x => [x.targetId, x.duplicateId]);
+      if (new Set(ids).size !== ids.length) { show('编号不能在同一批中重复。'); return; }
+      busy(true);
+      try {
+        for (const pair of pairs) {
+          const data = await call({ action: 'plan', targetId: pair.targetId, duplicateId: pair.duplicateId });
+          if (data.result.items.length) plans.push(data.result.items[0]);
+          log.push({ pair, result: data.result, usage: data.usage });
+          show('预览 ' + log.length + '/' + pairs.length + '，通过 ' + plans.length);
+        }
+      } catch (error) { plans = []; show('预览中止：' + error.message); }
+      finally { busy(false); }
+    });
+    executeButton.addEventListener('click', async () => {
+      if (!plans.length || !window.confirm('确认执行已通过预览的 ' + plans.length + ' 组可回滚合并？')) return;
+      busy(true); log = [];
+      const pending = [...plans]; plans = [];
+      try {
+        for (const item of pending) {
+          const data = await call({ action: 'execute', targetId: item.targetId, duplicateId: item.duplicateId, planHash: item.planHash });
+          log.push({ result: data.result, usage: data.usage });
+          show('已执行 ' + log.length + '/' + pending.length);
+        }
+      } catch (error) { show('执行中止：' + error.message + '。已完成的操作保留，请重新预览剩余组。'); }
+      finally { busy(false); }
+    });
+    document.getElementById('organizer-closure-rollback').addEventListener('click', async () => {
+      const operationId = document.getElementById('organizer-closure-rollback-id').value.trim();
+      if (!operationId || !window.confirm('确认回滚指定合并？')) return;
+      try { const data = await call({ action: 'rollback', operationId }); log = [data]; show('回滚完成'); }
+      catch (error) { show('回滚失败：' + error.message); }
+    });
+  }
   refresh();
   refreshQueueSummary();
   if (queueSummary) window.setInterval(refreshQueueSummary, 10000);
@@ -1467,7 +1590,14 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   }
   const statisticsNote = tab === 'overview' || tab === 'titles'
     ? '<p class="muted">命中与未中仅统计已核对的历史记录，命中率以两者之和为分母。缺失和补充比对单独展示。</p>' : '';
-  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${body}`;
+  const closurePanel = tab === 'settings' ? `<section class="panel" id="organizer-closure-panel" data-csrf="${escapeHtml(csrf)}">
+    <h2>定向合并重复系列</h2><p class="muted">输入已核对的系列编号对。先逐组预览身份与证据，执行时再次校验；冲突组会跳过。合并操作保留备份，数据变化后禁止直接回滚。</p>
+    <label>每行填写目标编号、重复编号<textarea id="organizer-closure-pairs" rows="5" placeholder="目标编号,重复编号"></textarea></label>
+    <div class="actions"><button type="button" id="organizer-closure-plan">预览候选</button><button type="button" id="organizer-closure-execute" disabled>执行已通过预览的合并</button></div>
+    <pre id="organizer-closure-result" role="status" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
+    <label>回滚操作编号<input id="organizer-closure-rollback-id" autocomplete="off"></label><button type="button" class="secondary" id="organizer-closure-rollback">回滚该次合并</button>
+  </section>` : '';
+  return `${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${summary}${actions}${statisticsNote}${body}${closurePanel}`;
 }
 
 export function settingsContent(session: AdminSession): string {
@@ -1476,6 +1606,18 @@ export function settingsContent(session: AdminSession): string {
   }).format(new Date(session.expiresAt * 1_000));
   return `<section class="panel"><dl><dt>当前管理员</dt><dd>${escapeHtml(session.username)}</dd>
     <dt>会话到期（北京时间）</dt><dd>${escapeHtml(expiry)}</dd></dl></section>`;
+}
+
+export function drawRecheckPanel(rows: Array<Record<string, unknown>>, csrf: string): string {
+  const options = rows.filter(row => Number.isSafeInteger(Number(row.issueYear)) && Number(row.issueYear) >= 2000
+    && Number(row.issueYear) <= 2100 && Number.isSafeInteger(Number(row.issueNumber)) && Number(row.issueNumber) >= 1 && Number(row.issueNumber) <= 9999)
+    .map(row => `<option value="${Number(row.issueYear)}:${Number(row.issueNumber)}">${Number(row.issueYear)} 年第 ${Number(row.issueNumber)} 期</option>`).join('');
+  return `<section class="panel" id="draw-recheck-panel" data-csrf="${escapeHtml(csrf)}"><h2>历史核对续跑</h2>
+    <p class="muted">每次请求最多处理 10 条候选记录。游标仅表示本轮扫描位置，数据变化后可从头重新核对。核对使用已保存开奖。</p>
+      <label>开奖期号<select id="draw-recheck-issue">${options ? '<option value="all">最近十期全部</option>' + options : '<option value="">暂无可核对开奖</option>'}</select></label>
+    <div class="actions"><button type="button" id="draw-recheck-start"${options ? '' : ' disabled'}>开始或继续核对</button>
+      <button type="button" class="secondary" id="draw-recheck-reset">从头核对</button><button type="button" class="secondary" id="draw-recheck-stop" disabled>本页后暂停</button></div>
+    <p id="draw-recheck-progress" role="status" aria-live="polite">选择期号后开始核对。</p></section>`;
 }
 
 export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string, notice = ''): string {

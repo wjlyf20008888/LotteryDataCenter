@@ -1,13 +1,16 @@
 import {
   canonicalGameplayName,
+  evaluateOrganizerRuleValidity,
   hasCompleteVerifiedAttribute,
   hasVerifiedAttribute,
+  isOrganizerRuleYear,
   normalizeAttributeValue,
   normalizeRuleText,
   numbersForVerifiedAttribute,
   resolveFixedAttribute,
   type NumberAttributeRow,
   type RuleCatalogEntry,
+  type RuleValidityScope,
 } from './article-organizer-rule-library';
 
 export type RuleRecognitionDirection = '正选' | '排除' | '不中' | '待核';
@@ -59,6 +62,16 @@ const PENDING_MAPPING_REASONS: Record<string, string> = {
   '波色大小': '波色大小规则未核验',
   '大小单双': '大小单双规则未核验',
 };
+const ANNUAL_CATEGORIES = new Set(['生肖', '家禽野兽', '五行']);
+
+function pendingMappingReason(category: string, rows: readonly NumberAttributeRow[], fallback?: string): string {
+  const years = new Set(rows.map((row) => row.ruleYear).filter(isOrganizerRuleYear));
+  const year = years.size === 1 ? [...years][0] : undefined;
+  if (year != null && ANNUAL_CATEGORIES.has(category)) {
+    return `${year}年${category}规则缺失或未完整核验`;
+  }
+  return fallback ?? PENDING_MAPPING_REASONS[category] ?? '规则映射尚未核验';
+}
 const ZODIAC = '鼠牛虎兔龙蛇马羊猴鸡狗猪';
 const NUMBER_WORDS = '一二三四五六七八九十百两';
 
@@ -292,17 +305,20 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
     return { numbers: [], status: 'pending_review', reason: PENDING_MAPPING_REASONS[shape.gameplay] };
   }
   if (['五行', '前后肖', '号码段'].includes(shape.gameplay) && !hasCompleteVerifiedAttribute(rows, shape.gameplay)) {
-    return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] };
+    return { numbers: [], status: 'pending_review', reason: pendingMappingReason(shape.gameplay, rows, shape.reason) };
   }
   if (!hasVerifiedAttribute(rows, shape.gameplay)) {
-    return { numbers: [], status: 'pending_review', reason: shape.reason ?? PENDING_MAPPING_REASONS[shape.gameplay] ?? '规则映射尚未核验' };
+    return { numbers: [], status: 'pending_review', reason: pendingMappingReason(shape.gameplay, rows, shape.reason) };
+  }
+  if (ANNUAL_CATEGORIES.has(shape.gameplay) && !hasCompleteVerifiedAttribute(rows, shape.gameplay)) {
+    return { numbers: [], status: 'pending_review', reason: pendingMappingReason(shape.gameplay, rows, shape.reason) };
   }
   if (shape.gameplay === '前后肖' && (shape.subPlay === '前肖' || shape.subPlay === '后肖')
     && shape.values.length && shape.values.every((value) => new RegExp(`^[${ZODIAC}]$`, 'u').test(value))) {
     const group = numbersForVerifiedAttribute(rows, '前后肖', shape.subPlay);
     const zodiacs = shape.values.map((value) => numbersForVerifiedAttribute(rows, '生肖', value));
     if (!hasCompleteVerifiedAttribute(rows, '生肖') || !group || zodiacs.some((numbers) => !numbers)) {
-      return { numbers: [], status: 'pending_review', reason: '前肖/后肖边界或年度生肖映射未核验' };
+      return { numbers: [], status: 'pending_review', reason: pendingMappingReason('生肖', rows, '前肖/后肖边界或年度生肖映射未核验') };
     }
     const selected = new Set(zodiacs.flatMap((numbers) => numbers ?? []));
     const numbers = group.filter((number) => selected.has(number));
@@ -314,7 +330,7 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
   // Every requested value needs evidence. A partial match must remain pending.
   const matches = shape.values.map((value) => numbersForVerifiedAttribute(rows, shape.gameplay, normalizeAttributeValue(shape.gameplay, value)));
   if (matches.some((match) => !match)) {
-    return { numbers: [], status: 'pending_review', reason: '规则值尚未在已核验号码属性表中找到' };
+    return { numbers: [], status: 'pending_review', reason: pendingMappingReason(shape.gameplay, rows, '规则值尚未在已核验号码属性表中找到') };
   }
   const numbers = [...new Set(matches.flatMap((match) => match ?? []))].sort((a, b) => a - b);
   return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'pending_review', reason: '规则值尚未在已核验号码属性表中找到' };
@@ -331,4 +347,70 @@ export function summarizeRuleImpact(rule: Pick<RuleCatalogEntry, 'ruleKey' | 'ca
     else if (shape.status === 'recognized') affected.add(shape.stableKey);
   }
   return { ruleKey: rule.ruleKey, categoryKey, affectedStableKeys: [...affected].sort(), pendingStableKeys: [...pending].sort() };
+}
+
+/** Include both the old and new scope when editing a value or catalog entry.
+ * A catalog change can affect all of its values. A value without an identified
+ * year cannot be used by the number-attribute builder. */
+export type OrganizerRuleChangeScope = RuleValidityScope & {
+  scopeType: 'catalog' | 'value';
+  /** Old or new mapped value for a value change, when known. */
+  value?: string;
+};
+
+/** Supply one row per relevant record, including historical records. The key
+ * must be the materialized series_key, never a title-only grouping key. */
+export interface OrganizerRuleImpactRecord {
+  seriesKey: string;
+  gameplay: string;
+  issueYear?: number | null;
+  issueNo?: number | null;
+  sourceKey?: string | null;
+  effectiveDate?: string | null;
+  /** Verified extraction of the prediction values, when available. Omit when
+   * the evidence cannot safely exclude a match. */
+  values?: readonly string[];
+  subPlay?: string;
+}
+
+function dependsOnRuleCategory(gameplay: string, category: string): boolean {
+  if (gameplay === category) return true;
+  // Front/back zodiac uses both the source group and the annual zodiac table.
+  return category === '生肖' && gameplay === '前后肖';
+}
+
+/** Select the exact series whose records could use either side of a change.
+ * Unknown issue/date bounds are retained only when the known scope does not
+ * exclude the record, so a missing prerequisite can be checked again safely. */
+export function selectRuleAffectedOrganizerSeriesKeys(
+  changes: readonly OrganizerRuleChangeScope[], records: readonly OrganizerRuleImpactRecord[],
+): string[] {
+  const keys = new Set<string>();
+  for (const record of records) {
+    if (!record.seriesKey) continue;
+    const gameplay = canonicalGameplayName(record.gameplay);
+    for (const change of changes) {
+      const category = canonicalGameplayName(change.categoryKey);
+      if (!dependsOnRuleCategory(gameplay, category)) continue;
+      if (change.scopeType === 'value' && change.value?.trim()) {
+        const wanted = normalizeAttributeValue(category, change.value);
+        const selected = category === '前后肖'
+          ? (['前肖', '后肖'].includes(record.subPlay ?? '') ? [record.subPlay!] : undefined)
+          : record.values;
+        if (selected?.length && !selected.some((value) => normalizeAttributeValue(category, value) === wanted)) continue;
+      }
+      if (change.sourceKey != null && (!change.sourceKey.trim() || change.sourceKey !== record.sourceKey)) continue;
+      if (change.scopeType === 'value' && !isOrganizerRuleYear(change.effectiveYear)) continue;
+      if (change.effectiveYear != null && (!isOrganizerRuleYear(change.effectiveYear) || record.issueYear !== change.effectiveYear)) continue;
+      const applicability = evaluateOrganizerRuleValidity(change, record.issueYear, {
+        issueNo: record.issueNo ?? undefined,
+        effectiveDate: record.effectiveDate ?? undefined,
+        sourceKey: record.sourceKey ?? undefined,
+      });
+      if (applicability === 'no') continue;
+      keys.add(record.seriesKey);
+      break;
+    }
+  }
+  return [...keys].sort();
 }

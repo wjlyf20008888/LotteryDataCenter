@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { canonicalGameplayName } from '../src/article-organizer-rule-library';
-import { planOrganizerSeriesKeyReuse, type OrganizerKeyIdentity,
+import { hasPendingOrganizerReuseEvidence, planOrganizerSeriesKeyReuse, type OrganizerKeyIdentity,
   type ExistingOrganizerKeyIdentity } from '../src/organizer-series-key-reuse';
 
 const evidence = { articleId: 19, issueKey: '2026-362', pickText: '龙、马',
@@ -64,5 +64,21 @@ describe('organizer series key reuse planning', () => {
     const a = { ...old, seriesKey: '4|28|挂牌|author:甲|杀肖|排除' };
     const b = { ...next, seriesKey: '4|28|挂牌|author:甲|生肖|排除' };
     expect(plan([b], [a])).toEqual([{ incomingIndex: 0, existingId: 7, persistedKey: a.seriesKey }]);
+  });
+
+  it('preserves independent segment and author scopes when reusing a legacy key', () => {
+    const a = { ...old, seriesKey: '4|28|挂牌|author:甲|label:三肖|杀肖|排除' };
+    const b = { ...next, seriesKey: '4|28|挂牌|author:甲|label:三肖|生肖|排除' };
+    expect(plan([b], [a])).toEqual([{ incomingIndex: 0, existingId: 7, persistedKey: a.seriesKey }]);
+    expect(plan([{ ...b, seriesKey: b.seriesKey.replace('三肖', '一肖') }], [a])).toEqual([]);
+    expect(plan([{ ...b, seriesKey: b.seriesKey.replace('甲', '乙') }], [a])).toEqual([]);
+  });
+
+  it('requires a shared source prediction to upgrade a pending identity', () => {
+    const pending = { ...old, gameplay: '待识别', direction: '待核', recognitionStatus: 'pending_review',
+      evidence: [{ ...evidence, direction: '待核' }] };
+    expect(hasPendingOrganizerReuseEvidence(pending, next)).toBe(true);
+    expect(hasPendingOrganizerReuseEvidence({ ...pending, evidence: [{ ...evidence, articleId: 20 }] }, next)).toBe(false);
+    expect(hasPendingOrganizerReuseEvidence({ ...pending, evidence: [{ ...evidence, conflict: true }] }, next)).toBe(false);
   });
 });

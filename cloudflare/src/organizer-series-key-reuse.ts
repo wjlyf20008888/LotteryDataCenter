@@ -49,10 +49,14 @@ const positiveId = (n: number) => Number.isSafeInteger(n) && n > 0;
 function parseKey(row: OrganizerKeyIdentity) {
   if (!positiveId(row.sourceId) || !positiveId(row.columnId)) return null;
   const parts = row.seriesKey.split('|');
-  if (parts.length !== 5 && parts.length !== 6) return null;
+  if (parts.length < 5 || parts.length > 7) return null;
+  const qualifiers = parts.slice(3, -2);
+  const validQualifiers = qualifiers.length === 0
+    || (qualifiers.length === 1 && /^(?:author|label):.+$/u.test(qualifiers[0]))
+    || (qualifiers.length === 2 && /^author:.+$/u.test(qualifiers[0]) && /^label:.+$/u.test(qualifiers[1]));
   if (parts[0] !== String(row.sourceId) || parts[1] !== String(row.columnId)
     || !parts[2] || parts[2] !== flat(row.normalizedTitle)
-    || (parts.length === 6 && (!parts[3].startsWith('author:') || parts[3].length <= 7))) return null;
+    || !validQualifiers) return null;
   const gameplay = parts.at(-2)!;
   const direction = parts.at(-1)!;
   if (!gameplay || !['正选', '排除', '不中'].includes(direction) || direction !== row.direction) return null;
@@ -98,6 +102,17 @@ function sameEvidence(a: OrganizerKeyIdentity, b: OrganizerKeyIdentity): boolean
   return false;
 }
 
+/** Pending identities may be upgraded only with the same scoped source
+ * prediction. The pending direction is not evidence of a different direction.
+ */
+export function hasPendingOrganizerReuseEvidence(old: ExistingOrganizerKeyIdentity, next: OrganizerKeyIdentity): boolean {
+  if (old.sourceId !== next.sourceId || old.columnId !== next.columnId
+    || (old.recognitionStatus !== 'pending_review' && old.gameplay !== '待识别' && old.direction !== '待核')) return false;
+  const normalize = (rows: readonly OrganizerKeyEvidence[]) => rows.map((r) => ({ ...r, direction: next.direction }));
+  return sameEvidence({ ...old, direction: next.direction, evidence: normalize(old.evidence) },
+    { ...next, evidence: normalize(next.evidence) });
+}
+
 /**
  * Reuse an existing key only for a unique, proven alias of the same source
  * prediction. Exact keys, tombstones and other incoming results take priority.
@@ -132,7 +147,7 @@ export function planOrganizerSeriesKeyReuse(
     const key = scopeKey(row), parsed = parseKey(row);
     if (!parsed || incomingCounts.get(key) !== 1 || existingByKey.has(key) || blocked.has(key)
       || row.recognitionStatus !== 'recognized' || !canonical(row.gameplay)
-      || parsed.gameplay !== canonical(row.gameplay)) return;
+      || canonical(parsed.gameplay) !== canonical(row.gameplay)) return;
     const base = JSON.stringify([parsed.base, canonical(row.gameplay), parsed.direction]);
     // Count all structurally compatible rows before applying evidence filters.
     const matches = candidatesByBase.get(base) ?? [];

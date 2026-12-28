@@ -207,7 +207,7 @@ describe('article organizer rules', () => {
     const current = { ...withSourceYear(article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '平码尾数'), 2026),
       collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
     const draws = new Map([['2026-355', { regularNumbers: [7, 18, 22, 31, 40, 45], specialNumber: 49,
-      allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, drawDate: '2026-12-21' }]]);
+      allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, sourceVerified: true, drawDate: '2026-12-21' }]]);
     const [result] = organizeArticleRecords([current], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(1);
@@ -217,7 +217,7 @@ describe('article organizer rules', () => {
     const excluded = { ...withSourceYear(article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀平码一尾'), 2026),
       collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
     const draws = new Map([['2026-355', { regularNumbers: [1, 2, 3, 5, 6, 8], specialNumber: 49,
-      allNumbers: [1, 2, 3, 5, 6, 8, 49], positioned: true, drawDate: '2026-12-21' }]]);
+      allNumbers: [1, 2, 3, 5, 6, 8, 49], positioned: true, sourceVerified: true, drawDate: '2026-12-21' }]]);
     const [result] = organizeArticleRecords([excluded], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
     expect(result.records[1].verifiedHitCount).toBe(0);

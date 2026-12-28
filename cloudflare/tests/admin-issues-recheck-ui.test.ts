@@ -1,19 +1,19 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { handleAdminPage } from '../src/admin';
+import { handleAdminApi, handleAdminPage } from '../src/admin';
 import { sessionCsrfToken } from '../src/admin-csrf';
 import { getAdminSession } from '../src/admin-auth';
-import { recheckStoredDraws } from '../src/draw-recheck';
+import { recheckStoredDrawPage } from '../src/draw-recheck';
 import { syncLotteryDraws } from '../src/draw-sync';
 import { LOTTERY_ID, type Env } from '../src/domain';
 
 vi.mock('../src/admin-auth', async (original) => ({ ...await original<typeof import('../src/admin-auth')>(), getAdminSession: vi.fn() }));
-vi.mock('../src/draw-recheck', () => ({ recheckStoredDraws: vi.fn() }));
+vi.mock('../src/draw-recheck', () => ({ recheckStoredDrawPage: vi.fn() }));
 vi.mock('../src/draw-sync', () => ({ syncLotteryDraws: vi.fn() }));
 
 const origin = 'https://admin.test';
 const session = { adminId: 1, username: 'admin', expiresAt: 9999999999, tokenHash: 'a'.repeat(64) };
-const summary = { checkedIssues: 10, skippedIssues: 0, updated: 2, supplementalUpdated: 3, provisionalUpdated: 1,
+const summary = { checkedIssues: 1, skippedIssues: 0, matchedRecords: 8, updated: 2, supplementalUpdated: 3, provisionalUpdated: 1,
   unresolvedLegacyRecords: 0, corroboratedIssues: 2, conflictingCorroborationIssues: 1, unknownCorroborationIssues: 3 };
 
 function fixture() {
@@ -63,28 +63,32 @@ describe('stored draw recheck admin UI', () => {
       expect((await post({ origin: 'https://other.test' })).status).toBe(403);
       expect((await post({ origin })).status).toBe(403);
       expect((await request(env, '/admin/issues/recheck')).status).toBe(405);
-      expect(recheckStoredDraws).not.toHaveBeenCalled();
+      expect(recheckStoredDrawPage).not.toHaveBeenCalled();
     } finally { sqlite.close(); }
   });
 
-  it('rechecks the latest ten saved identities with force and records usage without syncing', async () => {
+  it('rechecks one bounded page with CSRF and reports a continuation without syncing', async () => {
     const { sqlite, env } = fixture();
     try {
       vi.mocked(getAdminSession).mockResolvedValue(session);
-      vi.mocked(recheckStoredDraws).mockResolvedValue(summary as Awaited<ReturnType<typeof recheckStoredDraws>>);
+      vi.mocked(recheckStoredDrawPage).mockResolvedValue({ summary: { ...summary, requestedIssues: 1, unchanged: 0,
+        skipped: 0, concurrentChanges: 0, identityBackfilled: 0, identityCollisions: 0, unprovenTiming: 0,
+        unverifiedDrawRecords: 0, supplementalUnchanged: 0, provisionalUnchanged: 0 },
+        hasMore: true, retry: false, nextAfterRecordId: 42 });
       const fetchSpy = vi.fn();
       vi.stubGlobal('fetch', fetchSpy);
       const csrf = await sessionCsrfToken(env, origin, session.tokenHash);
-      const response = await request(env, '/admin/issues/recheck', {
-        method: 'POST', headers: { origin }, body: new URLSearchParams({ csrf: csrf! }),
-      });
-      expect(response.status).toBe(303);
-      expect(decodeURIComponent(response.headers.get('location') ?? '')).toContain('公开网页交叉核对一致');
-      expect(vi.mocked(recheckStoredDraws).mock.calls[0][1]).toEqual(
-        Array.from({ length: 10 }, (_, index) => ({ issueYear: 2026, issueNo: 12 - index })));
-      expect(vi.mocked(recheckStoredDraws).mock.calls[0][2]).toBe(true);
+      const api = (headers: Record<string,string>, body: unknown) => handleAdminApi(new Request(origin + '/api/admin/issues/recheck', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+      }), env, '/api/admin/issues/recheck');
+      expect((await api({ origin }, { issueYear: 2026, issueNo: 12 })).status).toBe(403);
+      expect((await api({ origin, 'x-csrf-token': csrf! }, { issueYear: 2026, issueNo: 12, afterRecordId: -1 })).status).toBe(400);
+      const response = await api({ origin, 'x-csrf-token': csrf! }, { issueYear: 2026, issueNo: 12, afterRecordId: 20 });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ hasMore: true, nextAfterRecordId: 42, summary: { updated: 2 } });
+      expect(recheckStoredDrawPage).toHaveBeenCalledWith(expect.anything(), { issueYear: 2026, issueNo: 12 }, 20);
       expect(sqlite.prepare('SELECT operation,status FROM resource_usage_events').get())
-        .toMatchObject({ operation: 'lottery.draw.recheck', status: 'completed' });
+        .toMatchObject({ operation: 'lottery.draw.recheck', status: 'partial' });
       expect(syncLotteryDraws).not.toHaveBeenCalled();
       expect(fetchSpy).not.toHaveBeenCalled();
     } finally { sqlite.close(); }
@@ -103,13 +107,13 @@ describe('stored draw recheck admin UI', () => {
       const response = await request(env, '/admin/issues');
       expect(response.status).toBe(200);
       const html = await response.text();
-      expect(html).toContain('/admin/issues/recheck');
+      expect(html).toContain('draw-recheck-panel');
       expect(html).toContain('/admin/issues/sync');
       expect(html).toContain('公开网页交叉核对一致');
       expect(html).toContain('来源标记未核验');
       expect(sqlite.prepare('SELECT source_verified FROM issues WHERE lottery_id=? AND issue_no=12').get(LOTTERY_ID))
         .toMatchObject({ source_verified: 0 });
-      expect(recheckStoredDraws).not.toHaveBeenCalled();
+      expect(recheckStoredDrawPage).not.toHaveBeenCalled();
     } finally { sqlite.close(); }
   });
 });

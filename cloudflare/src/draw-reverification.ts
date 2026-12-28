@@ -2,6 +2,7 @@ import { LOTTERY_ID } from './domain';
 import { parseDrawNumbersJson, toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { DrawScope, PredictionRecord, VerificationResult } from './lottery-verification-model';
 import { canonicalGameplayName } from './article-organizer-rule-library';
+import { prepareDrawYearContexts, type RecordRange } from './draw-year-context';
 
 /** Draw identity shared with draw_results. Organizer issue_key formats can differ. */
 export interface AffectedDrawIssue {
@@ -89,7 +90,7 @@ interface StoredRow {
   mark: string; numbersJson: string; pickText: string; sourceLabel: string; evidenceJson: string;
   verificationStatus: string; verifiedHitCount: number | null; recordUpdatedAt: string;
   gameplay: string; subPlay: string; direction: string; title: string; recognitionStatus: string; seriesUpdatedAt: string;
-  drawId: number | null; drawDate: string | null; drawSource: string | null; drawSourceVerified: number | null;
+  drawId: number | null; drawDate: string | null; drawTime: string | null; drawSource: string | null; drawSourceVerified: number | null;
   drawNumbers: string | null; drawUpdatedAt: string | null;
   articleId: number | null; articleCollectedAt: string | null; articleUpdatedAt: string | null; articleHash: string | null;
   articleProven: number;
@@ -228,7 +229,9 @@ const ARTICLE_PROOF = `EXISTS (SELECT 1 FROM article_organizer_evidence_snapshot
     AND ${SNAPSHOT_KEY('p')} AND p.issue_no=r.issue_no AND p.article_id=a.id
     AND p.pick_text=r.pick_text AND p.numbers_json=r.numbers_json AND p.direction=ps.direction
     AND length(p.body_fragment)>0 AND instr(a.body_text,p.body_fragment)>0
-    AND ${SNAPSHOT_YEAR('p', 'r.resolved_year')})`;
+    AND (${SNAPSHOT_YEAR('p', 'r.resolved_year')} OR EXISTS (
+      SELECT 1 FROM draw_year_contexts yc WHERE yc.record_id=r.id AND yc.issue_year=r.resolved_year
+        AND EXISTS (SELECT 1 FROM json_each(yc.snapshot_ids) WHERE value=p.id))))`;
 
 const KEY_HAS_YEAR = `(substr(r.issue_key,1,4) GLOB '[0-9][0-9][0-9][0-9]'
   AND substr(r.issue_key,5,1) IN ('-',':')
@@ -246,11 +249,13 @@ const PROVEN_YEAR = `(SELECT CASE WHEN min(y)=max(y) AND min(y) BETWEEN 2000 AND
     THEN min(y) END
   FROM (SELECT CASE k.kind WHEN 0 THEN ${snapshotHeaderYear('e.body_fragment')}
       WHEN 1 THEN ${snapshotHeaderYear('e.raw_title')} WHEN 2 THEN e.issue_year
-      ELSE ${snapshotDrawDateYear('e.body_fragment')} END AS y,
+      WHEN 3 THEN ${snapshotDrawDateYear('e.body_fragment')}
+      ELSE (SELECT yc.issue_year FROM draw_year_contexts yc WHERE yc.record_id=r.id
+        AND EXISTS (SELECT 1 FROM json_each(yc.snapshot_ids) WHERE value=e.id)) END AS y,
       k.kind, CASE WHEN e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=es.direction THEN 1 ELSE 0 END AS matches
     FROM article_organizer_evidence_snapshots e
     JOIN article_organizer_series es ON es.id=r.series_id
-    CROSS JOIN (SELECT 0 AS kind UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3) k
+    CROSS JOIN (SELECT 0 AS kind UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) k
     WHERE e.record_id=r.id AND e.source_id=es.source_id AND e.column_id=es.column_id
       AND ${SNAPSHOT_KEY('e')} AND e.issue_no=r.issue_no))`;
 
@@ -259,17 +264,33 @@ const PROVEN_YEAR = `(SELECT CASE WHEN min(y)=max(y) AND min(y) BETWEEN 2000 AND
 const ZONED_TIMESTAMP = (column: string) => `substr(${column},11,1)='T' AND
   (substr(${column},-1)='Z' OR (substr(${column},-6,1) IN ('+','-') AND substr(${column},-3,1)=':'))`;
 
-function provenBeforeDraw(timestamp: string | null, drawDate: string): boolean {
-  // Require an explicit timezone. Without a draw time, the start of the
-  // Beijing draw date is the conservative cutoff.
+// Match the source timestamp only when it belongs to this Beijing draw date.
+// The date-only fallback is deliberately conservative.
+const TRUSTED_TIME_SOURCE = (d: string) => `(${d}.source_ref='https://macaumarksix.com/api/macaujc2.com'
+  OR ${d}.source_ref='https://history.macaumarksix.com/history/macaujc2/y/' || ${d}.issue_year)`;
+const DRAW_CUTOFF = (d: string) => `(CASE WHEN ${d}.source_verified=1 AND ${TRUSTED_TIME_SOURCE(d)} AND ${ZONED_TIMESTAMP(`${d}.draw_time`)}
+  AND CAST(substr(${d}.draw_time,12,2) AS INTEGER) BETWEEN 0 AND 23
+  AND CAST(substr(${d}.draw_time,15,2) AS INTEGER) BETWEEN 0 AND 59
+  AND CAST(substr(${d}.draw_time,18,2) AS INTEGER) BETWEEN 0 AND 59
+  AND date(${d}.draw_time,'+8 hours')=${d}.draw_date AND julianday(${d}.draw_time) IS NOT NULL
+  THEN julianday(${d}.draw_time) ELSE julianday(${d}.draw_date || 'T00:00:00+08:00') END)`;
+
+function drawCutoff(drawDate: string, drawTime: string | null): number | undefined {
+  const time = zonedTime(drawTime);
+  if (time === undefined || new Date(time + 8 * 3_600_000).toISOString().slice(0, 10) !== drawDate) return undefined;
+  return time;
+}
+
+function provenBeforeDraw(timestamp: string | null, drawDate: string, drawTime: string | null): boolean {
+  // Without a reliable source time, use the start of the Beijing draw date.
   const time = zonedTime(timestamp);
-  const cutoff = Date.parse(`${drawDate}T00:00:00+08:00`);
+  const cutoff = drawCutoff(drawDate, drawTime) ?? Date.parse(`${drawDate}T00:00:00+08:00`);
   return time !== undefined && Number.isFinite(cutoff) && time < cutoff;
 }
 
-function provenAfterDraw(timestamp: string | null, drawDate: string): boolean {
+function provenAfterDraw(timestamp: string | null, drawDate: string, drawTime: string | null): boolean {
   const time = zonedTime(timestamp);
-  const cutoff = Date.parse(`${drawDate}T00:00:00+08:00`) + 86_400_000;
+  const cutoff = drawCutoff(drawDate, drawTime) ?? (Date.parse(`${drawDate}T00:00:00+08:00`) + 86_400_000);
   return time !== undefined && Number.isFinite(cutoff) && time >= cutoff;
 }
 
@@ -291,6 +312,13 @@ const identityCollision = (year: string) => `EXISTS (SELECT 1 FROM article_organ
     other.issue_key=printf('%d-%d',${year},r.issue_no) OR
     (other.issue_no=r.issue_no AND (other.issue_year IS NULL OR other.issue_year=${year}))))`;
 
+function recordRangeSql(range?: RecordRange): string {
+  if (!range) return '';
+  if (!Number.isSafeInteger(range.after) || !Number.isSafeInteger(range.through) || range.after < 0 || range.through < range.after)
+    throw new Error('invalid_draw_record_range');
+  return ` AND r.id>${range.after} AND r.id<=${range.through}`;
+}
+
 interface BackfillRow {
   id: number; seriesId: number; issueKey: string; issueNo: number; issueYear: number | null; issueEpoch: number | null;
   resolvedYear: number; numbersJson: string; pickText: string; updatedAt: string; collision: number;
@@ -302,14 +330,16 @@ interface BackfillRow {
  * the same series and issue number. All conditions are checked again at write
  * time. Retrying after an interrupted batch is safe.
  */
-export async function backfillProvenDrawIdentities(db: Database, affectedIssues: readonly AffectedDrawIssue[]) {
+export async function backfillProvenDrawIdentities(db: Database, affectedIssues: readonly AffectedDrawIssue[], range?: RecordRange) {
   const issues = validateIssues(affectedIssues);
   const result = { updated: 0, collisions: 0, concurrentChanges: 0 };
+  const rangeSql = recordRangeSql(range);
+  await prepareDrawYearContexts(db, issues, range);
   for (let offset = 0; offset < issues.length; offset += 100) {
     const keys = JSON.stringify(issues.slice(offset, offset + 100));
     const candidates = await db.prepare(`WITH candidates AS MATERIALIZED (
       SELECT r.*,${PROVEN_YEAR} AS resolved_year FROM article_organizer_records r
-      WHERE r.issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?))
+      WHERE r.issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?)) ${rangeSql}
         AND r.mark='observed' AND (r.issue_year IS NULL OR r.issue_key<>printf('%d-%d',r.issue_year,r.issue_no)))
       SELECT r.id,r.series_id AS seriesId,r.issue_key AS issueKey,r.issue_no AS issueNo,r.issue_year AS issueYear,
         r.issue_epoch AS issueEpoch,r.resolved_year AS resolvedYear,r.numbers_json AS numbersJson,
@@ -385,8 +415,10 @@ function evaluate(row: StoredRow, issue: AffectedDrawIssue, corroborated: boolea
  * this stale calculation. Earlier batches may commit if a later batch fails;
  * retrying the same identities is safe.
  */
-export async function reverifyAffectedDraws(db: Database, affectedIssues: readonly AffectedDrawIssue[]): Promise<DrawReverificationSummary> {
+export async function reverifyAffectedDraws(db: Database, affectedIssues: readonly AffectedDrawIssue[],
+  options: { skipIdentityBackfill?: boolean; recordRange?: RecordRange } = {}): Promise<DrawReverificationSummary> {
   const issues = validateIssues(affectedIssues);
+  const rangeSql = recordRangeSql(options.recordRange);
   const summary: DrawReverificationSummary = {
     requestedIssues: issues.length, matchedRecords: 0, updated: 0, unchanged: 0, skipped: 0, concurrentChanges: 0,
     unresolvedLegacyRecords: 0, identityBackfilled: 0, identityCollisions: 0, unprovenTiming: 0, unverifiedDrawRecords: 0,
@@ -395,7 +427,8 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     provisionalUpdated: 0, provisionalUnchanged: 0,
   };
   if (!issues.length) return summary;
-  const backfill = await backfillProvenDrawIdentities(db, issues);
+  const backfill = options.skipIdentityBackfill ? { updated: 0, collisions: 0, concurrentChanges: 0 }
+    : await backfillProvenDrawIdentities(db, issues, options.recordRange);
   summary.identityBackfilled = backfill.updated;
   summary.identityCollisions = backfill.collisions;
   summary.concurrentChanges = backfill.concurrentChanges;
@@ -410,7 +443,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     // is evaluated once per record instead of being expanded at each join.
     const rows = await db.prepare(`WITH candidates AS MATERIALIZED (
       SELECT r.*,${PROVEN_YEAR} AS resolved_year FROM article_organizer_records r
-      WHERE r.issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?)))
+      WHERE r.issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?)) ${rangeSql})
       SELECT r.id,r.series_id AS seriesId,r.issue_key AS issueKey,r.issue_no AS issueNo,
       r.issue_year AS issueYear,r.issue_epoch AS issueEpoch,r.resolved_year AS resolvedYear,
       CASE WHEN r.resolved_year IS NOT NULL AND ${identityCollision('r.resolved_year')} THEN 1 ELSE 0 END AS identityCollision,
@@ -418,7 +451,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
       r.pick_text AS pickText,r.source_label AS sourceLabel,r.evidence_json AS evidenceJson,r.verification_status AS verificationStatus,
       r.verified_hit_count AS verifiedHitCount,r.updated_at AS recordUpdatedAt,
       s.gameplay,s.sub_play AS subPlay,s.direction,s.normalized_title AS title,s.recognition_status AS recognitionStatus,s.updated_at AS seriesUpdatedAt,
-      d.id AS drawId,d.draw_date AS drawDate,d.source_ref AS drawSource,d.source_verified AS drawSourceVerified,
+      d.id AS drawId,d.draw_date AS drawDate,d.draw_time AS drawTime,d.source_ref AS drawSource,d.source_verified AS drawSourceVerified,
       d.numbers_json AS drawNumbers,d.updated_at AS drawUpdatedAt,
       a.id AS articleId,a.collected_at AS articleCollectedAt,a.updated_at AS articleUpdatedAt,a.content_hash AS articleHash,
       CASE WHEN a.id IS NOT NULL AND ${ARTICLE_PROOF} THEN 1 ELSE 0 END AS articleProven,
@@ -442,7 +475,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
           AND ${SNAPSHOT_YEAR('x', 'r.resolved_year')}
           AND x.pick_text=r.pick_text AND x.numbers_json=r.numbers_json AND x.direction=s.direction
           AND ${ZONED_TIMESTAMP('x.captured_at')}
-          AND julianday(x.captured_at)<julianday(d.draw_date || 'T00:00:00+08:00')
+          AND julianday(x.captured_at)<${DRAW_CUTOFF('d')}
         ORDER BY julianday(x.captured_at),x.id LIMIT 1)
       WHERE (r.resolved_year IS NULL OR (r.resolved_year,r.issue_no) IN (
         SELECT json_extract(value,'$.issueYear'),json_extract(value,'$.issueNo') FROM json_each(?)))
@@ -476,10 +509,10 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             updates.push({ kind: 'cleanup', statement: db.prepare(`DELETE FROM article_organizer_draw_checks
               WHERE record_id=? AND source_unverified=1 AND EXISTS (SELECT 1 FROM draw_results d
                 WHERE d.id=? AND d.lottery_id=? AND d.issue_year=? AND d.issue_no=? AND d.source_verified IS ?
-                  AND d.draw_date IS ? AND d.numbers_json IS ? AND d.updated_at IS ?
+                  AND d.draw_date IS ? AND d.draw_time IS ? AND d.numbers_json IS ? AND d.updated_at IS ?
                   AND ${CORROBORATION_JSON('d.id')}=?)`)
               .bind(row.id, row.drawId, LOTTERY_ID, issue.issueYear, issue.issueNo, row.drawSourceVerified,
-                row.drawDate, row.drawNumbers, row.drawUpdatedAt, evidenceJson) });
+                row.drawDate, row.drawTime, row.drawNumbers, row.drawUpdatedAt, evidenceJson) });
           }
           summary.skipped++; continue;
         }
@@ -487,13 +520,16 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
       }
       const result = evaluate(row, issue, corroboration === 'corroborated');
       if (!result) { summary.skipped++; continue; }
-      const snapshotBefore = row.timingSnapshotId !== null && provenBeforeDraw(row.timingCapturedAt, row.drawDate!);
-      const articleBefore = row.articleProven === 1 && row.articleId !== null && provenBeforeDraw(row.articleCollectedAt, row.drawDate!)
-        && provenBeforeDraw(row.articleUpdatedAt, row.drawDate!);
+      const timeSource = row.drawSource === 'https://macaumarksix.com/api/macaujc2.com'
+        || row.drawSource === `https://history.macaumarksix.com/history/macaujc2/y/${issue.issueYear}`;
+      const trustedDrawTime = row.drawSourceVerified === 1 && timeSource ? row.drawTime : null;
+      const snapshotBefore = row.timingSnapshotId !== null && provenBeforeDraw(row.timingCapturedAt, row.drawDate!, trustedDrawTime);
+      const articleBefore = row.articleProven === 1 && row.articleId !== null && provenBeforeDraw(row.articleCollectedAt, row.drawDate!, trustedDrawTime)
+        && provenBeforeDraw(row.articleUpdatedAt, row.drawDate!, trustedDrawTime);
       const count = result.hitCount ?? null;
       const preDraw = snapshotBefore || articleBefore;
       const sourceUnverified = row.drawSourceVerified !== 1;
-      const timing = preDraw ? 'pre_draw' : row.articleProven === 1 && provenAfterDraw(row.articleCollectedAt, row.drawDate!) ? 'post_draw' : 'unknown';
+      const timing = preDraw ? 'pre_draw' : row.articleProven === 1 && provenAfterDraw(row.articleCollectedAt, row.drawDate!, trustedDrawTime) ? 'post_draw' : 'unknown';
       const checkStatus = sourceUnverified ? (result.checkStatus === 'verified_hit' ? 'provisional_hit' : 'provisional_miss') : result.checkStatus;
       if (!preDraw) summary.unprovenTiming++;
       const checkCurrent = row.checkRecordId !== null && row.checkRecordUpdatedAt === row.recordUpdatedAt
@@ -521,7 +557,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
               AND ${ARTICLE_PROOF.replaceAll('r.resolved_year', '?')})`;
       const timingParams = snapshotBefore
         ? [row.timingSnapshotId, row.resolvedYear, row.resolvedYear, row.resolvedYear, row.resolvedYear, row.timingCapturedAt]
-        : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash, row.resolvedYear, row.resolvedYear, row.resolvedYear];
+        : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash, row.resolvedYear, row.resolvedYear, row.resolvedYear, row.resolvedYear];
       const guard = `r.id=? AND r.series_id=? AND r.issue_key=? AND r.issue_no=? AND r.issue_year IS ? AND r.issue_epoch IS ?
           AND r.mark=? AND r.numbers_json=? AND r.source_label=? AND r.evidence_json=? AND r.pick_text=? AND r.article_id IS ?
           AND r.verification_status=? AND r.verified_hit_count IS ? AND r.updated_at=?
@@ -532,7 +568,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             AND COALESCE((SELECT a.lottery_id FROM articles a WHERE a.id=r.article_id),
               (SELECT src.lottery_id FROM sources src WHERE src.id=s.source_id))=?)
           AND EXISTS (SELECT 1 FROM draw_results d WHERE d.lottery_id=? AND d.issue_year=? AND d.issue_no=? AND d.source_verified IS ?
-            AND d.draw_date IS ? AND d.numbers_json IS ? AND d.source_ref IS ? AND d.updated_at IS ?
+            AND d.draw_date IS ? AND d.draw_time IS ? AND d.numbers_json IS ? AND d.source_ref IS ? AND d.updated_at IS ?
             ${sourceUnverified ? `AND ${CORROBORATION_JSON('d.id')}=?` : ''})
           AND ${timingGuard}`;
       const guardParams = [row.id, row.seriesId, row.issueKey, row.issueNo, row.issueYear,
@@ -540,7 +576,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
           row.verificationStatus, row.verifiedHitCount, row.recordUpdatedAt, row.resolvedYear, row.resolvedYear, row.resolvedYear,
           row.gameplay, row.subPlay, row.direction, row.title,
           row.recognitionStatus, row.seriesUpdatedAt, LOTTERY_ID, LOTTERY_ID, row.resolvedYear, row.issueNo, row.drawSourceVerified,
-          row.drawDate, row.drawNumbers, row.drawSource, row.drawUpdatedAt, ...(sourceUnverified ? [evidenceJson] : [])];
+          row.drawDate, row.drawTime, row.drawNumbers, row.drawSource, row.drawUpdatedAt, ...(sourceUnverified ? [evidenceJson] : [])];
       if (writeOriginal) {
         if (originalUnchanged) {
           summary.unchanged++;
@@ -562,7 +598,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
           AND ${SNAPSHOT_YEAR('e', '?')}
           AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=s.direction
           AND ${ZONED_TIMESTAMP('e.captured_at')}
-          AND julianday(e.captured_at)<julianday(? || 'T00:00:00+08:00'))`;
+          AND julianday(e.captured_at)<julianday(?))`;
         // Guard the article timestamps even when the article was missing at read time.
         const articleGuard = `EXISTS (SELECT 1 FROM article_organizer_series s WHERE s.id=r.series_id
           AND (SELECT a.id FROM articles a WHERE a.id=r.article_id AND a.source_id=s.source_id) IS ?
@@ -586,7 +622,8 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             timing, Number(sourceUnverified), row.recordUpdatedAt, row.seriesUpdatedAt, row.drawUpdatedAt, row.articleId, row.articleCollectedAt,
             row.articleUpdatedAt, row.articleHash, now, ...guardParams,
             ...(preDraw ? timingParams : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash,
-              row.resolvedYear, row.resolvedYear, row.resolvedYear, row.resolvedYear, row.drawDate])) });
+              row.resolvedYear, row.resolvedYear, row.resolvedYear, row.resolvedYear,
+              new Date(drawCutoff(row.drawDate!, trustedDrawTime) ?? Date.parse(`${row.drawDate}T00:00:00+08:00`)).toISOString()])) });
       }
     }
   }

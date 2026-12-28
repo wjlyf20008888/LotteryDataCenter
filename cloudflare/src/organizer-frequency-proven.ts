@@ -1,4 +1,5 @@
 import { LOTTERY_ID, type Env } from './domain';
+import { visibleOrganizerSeries } from './organizer-closure-visibility';
 import {
   buildCurrentNumberFrequency,
   type CurrentFrequencyEvidence,
@@ -18,6 +19,7 @@ interface ControlState {
   issueNo: number;
   issueEpoch: number;
   openTime: string | null;
+  hasClosure?: number;
 }
 
 type SqlRow = Record<string, unknown>;
@@ -111,7 +113,8 @@ export async function readOrganizerProvenFrequency(
   if (requestedIssue !== undefined && (!positive(requestedIssue) || requestedIssue < first || requestedIssue > currentIssue)) {
     return emptyRead();
   }
-  const state = await env.DB.prepare(`SELECT issue_no AS issueNo,issue_epoch AS issueEpoch,open_time AS openTime
+  const state = await env.DB.prepare(`SELECT issue_no AS issueNo,issue_epoch AS issueEpoch,open_time AS openTime,
+    EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='article_organizer_closure_hidden_series') AS hasClosure
     FROM collection_issue_state WHERE lottery_id=? AND status='confirmed' AND length(trim(source))>0`)
     .bind(LOTTERY_ID).first<ControlState>();
   const year = state && state.issueNo === currentIssue ? controlYear(state) : undefined;
@@ -119,6 +122,7 @@ export async function readOrganizerProvenFrequency(
   const controlEpoch = state.issueEpoch;
   const controlIssue = currentIssue;
   const confirmedYear = year;
+  const visibility = visibleOrganizerSeries('s', Number(state.hasClosure) === 1);
 
   async function readIssue(issueNo: number): Promise<OrganizerProvenFrequencyRead | undefined> {
   const result = await env.DB.prepare(`SELECT DISTINCT
@@ -145,7 +149,7 @@ export async function readOrganizerProvenFrequency(
       AND (e.source_article_id IS NULL OR e.source_article_id=a.source_article_id)
       AND e.raw_article_deleted=0 AND (e.issue_year IS NULL OR e.issue_year=r.issue_year OR r.issue_year IS NULL)
       AND (e.issue_epoch IS NULL OR e.issue_epoch=t.issue_epoch)
-    WHERE r.issue_no=? AND r.mark IN ('prediction','conflict')
+    WHERE ${visibility} AND r.issue_no=? AND r.mark IN ('prediction','conflict')
       AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized'
       AND t.issue_epoch BETWEEN 1 AND ? AND (r.issue_epoch IS NULL OR r.issue_epoch=t.issue_epoch)
     ORDER BY r.issue_no DESC,s.id,r.id,e.id`)
@@ -211,7 +215,7 @@ export async function readOrganizerProvenFrequency(
   const candidates = await env.DB.prepare(`SELECT DISTINCT r.issue_no AS issueNo
     FROM article_organizer_records r INDEXED BY idx_article_organizer_records_no_year
     JOIN article_organizer_series s ON s.id=r.series_id
-    WHERE r.issue_no BETWEEN ? AND ? AND r.mark IN ('prediction','conflict')
+    WHERE ${visibility} AND r.issue_no BETWEEN ? AND ? AND r.mark IN ('prediction','conflict')
       AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized'
     ORDER BY r.issue_no DESC LIMIT 9`).bind(first, currentIssue - 1).all<{ issueNo: number }>();
   for (const candidate of candidates.results ?? []) {
