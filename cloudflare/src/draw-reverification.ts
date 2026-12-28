@@ -98,13 +98,15 @@ type Database = Pick<D1Database, 'prepare' | 'batch'>;
 
 // A legacy record can inherit a year only from consistent, explicitly dated
 // snapshots belonging to this exact series and issue. Collection dates alone
-// do not establish the year of a historical prediction.
+// do not establish the year of a historical prediction. Unary + is a SQLite
+// no-op here that prevents the issue/source index from being chosen over the
+// much narrower record_id index for each correlated lookup.
 const LEGACY_YEAR = `(SELECT CASE WHEN count(DISTINCT e.issue_year)=1
   AND count(CASE WHEN e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=es.direction THEN 1 END)>0
   THEN min(e.issue_year) END
   FROM article_organizer_evidence_snapshots e JOIN article_organizer_series es ON es.id=r.series_id
   WHERE e.record_id=r.id AND e.source_id=es.source_id AND e.column_id=es.column_id
-    AND e.issue_key=r.issue_key AND e.issue_no=r.issue_no AND e.issue_year BETWEEN 2000 AND 2100)`;
+    AND +e.issue_key=r.issue_key AND e.issue_no=r.issue_no AND e.issue_year BETWEEN 2000 AND 2100)`;
 
 // SQLite also accepts timestamps without a timezone. Such values cannot
 // establish whether a prediction was captured before the draw.
@@ -188,7 +190,9 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
   // One JSON parameter per chunk avoids D1's bound parameter limit.
   for (let offset = 0; offset < issues.length; offset += 100) {
     const keys = issues.slice(offset, offset + 100);
-    const rows = await db.prepare(`WITH candidates AS (
+    // Materialize the bounded issue candidates so the legacy-year aggregate
+    // is evaluated once per record instead of being expanded at each join.
+    const rows = await db.prepare(`WITH candidates AS MATERIALIZED (
       SELECT r.*,COALESCE(r.issue_year,${LEGACY_YEAR}) AS resolved_year FROM article_organizer_records r
       WHERE r.issue_no IN (SELECT json_extract(value,'$.issueNo') FROM json_each(?)))
       SELECT r.id,r.series_id AS seriesId,r.issue_key AS issueKey,r.issue_no AS issueNo,
@@ -214,7 +218,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         AND c.issue_year=d.issue_year AND c.issue_no=d.issue_no
       LEFT JOIN article_organizer_evidence_snapshots e ON e.id=(
         SELECT x.id FROM article_organizer_evidence_snapshots x WHERE x.record_id=r.id
-          AND x.source_id=s.source_id AND x.column_id=s.column_id AND x.issue_key=r.issue_key
+          AND x.source_id=s.source_id AND x.column_id=s.column_id AND +x.issue_key=r.issue_key
           AND x.issue_no=r.issue_no AND (x.issue_year IS NULL OR x.issue_year=r.resolved_year)
           AND x.pick_text=r.pick_text AND x.numbers_json=r.numbers_json AND x.direction=s.direction
           AND ${ZONED_TIMESTAMP('x.captured_at')}
@@ -302,7 +306,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         // Prevent a newly captured pre-draw snapshot from racing this write.
         const noPreSnapshot = `NOT EXISTS (SELECT 1 FROM article_organizer_evidence_snapshots e
           JOIN article_organizer_series s ON s.id=r.series_id WHERE e.record_id=r.id
-          AND e.source_id=s.source_id AND e.column_id=s.column_id AND e.issue_key=r.issue_key
+          AND e.source_id=s.source_id AND e.column_id=s.column_id AND +e.issue_key=r.issue_key
           AND e.issue_no=r.issue_no AND (e.issue_year IS NULL OR e.issue_year=?)
           AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=s.direction
           AND ${ZONED_TIMESTAMP('e.captured_at')}
