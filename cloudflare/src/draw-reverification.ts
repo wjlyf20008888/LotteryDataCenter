@@ -863,14 +863,20 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         }
       } else {
         // Prevent a newly captured pre-draw snapshot from racing this write.
-        const noPreSnapshot = `NOT EXISTS (SELECT 1 FROM article_organizer_evidence_snapshots e
-          JOIN article_organizer_series s ON s.id=r.series_id WHERE e.record_id=r.id
+        // Keep the snapshot proof in a separate, materialized query. Expanding
+        // the year-evidence expression inside the write fence exceeds D1's
+        // expression-depth limit. The record ID scopes this to one record,
+        // and the fence is still evaluated in the same statement as the write.
+        const snapshotCte = preDraw ? '' : `WITH pre_draw_snapshots AS MATERIALIZED (
+          SELECT e.id FROM article_organizer_evidence_snapshots e
+          JOIN article_organizer_records r ON r.id=e.record_id
+          JOIN article_organizer_series s ON s.id=r.series_id WHERE r.id=?
           AND e.source_id=s.source_id AND e.column_id=s.column_id AND ${SNAPSHOT_KEY('e')}
           AND e.issue_no=r.issue_no AND (e.issue_year IS NULL OR e.issue_year=?)
           AND ${timingYear('e', cachedYear)}
           AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=s.direction
           AND ${ZONED_TIMESTAMP('e.captured_at')}
-          AND julianday(e.captured_at)<julianday(?))`;
+          AND julianday(e.captured_at)<julianday(?)) `;
         // Guard the article timestamps even when the article was missing at read time.
         const articleGuard = `EXISTS (SELECT 1 FROM article_organizer_series s WHERE s.id=r.series_id
           AND (SELECT a.id FROM articles a WHERE a.id=r.article_id AND a.source_id=s.source_id) IS ?
@@ -882,11 +888,11 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
         const timingId = snapshotBefore ? row.timingSnapshotId : null;
         const capturedAt = snapshotBefore ? row.timingCapturedAt : null;
         const now = new Date().toISOString();
-        updates.push({ id: row.id, kind: sourceUnverified ? 'provisional' : 'supplemental', statement: prepareScopedRecheck(db, [row.id], `INSERT INTO article_organizer_draw_checks
+        updates.push({ id: row.id, kind: sourceUnverified ? 'provisional' : 'supplemental', statement: prepareScopedRecheck(db, [row.id], `${snapshotCte}INSERT INTO article_organizer_draw_checks
           (record_id,lottery_id,issue_year,issue_no,draw_scope,check_status,hit_count,expected_hit_count,collection_timing,
             source_unverified,record_updated_at,series_updated_at,draw_updated_at,article_id,article_collected_at,article_updated_at,article_content_hash,checked_at,
             evidence_valid,timing_snapshot_id,timing_captured_at)
-          SELECT r.id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,? FROM article_organizer_records r WHERE ${supplementalGuard} ${preDraw ? '' : `AND ${noPreSnapshot}`}
+          SELECT r.id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,? FROM article_organizer_records r WHERE ${supplementalGuard} ${preDraw ? '' : 'AND NOT EXISTS (SELECT 1 FROM pre_draw_snapshots)'}
           ON CONFLICT(record_id) DO UPDATE SET lottery_id=excluded.lottery_id,issue_year=excluded.issue_year,issue_no=excluded.issue_no,
             draw_scope=excluded.draw_scope,check_status=excluded.check_status,hit_count=excluded.hit_count,
             expected_hit_count=excluded.expected_hit_count,collection_timing=excluded.collection_timing,source_unverified=excluded.source_unverified,
@@ -896,11 +902,11 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
             evidence_valid=1,timing_snapshot_id=excluded.timing_snapshot_id,timing_captured_at=excluded.timing_captured_at
           RETURNING record_id`)
 
-          .bind(LOTTERY_ID, row.resolvedYear, row.issueNo, result.drawScope, checkStatus, count, result.expectedHitCount,
+          .bind(...(preDraw ? [] : [row.id, row.resolvedYear, new Date(bounds.before).toISOString()]),
+            LOTTERY_ID, row.resolvedYear, row.issueNo, result.drawScope, checkStatus, count, result.expectedHitCount,
             timing, Number(sourceUnverified), row.recordUpdatedAt, row.seriesUpdatedAt, row.drawUpdatedAt, row.articleId, row.articleCollectedAt,
             row.articleUpdatedAt, row.articleHash, now, timingId, capturedAt, ...guardParams,
-            ...(preDraw ? timingParams : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash,
-              row.resolvedYear, new Date(bounds.before).toISOString()])) });
+            ...(preDraw ? timingParams : [row.articleId, row.articleCollectedAt, row.articleUpdatedAt, row.articleHash])) });
       }
     }
   }
