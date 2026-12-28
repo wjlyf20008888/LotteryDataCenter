@@ -27,7 +27,7 @@ import { syncLotteryDraws } from './draw-sync';
 import { probeDrawFeeds } from './draw-feed-diagnostics';
 import { persistDrawResult } from './draw-persistence';
 import { resolveDrawCorroboration, reverifyAffectedDraws } from './draw-reverification';
-import { recheckStoredDrawPage } from './draw-recheck';
+import { recheckStoredDrawPage, recheckStoredDraws } from './draw-recheck';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, filterOrganizerSeriesStatistics, organizerStatisticFilters, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
@@ -57,6 +57,78 @@ function methodNotAllowed(allowed: string): Response {
 function isD1ReadQuotaError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /(?:D1|row read|daily.*read|quota|7500|limit exceeded)/i.test(message);
+}
+
+type DrawRecheckIdentity = { issueYear: number; issueNo: number };
+
+function parseDrawRecheckScope(value: string | null): DrawRecheckIdentity[] | null {
+  if (!value || value.length > 100) return null;
+  const parts = value.split(',');
+  if (parts.length > 10) return null;
+  const result: DrawRecheckIdentity[] = [];
+  for (const part of parts) {
+    const match = /^(20\d{2}|2100):([1-9]\d{0,3})$/u.exec(part);
+    if (!match) return null;
+    const item = { issueYear: Number(match[1]), issueNo: Number(match[2]) };
+    const previous = result.at(-1);
+    if (previous && (previous.issueYear < item.issueYear
+      || previous.issueYear === item.issueYear && previous.issueNo <= item.issueNo)) return null;
+    result.push(item);
+  }
+  return result;
+}
+
+function drawRecheckKey(issue: DrawRecheckIdentity): string {
+  return `${issue.issueYear}:${issue.issueNo}`;
+}
+
+/** Enrich only displayed supplemental checks with the existing draw evidence.
+ * The source verification flag and public agreement remain separate. */
+export async function attachAdminDrawEvidence(
+  env: Pick<Env, 'DB'>, records: Array<Record<string, unknown>>,
+): Promise<Array<Record<string, unknown>>> {
+  const ids = [...new Set(records.filter((row) => row.drawCheckStatus && Number.isSafeInteger(Number(row.id)) && Number(row.id) > 0)
+    .map((row) => Number(row.id)))];
+  const evidence = new Map<number, { status: string; sourceVerified: unknown }>();
+  const chunkSize = 5_000;
+  for (let offset = 0; offset < ids.length; offset += chunkSize) {
+    try {
+      const result = await env.DB.prepare(`WITH selected AS MATERIALIZED (
+        SELECT c.lottery_id,c.issue_year,c.issue_no,json_group_array(c.record_id) AS recordIds
+        FROM json_each(?) k JOIN article_organizer_draw_checks c ON c.record_id=k.value
+        JOIN draw_results d ON d.lottery_id=c.lottery_id AND d.issue_year=c.issue_year AND d.issue_no=c.issue_no
+        WHERE c.lottery_id=? AND c.draw_updated_at=d.updated_at
+          AND c.source_unverified=CASE WHEN d.source_verified=1 THEN 0 ELSE 1 END
+        GROUP BY c.lottery_id,c.issue_year,c.issue_no
+      ) SELECT s.recordIds,d.lottery_id AS lotteryId,d.issue_year AS issueYear,d.issue_no AS issueNo,
+        d.draw_date AS drawDate,d.numbers_json AS numbersJson,d.source_verified AS sourceVerified,
+        (SELECT json_group_array(json_object('lotteryId',e.lottery_id,'issueYear',e.issue_year,
+          'issueNo',e.issue_no,'drawDate',e.draw_date,'numbersJson',e.numbers_json,
+          'url',e.evidence_url,'kind',e.evidence_kind,'reviewedAt',e.reviewed_at))
+          FROM (SELECT * FROM draw_source_corroborations WHERE issue_id=d.id ORDER BY evidence_url LIMIT 17) e) AS publicEvidenceJson
+        FROM selected s JOIN draw_results d ON d.lottery_id=s.lottery_id
+          AND d.issue_year=s.issue_year AND d.issue_no=s.issue_no`)
+        .bind(JSON.stringify(ids.slice(offset, offset + chunkSize)), LOTTERY_ID).all<Record<string, unknown>>();
+      if (!result.success) continue;
+      for (const row of result.results ?? []) {
+        const publicEvidence = JSON.parse(String(row.publicEvidenceJson ?? '[]')) as Parameters<typeof resolveDrawCorroboration>[1];
+        const status = resolveDrawCorroboration({
+          lotteryId: String(row.lotteryId), issueYear: Number(row.issueYear), issueNo: Number(row.issueNo),
+          drawDate: row.drawDate == null ? null : String(row.drawDate),
+          numbersJson: row.numbersJson == null ? null : String(row.numbersJson),
+        }, publicEvidence);
+        for (const id of JSON.parse(String(row.recordIds)) as number[]) {
+          evidence.set(id, { status, sourceVerified: row.sourceVerified });
+        }
+      }
+    } catch {
+      // An unavailable evidence read must never be presented as corroborated.
+    }
+  }
+  return records.map((row) => {
+    const found = evidence.get(Number(row.id));
+    return found ? { ...row, drawEvidenceStatus: found.status, drawEvidenceSourceVerified: found.sourceVerified } : row;
+  });
 }
 
 async function smallBody(request: Request, type: string, maxBytes = bodyLimit): Promise<string | null> {
@@ -483,24 +555,78 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const mode = form.get('mode') ?? 'start';
+    const scope = mode === 'continue' || mode === 'retry' ? parseDrawRecheckScope(form.get('scope')) : null;
+    const before = mode === 'next' ? parseDrawRecheckScope(form.get('before')) : null;
+    if (!['start', 'next', 'continue', 'retry'].includes(mode)
+      || (mode === 'continue' || mode === 'retry') && !scope
+      || mode === 'next' && before?.length !== 1) return errorResponse('核对范围无效，请重新选择。', 400);
     const started = new Date().toISOString();
     const tracker = createD1UsageTracker(env.DB);
     let status = 'failed';
     let detail: Record<string, unknown> = {};
+    let selected = scope ?? [];
     try {
-      const year = form.get('issueYear'), no = form.get('issueNo'), cursor = form.get('afterRecordId') ?? '0';
-      if (!year || !/^\d{4}$/u.test(year) || !no || !/^\d{1,4}$/u.test(no) || !/^\d{1,15}$/u.test(cursor)
-        || Number(year) < 2000 || Number(year) > 2100 || Number(no) < 1) return errorResponse('期号或游标无效。', 400);
-      const result = await recheckStoredDrawPage(tracker.db, { issueYear: Number(year), issueNo: Number(no) }, Number(cursor));
-      status = result.hasMore ? 'partial' : 'completed';
-      detail = { issueYear: Number(year), issueNo: Number(no), updated: result.summary.updated,
-        supplementalUpdated: result.summary.supplementalUpdated, hasMore: result.hasMore };
+      if (!form.has('mode') && form.has('issueYear')) {
+        const year = form.get('issueYear'), no = form.get('issueNo'), cursor = form.get('afterRecordId') ?? '0';
+        if (!year || !/^\d{4}$/u.test(year) || !no || !/^\d{1,4}$/u.test(no) || !/^\d{1,15}$/u.test(cursor)
+          || Number(year) < 2000 || Number(year) > 2100 || Number(no) < 1) return errorResponse('期号或游标无效。', 400);
+        const result = await recheckStoredDrawPage(tracker.db, { issueYear: Number(year), issueNo: Number(no) }, Number(cursor));
+        status = result.retry ? 'failed' : result.hasMore ? 'partial' : 'completed';
+        detail = { issueYear: Number(year), issueNo: Number(no), updated: result.summary.updated,
+          supplementalUpdated: result.summary.supplementalUpdated, hasMore: result.hasMore };
+        const usage = summarizeD1Usage(tracker.results);
+        const summary = `本页历史更新 ${result.summary.updated} 条，补充核对 ${result.summary.supplementalUpdated} 条；D1读取 ${usage.rowsRead} 行、写入 ${usage.rowsWritten} 行。${result.retry ? '请从原游标重试。' : result.hasMore ? '请继续下一页。' : '本轮游标遍历结束。'}`;
+        return redirect(`/admin/issues?${new URLSearchParams({ drawRecheck: summary, recheckYear: year, recheckIssue: no,
+          recheckAfter: String(result.nextAfterRecordId ?? 0) })}`);
+      }
+      const olderThan = before?.[0];
+      if (!scope) {
+        const rows = await tracker.db.prepare(`SELECT issue_year AS issueYear,issue_no AS issueNo FROM issues
+          WHERE lottery_id=? AND issue_year BETWEEN 2000 AND 2100 AND issue_no BETWEEN 1 AND 9999
+          ${olderThan ? 'AND (issue_year<? OR (issue_year=? AND issue_no<?))' : ''}
+          ORDER BY issue_year DESC,issue_no DESC LIMIT 11`).bind(LOTTERY_ID,
+          ...(olderThan ? [olderThan.issueYear, olderThan.issueYear, olderThan.issueNo] : []))
+          .all<DrawRecheckIdentity>();
+        selected = (rows.results ?? []).slice(0, 10);
+      }
+      const oldest = selected.at(-1);
+      const older = oldest ? await tracker.db.prepare(`SELECT 1 AS found FROM issues WHERE lottery_id=?
+        AND issue_year BETWEEN 2000 AND 2100 AND issue_no BETWEEN 1 AND 9999
+        AND (issue_year<? OR (issue_year=? AND issue_no<?)) LIMIT 1`)
+        .bind(LOTTERY_ID, oldest.issueYear, oldest.issueYear, oldest.issueNo).all<{ found: number }>() : null;
+      const hasOlder = Boolean(older?.results?.length);
+      const result = await recheckStoredDraws(tracker.db, selected, mode !== 'continue');
+      const progress = result as typeof result & {
+        processedRecords?: number; pendingRecords?: boolean; remainingIssues?: number;
+        failedRecords?: number; failedIssues?: number; nextCursor?: string | null;
+      };
+      const pending = typeof progress.pendingRecords === 'boolean' ? progress.pendingRecords : null;
+      const failed = typeof progress.failedRecords === 'number' ? progress.failedRecords : null;
+      const failedIssues = typeof progress.failedIssues === 'number' ? progress.failedIssues : null;
+      status = (failed !== null && failed > 0) || (failedIssues !== null && failedIssues > 0)
+        ? 'failed' : pending === false && failed === 0 && failedIssues === 0 ? 'completed' : 'partial';
+      detail = { checkedIssues: result.checkedIssues, skippedIssues: result.skippedIssues, updated: result.updated,
+        corroboratedIssues: result.corroboratedIssues, conflictingCorroborationIssues: result.conflictingCorroborationIssues,
+        processedRecords: progress.processedRecords, pendingRecords: pending, remainingIssues: progress.remainingIssues,
+        failedRecords: failed, failedIssues: progress.failedIssues, hasMore: pending === true || hasOlder };
       const usage = summarizeD1Usage(tracker.results);
-      const summary = `本页历史更新 ${result.summary.updated} 条，补充核对 ${result.summary.supplementalUpdated} 条；D1读取 ${usage.rowsRead} 行、写入 ${usage.rowsWritten} 行。${result.hasMore ? '请继续下一页。' : '本轮游标遍历结束。'}`;
-      return redirect(`/admin/issues?${new URLSearchParams({ drawRecheck: summary, recheckYear: year, recheckIssue: no,
-        recheckAfter: String(result.nextAfterRecordId ?? 0) })}`);
-    } catch {
-      return redirect(`/admin/issues?${new URLSearchParams({ drawRecheckError: '已保存开奖核对失败，请检查本地数据及迁移状态后重试。' })}`);
+      const summary = `已核对 ${result.checkedIssues} 期，跳过 ${result.skippedIssues} 期；历史更新 ${result.updated} 条，补充核对 ${result.supplementalUpdated} 条（暂比对 ${result.provisionalUpdated} 条），公开网页交叉核对一致 ${result.corroboratedIssues} 期、冲突 ${result.conflictingCorroborationIssues} 期、未确认 ${result.unknownCorroborationIssues} 期，补齐年份 ${result.identityBackfilled} 条、身份冲突 ${result.identityCollisions} 条、年份未确认 ${result.unresolvedLegacyRecords} 条；D1读取 ${usage.rowsRead} 行、写入 ${usage.rowsWritten} 行。`;
+      const params = new URLSearchParams({ drawRecheck: summary, drawRecheckPending: pending === null ? 'unknown' : String(pending),
+        drawRecheckFailed: failed === null ? 'unknown' : String(failed),
+        drawRecheckScope: selected.map(drawRecheckKey).join(','), drawRecheckOlder: hasOlder && oldest ? drawRecheckKey(oldest) : '' });
+      if (progress.processedRecords != null) params.set('drawRecheckProcessed', String(progress.processedRecords));
+      if (progress.remainingIssues != null) params.set('drawRecheckRemaining', String(progress.remainingIssues));
+      if (progress.failedIssues != null) params.set('drawRecheckFailedIssues', String(progress.failedIssues));
+      if (typeof progress.nextCursor === 'string') params.set('drawRecheckCursor', progress.nextCursor.slice(0, 80));
+      return redirect(`/admin/issues?${params}`);
+    } catch (error) {
+      const reason = error instanceof Error && error.message === 'draw_recheck_record_retry'
+        ? '记录处理出现冲突或失败，续跑已停止。请等待退避后手动重试。'
+        : '已保存开奖核对失败，续跑已停止。请检查数据及迁移状态后重试。';
+      const params = new URLSearchParams({ drawRecheckError: reason });
+      if (selected.length) params.set('drawRecheckScope', selected.map(drawRecheckKey).join(','));
+      return redirect(`/admin/issues?${params}`);
     } finally {
       await recordResourceUsage(env, 'lottery.draw.recheck', tracker.results, started, status, detail);
     }
@@ -598,9 +724,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         const requestedBatchSize = Number(form.get('batchSize') ?? 8);
         const batchSize = Number.isSafeInteger(requestedBatchSize) && requestedBatchSize >= 1 && requestedBatchSize <= 48 ? requestedBatchSize : 8;
         const result = await backfillOrganizerEvidenceSnapshots(env, { batchSize, maxBatches: batchSize >= 48 ? 8 : 1 });
+        const returnTab = form.get('returnTab') === 'backfill' ? 'backfill' : 'settings';
         const params = new URLSearchParams({
-          tab: 'settings', snapshotBackfill: '1', status: result.status, runId: result.runId,
+          tab: returnTab, snapshotBackfill: '1', status: result.status, runId: result.runId,
           attempted: String(result.attempted), inserted: String(result.inserted), hasMore: result.hasMore ? '1' : '0',
+          existingSnapshots: String(result.existingSnapshots), unavailableRecords: String(result.unavailableRecordCount),
+          pending: result.status === 'failed' || result.pending == null ? 'unknown' : String(result.pending),
           rowsRead: String(result.rowsRead), rowsWritten: String(result.rowsWritten),
         });
         if (result.error) params.set('error', result.error);
@@ -855,7 +984,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : drawSyncError ? `开奖同步失败：${drawSyncError}` : drawSync ? `开奖同步结果：${drawSync}` : url.searchParams.has('imported')
         ? `开奖资料导入完成：更新 ${Number.isFinite(imported) ? imported : 0} 条，拒绝 ${Number.isFinite(failed) ? failed : 0} 条${url.searchParams.get('error') ? `；${url.searchParams.get('error')}` : ''}`
         : '';
-      content = `<section class="panel"><h2>开奖同步与核对</h2><p class="muted">同步会访问开奖源。历史核对使用已保存开奖。</p><div class="actions"><form method="post" action="/admin/issues/sync"><input type="hidden" name="csrf" value="${csrf}"><button type="submit">同步最近开奖并核对历史</button></form><a href="/admin/issues/diagnostics">检查开奖源连接</a></div></section>` + drawRecheckPanel(rows, csrf) + issuesContent(rows, csrf, notice);
+      content = drawRecheckPanel(csrf, url.searchParams, rows) + issuesContent(rows, csrf, notice);
       break;
     }
     case '/admin/comments': {
@@ -877,10 +1006,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       try {
         const tab = url.searchParams.get('tab') ?? 'overview';
         const readParams = new URLSearchParams(url.searchParams);
+        if (tab === 'backfill') readParams.set('tab', 'history');
         if (tab === 'overview' || tab === 'titles') {
           for (const key of organizerStatisticFilters) readParams.delete(key);
         }
         data = await getArticleOrganizerData(env, readParams);
+        if (tab === 'history' || tab === 'records') data.records = await attachAdminDrawEvidence(env, data.records);
         if ((tab === 'overview' || tab === 'titles') && data.query) {
           data.series = filterOrganizerSeriesStatistics(data.series, url.searchParams);
           for (const key of organizerStatisticFilters) data.query[key] = url.searchParams.get(key) ?? '';
@@ -896,7 +1027,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : url.searchParams.get('rule') === 'saved' ? '整理规则已保存，下次整理时生效。'
         : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
         : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}`
-        : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：本批尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
+        : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：累计尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
       content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams);
       break;
     }
@@ -994,7 +1125,7 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
         const next = index >= 0 ? issues[index + 1] : undefined;
         if (next) continuation = { ...next, afterRecordId: 0 };
       }
-      status = continuation ? 'partial' : 'completed';
+      status = result.retry ? 'failed' : continuation ? 'partial' : 'completed';
       return jsonResponse({ ...result, continuation, usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 200, { 'cache-control': 'private, no-store' });
     } catch (error) {
       const missing = error instanceof Error && error.message === 'draw_recheck_draw_missing';

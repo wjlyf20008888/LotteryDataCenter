@@ -172,7 +172,7 @@ describe('article organizer local resource regression', () => {
       for (let issue = 347; issue <= 356; issue += 1) {
         const number = (series + issue) % 49 + 1;
         const sourceArticleId = `series-${series}-issue-${issue}`;
-        const body = `${issue}期：性能系列${series}\n${issue}期 性能系列${series}：【${number}尾】开 ${issue === 356 ? '??' : String(number).padStart(2, '0')}`;
+        const body = `${issue}期：性能系列${series}\n${issue}期 性能系列${series}：【${number % 10}尾】开 ${issue === 356 ? '??' : String(number).padStart(2, '0')}`;
         statements.push(env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted,source_column_id)
           VALUES('new_macau_mark_six',?,?,?,?,?,?,?,?,?,?,?,'approved',1,0,?)`).bind(sourceId, '2026-12-22', issue, sourceArticleId, `${issue}期：性能系列${series}`, `<p>${body}</p>`, body, `https://performance.test/${sourceArticleId}`, now, now, `hash-${sourceArticleId}`, columnId));
       }
@@ -189,7 +189,10 @@ describe('article organizer local resource regression', () => {
     expect(first.completed).toBe(true);
     expect(unchanged.completed).toBe(true);
     const frequencyData = await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'));
-    expect(frequencyData.currentFrequency?.status).toBe('ok');
+    expect(frequencyData.currentFrequency?.status, JSON.stringify({ currentIssue: frequencyData.currentIssue,
+      frequencyIssue: frequencyData.frequencyIssue, frequency: frequencyData.currentFrequency?.rejected,
+      series: (await env.DB.prepare('SELECT recognition_status,is_ready,real_count,window_span,gameplay,sub_play,reason FROM article_organizer_series LIMIT 3').all()).results,
+    })).toBe('ok');
     expect(frequencyData.currentFrequency?.entries.length).toBeGreaterThan(0);
     expect(frequencyData.frequency).toEqual(frequencyData.currentFrequency?.entries);
     for (const row of frequencyData.currentFrequency?.series ?? []) expect(row.evidenceIds.length).toBeGreaterThan(0);
@@ -198,7 +201,7 @@ describe('article organizer local resource regression', () => {
 
     const one = await env.DB.prepare(`SELECT id FROM articles WHERE source_column_id=? ORDER BY id LIMIT 1`).bind(columnId).first<{ id: number }>();
     await env.DB.prepare('UPDATE articles SET body_text=?,body_html=?,content_hash=?,updated_at=? WHERE id=?')
-      .bind('356期：性能系列0\n356期 性能系列0：【49尾】开 ??', '<p>changed</p>', 'changed-performance-hash', nowIso(), Number(one?.id)).run();
+      .bind('356期：性能系列0\n356期 性能系列0：【9尾】开 ??', '<p>changed</p>', 'changed-performance-hash', nowIso(), Number(one?.id)).run();
     const updated = await measure(env, 'update_1');
     expect(updated.completed).toBe(true);
     expect(updated.rowsRead).toBeLessThan(first.rowsRead);
@@ -248,8 +251,8 @@ describe('article organizer local resource regression', () => {
     // numbers must not be deleted and reinserted with the changed numbers.
     const frequencySeries = await env.DB.prepare("SELECT id FROM article_organizer_series WHERE series_key LIKE '%性能系列38%' LIMIT 1").first<{ id: number }>();
     expect(frequencySeries).not.toBeNull();
-    const readFrequency = async () => (await env.DB.prepare('SELECT number,count FROM article_organizer_frequency WHERE series_id=?').bind(frequencySeries!.id).all<{ number: number; count: number }>()).results ?? [];
-    const frequencyBefore = new Map((await readFrequency()).map((row) => [row.number, row.count]));
+    const readFrequency = async () => (await env.DB.prepare('SELECT number,count,gameplay,sub_play,direction FROM article_organizer_frequency WHERE series_id=?').bind(frequencySeries!.id).all<{ number: number; count: number; gameplay: string; sub_play: string; direction: string }>()).results ?? [];
+    const frequencyBefore = new Map((await readFrequency()).map((row) => [row.number, JSON.stringify(row)]));
     await env.DB.prepare('CREATE TABLE fixture_frequency_mutations (number INTEGER)').run();
     for (const [action, row] of [['INSERT','NEW'], ['UPDATE','NEW'], ['DELETE','OLD']]) {
       await env.DB.prepare(`CREATE TRIGGER fixture_frequency_${action} AFTER ${action} ON article_organizer_frequency
@@ -265,10 +268,11 @@ describe('article organizer local resource regression', () => {
       WHERE source_article_id='series-38-issue-355'`).bind(nowIso()).run();
     const historicalEdit = await measure(env, 'historical_update_1');
     expect(historicalEdit.completed).toBe(true);
-    const frequencyAfter = new Map((await readFrequency()).map((row) => [row.number, row.count]));
+    const frequencyAfter = new Map((await readFrequency()).map((row) => [row.number, JSON.stringify(row)]));
     const changedNumbers = new Set([...frequencyBefore.keys(), ...frequencyAfter.keys()].filter((number) => frequencyBefore.get(number) !== frequencyAfter.get(number)));
     const mutations = (await env.DB.prepare('SELECT number FROM fixture_frequency_mutations').all<{ number: number }>()).results ?? [];
-    expect(changedNumbers.size).toBeGreaterThan(0);
+    // Editing a historical prediction must not alter the current issue cache.
+    expect(changedNumbers.size).toBe(0);
     expect(mutations.length).toBe(changedNumbers.size);
     expect(new Set(mutations.map((row) => row.number))).toEqual(changedNumbers);
     const invalidated = await checkpoints();
@@ -344,11 +348,8 @@ describe('article organizer local resource regression', () => {
     expect(shape?.seriesKey).toMatch(/\|大小单双\|正选$/u);
     // The version repair is cursor-bounded. Start immediately before this
     // legacy row so this run actually visits the checkpointed series.
-    const scope = await env.DB.prepare('SELECT updated_by AS version FROM article_organizer_scope WHERE id=1').first<{ version: string }>();
-    const version = String(scope?.version ?? '').split(':cursor:')[0];
-    expect(version).toMatch(/^organizer-v\d+-/u);
     await env.DB.prepare('UPDATE article_organizer_scope SET updated_by=? WHERE id=1')
-      .bind(`${version}:cursor:${legacy!.id - 1}`).run();
+      .bind(`organizer-v9-ordered-window:cursor:${legacy!.id - 1}`).run();
     const repaired = await organizeArticles(env, 'manual');
     expect(repaired, repaired.error).toMatchObject({ completed: true });
     expect(await env.DB.prepare('SELECT recognition_status AS status,is_ready AS ready FROM article_organizer_series WHERE id=?').bind(legacy!.id).first())

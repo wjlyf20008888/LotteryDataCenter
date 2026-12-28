@@ -144,4 +144,41 @@ describe('durable organizer rule impacts', () => {
       expect((await readPendingOrganizerRuleImpact(f.db, 1)).unresolvedEventIds).toEqual(first.unresolvedEventIds);
     } finally { f.close(); }
   });
+
+  it('invalidates dependent draw proofs and fences in-flight writes on a fixed parity change', async () => {
+    const f = fixture();
+    try {
+      f.sql.exec(`ALTER TABLE article_organizer_records ADD COLUMN updated_at TEXT NOT NULL DEFAULT 'old';
+        ALTER TABLE article_organizer_records ADD COLUMN verification_status TEXT NOT NULL DEFAULT 'verified_hit';
+        ALTER TABLE article_organizer_records ADD COLUMN verified_hit_count INTEGER DEFAULT 1;
+        CREATE TABLE issues(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_year INTEGER,issue_no INTEGER,draw_date TEXT);
+        CREATE TABLE draw_recheck_checkpoints(issue_id INTEGER PRIMARY KEY,draw_updated_at TEXT,corroboration_count INTEGER,
+          corroboration_updated_at TEXT,checked_at TEXT);
+        CREATE TABLE article_organizer_draw_pre_evidence(record_id INTEGER PRIMARY KEY,record_updated_at TEXT,
+          verification_status TEXT,hit_count INTEGER,valid INTEGER);
+        CREATE TABLE article_organizer_draw_checks(record_id INTEGER PRIMARY KEY,evidence_valid INTEGER);
+        INSERT INTO article_organizer_rule_catalog VALUES(4,'parity','单双',1,'fixed','fixture');
+        INSERT INTO article_organizer_series VALUES(10,'size-parity',1,'大小单双','大小单双'),
+          (11,'head',1,'头数单双','2头单'),(12,'tail',1,'尾数','3尾双'),(13,'size',1,'大小','大小');
+        INSERT INTO article_organizer_records(id,series_id,issue_year,issue_no,issue_key,pick_text,source_label)
+          VALUES(10,10,2026,2,'2026-2','大单','大小单双'),(11,11,2026,2,'2026-2','2头单','头数单双'),
+            (12,12,2026,2,'2026-2','3尾双','尾数'),(13,13,2026,2,'2026-2','大','大小');
+        INSERT INTO article_organizer_draw_pre_evidence VALUES
+          (10,'old','verified_hit',1,1),(11,'old','verified_hit',1,1),(12,'old','verified_hit',1,1),(13,'old','verified_hit',1,1);
+        INSERT INTO article_organizer_draw_checks VALUES(10,1),(11,1),(12,1),(13,1);`);
+      f.sql.prepare('INSERT INTO issues VALUES(1,?,2026,2,?)').run('new_macau_mark_six', '2026-01-02');
+      await mutateOrganizerRuleWithImpact(f.db, f.db.prepare('UPDATE article_organizer_rule_catalog SET is_enabled=0 WHERE id=4'),
+        { operation: 'update', before: { kind: 'catalog_id', id: 4 }, after: { kind: 'catalog_id', id: 4 } },
+        'admin', '2026-01-03T00:00:00.000Z', true);
+      expect((await readPendingOrganizerRuleImpact(f.db)).seriesKeys).toEqual(['head', 'size-parity', 'tail']);
+      for (const table of ['article_organizer_draw_pre_evidence', 'article_organizer_draw_checks']) {
+        const field = table.endsWith('checks') ? 'evidence_valid' : 'valid';
+        expect(f.sql.prepare(`SELECT ${field} AS valid FROM ${table} ORDER BY record_id`).all().map(r => r.valid)).toEqual([0, 0, 0, 1]);
+      }
+      expect(f.sql.prepare('SELECT verification_status AS status,updated_at AS stamp FROM article_organizer_records WHERE id BETWEEN 10 AND 13 ORDER BY id').all())
+        .toMatchObject([{ status: 'unverified', stamp: '2026-01-03T00:00:00.000Z' },
+          { status: 'unverified' }, { status: 'unverified' }, { status: 'verified_hit', stamp: 'old' }]);
+      expect(f.sql.prepare('SELECT count(*) AS n FROM draw_recheck_checkpoints').get()).toMatchObject({ n: 1 });
+    } finally { f.close(); }
+  });
 });

@@ -46,6 +46,18 @@ describe('ordered organizer windows', () => {
     expect(mismatch.uncertainBoundary).toBe(true);
   });
 
+  it('retains same-article unscoped history and gaps without assigning a year', () => {
+    const current = issue(2026, 362);
+    const legacy = (issueNo: number): WindowIssue => ({ issueNo, issueKey: String(issueNo), order: issueNo });
+    const result = planOrganizerIssueWindow(current, [current, legacy(360), legacy(359), legacy(352)], []);
+    expect(result.uncertainBoundary).toBe(true);
+    expect(keys(result.issues)).toEqual(['2026-362', '361', '360', '359', '358', '357', '356', '355', '354', '353']);
+    expect(result.issues.slice(1).every((i) => i.issueYear == null)).toBe(true);
+    expect(result.issues.some((i) => i.issueNo === 352)).toBe(false);
+    const boundary = planOrganizerIssueWindow(issue(2027, 1), [issue(2027, 1), legacy(52)], []);
+    expect(keys(boundary.issues)).toEqual(['2027-1']);
+  });
+
   it('does not assign a year to a legacy identity or cross a conflicting draw sequence', () => {
     const legacy = { issueNo: 1, issueKey: '1', order: 1 };
     expect(planOrganizerIssueWindow(legacy, [legacy], draws).issues).toEqual([legacy]);

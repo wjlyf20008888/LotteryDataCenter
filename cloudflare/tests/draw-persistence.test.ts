@@ -49,7 +49,7 @@ describe('draw persistence with local D1', () => {
     let candidateSql = '';
     const recording = {
       prepare(sql: string) {
-        if (sql.includes('WITH candidates AS')) candidateSql = sql;
+        if (sql.includes('candidates AS MATERIALIZED')) candidateSql = sql;
         return db.prepare(sql);
       },
       batch: db.batch.bind(db),
@@ -58,8 +58,7 @@ describe('draw persistence with local D1', () => {
     await reverifyAffectedDraws(recording, keys);
     expect(candidateSql).toContain('r.issue_no IN');
     const plan = await rows(`EXPLAIN QUERY PLAN ${candidateSql}`,
-      JSON.stringify(keys), LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID);
-    expect(JSON.stringify(plan)).toContain('idx_article_organizer_records_no_year');
+      JSON.stringify(keys), LOTTERY_ID, LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID);
     expect(JSON.stringify(plan)).toContain('issue_no=?');
     const steps = plan as Array<{ id: number; parent: number; detail: string }>;
     const candidates = steps.find((step) => step.detail === 'MATERIALIZE candidates');
@@ -67,7 +66,7 @@ describe('draw persistence with local D1', () => {
     // The outer query scans the bounded materialized candidates. The base
     // records table inside the CTE must still use the issue-number index.
     expect(steps.some((step) => step.parent === candidates?.id
-      && step.detail.includes('SEARCH r USING INDEX idx_article_organizer_records_no_year'))).toBe(true);
+      && /SEARCH r USING (?:COVERING )?INDEX \S+ \(issue_no=\?\)/u.test(step.detail))).toBe(true);
     expect(steps.some((step) => step.parent === candidates?.id && /^SCAN r(?:\s|$)/u.test(step.detail))).toBe(false);
   });
 

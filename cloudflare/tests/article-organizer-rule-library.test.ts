@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { classifyOrganizerPrediction, normalizeOrganizerTitle } from '../src/article-organizer';
 import { buildDefaultRuleCatalog, buildNumberAttributeRows, canonicalGameplayName, RULE_LIBRARY_CATEGORIES, resolveFixedAttribute, projectLotteryManagerZodiac, lotteryManagerBaselineAttributes, LOTTERY_MANAGER_2026_REFERENCE, type RuleCatalogEntry } from '../src/article-organizer-rule-library';
-import { recognizeOrganizerRuleEvidence, recognizeOrganizerRuleShape, resolveOrganizerRuleShape, summarizeRuleImpact } from '../src/article-organizer-rule-recognition';
+import { recognizeOrganizerRuleEvidence, recognizeOrganizerRuleShape, resolveOrganizerRuleShape, resolveOrganizerSizeParityValues, summarizeRuleImpact } from '../src/article-organizer-rule-recognition';
 
 describe('article organizer unified rule library', () => {
   it('declares the complete rule catalog without treating pending mappings as active', () => {
@@ -32,16 +32,23 @@ describe('article organizer unified rule library', () => {
     expect(row.statuses.生肖).toBe('verified');
   });
 
-  it('derives current prediction numbers from the verified 2026 attribute rows', () => {
-    const entries: RuleCatalogEntry[] = [
-      { ruleKey: 'value.zodiac', categoryKey: '生肖', name: '马', kind: 'annual', verificationStatus: 'verified', isEnabled: true, version: '2026-v1', sourceReference: 'fixture', notes: '', effectiveYear: 2026, number: 1 },
-      { ruleKey: 'value.wave', categoryKey: '波色', name: '红波', kind: 'source_custom', verificationStatus: 'verified', isEnabled: true, version: '2026-v1', sourceReference: 'fixture', notes: '', effectiveYear: 2026, number: 1 },
-      { ruleKey: 'value.size', categoryKey: '大小', name: '小', kind: 'source_custom', verificationStatus: 'verified', isEnabled: true, version: '2026-v1', sourceReference: 'fixture', notes: '', effectiveYear: 2026, number: 1 },
-    ];
+  it('derives current prediction numbers from complete verified 2026 attribute rows', () => {
+    const reference = lotteryManagerBaselineAttributes(2026);
+    const categories = ['生肖', '波色', '大小'] as const;
+    const entries: RuleCatalogEntry[] = reference.flatMap((row) => categories.map((category) => ({
+      ruleKey: `fixture.${category}.${row.number}`, categoryKey: category, name: row.values[category],
+      kind: category === '生肖' ? 'annual' : 'source_custom', verificationStatus: 'verified',
+      isEnabled: true, version: '2026-v1', sourceReference: 'isolated reference fixture',
+      notes: '', effectiveYear: 2026, number: row.number,
+    })));
     const rows = buildNumberAttributeRows(entries, 2026);
-    expect(classifyOrganizerPrediction('马', '一肖', '资料标题', [], rows).numbers).toEqual([1]);
-    expect(classifyOrganizerPrediction('红波', '两波中特', '资料标题', [], rows).numbers).toEqual([1]);
-    expect(classifyOrganizerPrediction('小', '小', '资料标题', [], rows).numbers).toEqual([1]);
+    expect(classifyOrganizerPrediction('马', '一肖', '资料标题', [], rows).numbers)
+      .toEqual(reference.filter((row) => row.values.生肖 === '马').map((row) => row.number));
+    expect(classifyOrganizerPrediction('红波', '两波中特', '资料标题', [], rows).numbers)
+      .toEqual(reference.filter((row) => row.values.波色 === '红波').map((row) => row.number));
+    expect(classifyOrganizerPrediction('小', '小', '资料标题', [], rows).numbers)
+      .toEqual(reference.filter((row) => row.values.大小 === '小').map((row) => row.number));
+    expect(classifyOrganizerPrediction('马', '一肖', '资料标题', [], buildNumberAttributeRows(entries.slice(3), 2026)).numbers).toEqual([]);
   });
 
   it('does not use the former modulo-12 zodiac or poultry fallback', () => {
@@ -67,7 +74,9 @@ describe('article organizer unified rule library', () => {
   });
 
   it('recognizes fixed 合数单双 values without treating them as unknown gameplay', () => {
-    const result = classifyOrganizerPrediction('合单', '精选合数', '361期合数单双');
+    const fixedCatalog = buildDefaultRuleCatalog().filter(entry => entry.kind === 'fixed');
+    const rows = buildNumberAttributeRows([], 2026, { fixedCatalog });
+    const result = classifyOrganizerPrediction('合单', '精选合数', '361期合数单双', [], rows);
     expect(result).toMatchObject({ gameplay: '合数单双', subPlay: '合单', direction: '正选' });
     expect(result.reason).toBeUndefined();
     expect(result.numbers).toEqual(expect.arrayContaining([1, 3, 5, 7, 9]));
@@ -269,5 +278,28 @@ describe('article organizer unified rule library', () => {
     expect(unmatched).toHaveLength(1);
     expect(unmatched[0].shape.direction).toBe('待核');
     expect(resolveOrganizerRuleShape(unmatched[0].shape).status).toBe('pending_review');
+  });
+});
+
+describe('verified size and parity combinations', () => {
+  it('matches each number against its own size and parity', () => {
+    const rows = lotteryManagerBaselineAttributes(2026).map((row) => ({
+      ...row, statuses: { ...row.statuses, 大小单双: 'pending_review' as const },
+    }));
+    const result = resolveOrganizerSizeParityValues(['大单', '小单', '小双'], rows);
+    expect(result.status).toBe('resolved');
+    expect(result.numbers).toEqual(Array.from({ length: 49 }, (_, i) => i + 1)
+      .filter((n) => n <= 24 || n % 2 === 1));
+    expect(result.numbers).not.toContain(26);
+    expect(resolveOrganizerRuleShape(recognizeOrganizerRuleShape('三个半单双', '大单、小单、小双'), rows)).toEqual(result);
+  });
+
+  it('keeps incomplete or conflicting mappings pending', () => {
+    const rows = lotteryManagerBaselineAttributes(2026);
+    expect(resolveOrganizerSizeParityValues(['大单'], rows.slice(1)).status).toBe('pending_review');
+    const conflicting = rows.map((row) => row.number === 26
+      ? { ...row, values: { ...row.values, 大小单双: '小双' } } : row);
+    expect(resolveOrganizerSizeParityValues(['小双'], conflicting)).toMatchObject({ status: 'pending_review', numbers: [] });
+    expect(resolveOrganizerSizeParityValues(['大单', '未知'], rows).status).toBe('invalid');
   });
 });

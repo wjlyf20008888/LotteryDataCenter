@@ -233,8 +233,44 @@ export function recognizeOrganizerRuleEvidence(
   const knownLabels = labels.map((part) => detectGameplay(normalizeRuleText(part)) !== '待识别' || /不中/u.test(part));
   const localLabels = labels.every((part, index) => !isSeoLabel(part) && part.length <= 32
     && (knownLabels[index] || /^(?:[鼠牛虎兔龙蛇马羊猴鸡狗猪]+|\d{1,2}(?:[、,，]\d{1,2})*)$/u.test(normalizeRuleText(picks[index] ?? '').replace(/\(\?+\)$/u, ''))));
-  const enoughLabels = knownLabels.filter(Boolean).length >= 2;
-  if (labels.length < 2 || picks.length < 2 || labels.length !== picks.length || !localLabels || !enoughLabels) {
+  // Matching separator counts alone do not establish a pairing. Require each
+  // value to have the syntax of its own label, including any declared count.
+  const validPair = (part: string, pick: string): boolean => {
+    const value = normalizeRuleText(pick).replace(/\s*\(\?+\)$/u, '');
+    if (/[?？]/u.test(value)) return false;
+    const detected = detectGameplay(normalizeRuleText(part));
+    const gameplay = detected === '待识别' && /不中/u.test(part) && new RegExp(`^[${ZODIAC}]+$`, 'u').test(value)
+      ? '生肖' : detected;
+    const count = normalizeRuleText(part).match(/([一二三四五六七八九十两\d]+)(肖|码)/u);
+    const countValue = count ? (/^\d+$/u.test(count[1]) ? Number(count[1])
+      : ['零','一','二','三','四','五','六','七','八','九','十','十一','十二'].indexOf(count[1].replace('两','二'))) : undefined;
+    if (gameplay === '生肖') {
+      const compact = value.replace(/[，,、.·—–-]/gu, '');
+      return !!compact && new RegExp(`^[${ZODIAC}]+$`, 'u').test(compact)
+        && new Set(compact).size === compact.length && (countValue === undefined || countValue === compact.length);
+    }
+    if (gameplay === '号码') {
+      if (!/^\d{1,2}(?:[，,、.·—–-]+\d{1,2})*$/u.test(value)) return false;
+      const numbers = value.split(/[，,、.·—–-]+/u).map(Number);
+      return numbers.every((number) => number >= 1 && number <= 49)
+        && new Set(numbers).size === numbers.length && (countValue === undefined || countValue === numbers.length);
+    }
+    if (gameplay === '尾数' || gameplay === '头数') {
+      const unit = gameplay === '尾数' ? '尾' : '头';
+      return new RegExp(`^\\d${unit}$`, 'u').test(value);
+    }
+    const tokens = value.split(/[，,、/／|｜]+/u).filter(Boolean);
+    if (!tokens.length) return false;
+    if (gameplay === '大小单双') return tokens.every((token) => /^[大小][单双]$/u.test(token));
+    if (gameplay === '单双') return tokens.every((token) => /^[单双]$/u.test(token));
+    if (gameplay === '大小') return tokens.every((token) => /^[大小]$/u.test(token));
+    if (gameplay === '波色') return tokens.every((token) => /^[红蓝绿]波?$/u.test(token));
+    if (gameplay === '五行') return tokens.every((token) => /^[金木水火土]+$/u.test(token));
+    return false;
+  };
+  const distinctLabels = new Set(labels.map(normalizeRuleText)).size === labels.length;
+  if (labels.length < 2 || picks.length < 2 || labels.length !== picks.length || !localLabels
+    || !knownLabels.every(Boolean) || !distinctLabels || !labels.every((part, index) => validPair(part, picks[index]))) {
     return [{ label, pickText, shape: recognizeOrganizerRuleShape(label, pickText, title, verifiedCategories) }];
   }
   return labels.map((localLabel, index) => {
@@ -286,6 +322,40 @@ function resolveFixedValues(category: string, values: readonly string[]): number
     .filter((number) => predicates.some((predicate) => predicate(number)));
 }
 
+/** Resolve each size/parity token against the same number's verified size.
+ * A complete explicit composite table may also supply the size boundary.
+ */
+export function resolveOrganizerSizeParityValues(
+  values: readonly string[], rows: readonly NumberAttributeRow[],
+): RuleShapeResolution {
+  if (!values.length || values.some((value) => !/^[大小][单双]$/u.test(value))) {
+    return { numbers: [], status: 'invalid', reason: '大小单双属性值格式不正确' };
+  }
+  const completeSize = hasCompleteVerifiedAttribute(rows, '大小');
+  const completeComposite = hasCompleteVerifiedAttribute(rows, '大小单双');
+  if (!completeSize && !completeComposite) {
+    return { numbers: [], status: 'pending_review', reason: '号码大小边界未完整核验' };
+  }
+  const byNumber = new Map<number, string>();
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row.number) || row.number < 1 || row.number > 49) continue;
+    const parity = resolveFixedAttribute('单双', row.number)!;
+    const size = row.statuses['大小'] === 'verified' ? row.values['大小'] : undefined;
+    const composite = row.statuses['大小单双'] === 'verified' ? row.values['大小单双'] : undefined;
+    if ((size != null && !/^[大小]$/u.test(size))
+      || (composite != null && (!/^[大小][单双]$/u.test(composite) || !composite.endsWith(parity)))
+      || (size != null && composite != null && composite !== size + parity)) {
+      return { numbers: [], status: 'pending_review', reason: '大小单双规则证据冲突' };
+    }
+    const value = completeSize && size ? size + parity : composite;
+    if (value) byNumber.set(row.number, value);
+  }
+  if (byNumber.size !== 49) return { numbers: [], status: 'pending_review', reason: '号码大小边界未完整核验' };
+  const selected = new Set(values);
+  return { numbers: [...byNumber].filter(([, value]) => selected.has(value)).map(([number]) => number).sort((a, b) => a - b),
+    status: 'resolved' };
+}
+
 /** Resolve values only when the supplied rows are explicitly verified. */
 export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: readonly NumberAttributeRow[] = []): RuleShapeResolution {
   if (shape.evidenceUncertain || shape.direction === '待核') {
@@ -296,6 +366,7 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
     const numbers = parseNumberValues(shape.values);
     return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'invalid', reason: '号码为空、越界或格式不正确' };
   }
+  if (shape.gameplay === '大小单双') return resolveOrganizerSizeParityValues(shape.values, rows);
   const fixed = resolveFixedValues(shape.gameplay, shape.values);
   if (fixed !== undefined) return fixed.length
     ? { numbers: fixed, status: 'resolved' }
@@ -373,10 +444,15 @@ export interface OrganizerRuleImpactRecord {
   subPlay?: string;
 }
 
-function dependsOnRuleCategory(gameplay: string, category: string): boolean {
+/** Include the underlying columns used by composite predictions. */
+export function organizerGameplayDependsOnRule(gameplay: string, category: string): boolean {
+  gameplay = canonicalGameplayName(gameplay);
+  category = canonicalGameplayName(category);
   if (gameplay === category) return true;
   // Front/back zodiac uses both the source group and the annual zodiac table.
-  return category === '生肖' && gameplay === '前后肖';
+  if (category === '生肖' && gameplay === '前后肖') return true;
+  if (category === '单双' && ['大小单双', '头数', '尾数'].includes(gameplay)) return true;
+  return category === '大小' && gameplay === '大小单双';
 }
 
 /** Select the exact series whose records could use either side of a change.
@@ -391,8 +467,9 @@ export function selectRuleAffectedOrganizerSeriesKeys(
     const gameplay = canonicalGameplayName(record.gameplay);
     for (const change of changes) {
       const category = canonicalGameplayName(change.categoryKey);
-      if (!dependsOnRuleCategory(gameplay, category)) continue;
-      if (change.scopeType === 'value' && change.value?.trim()) {
+      if (!organizerGameplayDependsOnRule(gameplay, category)) continue;
+      if ((gameplay === category || category === '生肖' && gameplay === '前后肖')
+        && change.scopeType === 'value' && change.value?.trim()) {
         const wanted = normalizeAttributeValue(category, change.value);
         const selected = category === '前后肖'
           ? (['前肖', '后肖'].includes(record.subPlay ?? '') ? [record.subPlay!] : undefined)

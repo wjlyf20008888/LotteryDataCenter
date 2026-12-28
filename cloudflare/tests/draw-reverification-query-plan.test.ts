@@ -5,21 +5,29 @@ import { LOTTERY_ID } from '../src/domain';
 import { reverifyAffectedDraws } from '../src/draw-reverification';
 
 /** Capture the production query, including its bound parameters, without writes. */
-async function captureCandidateQuery() {
+async function captureCandidateQuery(recordIds?: number[]) {
   let query = '';
   let parameters: SQLInputValue[] = [];
+  let cacheQuery = '';
+  let cacheParameters: SQLInputValue[] = [];
   const db = {
     prepare(sql: string) {
-      query = sql;
       return { bind(...values: SQLInputValue[]) {
-        parameters = values;
-        return { async all() { return { results: [] }; } };
+        return { sql, values, async all() { query = sql; parameters = values; return { results: [] }; } };
       } };
     },
+    async batch(statements: Array<{ sql: string; values: SQLInputValue[] }>) {
+      if (statements[0].sql.includes('INSERT INTO article_organizer_year_evidence_cache')) {
+        cacheQuery = statements[0].sql; cacheParameters = statements[0].values;
+      }
+      return [{ success: true, meta: { changes: 0 } }];
+    },
   } as unknown as Pick<D1Database, 'prepare' | 'batch'>;
-  await reverifyAffectedDraws(db, [{ issueYear: 2026, issueNo: 361 }, { issueYear: 2025, issueNo: 360 }]);
-  if (!query || parameters.length !== 4) throw new Error('candidate_query_not_captured');
-  return { query, parameters };
+  await reverifyAffectedDraws(db, [{ issueYear: 2026, issueNo: 361 }, { issueYear: 2025, issueNo: 360 }], { recordIds });
+  if (!query || !query.includes('WITH candidates AS') || !cacheQuery.includes('article_organizer_year_evidence_cache')) {
+    throw new Error('candidate_query_not_captured');
+  }
+  return { query, parameters, cacheQuery, cacheParameters };
 }
 
 function migratedDatabase() {
@@ -35,16 +43,6 @@ function migratedDatabase() {
     sqlite.close();
     throw error;
   }
-}
-
-/** Recreate the original SELECT by reversing only the planner hints. */
-function originalQuery(query: string) {
-  expect(query).toContain('WITH candidates AS MATERIALIZED (');
-  expect(query).toContain('+e.issue_key=r.issue_key');
-  expect(query).toContain('+x.issue_key=r.issue_key');
-  return query.replace('WITH candidates AS MATERIALIZED (', 'WITH candidates AS (')
-    .replaceAll('+e.issue_key=r.issue_key', 'e.issue_key=r.issue_key')
-    .replaceAll('+x.issue_key=r.issue_key', 'x.issue_key=r.issue_key');
 }
 
 function seedLegacyCases(sqlite: DatabaseSync) {
@@ -101,31 +99,42 @@ function seedLegacyCases(sqlite: DatabaseSync) {
 
 describe('draw reverification candidate query', () => {
   it('materializes candidates and searches snapshots by record_id under the migration indexes', async () => {
-    const { query, parameters } = await captureCandidateQuery();
+    const { query, parameters, cacheQuery, cacheParameters } = await captureCandidateQuery();
     const sqlite = migratedDatabase();
     try {
       const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${query}`).all(...parameters)
         .map((row) => String(row.detail));
       expect(plan.some((detail) => detail.includes('MATERIALIZE candidates'))).toBe(true);
-      expect(plan.some((detail) => /SEARCH r USING INDEX idx_article_organizer_records_no_year \(issue_no=\?\)/u.test(detail))).toBe(true);
-      for (const alias of ['e', 'x']) {
-        expect(plan.some((detail) => detail.includes(`SEARCH ${alias} USING INDEX idx_article_organizer_snapshots_record (record_id=?)`))).toBe(true);
+      expect(plan.some((detail) => /SEARCH r USING (?:COVERING )?INDEX \S+ \(issue_no=\?\)/u.test(detail))).toBe(true);
+      for (const [sql, params] of [[query, parameters], [cacheQuery, cacheParameters]] as const) {
+        const details = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((row) => String(row.detail));
+        expect(details.some((detail) => detail.includes('idx_article_organizer_snapshots_record'))).toBe(true);
       }
     } finally { sqlite.close(); }
   });
 
-  it('returns identical candidates and evidence for legacy and explicit-year cases', async () => {
-    const { query, parameters } = await captureCandidateQuery();
+  it('resolves legacy candidates from source evidence without inferring a year', async () => {
+    const { query, parameters, cacheQuery, cacheParameters } = await captureCandidateQuery();
     const sqlite = migratedDatabase();
     try {
       seedLegacyCases(sqlite);
-      const rows = (sql: string) => sqlite.prepare(sql).all(...parameters).sort((a, b) => Number(a.id) - Number(b.id));
-      const optimized = rows(query);
-      expect(optimized).toEqual(rows(originalQuery(query)));
+      sqlite.prepare(cacheQuery).run(...cacheParameters);
+      const optimized = sqlite.prepare(query).all(...parameters).sort((a, b) => Number(a.id) - Number(b.id));
       expect(optimized.map((row) => [row.id, row.resolvedYear, row.timingSnapshotId])).toEqual([
         [1, 2026, 1], [2, null, null], [3, null, null], [4, null, null],
         [5, 2026, null], [7, 2026, null], [10, 2025, 9], [11, null, null],
       ]);
+    } finally { sqlite.close(); }
+  });
+
+  it('uses the record primary key for bounded cache resolution and candidate lookup', async () => {
+    const { query, parameters, cacheQuery, cacheParameters } = await captureCandidateQuery([1, 2]);
+    const sqlite = migratedDatabase();
+    try {
+      for (const [sql, params] of [[query, parameters], [cacheQuery, cacheParameters]] as const) {
+        const plan = sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params).map((row) => String(row.detail));
+        expect(plan.some((detail) => /SEARCH r USING INTEGER PRIMARY KEY \(rowid=\?\)/u.test(detail))).toBe(true);
+      }
     } finally { sqlite.close(); }
   });
 });

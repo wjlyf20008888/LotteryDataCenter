@@ -3,17 +3,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleAdminApi, handleAdminPage } from '../src/admin';
 import { sessionCsrfToken } from '../src/admin-csrf';
 import { getAdminSession } from '../src/admin-auth';
-import { recheckStoredDrawPage } from '../src/draw-recheck';
+import { recheckStoredDrawPage, recheckStoredDraws } from '../src/draw-recheck';
 import { syncLotteryDraws } from '../src/draw-sync';
 import { LOTTERY_ID, type Env } from '../src/domain';
 
 vi.mock('../src/admin-auth', async (original) => ({ ...await original<typeof import('../src/admin-auth')>(), getAdminSession: vi.fn() }));
-vi.mock('../src/draw-recheck', () => ({ recheckStoredDrawPage: vi.fn() }));
+vi.mock('../src/draw-recheck', () => ({ recheckStoredDrawPage: vi.fn(), recheckStoredDraws: vi.fn() }));
 vi.mock('../src/draw-sync', () => ({ syncLotteryDraws: vi.fn() }));
 
 const origin = 'https://admin.test';
 const session = { adminId: 1, username: 'admin', expiresAt: 9999999999, tokenHash: 'a'.repeat(64) };
 const summary = { checkedIssues: 1, skippedIssues: 0, matchedRecords: 8, updated: 2, supplementalUpdated: 3, provisionalUpdated: 1,
+  pendingRecords: false, failedRecords: 0, failedIssues: 0, remainingIssues: 0, processedRecords: 6,
   unresolvedLegacyRecords: 0, corroboratedIssues: 2, conflictingCorroborationIssues: 1, unknownCorroborationIssues: 3 };
 
 function fixture() {
@@ -64,6 +65,38 @@ describe('stored draw recheck admin UI', () => {
       expect((await post({ origin })).status).toBe(403);
       expect((await request(env, '/admin/issues/recheck')).status).toBe(405);
       expect(recheckStoredDrawPage).not.toHaveBeenCalled();
+    } finally { sqlite.close(); }
+  });
+
+  it('retains the selected scope and server progress for bounded continuation and retry', async () => {
+    const { sqlite, env } = fixture();
+    try {
+      vi.mocked(getAdminSession).mockResolvedValue(session);
+      const csrf = await sessionCsrfToken(env, origin, session.tokenHash);
+      const post = (fields: Record<string, string>) => request(env, '/admin/issues/recheck', {
+        method: 'POST', headers: { origin }, body: new URLSearchParams({ csrf: csrf!, ...fields }),
+      });
+      vi.mocked(recheckStoredDraws).mockResolvedValue({
+        ...summary, checkedIssues: 10, pendingRecords: true, remainingIssues: 2,
+        nextCursor: '2026-12:42', processedRecords: 6, failedRecords: 0, failedIssues: 0,
+      } as unknown as Awaited<ReturnType<typeof recheckStoredDraws>>);
+      const started = await post({ mode: 'start' });
+      expect(started.status).toBe(303);
+      const location = new URL(started.headers.get('location')!, origin);
+      const scope = location.searchParams.get('drawRecheckScope')!;
+      expect(scope).toBe('2026:12,2026:11,2026:10,2026:9,2026:8,2026:7,2026:6,2026:5,2026:4,2026:3');
+      expect(location.searchParams.get('drawRecheckPending')).toBe('true');
+      expect(location.searchParams.get('drawRecheckCursor')).toBe('2026-12:42');
+      const html = await (await request(env, location.pathname + location.search)).text();
+      expect(html).toContain('继续核对本批');
+      expect(html).toContain('2026-12:42');
+      expect(recheckStoredDraws).toHaveBeenLastCalledWith(expect.anything(),
+        Array.from({ length: 10 }, (_, i) => ({ issueYear: 2026, issueNo: 12 - i })), true);
+      await post({ mode: 'continue', scope });
+      expect(vi.mocked(recheckStoredDraws).mock.calls[1][2]).toBe(false);
+      await post({ mode: 'retry', scope });
+      expect(vi.mocked(recheckStoredDraws).mock.calls[2][2]).toBe(true);
+      expect((await post({ mode: 'continue', scope: '2026:1,2026:2' })).status).toBe(400);
     } finally { sqlite.close(); }
   });
 

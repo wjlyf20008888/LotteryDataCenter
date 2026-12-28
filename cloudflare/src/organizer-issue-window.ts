@@ -43,6 +43,24 @@ export function planOrganizerIssueWindow(
     }), uncertainBoundary: false };
   }
 
+  // The caller may retain unscoped blocks from the same source article for
+  // review. Keep their original identities visible without assigning the
+  // current year to them or to gaps. Never cross a year boundary this way.
+  const legacy = ordered.filter((item) => item.issueYear == null && item.issueEpoch == null
+    && item.issueNo < current.issueNo && item.issueNo >= current.issueNo - 9);
+  if (current.issueEpoch == null && current.issueNo >= 10 && legacy.length) {
+    const scoped = ordered.filter((item) => item.issueYear === current.issueYear);
+    const issues: WindowIssue[] = [current];
+    for (let n = current.issueNo - 1; n > current.issueNo - 10; n--) {
+      const explicit = scoped.filter((item) => item.issueNo === n);
+      const unscoped = legacy.filter((item) => item.issueNo === n);
+      // Ambiguous or absent identities remain unscoped placeholders.
+      issues.push(explicit.length === 1 ? explicit[0] : unscoped.length === 1 ? unscoped[0]
+        : { issueNo: n, issueKey: String(n), order: n });
+    }
+    return { issues, uncertainBoundary: true };
+  }
+
   const year = current.issueYear;
   const validDraws = draws.filter((d) => Number.isSafeInteger(d.issueNo) && d.issueNo > 0 && d.issueNo <= 9999
     && Number.isSafeInteger(d.issueYear) && d.drawDate.startsWith(`${d.issueYear}-`)

@@ -115,3 +115,23 @@ it.runIf(process.env.ORGANIZER_YEAR_LOCAL_BACKUP === '1')('keeps the 95 eligible
     expect(result.currentPredictions.map((r) => Number(r.seriesId)).sort((a, b) => a - b)).toEqual(expected);
   } finally { vi.unstubAllGlobals(); sqlite.close(); }
 }, 60_000);
+
+it.runIf(!!process.env.ORGANIZER_BENCH_SQLITE)('keeps the proven 362 frequency and prediction series aligned in the read-only backup', async () => {
+  const sqlite = new DatabaseSync(process.env.ORGANIZER_BENCH_SQLITE!, { readOnly: true });
+  vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline replay')));
+  try {
+    class Statement {
+      constructor(readonly sql: string, readonly params: SQLInputValue[] = []) {}
+      bind(...params: SQLInputValue[]) { return new Statement(this.sql, params); }
+      async all() { return { results: sqlite.prepare(this.sql).all(...this.params) }; }
+      async first() { return sqlite.prepare(this.sql).get(...this.params) ?? null; }
+    }
+    const DB = { prepare: (sql: string) => new Statement(sql) } as unknown as D1Database;
+    const result = await getArticleOrganizerData({ DB }, new URLSearchParams('tab=frequency'));
+    const frequencyIds = [...new Set(result.frequency.map(row => Number(row.seriesId)))].sort((a, b) => a - b);
+    const predictionIds = result.currentPredictions.map(row => Number(row.seriesId)).sort((a, b) => a - b);
+    expect(result.frequencyIssue).toBe(362);
+    expect(frequencyIds).toHaveLength(95);
+    expect(predictionIds).toEqual(frequencyIds);
+  } finally { vi.unstubAllGlobals(); sqlite.close(); }
+}, 60_000);

@@ -2,8 +2,8 @@ import { beijingDate, LOTTERY_ID, type Env } from './domain';
 import { persistCurrentIssueState } from './current-issue';
 import { fetchDrawHistory, fetchLatestDraw, type DrawFeedOptions, type DrawFeedRecord } from './draw-feed';
 import { persistDrawResult } from './draw-persistence';
-import { recheckStoredDrawPage, recheckStoredDraws } from './draw-recheck';
-import type { AffectedDrawIssue, DrawReverificationSummary } from './draw-reverification';
+import { recheckStoredDraws } from './draw-recheck';
+import type { AffectedDrawIssue } from './draw-reverification';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 
 export interface DrawSyncResult {
@@ -23,7 +23,7 @@ export interface DrawSyncResult {
   unverifiedDrawRecords: number;
   unprovenTiming: number;
   unresolvedLegacyRecords: number;
-  /** Manual continuation when the per-request verification budget is exhausted. */
+  /** Durable progress can also be inspected using the manual page endpoint. */
   recheckContinuation?: AffectedDrawIssue & { afterRecordId: number };
   errors: string[];
   rowsRead: number;
@@ -68,48 +68,6 @@ function isPastDraw(draw: DrawFeedRecord, now: Date): boolean {
   return Number.isFinite(Date.parse(draw.openTime)) && Date.parse(draw.openTime) <= now.getTime();
 }
 
-/** Limit a sync invocation to ten candidate records across pending issues.
- * Completed checkpoints are inspected without reading organizer snapshots. */
-async function boundedDrawRecheck(db: D1Database, issues: AffectedDrawIssue[]): Promise<{
-  summary: DrawReverificationSummary; continuation?: AffectedDrawIssue & { afterRecordId: number };
-}> {
-  if (!issues.length) return { summary: await recheckStoredDraws(db, []) };
-  const pending = await db.prepare(`SELECT d.issue_year AS issueYear,d.issue_no AS issueNo,
-      (SELECT count(*) FROM (SELECT 1 FROM article_organizer_records r WHERE r.issue_no=d.issue_no LIMIT 11)) AS candidates
-    FROM draw_results d JOIN json_each(?) k ON d.issue_year=json_extract(k.value,'$.issueYear')
-      AND d.issue_no=json_extract(k.value,'$.issueNo')
-    LEFT JOIN draw_recheck_checkpoints p ON p.issue_id=d.id
-    WHERE d.lottery_id=? AND (p.issue_id IS NULL OR p.draw_updated_at IS NOT d.updated_at
-      OR p.corroboration_count IS NOT (SELECT count(*) FROM draw_source_corroborations c WHERE c.issue_id=d.id
-        AND c.lottery_id=d.lottery_id AND c.issue_year=d.issue_year AND c.issue_no=d.issue_no AND c.draw_date=d.draw_date
-        AND c.numbers_json=CASE WHEN json_valid(d.numbers_json) THEN json(d.numbers_json) ELSE '' END)
-      OR p.corroboration_updated_at IS NOT (SELECT max(c.reviewed_at) FROM draw_source_corroborations c WHERE c.issue_id=d.id
-        AND c.lottery_id=d.lottery_id AND c.issue_year=d.issue_year AND c.issue_no=d.issue_no AND c.draw_date=d.draw_date
-        AND c.numbers_json=CASE WHEN json_valid(d.numbers_json) THEN json(d.numbers_json) ELSE '' END))
-    ORDER BY CAST(k.key AS INTEGER)`).bind(JSON.stringify(issues), LOTTERY_ID).all<AffectedDrawIssue & { candidates: number }>();
-  const work = pending.results ?? [];
-  if (!work.length) return { summary: await recheckStoredDraws(db, issues) };
-  const first = work[0];
-  const key = { issueYear: first.issueYear, issueNo: first.issueNo };
-  if (first.candidates > 10) {
-    const page = await recheckStoredDrawPage(db, key);
-    const next = work[1];
-    const continuation = page.hasMore && page.nextAfterRecordId !== null ? { ...key, afterRecordId: page.nextAfterRecordId }
-      : next ? { issueYear: next.issueYear, issueNo: next.issueNo, afterRecordId: 0 } : undefined;
-    return { summary: page.summary, ...(continuation ? { continuation } : {}) };
-  }
-  const selected: AffectedDrawIssue[] = [];
-  let count = 0;
-  for (const item of work) {
-    if (count + item.candidates > 10) break;
-    selected.push({ issueYear: item.issueYear, issueNo: item.issueNo });
-    count += item.candidates;
-  }
-  const result = await recheckStoredDraws(db, selected);
-  const next = work[selected.length];
-  return { summary: result, ...(next ? { continuation: { issueYear: next.issueYear, issueNo: next.issueNo, afterRecordId: 0 } } : {}) };
-}
-
 /** Sync only confirmed source observations and the identities used by the recent organizer window. */
 export async function syncLotteryDraws(
   env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>,
@@ -135,6 +93,9 @@ export async function syncLotteryDraws(
       if (!candidate) throw new Error('draw_feed_no_completed_draw');
       latest = candidate;
     } catch (historyError) {
+      // The durable local queue can still make progress when both feeds are
+      // unavailable. Preserve the feed error if the independent drain fails.
+      try { await recheckStoredDraws(db, [], false, { drainQueue: true }); } catch { /* retried on the next schedule */ }
       // Preserve both safe stage codes when neither source can supply a draw.
       throw new Error(`${errors[0]}__${feedFailure('history', historyError).slice('draw_sync_'.length)}`);
     }
@@ -209,12 +170,7 @@ export async function syncLotteryDraws(
   // Checkpoints retain interrupted work while avoiding repeated scans for
   // unchanged draws that were already checked successfully.
   const affected = [...saved.values()].map((draw) => ({ issueNo: draw.issueNo, issueYear: draw.issueYear }));
-  const recheck = await databaseStage('reverification', () => boundedDrawRecheck(db, affected));
-  const verification = recheck.summary;
-  if (recheck.continuation) {
-    result.recheckContinuation = recheck.continuation;
-    errors.push('draw_recheck_pending');
-  }
+  const verification = await databaseStage('reverification', () => recheckStoredDraws(db, affected, false, { drainQueue: true }));
   result.verificationUpdated = verification.updated;
   result.supplementalUpdated = verification.supplementalUpdated;
   result.provisionalUpdated = verification.provisionalUpdated;
@@ -223,6 +179,12 @@ export async function syncLotteryDraws(
   result.unverifiedDrawRecords = verification.unverifiedDrawRecords;
   result.unprovenTiming = verification.unprovenTiming;
   result.unresolvedLegacyRecords = verification.unresolvedLegacyRecords;
+  if (verification.nextCursor) {
+    const cursor = /^(\d+)-(\d+):(\d+)$/u.exec(verification.nextCursor);
+    if (cursor) result.recheckContinuation = { issueYear: Number(cursor[1]), issueNo: Number(cursor[2]), afterRecordId: Number(cursor[3]) };
+  }
+  if (verification.drainPending || verification.pendingRecords) errors.push('draw_recheck_pending');
+  if (verification.drainFailed || verification.failedIssues || verification.failedRecords) errors.push('draw_recheck_failed');
   if (errors.length || result.conflicts || [...wanted].some((key) => !saved.has(key))) result.status = 'partial';
   const usage = summarizeD1Usage(tracker.results);
   result.rowsRead = usage.rowsRead;

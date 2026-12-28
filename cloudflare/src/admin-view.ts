@@ -198,6 +198,18 @@ export function moduleStatusContent(hasRecords: boolean, emptyMessage: string): 
   return `<section class="panel"><p>${escapeHtml(message)}</p></section>`;
 }
 
+function resourceOperationLabel(operation: unknown): string {
+  const labels: Record<string, string> = {
+    'admin.dashboard': '后台总览', 'admin.collection-api': '采集管理接口',
+    'lottery.draw.recheck': '已保存开奖核对', 'lottery.draw.sync': '开奖同步',
+    'article-organizer.run': '文章整理', 'article-organizer.snapshot-backfill': '历史证据快照补充',
+    'comments.cleanup.preview': '评论清理预估', 'comments.cleanup.execute': '评论清理',
+    'comments.reclassify': '评论重新分类', 'comments.sync.upsert': '评论同步写入',
+    'resource-monitor.cron': '官方资源监控',
+  };
+  return labels[String(operation ?? '')] ?? String(operation ?? '未确认');
+}
+
 export function resourceMonitorContent(snapshot: ResourceUsageSnapshot): string {
   const fmt = (value: number): string => value.toLocaleString('zh-CN');
   const officialValue = (key: string): unknown => snapshot.official.latest?.[key];
@@ -222,7 +234,26 @@ export function resourceMonitorContent(snapshot: ResourceUsageSnapshot): string 
   };
   const daily = snapshot.recent.map((row) => `<tr><td>${escapeHtml(row.date)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
   const hourly = snapshot.hourly.map((row) => `<tr><td>${escapeHtml(row.hour)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
-  const operations = snapshot.operations.map((row) => `<tr><td>${escapeHtml(row.operation)}</td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const operations = snapshot.operations.map((row) => `<tr><td>${escapeHtml(resourceOperationLabel(row.operation))} <small>${escapeHtml(row.operation)}</small></td><td>${fmt(row.rowsRead)}</td><td>${fmt(row.rowsWritten)}</td><td>${fmt(row.queryCount)}</td></tr>`).join('');
+  const event = snapshot.lastEvent;
+  let eventDetail: Record<string, unknown> = {};
+  try {
+    const parsed: unknown = typeof event?.detailJson === 'string' ? JSON.parse(event.detailJson) : null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) eventDetail = parsed as Record<string, unknown>;
+  } catch { /* an unreadable detail is shown as unavailable */ }
+  const eventCounts = [
+    ['checkedIssues', '已核对期数'], ['skippedIssues', '跳过期数'], ['processedRecords', '处理记录数'],
+    ['remainingIssues', '剩余期数'], ['failedRecords', '失败记录数'], ['failedIssues', '失败期数'], ['queryCalls', '查询调用数'],
+  ].filter(([key]) => typeof eventDetail[key] === 'number' && Number.isSafeInteger(eventDetail[key]) && Number(eventDetail[key]) >= 0)
+    .map(([key, label]) => `${label} ${fmt(Number(eventDetail[key]))}`).join('，');
+  const lastEventPanel = event ? `<section class="panel"><h2>最近业务资源记录</h2>
+    <p>操作：${escapeHtml(resourceOperationLabel(event.operation))}，状态：${escapeHtml(organizerStatus(event.status))}</p>
+    <p class="muted">开始：${escapeHtml(event.startedAt ?? '未确认')}，结束：${escapeHtml(event.finishedAt ?? '未确认')}。
+    D1 读取 ${fmt(Number(event.rowsRead ?? 0))} 行，写入 ${fmt(Number(event.rowsWritten ?? 0))} 行，查询 ${fmt(Number(event.queryCount ?? 0))} 次。</p>
+    ${eventCounts ? `<p>${escapeHtml(eventCounts)}</p>` : '<p class="muted">此记录未提供可显示的进度数量。</p>'}
+    ${event.status === 'failed' ? '<p>续跑状态：失败，已停止。请查看对应业务页面的处理结果。未提供具体失败原因时需核对运行记录。</p>'
+      : typeof eventDetail.hasMore === 'boolean' ? `<p>续跑状态：${eventDetail.hasMore ? '仍有后续批次' : '无后续批次'}</p>` : ''}
+    </section>` : '<section class="panel"><h2>最近业务资源记录</h2><p class="muted">暂无业务资源记录。</p></section>';
   const official = snapshot.official.latest;
   const officialPlan = snapshot.official.plan ?? { confirmed: false, label: '未确认', reason: '尚未导入官方账户统计。' };
   const importedAt = official ? String(official.importedAt ?? '') : '';
@@ -264,7 +295,7 @@ export function resourceMonitorContent(snapshot: ResourceUsageSnapshot): string 
   officialFailure = `${monitorNotice} ${topQueryNotice}${officialFailure ? ` ${officialFailure}` : ''}`;
   const officialHistory = snapshot.official.history.map((row) => `<tr><td>${escapeHtml(String(row.provider ?? '—'))}</td><td>${escapeHtml(String(row.scope ?? '—'))}</td><td>${escapeHtml(String(row.periodStart ?? '—'))}</td><td>${escapeHtml(String(row.periodEnd ?? '—'))}</td><td>${row.d1RowsRead == null ? '—' : fmt(Number(row.d1RowsRead))}</td><td>${row.d1RowsWritten == null ? '—' : fmt(Number(row.d1RowsWritten))}</td><td>${escapeHtml(String(row.sourceLabel ?? '—'))}</td><td>${escapeHtml(String(row.verifiedAt ?? '—'))}</td></tr>`).join('');
   const officialPanel = `<section class="panel"><h2>官方账户统计（独立缓存）</h2><p class="muted">${escapeHtml(snapshot.official.message)}${official ? ` 来源：${escapeHtml(String(official.sourceLabel ?? '未标注'))}；统计区间：${escapeHtml(String(official.periodStart ?? '—'))} 至 ${escapeHtml(String(official.periodEnd ?? '—'))}；最后导入：${escapeHtml(importedAt || '未确认')}；最后核验：${escapeHtml(String(official.verifiedAt ?? '—'))}` : ''}</p><p class="muted">缓存状态：<strong>${escapeHtml(cacheState)}</strong>；手动刷新冷却：${escapeHtml(refreshCooldown)}。页面刷新只读取缓存，不会再次请求官方接口。</p><p class="muted">账户套餐：<strong>${escapeHtml(officialPlan.label)}</strong>（${escapeHtml(officialPlan.reason)}）。无法从官方接口确认的额度不会显示估算值。</p>${officialFailure ? `<p class="notice">${escapeHtml(officialFailure)}</p>` : ''}<div class="actions"><a class="secondary button-link" href="/admin/resources?refresh=1">重新读取已导入缓存</a></div><p class="muted">此按钮只重新读取已经核验写入 D1 的官方缓存，不会伪造账户用量，也不会在 Worker 内保存 API Token。官方自动任务使用 Preview Worker Secret <code>CF_MONITOR_API_TOKEN</code>；未配置或读取失败时保留上一次成功缓存。</p>${snapshot.official.available ? `<div class="stats-grid">${officialMetric('D1读取行', 'd1RowsRead')}${officialMetric('D1写入行', 'd1RowsWritten')}${officialMetric('Workers请求', 'workersRequests')}${officialMetric('Workers CPU（毫秒）', 'workersCpuMs')}${officialMetric('R2对象', 'r2Objects')}${officialMetric('R2容量（字节）', 'r2Bytes')}${officialMetric('R2读取请求', 'r2GetRequests')}${officialMetric('R2写入请求', 'r2PutRequests')}${officialMetric('GitHub运行次数', 'githubRuns')}${officialMetric('GitHub失败次数', 'githubFailedRuns')}</div><ul>${quotaAlert('D1读取', 'd1RowsRead', 'd1ReadLimit')}${quotaAlert('D1写入', 'd1RowsWritten', 'd1WriteLimit') || '<li>暂无可计算的配额告警</li>'}</ul><h3>官方缓存历史（24小时/7天/30天由区间标签决定）</h3><div class="table-wrap"><table><thead><tr><th>提供方</th><th>范围</th><th>开始</th><th>结束</th><th>D1读取</th><th>D1写入</th><th>来源</th><th>核验时间</th></tr></thead><tbody>${officialHistory || '<tr><td colspan="8">暂无历史统计</td></tr>'}</tbody></table></div>` : '<p class="notice">暂无已验证的官方账户统计。此处不会用 Worker 内部业务计数推算 D1、Workers、R2 或 GitHub 用量；账户套餐和额度显示为未确认。</p>'}</section>`;
-  return `${officialPanel}<section class="panel"><h2>D1业务用量（低开销记录）</h2><p class="muted">${escapeHtml(snapshot.message ?? '')}</p>${snapshot.available ? `<div class="stats-grid"><div><strong>当前配额日读取行</strong><b>${fmt(snapshot.today.rowsRead)}</b></div><div><strong>当前配额日写入行</strong><b>${fmt(snapshot.today.rowsWritten)}</b></div><div><strong>当前配额日查询次数</strong><b>${fmt(snapshot.today.queryCount)}</b></div></div>` : '<p class="notice">监控数据表尚未可用。</p>'}</section><section class="panel"><h2>近24小时内部业务消耗（按小时）</h2><div class="table-wrap"><table><thead><tr><th>小时（UTC存储时间）</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${hourly || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近30个配额日趋势</h2><div class="table-wrap"><table><thead><tr><th>配额日（08:00至次日08:00）</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${daily || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近7天业务操作排行</h2><div class="table-wrap"><table><thead><tr><th>操作</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${operations || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>统计边界</h2><p class="muted">该页面不读取 Secrets，不把内部业务计数冒充为账户级额度。官方账户统计必须通过已核验的外部导入写入独立表；官方接口的滚动窗口、账户范围和延迟会原样保留在导入记录中。</p></section>`;
+  return `${officialPanel}${lastEventPanel}<section class="panel"><h2>D1业务用量（低开销记录）</h2><p class="muted">${escapeHtml(snapshot.message ?? '')}</p>${snapshot.available ? `<div class="stats-grid"><div><strong>当前配额日读取行</strong><b>${fmt(snapshot.today.rowsRead)}</b></div><div><strong>当前配额日写入行</strong><b>${fmt(snapshot.today.rowsWritten)}</b></div><div><strong>当前配额日查询次数</strong><b>${fmt(snapshot.today.queryCount)}</b></div></div>` : '<p class="notice">监控数据表尚未可用。</p>'}</section><section class="panel"><h2>近24小时内部业务消耗（按小时）</h2><div class="table-wrap"><table><thead><tr><th>小时（UTC存储时间）</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${hourly || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近30个配额日趋势</h2><div class="table-wrap"><table><thead><tr><th>配额日（08:00至次日08:00）</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${daily || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>近7天业务操作排行</h2><div class="table-wrap"><table><thead><tr><th>操作</th><th>读取行</th><th>写入行</th><th>查询次数</th></tr></thead><tbody>${operations || '<tr><td colspan="4">暂无已接入操作记录</td></tr>'}</tbody></table></div></section><section class="panel"><h2>统计边界</h2><p class="muted">该页面不读取 Secrets，不把内部业务计数冒充为账户级额度。官方账户统计必须通过已核验的外部导入写入独立表；官方接口的滚动窗口、账户范围和延迟会原样保留在导入记录中。</p></section>`;
 }
 
 function commentCleanupPanel(csrf: string, retention: CommentRetentionSettings, cleanup?: CommentCleanupResult): string {
@@ -1263,8 +1294,26 @@ function organizerNumbers(value: unknown): number[] {
 }
 
 function organizerStatus(value: unknown): string {
-  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核对', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失记录', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', not_applicable: '不适用历史核对', unverified: '待核验', verified: '已核验', disabled: '已停用', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中', completed: '已完成', failed: '失败', unknown: '未确认' };
+  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核验', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失记录', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', not_applicable: '不适用历史核对', unverified: '待核验', verified: '已核验', disabled: '已停用', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中', completed: '已完成', partial: '部分完成', running: '运行中', failed: '失败', unknown: '未确认', fixed: '固定规则', annual: '年度变化规则', source_custom: '来源自定义规则', gameplay_alias: '玩法同义词', title_alias: '标题归集' };
   return labels[String(value ?? '')] ?? String(value ?? '—');
+}
+
+function drawTimingLabel(value: unknown): string {
+  return value === 'pre_draw' ? '开奖前记录' : value === 'post_draw' ? '事后核对' : '采集时点未确认';
+}
+
+function drawEvidenceLabel(sourceVerified: unknown, publicStatus: unknown): string {
+  if (publicStatus === 'conflict') return '公开网页交叉核对冲突';
+  if (sourceVerified === 1 || sourceVerified === '1') return publicStatus === 'corroborated'
+    ? '来源标记已核验，公开网页交叉核对一致，官方身份未单独确认' : '来源标记已核验，官方身份未单独确认';
+  if (publicStatus === 'corroborated') return '公开网页交叉核对一致，非官方认证';
+  if (publicStatus === 'unknown') return '公开网页交叉核对未确认，暂比对';
+  return '公开网页交叉核对状态未提供';
+}
+
+function organizerCategoryLabel(value: unknown): string {
+  if (value === 'custom') return '自定义／待核对';
+  return ORGANIZER_RULE_CATEGORIES.find((category) => category.key === value)?.label ?? String(value ?? '未分类');
 }
 
 const organizerRecordFilters = ['issueNo', 'issueYear', 'issueKey', 'mark', 'missingKind', 'verificationStatus', 'drawTiming'] as const;
@@ -1303,6 +1352,10 @@ export function filterOrganizerRecordRows(data: OrganizerData, tab: string, sear
       const selected = search.get(key);
       if (!selected) continue;
       const field = key === 'drawTiming' ? 'drawCheckTiming' : key;
+      if (key === 'drawTiming' && selected === 'unknown') {
+        if (!row.drawCheckStatus || row.drawCheckTiming === 'pre_draw' || row.drawCheckTiming === 'post_draw') return false;
+        continue;
+      }
       if (key === 'issueNo' || key === 'issueYear') {
         if (!/^[1-9]\d*$/u.test(selected) || Number(row[field]) !== Number(selected)) return false;
       } else if (String(row[field] ?? '') !== selected) return false;
@@ -1312,13 +1365,57 @@ export function filterOrganizerRecordRows(data: OrganizerData, tab: string, sear
   });
 }
 
+function organizerBackfillContent(data: OrganizerData, csrf: string, search: URLSearchParams): string {
+  const missing = filterOrganizerRecordRows(data, 'history', search).filter((row) => row.mark === 'missing');
+  const pageSize = 50;
+  const pages = Math.max(1, Math.ceil(missing.length / pageSize));
+  const requested = Number(search.get('page') ?? 1);
+  const page = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, pages) : 1;
+  const pageLink = (target: number, label: string) => {
+    const params = new URLSearchParams(search);
+    params.set('tab', 'backfill');
+    params.set('page', String(target));
+    return `<a class="secondary button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}">${label}</a>`;
+  };
+  const rows = missing.slice((page - 1) * pageSize, page * pageSize).map((row) => {
+    const params = new URLSearchParams({ tab: 'history', seriesId: String(row.seriesId ?? ''), issueNo: String(row.issueNo ?? '') });
+    if (row.issueYear != null) params.set('issueYear', String(row.issueYear));
+    const reason = row.missingKind ? organizerStatus(row.missingKind) : '缺失原因未确认';
+    return `<tr><td>${escapeHtml(row.sourceName ?? '未确认')}</td><td>${escapeHtml(row.columnName ?? '未确认')}</td><td>${escapeHtml(row.title ?? '—')}</td><td>${escapeHtml(row.issueKey ?? row.issueNo ?? '未确认')}</td><td>${escapeHtml(reason)}</td><td><a href="/admin/article-organizer?${escapeHtml(params.toString())}">查看历史记录</a></td></tr>`;
+  }).join('');
+  const backfill = search.get('snapshotBackfill') === '1';
+  const safeCount = (key: string) => {
+    const raw = search.get(key);
+    return raw !== null && /^\d+$/u.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw).toLocaleString('zh-CN') : '未确认';
+  };
+  const status = search.get('status');
+  const progress = backfill ? `<div class="notice" role="status"><p>本次快照补充结果：${status === 'completed' ? '已完成' : status === 'partial' ? '部分完成，仍需续跑' : status === 'failed' ? '失败，已停止' : '状态未确认'}。</p>
+    <p>累计尝试 ${safeCount('attempted')} 条，新增 ${safeCount('inserted')} 条，已有快照 ${safeCount('existingSnapshots')} 条，无可用证据记录 ${safeCount('unavailableRecords')} 条。剩余 ${safeCount('pending')} 条。</p>
+    <p>D1 读取 ${safeCount('rowsRead')} 行，写入 ${safeCount('rowsWritten')} 行。运行编号 ${escapeHtml(search.get('runId') ?? '未确认')}。</p>
+    ${status === 'failed' && search.get('error') ? `<p>原因：${escapeHtml(search.get('error'))}</p>` : ''}</div>` : '';
+  const snapshotForm = (size: number, label: string) => `<form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="returnTab" value="backfill"><input type="hidden" name="batchSize" value="${size}"><button class="secondary" type="submit">${label}</button></form>`;
+  return `<section class="panel"><h2>缺期记录</h2><p class="muted">显示已整理记录中保存的缺期原因。来源漏期是记录标记，扫描是否完整需查看采集任务；无新增不代表扫描完整。</p>
+    <form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="backfill"><div class="form-grid">
+      <label>标题或玩法<input name="q" value="${escapeHtml(search.get('q') ?? '')}"></label>
+      <label>栏目<select name="columnId"><option value="">全部栏目</option>${(data.availableColumns ?? []).map((column) => `<option value="${column.id}"${search.get('columnId') === String(column.id) ? ' selected' : ''}>${escapeHtml(column.name)}</option>`).join('')}</select></label>
+      <label>期号<input name="issueNo" type="number" min="1" value="${escapeHtml(search.get('issueNo') ?? '')}"></label>
+      <label>年份<input name="issueYear" type="number" min="2000" max="2100" value="${escapeHtml(search.get('issueYear') ?? '')}"></label>
+      <label>缺失原因<select name="missingKind"><option value="">全部原因</option>${['not_collected', 'collection_failure', 'source_omission'].map((kind) => `<option value="${kind}"${search.get('missingKind') === kind ? ' selected' : ''}>${organizerStatus(kind)}</option>`).join('')}</select></label>
+    </div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=backfill">清除筛选</a><a href="/admin/collection">查看采集任务</a></div></form>
+    <div class="table-wrap"><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>期号</th><th>记录原因</th><th>详情</th></tr></thead><tbody>${rows || '<tr><td colspan="6">暂无符合条件的缺期记录。</td></tr>'}</tbody></table></div>
+    <div class="actions pagination"><span>第 ${page} / ${pages} 页，共 ${missing.length} 条</span>${page > 1 ? pageLink(page - 1, '上一页') : ''}${page < pages ? pageLink(page + 1, '下一页') : ''}</div>
+    <p class="muted">当前后台没有可执行的历史补采解析器。此页不会创建采集任务。</p></section>
+    <section class="panel"><h2>历史证据快照补充</h2><p class="muted">从已保存的文章补充证据快照。进度按快照运行累计，无法确认剩余数量时显示未确认。此操作不会补采缺失期。</p>
+    ${progress}<div class="actions">${snapshotForm(8, '补充快照（8条批次）')}${snapshotForm(48, '继续补充快照（48条批次）')}</div></section>`;
+}
+
 export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams()): string {
   if (!search.toString() && data.query) {
     search = new URLSearchParams(Object.entries(data.query).filter(([, value]) => value != null && value !== '')
       .map(([key, value]) => [key, String(value)]));
   }
   const tabs = [
-    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['records', '十期记录'], ['history', '历史核对'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
+    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['records', '十期记录'], ['history', '历史核对'], ['backfill', '缺期与快照补充'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
   ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
   const lastRun = data.lastRun;
   const runChanges = lastRun?.changeSummary ? (() => { try { const value = JSON.parse(String(lastRun.changeSummary)) as Record<string, unknown>; return `；本次新增系列 ${Number(value.newSeries ?? 0)}，更新系列 ${Number(value.updatedSeries ?? 0)}，新增历史记录 ${Number(value.newHistoricalRecords ?? 0)}，新增当期记录 ${Number(value.newCurrentRecords ?? 0)}，淘汰记录 ${Number(value.evictedRecords ?? 0)}，无变化跳过 ${Number(value.skippedSeries ?? 0)}`; } catch { return ''; } })() : '';
@@ -1342,25 +1439,29 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   ].map(([label, value]) => `<div class="metric panel"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><p class="muted">当前有效期：${escapeHtml(data.currentIssue ?? '未确认')}；评论资料不参与整理${scope.excludedCommentMaterials ? `，已排除 ${scope.excludedCommentMaterials} 条误入文章表的评论记录` : ''}。纯图片仅在栏目属性显示为图片类且正文没有有效玩法文字时排除；图文混合资料保留有效正文。</p><p class="muted">${runSummary}</p>${runError}</section>`;
   const actions = `<section class="panel"><div class="actions"><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="targeted"><button type="submit">整理待识别系列</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="repair"><button class="secondary" type="submit">局部合并重复系列</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button type="submit">立即整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="8"><button class="secondary" type="submit">补充历史快照（8条验证批次）</button></form><form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="48"><button class="secondary" type="submit">继续补充历史快照（48条）</button></form><form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理数据？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form></div><p class="muted">“整理待识别系列”只读取待识别/冲突系列；“局部合并重复系列”只读取检测到重复归集键的系列；“立即整理”按正常增量规则运行；“重新整理”才会处理全部有效文字资料。历史快照补充只保存必要正文片段，优先使用8条小批次验证，确认成功后使用48条继续；原始文章、图片、评论和采集任务不会被修改。</p></section>`;
   let body = '';
-  if (tab === 'settings') {
+  if (tab === 'backfill') {
+    body = organizerBackfillContent(data, csrf, search);
+  } else if (tab === 'settings') {
     body = `<section class="panel"><h2>自动整理</h2><p class="muted">自动整理与文章/图片采集调度、评论调度独立。开启后在已有 Cron 触发的北京时间半点检查新文章，默认关闭，不会启动采集任务。</p><form class="inline-form" method="post" action="/admin/article-organizer/automatic">${csrfField(csrf)}<input type="hidden" name="enabled" value="${data.automaticEnabled ? '0' : '1'}"><button type="submit">${data.automaticEnabled ? '关闭自动整理' : '开启自动整理'}</button><span class="muted">当前：${data.automaticEnabled ? '已开启' : '已关闭'}</span></form></section>`;
   } else if (tab === 'rules') {
     const catalog = data.ruleCatalog ?? [];
     const categoryRows = ORGANIZER_RULE_CATEGORIES.map((category) => {
       const configured = data.rules.filter((row) => String(row.ruleScope ?? '') === category.key);
       const catalogRows = catalog.filter((row) => row.categoryKey === category.key);
-      const enabled = configured.filter((row) => Number(row.isEnabled ?? 0) === 1).length + catalogRows.filter((row) => row.isEnabled).length;
+      const enabled = configured.filter((row) => Number(row.isEnabled ?? 0) === 1 && row.verificationStatus === 'verified').length
+        + catalogRows.filter((row) => row.isEnabled && row.verificationStatus === 'verified').length;
       const used = catalogRows.reduce((sum, row) => sum + Number(row.usedSeriesCount ?? 0), 0);
       const pending = catalogRows.filter((row) => row.verificationStatus === 'pending_review').length + configured.filter((row) => String(row.verificationStatus ?? 'pending_review') === 'pending_review').length;
-      const status = pending > 0 || !catalogRows.length && !configured.length ? '待核对（未配置）' : '已配置';
+      const status = pending > 0 ? '含待核验规则' : enabled > 0 ? '有已核验启用规则' : '暂无已核验启用规则';
       return `<tr><td>${escapeHtml(category.label)}</td><td>${escapeHtml(category.description)}</td><td>${configured.length + catalogRows.length}</td><td>${enabled}</td><td>${used}</td><td>${pending}</td><td>${escapeHtml(status)}</td></tr>`;
     }).join('');
-    const scopeOptions = ORGANIZER_RULE_CATEGORIES.map((category) => `<option value="${escapeHtml(category.key)}">${escapeHtml(category.label)}</option>`).join('');
+    const scopeOptionsFor = (selected: string) => ORGANIZER_RULE_CATEGORIES.map((category) =>
+      `<option value="${escapeHtml(category.key)}"${category.key === selected ? ' selected' : ''}>${escapeHtml(category.label)}</option>`).join('');
     const rules = data.rules.map((row) => {
       const enabled = Number(row.isEnabled ?? 0) === 1;
       const verification = String(row.verificationStatus ?? (enabled ? 'pending_review' : 'disabled'));
       const editParams = `ruleId=${Number(row.id ?? 0)}&ruleScope=${encodeURIComponent(String(row.ruleScope ?? 'custom'))}&ruleType=${encodeURIComponent(String(row.ruleType ?? 'gameplay_alias'))}&pattern=${encodeURIComponent(String(row.pattern ?? ''))}&replacement=${encodeURIComponent(String(row.replacement ?? ''))}&gameplay=${encodeURIComponent(String(row.gameplay ?? ''))}&verificationStatus=${encodeURIComponent(verification)}`;
-      return `<tr><td>${escapeHtml(row.ruleScope ?? 'custom')}</td><td>${escapeHtml(row.ruleType)}</td><td>${escapeHtml(row.pattern)}</td><td>${escapeHtml(row.replacement)}</td><td>${escapeHtml(row.gameplay ?? '—')}</td><td>${escapeHtml(organizerStatus(verification))}</td><td>${enabled ? '启用' : '停用'}</td><td>${adminDate(row.updatedAt == null ? null : String(row.updatedAt))}</td><td><a class="button-link secondary" href="/admin/article-organizer?tab=rules&${editParams}">编辑</a><form class="inline-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}<input type="hidden" name="action" value="${enabled ? 'disable' : 'enable'}"><input type="hidden" name="ruleId" value="${Number(row.id ?? 0)}"><button class="secondary" type="submit">${enabled ? '停用' : '启用'}</button></form></td></tr>`;
+      return `<tr><td>${escapeHtml(organizerCategoryLabel(row.ruleScope ?? 'custom'))}</td><td>${escapeHtml(organizerStatus(row.ruleType))}</td><td>${escapeHtml(row.pattern)}</td><td>${escapeHtml(row.replacement)}</td><td>${escapeHtml(row.gameplay ?? '—')}</td><td>${escapeHtml(organizerStatus(verification))}</td><td>${enabled ? '启用' : '停用'}</td><td>${adminDate(row.updatedAt == null ? null : String(row.updatedAt))}</td><td><a class="button-link secondary" href="/admin/article-organizer?tab=rules&${editParams}">编辑</a><form class="inline-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}<input type="hidden" name="action" value="${enabled ? 'disable' : 'enable'}"><input type="hidden" name="ruleId" value="${Number(row.id ?? 0)}"><button class="secondary" type="submit">${enabled ? '停用' : '启用'}</button></form></td></tr>`;
     }).join('');
     const editRuleId = Number(data.query?.ruleId ?? 0);
     const editRule = data.rules.find((row) => Number(row.id ?? 0) === editRuleId);
@@ -1374,7 +1475,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const numberHeader = ['号码', '生肖', '波色', '单双', '大小', '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小', '大小单双', '前后肖', '号码段', '五行'].map((label) => `<th>${label}</th>`).join('');
     const numberRows = (data.numberAttributes ?? []).map((row) => `<tr><td>${String(row.number).padStart(2, '0')}</td>${['生肖', '波色', '单双', '大小', '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小', '大小单双', '前后肖', '号码段', '五行'].map((key) => `<td class="${row.statuses[key] === 'pending_review' ? 'muted' : ''}">${escapeHtml(row.values[key] ?? '待核验')}</td>`).join('')}</tr>`).join('');
     const catalogForms = catalog.map((row) => `<tr><td>${escapeHtml(row.categoryKey)}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.version)}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}</td><td>${row.isEnabled ? '启用' : '停用'}</td><td>${escapeHtml(row.sourceReference || '—')}</td><td><a class="button-link secondary" href="/admin/article-organizer?tab=rules&catalogId=${Number(row.id ?? 0)}">编辑</a><form class="inline-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}<input type="hidden" name="action" value="${row.isEnabled ? 'disable' : 'enable'}"><input type="hidden" name="ruleId" value="${Number(row.id ?? 0)}"><button class="secondary" type="submit">${row.isEnabled ? '停用' : '启用'}</button></form></td></tr>`).join('');
-    body = `<section class="panel"><h2>统一玩法规则库</h2><p class="muted">规则目录由固定公式、年度映射和来源自定义规则组成。待核验或停用规则只展示，不参与文章识别和号码派生；规则变化后由增量整理标记受影响系列。</p><div class="table-wrap"><table><thead><tr><th>规则类别</th><th>范围说明</th><th>规则数</th><th>启用数</th><th>使用系列数</th><th>待核验数</th><th>状态</th></tr></thead><tbody>${categoryRows}</tbody></table></div></section><section class="panel"><h2>01–49 号码属性总表</h2><form class="actions" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="rules"><label>适用年份<input name="ruleYear" type="number" min="2000" max="2100" value="${escapeHtml(numberYear)}" placeholder="不填则不套用年度映射"></label><button type="submit">查看</button><small>固定算术属性可直接计算；生肖、波色、五行等没有经过核验的年度/来源映射显示为“待核验”。</small></form><div class="table-wrap"><table><thead><tr>${numberHeader}</tr></thead><tbody>${numberRows || '<tr><td colspan="17">尚未加载号码属性。</td></tr>'}</tbody></table></div><h3>新增年度/来源号码属性</h3><form class="config-form" method="post" action="/admin/article-organizer/rule-value">${csrfField(csrf)}<div class="form-grid"><label>规则目录<select name="ruleId" required>${catalogOptions || '<option value="">请先新增规则库条目</option>'}</select></label><label>来源标识<input name="sourceKey" maxlength="80" placeholder="填写采集来源标识"><small>来源自定义规则必填，须与采集来源标识一致。每个来源请使用独立规则目录（rule_id），先新增对应目录。</small></label><label>适用年份<input name="year" type="number" min="2000" max="2100"></label><label>号码<input name="number" type="number" min="1" max="49"></label><label>属性值<input name="value" maxlength="80" required placeholder="例如：鼠、红波"></label><label>生效期号<input name="issueFrom" type="number" min="1"></label><label>失效期号<input name="issueTo" type="number" min="1"></label><label>生效日期<input name="dateFrom" type="date"></label><label>失效日期<input name="dateTo" type="date"></label><label>核验状态<select name="verificationStatus"><option value="pending_review">待核验</option><option value="verified">已核验</option><option value="disabled">停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" required placeholder="已核验时必填"></label><label>说明<textarea name="notes" maxlength="1000"></textarea></label></div><button type="submit">保存号码属性</button></form></section><section class="panel"><h2>${editCatalog ? '修改规则库条目' : '新增规则库条目'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}${editCatalog ? `<input type="hidden" name="ruleId" value="${Number(editCatalog.id ?? 0)}">` : ''}<div class="form-grid"><label>规则键<input name="ruleKey" required maxlength="120" value="${escapeHtml(catalogValue('ruleKey'))}" placeholder="例如：source.amzc.wave"></label><label>规则类别<select name="categoryKey">${scopeOptions}</select></label><label>显示名称<input name="name" required maxlength="120" value="${escapeHtml(catalogValue('name'))}"></label><label>规则类型<select name="kind"><option value="fixed"${catalogValue('kind') === 'fixed' ? ' selected' : ''}>固定规则</option><option value="annual"${catalogValue('kind') === 'annual' ? ' selected' : ''}>年度变化规则</option><option value="source_custom"${catalogValue('kind') === 'source_custom' ? ' selected' : ''}>来源自定义规则</option></select></label><label>版本<input name="version" required maxlength="40" value="${escapeHtml(catalogValue('version') || 'v1')}"></label><label>核验状态<select name="verificationStatus"><option value="pending_review"${catalogValue('verificationStatus') !== 'verified' && catalogValue('verificationStatus') !== 'disabled' ? ' selected' : ''}>待核验</option><option value="verified"${catalogValue('verificationStatus') === 'verified' ? ' selected' : ''}>已核验</option><option value="disabled"${catalogValue('verificationStatus') === 'disabled' ? ' selected' : ''}>停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" value="${escapeHtml(catalogValue('sourceReference'))}" placeholder="必须能追溯到可靠来源"></label><label>说明<textarea name="notes" maxlength="1000">${escapeHtml(catalogValue('notes'))}</textarea></label><label><input type="checkbox" name="isEnabled" value="1"${editCatalog?.isEnabled ? ' checked' : ''}> 允许规则参与计算（仅已核验状态生效）</label></div><div class="actions"><button type="submit">${editCatalog ? '保存规则库条目' : '新增规则库条目'}</button>${editCatalog ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section><section class="panel table-wrap"><h2>规则库历史与条目</h2><table><thead><tr><th>类别</th><th>名称</th><th>类型</th><th>版本</th><th>核验</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>${catalogForms || '<tr><td colspan="8">暂无规则库条目；请先应用规则库迁移。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>文本同义词与标题归集规则</h2><table><thead><tr><th>类别</th><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>核验</th><th>启用</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rules || '<tr><td colspan="9">暂无自定义文本规则。</td></tr>'}</tbody></table></section><section class="panel"><h2>${editRule ? '修改文本规则' : '新增文本规则'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}${editRule ? `<input type="hidden" name="ruleId" value="${editRuleId}">` : ''}<div class="form-grid"><label>规则类别<select name="ruleScope"><option value="custom">自定义/待核对</option>${scopeOptions}</select></label><label>规则类型<select name="ruleType"><option value="gameplay_alias"${ruleValue('ruleType') === 'gameplay_alias' ? ' selected' : ''}>玩法同义词</option><option value="title_alias"${ruleValue('ruleType') === 'title_alias' ? ' selected' : ''}>标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200" value="${escapeHtml(ruleValue('pattern'))}" placeholder="例如：平肖|平特肖"></label><label>替换内容<input name="replacement" required maxlength="200" value="${escapeHtml(ruleValue('replacement'))}" placeholder="统一玩法名称或标题片段"></label><label>玩法标识<input name="gameplay" maxlength="100" value="${escapeHtml(ruleValue('gameplay'))}" placeholder="可留空，待识别规则不强行归类"></label><label>核验状态<select name="verificationStatus">${verificationOptions}</select></label></div><div class="actions"><button type="submit">${editRule ? '保存修改' : '保存规则'}</button>${editRule ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section>`;
+    body = `<section class="panel"><h2>统一玩法规则库</h2><p class="muted">规则目录由固定公式、年度映射和来源自定义规则组成。待核验或停用规则只展示，不参与文章识别和号码派生；规则变化后由增量整理标记受影响系列。</p><div class="table-wrap"><table><thead><tr><th>规则类别</th><th>范围说明</th><th>规则数</th><th>已核验启用数</th><th>使用系列数</th><th>待核验数</th><th>状态</th></tr></thead><tbody>${categoryRows}</tbody></table></div></section><section class="panel"><h2>01–49 号码属性总表</h2><form class="actions" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="rules"><label>适用年份<input name="ruleYear" type="number" min="2000" max="2100" value="${escapeHtml(numberYear)}" placeholder="不填则不套用年度映射"></label><button type="submit">查看</button><small>固定算术属性可直接计算；生肖、波色、五行等没有经过核验的年度/来源映射显示为“待核验”。</small></form><div class="table-wrap"><table><thead><tr>${numberHeader}</tr></thead><tbody>${numberRows || '<tr><td colspan="17">尚未加载号码属性。</td></tr>'}</tbody></table></div><h3>新增年度/来源号码属性</h3><form class="config-form" method="post" action="/admin/article-organizer/rule-value">${csrfField(csrf)}<div class="form-grid"><label>规则目录<select name="ruleId" required>${catalogOptions || '<option value="">请先新增规则库条目</option>'}</select></label><label>来源标识<input name="sourceKey" maxlength="80" placeholder="填写采集来源标识"><small>来源自定义规则必填，须与采集来源标识一致。每个来源请使用独立规则目录（rule_id），先新增对应目录。</small></label><label>适用年份<input name="year" type="number" min="2000" max="2100"></label><label>号码<input name="number" type="number" min="1" max="49"></label><label>属性值<input name="value" maxlength="80" required placeholder="例如：鼠、红波"></label><label>生效期号<input name="issueFrom" type="number" min="1"></label><label>失效期号<input name="issueTo" type="number" min="1"></label><label>生效日期<input name="dateFrom" type="date"></label><label>失效日期<input name="dateTo" type="date"></label><label>核验状态<select name="verificationStatus"><option value="pending_review">待核验</option><option value="verified">已核验</option><option value="disabled">停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" required placeholder="已核验时必填"></label><label>说明<textarea name="notes" maxlength="1000"></textarea></label></div><button type="submit">保存号码属性</button></form></section><section class="panel"><h2>${editCatalog ? '修改规则库条目' : '新增规则库条目'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}${editCatalog ? `<input type="hidden" name="ruleId" value="${Number(editCatalog.id ?? 0)}">` : ''}<div class="form-grid"><label>规则键<input name="ruleKey" required maxlength="120" value="${escapeHtml(catalogValue('ruleKey'))}" placeholder="例如：source.amzc.wave"></label><label>规则类别<select name="categoryKey">${scopeOptionsFor(catalogValue('categoryKey'))}</select></label><label>显示名称<input name="name" required maxlength="120" value="${escapeHtml(catalogValue('name'))}"></label><label>规则类型<select name="kind"><option value="fixed"${catalogValue('kind') === 'fixed' ? ' selected' : ''}>固定规则</option><option value="annual"${catalogValue('kind') === 'annual' ? ' selected' : ''}>年度变化规则</option><option value="source_custom"${catalogValue('kind') === 'source_custom' ? ' selected' : ''}>来源自定义规则</option></select></label><label>版本<input name="version" required maxlength="40" value="${escapeHtml(catalogValue('version') || 'v1')}"></label><label>核验状态<select name="verificationStatus"><option value="pending_review"${catalogValue('verificationStatus') !== 'verified' && catalogValue('verificationStatus') !== 'disabled' ? ' selected' : ''}>待核验</option><option value="verified"${catalogValue('verificationStatus') === 'verified' ? ' selected' : ''}>已核验</option><option value="disabled"${catalogValue('verificationStatus') === 'disabled' ? ' selected' : ''}>停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" value="${escapeHtml(catalogValue('sourceReference'))}" placeholder="必须能追溯到可靠来源"></label><label>说明<textarea name="notes" maxlength="1000">${escapeHtml(catalogValue('notes'))}</textarea></label><label><input type="checkbox" name="isEnabled" value="1"${editCatalog?.isEnabled ? ' checked' : ''}> 允许规则参与计算（仅已核验状态生效）</label></div><div class="actions"><button type="submit">${editCatalog ? '保存规则库条目' : '新增规则库条目'}</button>${editCatalog ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section><section class="panel table-wrap"><h2>规则库历史与条目</h2><table><thead><tr><th>类别</th><th>名称</th><th>类型</th><th>版本</th><th>核验</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>${catalogForms || '<tr><td colspan="8">暂无规则库条目；请先应用规则库迁移。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>文本同义词与标题归集规则</h2><table><thead><tr><th>类别</th><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>核验</th><th>启用</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rules || '<tr><td colspan="9">暂无自定义文本规则。</td></tr>'}</tbody></table></section><section class="panel"><h2>${editRule ? '修改文本规则' : '新增文本规则'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}${editRule ? `<input type="hidden" name="ruleId" value="${editRuleId}">` : ''}<div class="form-grid"><label>规则类别<select name="ruleScope"><option value="custom">自定义/待核对</option>${scopeOptionsFor(ruleValue('ruleScope'))}</select></label><label>规则类型<select name="ruleType"><option value="gameplay_alias"${ruleValue('ruleType') === 'gameplay_alias' ? ' selected' : ''}>玩法同义词</option><option value="title_alias"${ruleValue('ruleType') === 'title_alias' ? ' selected' : ''}>标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200" value="${escapeHtml(ruleValue('pattern'))}" placeholder="例如：平肖|平特肖"></label><label>替换内容<input name="replacement" required maxlength="200" value="${escapeHtml(ruleValue('replacement'))}" placeholder="统一玩法名称或标题片段"></label><label>玩法标识<input name="gameplay" maxlength="100" value="${escapeHtml(ruleValue('gameplay'))}" placeholder="可留空，待识别规则不强行归类"></label><label>核验状态<select name="verificationStatus">${verificationOptions}</select></label></div><div class="actions"><button type="submit">${editRule ? '保存修改' : '保存规则'}</button>${editRule ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section>`;
   } else if (tab === 'records' || tab === 'history') {
     const records = filterOrganizerRecordRows(data, tab, search);
     const historical = records.filter((row) => row.mark === 'observed');
@@ -1384,6 +1485,10 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const pending = historical.filter((row) => row.verificationStatus === 'unverified').length;
     const conflicts = records.filter((row) => row.mark === 'conflict' || row.verificationStatus === 'conflict').length;
     const supplementalCount = records.filter((row) => Boolean(row.drawCheckStatus)).length;
+    const timingCounts = (['pre_draw', 'post_draw', 'unknown'] as const).map((timing) =>
+      records.filter((row) => row.drawCheckStatus && (timing === 'unknown'
+        ? row.drawCheckTiming !== 'pre_draw' && row.drawCheckTiming !== 'post_draw'
+        : row.drawCheckTiming === timing)).length);
     const rate = hits + misses ? `${(100 * hits / (hits + misses)).toFixed(1)}%` : '待核验';
     const pageSize = 50;
     const requestedPage = Number(search.get('page') ?? 1);
@@ -1407,7 +1512,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       <label>补充核对时点<select name="drawTiming"><option value="">全部时点</option>${options('drawTiming', [['pre_draw', '开奖前'], ['post_draw', '事后'], ['unknown', '时点未确认']])}</select></label>
       </div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=${tab}">清除筛选</a></div></form></section>`;
     const stats = `<section class="panel"><h2>筛选结果统计</h2><div class="metrics">${[['记录', records.length], ['核对命中', hits], ['核对未中', misses], ['核对命中率', rate], ['缺失', gaps], ['待核验历史', pending], ['内容冲突', conflicts], ['补充核对', supplementalCount]].map(([label, value]) => `<div class="metric"><span>${label}</span><b>${value}</b></div>`).join('')}</div>
-      <p class="muted">命中率仅按已核对的历史命中和未中计算。缺失、待核验、当期预测及补充比对不计入此比率。</p></section>`;
+      <p class="muted">补充比对时点　开奖前 ${timingCounts[0]} 条，事后 ${timingCounts[1]} 条，未确认 ${timingCounts[2]} 条。</p>
+      <p class="muted">命中率按原记录中已保存的核对命中和未中计算。原记录的采集时点未单独提供；缺失、待核验、当期预测及补充比对不计入此比率。</p></section>`;
     const rows = records.slice((page - 1) * pageSize, page * pageSize).map((row) => {
       const evidence = Array.isArray(row.evidence) ? row.evidence.filter((item): item is Record<string, unknown> => !!item && typeof item === 'object') : [];
       const seen = new Set<string>();
@@ -1428,7 +1534,11 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
         return [`<div class="organizer-evidence-item">${original}${detail}</div>`];
       }).join('');
       const snapshot = evidence.length ? snapshots : row.snapshotBodyFragment ? `<details><summary>历史证据快照${Number(row.snapshotRawArticleDeleted ?? 0) === 1 ? '（原文已删除）' : ''}</summary><pre class="organizer-evidence-snapshot">${escapeHtml(String(row.snapshotBodyFragment))}</pre></details>` : '';
-      const supplemental = row.drawCheckStatus ? `<br><small>补充比对 · ${row.drawCheckTiming === 'pre_draw' ? '开奖前记录' : row.drawCheckTiming === 'post_draw' ? '事后核对' : '采集时点未确认'} · ${Number(row.drawCheckSourceUnverified) === 1 ? '开奖来源未核验' : '来源标记已核验'} · ${escapeHtml(organizerStatus(row.drawCheckStatus))}${row.drawCheckHitCount == null ? '' : `（${Number(row.drawCheckHitCount)} / ${Number(row.drawCheckExpectedHitCount)}）`}（不计历史命中率）</small>` : '';
+      const sourceFlag = row.drawCheckSourceUnverified === 1 || row.drawCheckSourceUnverified === '1' ? '开奖来源未核验'
+        : row.drawCheckSourceUnverified === 0 || row.drawCheckSourceUnverified === '0' ? '来源标记已核验' : '开奖来源核验状态未确认';
+      const evidenceLabel = drawEvidenceLabel(row.drawEvidenceSourceVerified, row.drawEvidenceStatus);
+      const conflict = row.drawEvidenceStatus === 'conflict';
+      const supplemental = row.drawCheckStatus ? `<br><small>补充比对 · ${row.drawCheckTiming === 'pre_draw' ? '开奖前记录' : row.drawCheckTiming === 'post_draw' ? '事后核对' : '采集时点未确认'} · ${sourceFlag} · ${evidenceLabel} · ${conflict ? '冲突，暂不展示比对结果' : escapeHtml(organizerStatus(row.drawCheckStatus))}${conflict || row.drawCheckHitCount == null ? '' : `（${Number(row.drawCheckHitCount)} / ${Number(row.drawCheckExpectedHitCount)}）`}（不计历史命中率）</small>` : '';
       const hitCount = row.verifiedHitCount == null ? '—' : escapeHtml(row.verifiedHitCount);
       return `<tr><td>${escapeHtml(row.sourceName)}</td><td>${escapeHtml(row.columnName)}</td><td>${escapeHtml(row.title)}</td><td>${escapeHtml(row.gameplay)} / ${escapeHtml(row.subPlay)} / ${escapeHtml(row.direction ?? '待核')}</td><td>${row.issueKey ? escapeHtml(row.issueKey) : escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(organizerStatus(row.mark))}${row.missingKind ? ` / ${escapeHtml(organizerStatus(row.missingKind))}` : ''}</td><td>${escapeHtml(row.pickText ?? '—')}${snapshot}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}${supplemental}</td><td>${hitCount}</td></tr>`;
     }).join('');
@@ -1608,7 +1718,44 @@ export function settingsContent(session: AdminSession): string {
     <dt>会话到期（北京时间）</dt><dd>${escapeHtml(expiry)}</dd></dl></section>`;
 }
 
-export function drawRecheckPanel(rows: Array<Record<string, unknown>>, csrf: string): string {
+export function drawRecheckPanel(csrf: string, search: URLSearchParams, rows: Array<Record<string, unknown>>): string {
+  const scope = search.get('drawRecheckScope') ?? '';
+  const older = search.get('drawRecheckOlder') ?? '';
+  const validScope = /^(?:20\d{2}|2100):[1-9]\d{0,3}(?:,(?:20\d{2}|2100):[1-9]\d{0,3}){0,9}$/u.test(scope);
+  const validOlder = /^(?:20\d{2}|2100):[1-9]\d{0,3}$/u.test(older);
+  const count = (key: string) => {
+    const raw = search.get(key);
+    return raw !== null && /^\d+$/u.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw).toLocaleString('zh-CN') : '未确认';
+  };
+  const form = (mode: string, label: string, field?: 'scope' | 'before', value = '') =>
+    `<form method="post" action="/admin/issues/recheck">${csrfField(csrf)}<input type="hidden" name="mode" value="${mode}">${field ? `<input type="hidden" name="${field}" value="${escapeHtml(value)}">` : ''}<button class="secondary" type="submit">${label}</button></form>`;
+  const hasResult = search.has('drawRecheck');
+  const failed = search.get('drawRecheckFailed');
+  const pending = search.get('drawRecheckPending');
+  const error = search.has('drawRecheckError');
+  const failedCount = failed !== null && /^\d+$/u.test(failed) ? Number(failed) : null;
+  const failedIssues = search.get('drawRecheckFailedIssues');
+  const cursor = search.get('drawRecheckCursor');
+  const hasFailure = error || failedCount !== null && failedCount > 0 || failedIssues !== null && /^\d+$/u.test(failedIssues) && Number(failedIssues) > 0;
+  const state = hasFailure ? '核对失败，续跑已停止'
+    : pending === 'true' ? '本批尚未完成，等待继续'
+    : pending === 'false' && failedCount === 0 ? '本批已完成' : '进度未确认';
+  const progress = hasResult || error ? `<div class="notice" role="status"><p>${state}</p>
+    ${hasResult ? `<p>本次处理 ${count('drawRecheckProcessed')} 条记录，范围内剩余 ${count('drawRecheckRemaining')} 期，失败 ${count('drawRecheckFailed')} 条（${count('drawRecheckFailedIssues')} 期）。</p>` : ''}
+    ${validScope ? `<p class="muted">本批期号：${escapeHtml(scope)}</p>` : ''}
+    ${cursor && cursor.length <= 80 ? `<p class="muted">服务端续跑位置：${escapeHtml(cursor)}</p>` : ''}
+    ${error ? `<p>原因：${escapeHtml(search.get('drawRecheckError'))}</p>` : ''}</div>` : '';
+  const continuation = validScope && hasFailure
+    ? form('retry', '手动重试本批', 'scope', scope)
+    : validScope && pending === 'true' && failedCount === 0 ? form('continue', '继续核对本批', 'scope', scope)
+    : pending === 'false' && failedCount === 0 && validOlder ? form('next', '核对更早一期组', 'before', older) : '';
+  return `<section class="panel"><h2>开奖同步与核对</h2><p class="muted">同步会访问开奖源。已保存开奖核对按期分组，使用本地记录；每次请求处理有界批次，失败后停止。</p>
+    ${progress}<div class="actions"><form method="post" action="/admin/issues/sync">${csrfField(csrf)}<button type="submit">同步最近开奖并核对历史</button></form>
+    ${form('start', '从最新一期开始核对')}${continuation}<a href="/admin/issues/diagnostics">检查开奖源连接</a></div>
+    <p class="muted">继续本批会使用服务端保存的进度。手动重试失败范围时仍受服务端退避限制。年份未确认的开奖不会自动归入任何年份。</p></section>` + drawRecheckPagePanel(rows, csrf);
+}
+
+function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string): string {
   const options = rows.filter(row => Number.isSafeInteger(Number(row.issueYear)) && Number(row.issueYear) >= 2000
     && Number(row.issueYear) <= 2100 && Number.isSafeInteger(Number(row.issueNumber)) && Number(row.issueNumber) >= 1 && Number(row.issueNumber) <= 9999)
     .map(row => `<option value="${Number(row.issueYear)}:${Number(row.issueNumber)}">${Number(row.issueYear)} 年第 ${Number(row.issueNumber)} 期</option>`).join('');
@@ -1627,7 +1774,9 @@ export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string
       const parsed = JSON.parse(String(row.numbersJson ?? '')) as unknown;
       numbers = Array.isArray(parsed) ? parsed.map((value) => String(value).padStart(2, '0')).join('、') : '—';
     } catch { /* keep malformed source data visible as an audit row */ }
-      const sourceStatus = row.sourceVerified == null ? '来源未提供核验标记' : Number(row.sourceVerified) === 1 ? '来源标记已核验' : '来源标记未核验';
+    const sourceStatus = row.sourceVerified == null ? '来源未提供核验标记'
+      : row.sourceVerified === 1 || row.sourceVerified === '1' ? '来源标记已核验（官方身份未单独确认）'
+      : row.sourceVerified === 0 || row.sourceVerified === '0' ? '来源标记未核验' : '来源核验标记未确认';
       let evidence = '';
       try {
         const parsed = JSON.parse(String(row.publicEvidenceJson ?? '[]')) as unknown;
@@ -1644,7 +1793,7 @@ export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string
       const publicLabel = row.publicEvidenceStatus === 'corroborated' ? '公开网页交叉核对一致'
         : row.publicEvidenceStatus === 'conflict' ? '公开网页交叉核对冲突' : '公开网页交叉核对未确认';
       const publicStatus = Number(row.publicEvidenceAvailable ?? 0) !== 1 ? '交叉核对记录未提供'
-        : `${publicLabel}${evidence ? `<ul>${evidence}</ul>` : ''}`;
+        : `${publicLabel}${row.publicEvidenceStatus === 'corroborated' ? '（非官方认证）' : ''}${evidence ? `<ul>${evidence}</ul>` : ''}`;
       return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}${row.drawTime ? `<br><small>${escapeHtml(adminDate(String(row.drawTime)))}</small>` : ''}</td><td>${escapeHtml(numbers)}</td><td>${sourceStatus}</td><td>${publicStatus}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
   }).join('');
     return `${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝。来源核验标记由来源提供；公开网页交叉核对仅表示所核对号码一致，不代表官方认证。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>来源核验标记</th><th>公开网页交叉核对</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="6">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;

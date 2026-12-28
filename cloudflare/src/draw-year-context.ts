@@ -211,6 +211,7 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
         WHERE draw_year_contexts.token<>'ready' OR draw_year_contexts.sequence_dependencies IS NULL RETURNING record_id`).bind(token, JSON.stringify(ids))]);
     if (!claim.success || !sameReturnedIds(claim.results, ids)) throw new Error('draw_year_context_claim_changed');
 
+
     const recordSql = recordStateSql(ids, visible);
     const recordRead = await db.prepare(`SELECT ${recordSql} AS state`).bind().all<{ state: string }>();
     const recordState = recordRead.results?.[0]?.state ?? '[]';
@@ -254,7 +255,7 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
       sameNumber.push(row); rowsByNumber.set(row.no, sameNumber);
     }
     const draws = verifiedDraws(rows, corroborate);
-    const byRecord = new Map<number, { years: Set<number>; matches: number[]; all: number[]; sequence: boolean }>();
+    const byRecord = new Map<number, { years: Set<number>; matches: number[]; all: number[] }>();
     for (const row of evidence) {
       if (row.articleId === null || row.body === null || row.title === null || !row.collectedAt || !row.fragment || !row.pick
         || !row.fragment.includes(row.pick) || row.body.indexOf(row.fragment) < 0
@@ -267,11 +268,10 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
         draws.filter((d) => d.issueNo === row.issueNo && d.verification !== 'unverified').map((d) => d.drawDate)) });
       const year = sequence && explicit !== null && explicit !== sequence.year ? -1 : sequence?.year ?? explicit;
       if (year === null) continue;
-      const entry = byRecord.get(row.recordId) ?? { years: new Set<number>(), matches: [], all: [], sequence: false };
+      const entry = byRecord.get(row.recordId) ?? { years: new Set<number>(), matches: [], all: [] };
       entry.years.add(year);
       entry.all.push(row.snapshotId);
       if (row.matches) entry.matches.push(row.snapshotId);
-      entry.sequence ||= Boolean(sequence);
       byRecord.set(row.recordId, entry);
     }
     const values = ids.map((id) => {
@@ -304,5 +304,6 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
       WHERE token=? AND ${drawSql}=? AND ${evidenceSql}=? AND ${recordSql}=? RETURNING record_id`)
       .bind(payload, payload, payload, payload, token, drawState, evidenceState, recordState)]);
     if (!write.success || !sameReturnedIds(write.results, ids)) throw new Error('draw_year_context_changed');
+
   }
 }

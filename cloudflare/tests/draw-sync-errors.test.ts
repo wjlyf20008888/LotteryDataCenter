@@ -3,7 +3,7 @@ import { fetchLatestDraw, type DrawFeedOptions } from '../src/draw-feed';
 import { syncLotteryDraws } from '../src/draw-sync';
 import { persistDrawResult } from '../src/draw-persistence';
 import { persistCurrentIssueState } from '../src/current-issue';
-import { recheckStoredDrawPage, recheckStoredDraws } from '../src/draw-recheck';
+import { recheckStoredDraws } from '../src/draw-recheck';
 import type { Env } from '../src/domain';
 
 vi.mock('../src/draw-persistence', () => ({ persistDrawResult: vi.fn() }));
@@ -46,14 +46,12 @@ beforeEach(() => {
 
 describe('sanitized draw feed diagnostics', () => {
   it('returns partial and a cursor when a draw exceeds the verification budget', async () => {
-    const { checkedIssues: _checked, skippedIssues: _skipped, ...summary } = await recheckStoredDraws(env.DB, []);
+    const summary = await recheckStoredDraws(env.DB, []);
     vi.mocked(recheckStoredDraws).mockClear();
-    pendingRows.push({ issueYear: 2026, issueNo: 363, candidates: 11 });
-    vi.mocked(recheckStoredDrawPage).mockResolvedValue({ summary, hasMore: true, retry: false, nextAfterRecordId: 42 });
+    vi.mocked(recheckStoredDraws).mockResolvedValue({ ...summary, drainPending: true, nextCursor: '2026-363:42' });
     const result = await syncLotteryDraws(env, now, options(healthy));
     expect(result).toMatchObject({ status: 'partial', recheckContinuation: { issueYear: 2026, issueNo: 363, afterRecordId: 42 }, errors: ['draw_recheck_pending'] });
-    expect(recheckStoredDrawPage).toHaveBeenCalledTimes(1);
-    expect(recheckStoredDraws).not.toHaveBeenCalled();
+    expect(recheckStoredDraws).toHaveBeenCalledWith(env.DB, [{ issueYear: 2026, issueNo: 363 }], false, { drainQueue: true });
   });
 
   it('uses Workers-compatible manual redirects and rejects redirect responses', async () => {
@@ -122,7 +120,7 @@ describe('sanitized draw feed diagnostics', () => {
     expect(persistDrawResult).toHaveBeenCalledTimes(1);
     expect(persistDrawResult).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ issueNo: 362 }));
     expect(persistCurrentIssueState).not.toHaveBeenCalled();
-    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 362, issueYear: 2026 }]);
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 362, issueYear: 2026 }], false, { drainQueue: true });
   });
 
   it('does not advance the current issue when the stored latest draw conflicts', async () => {
@@ -130,7 +128,7 @@ describe('sanitized draw feed diagnostics', () => {
     const result = await syncLotteryDraws(env, now, options(healthy));
     expect(result).toMatchObject({ status: 'partial', conflicts: 1 });
     expect(persistCurrentIssueState).not.toHaveBeenCalled();
-    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), []);
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [], false, { drainQueue: true });
   });
 
   it('does not advance from a stale latest endpoint when history is ahead', async () => {
@@ -139,7 +137,7 @@ describe('sanitized draw feed diagnostics', () => {
     const result = await syncLotteryDraws(env, now, options(fetchImpl));
     expect(result).toMatchObject({ status: 'partial', errors: ['draw_feed_latest_stale'], inserted: 1 });
     expect(persistCurrentIssueState).not.toHaveBeenCalled();
-    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 363, issueYear: 2026 }]);
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 363, issueYear: 2026 }], false, { drainQueue: true });
   });
 
   it('includes the previous year in the recent window at the year boundary', async () => {
@@ -154,7 +152,7 @@ describe('sanitized draw feed diagnostics', () => {
     expect(fetchImpl).toHaveBeenCalledWith('https://example.test/history/2026', expect.anything());
     expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [
       { issueNo: 1, issueYear: 2027 }, { issueNo: 365, issueYear: 2026 },
-    ]);
+    ], false, { drainQueue: true });
     expect(persistCurrentIssueState).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ targetIssue: 2 }));
   });
 

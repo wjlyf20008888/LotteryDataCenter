@@ -1,6 +1,6 @@
-import { canonicalGameplayName, evaluateOrganizerRuleValidity, isOrganizerRuleYear, resolveOrganizerAnnualIdentity } from './article-organizer-rule-library';
+import { canonicalGameplayName, evaluateOrganizerRuleValidity, isOrganizerRuleYear, resolveOrganizerAnnualIdentity, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
 import {
-  recognizeOrganizerRuleShape, selectRuleAffectedOrganizerSeriesKeys,
+  organizerGameplayDependsOnRule, recognizeOrganizerRuleShape, selectRuleAffectedOrganizerSeriesKeys,
   type OrganizerRuleChangeScope, type OrganizerRuleImpactRecord,
 } from './article-organizer-rule-recognition';
 import { prepareD1BoundStatement } from './d1-safe-batch';
@@ -104,29 +104,60 @@ export async function mutateOrganizerRuleWithImpact(
     detail_json=json_object('before',json(detail_json),'after',json(${after.sql}))
     WHERE action='article_organizer_rule_capture' AND target_id=?`,
   [...(expected?.params ?? []), ...after.params, token]);
-  const drawInvalidation = invalidateDraw ? prepareD1BoundStatement(db, `WITH event AS (
+  const drawInvalidations: D1PreparedStatement[] = [];
+  if (invalidateDraw) {
+    // Match stored aliases and composite dependencies using the same predicate as
+    // the organizer's pending-impact reader.
+    const games = await db.prepare('SELECT DISTINCT gameplay FROM article_organizer_series').all<{ gameplay: string }>();
+    const dependencies = (games.results ?? []).flatMap(({ gameplay }) => RULE_LIBRARY_CATEGORIES
+      .filter(({ key }) => organizerGameplayDependsOnRule(gameplay, key)).map(({ key }) => [gameplay, key]));
+    const matched = `WITH event AS (
       SELECT detail_json FROM audit_logs WHERE action='article_organizer_rule_impact' AND target_id=?
     ), scopes AS (
       SELECT j.value AS scope FROM event,json_each(event.detail_json,'$.before') j
       UNION ALL SELECT j.value FROM event,json_each(event.detail_json,'$.after') j
-    ) INSERT INTO draw_recheck_checkpoints(issue_id,draw_updated_at,corroboration_count,corroboration_updated_at,checked_at)
-    SELECT DISTINCT d.id,'organizer_invalidated',0,NULL,? FROM scopes
-      JOIN article_organizer_series s ON (s.gameplay=json_extract(scope,'$.categoryKey')
-        OR (s.gameplay='前后肖' AND json_extract(scope,'$.categoryKey')='生肖'))
+    ), matched AS (
+    SELECT DISTINCT r.id AS record_id,d.id AS issue_id FROM scopes
+      JOIN json_each(?) dep ON json_extract(dep.value,'$[1]')=json_extract(scope,'$.categoryKey')
+      JOIN article_organizer_series s ON s.gameplay=json_extract(dep.value,'$[0]')
       JOIN article_organizer_records r ON r.series_id=s.id
       LEFT JOIN sources src ON src.id=s.source_id
       JOIN issues d ON d.issue_no=r.issue_no AND (r.issue_year IS NULL OR d.issue_year=r.issue_year)
     WHERE d.lottery_id=? AND d.issue_year BETWEEN 2000 AND 2100
-      AND ((json_extract(scope,'$.scopeType')='catalog' AND json_extract(scope,'$.ruleKind')='fixed')
-        OR (json_extract(scope,'$.effectiveYear') BETWEEN 1900 AND 2200
-          AND d.issue_year=json_extract(scope,'$.effectiveYear')))
-      AND (json_extract(scope,'$.sourceKey') IS NULL OR src.source_key=json_extract(scope,'$.sourceKey'))
+      AND (json_extract(scope,'$.effectiveYear') IS NULL OR d.issue_year=json_extract(scope,'$.effectiveYear'))
+      AND (json_extract(scope,'$.sourceKey') IS NULL OR src.source_key IS NULL OR src.source_key=json_extract(scope,'$.sourceKey'))
       AND (json_extract(scope,'$.effectiveIssueFrom') IS NULL OR r.issue_no>=json_extract(scope,'$.effectiveIssueFrom'))
       AND (json_extract(scope,'$.effectiveIssueTo') IS NULL OR r.issue_no<=json_extract(scope,'$.effectiveIssueTo'))
+      AND (d.draw_date IS NULL OR json_extract(scope,'$.effectiveDateFrom') IS NULL OR d.draw_date>=json_extract(scope,'$.effectiveDateFrom'))
+      AND (d.draw_date IS NULL OR json_extract(scope,'$.effectiveDateTo') IS NULL OR d.draw_date<=json_extract(scope,'$.effectiveDateTo'))
+    )`;
+    const matchParams = [token, JSON.stringify(dependencies), LOTTERY_ID];
+    const evidence = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_organizer_draw_pre_evidence'").first();
+    if (evidence) {
+      // Withdraw only the exact result owned by the verifier. Changing the
+      // record timestamp also fences writes from an already-running verifier.
+      const owned = `EXISTS (SELECT 1 FROM article_organizer_draw_pre_evidence p
+        WHERE p.record_id=r.id AND p.valid=1 AND p.record_updated_at=r.updated_at
+          AND p.verification_status=r.verification_status AND p.hit_count=r.verified_hit_count)`;
+      drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
+        UPDATE article_organizer_records AS r SET
+          verification_status=CASE WHEN ${owned} THEN 'unverified' ELSE verification_status END,
+          verified_hit_count=CASE WHEN ${owned} THEN NULL ELSE verified_hit_count END,
+          updated_at=CASE WHEN updated_at=? THEN strftime('%Y-%m-%dT%H:%M:%fZ',?,'+0.001 seconds') ELSE ? END
+        WHERE r.id IN (SELECT record_id FROM matched)`, [...matchParams, now, now, now]));
+      drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
+        UPDATE article_organizer_draw_pre_evidence SET valid=0 WHERE record_id IN (SELECT record_id FROM matched)`, matchParams));
+      drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
+        UPDATE article_organizer_draw_checks SET evidence_valid=0 WHERE record_id IN (SELECT record_id FROM matched)`, matchParams));
+    }
+    drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
+    INSERT INTO draw_recheck_checkpoints(issue_id,draw_updated_at,corroboration_count,corroboration_updated_at,checked_at)
+    SELECT DISTINCT issue_id,'organizer_invalidated',0,NULL,? FROM matched WHERE 1
     ON CONFLICT(issue_id) DO UPDATE SET draw_updated_at=excluded.draw_updated_at,
       corroboration_count=excluded.corroboration_count,corroboration_updated_at=NULL,checked_at=excluded.checked_at`,
-    [token, 'organizer:' + token, LOTTERY_ID]) : undefined;
-  const result = await db.batch([capture, statement, finish, ...(drawInvalidation ? [drawInvalidation] : [])]);
+    [...matchParams, 'organizer:' + token]));
+  }
+  const result = await db.batch([capture, statement, finish, ...drawInvalidations]);
   if (result.some((item) => !item.success)) throw new Error('organizer_rule_impact_mutation_failed');
   return result[1];
 }
@@ -219,12 +250,11 @@ export async function readPendingOrganizerRuleImpact(db: D1Database, limit = 16,
   if (!changes.length) return result([]);
 
   const categories = new Set(changes.map(({ scope }) => canonicalGameplayName(scope.categoryKey)));
-  if (categories.has('生肖')) categories.add('前后肖');
   const closure = await hasOrganizerClosureView(db);
   const visibility = visibleOrganizerSeries('s', closure);
   const existing = await db.prepare(`SELECT DISTINCT s.gameplay FROM article_organizer_series s WHERE ${visibility}`).all<{ gameplay: string }>();
   const games = (existing.results ?? []).map((row) => row.gameplay)
-    .filter((game) => categories.has(canonicalGameplayName(game)));
+    .filter((game) => [...categories].some((category) => organizerGameplayDependsOnRule(game, category)));
   const years = [...new Set(changes.map(({ scope }) => scope.effectiveYear).filter(isOrganizerRuleYear))];
   const allYears = changes.some(({ scope }) => scope.scopeType === 'catalog' && scope.ruleKind === 'fixed');
   if (!games.length || (!years.length && !allYears)) return result([]);

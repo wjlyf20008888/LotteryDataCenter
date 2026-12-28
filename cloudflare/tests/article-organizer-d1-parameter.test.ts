@@ -185,12 +185,14 @@ async function assertIntegrity(db: Env['DB']) {
   ]) {
     expect((await db.prepare(query).all()).results).toEqual([]);
   }
-  // Derive frequencies from stored historical records, excluding predictions.
+  // The per-series cache contains the current issue's prediction only.
+  // Historical records remain available for verification and must not contribute.
   const mismatches = await db.prepare(`WITH expected AS (
-      SELECT r.series_id,CAST(j.value AS INTEGER) AS number,COUNT(DISTINCT r.id) AS count
+      SELECT DISTINCT r.series_id,CAST(j.value AS INTEGER) AS number,1 AS count
       FROM article_organizer_records r,json_each(r.numbers_json) j
-      WHERE r.mark NOT IN ('missing','prediction')
-      GROUP BY r.series_id,CAST(j.value AS INTEGER)
+      WHERE r.mark='prediction' AND r.issue_no=(
+        SELECT issue_no FROM collection_issue_state WHERE lottery_id='new_macau_mark_six' AND status='confirmed'
+      )
     ), actual AS (
       SELECT series_id,number,count FROM article_organizer_frequency WHERE count>0
     )
