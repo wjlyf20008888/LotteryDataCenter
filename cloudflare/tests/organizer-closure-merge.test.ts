@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   planOrganizerClosureMerge, executeOrganizerClosureMerge, rollbackOrganizerClosureMerge,
 } from '../src/organizer-closure-merge';
-import { visibleOrganizerSeries } from '../src/organizer-closure-visibility';
+import { durableOrganizerClosureSql, visibleOrganizerSeries } from '../src/organizer-closure-visibility';
 
 const migration = (name: string) => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8');
 function fixture() {
@@ -94,6 +94,20 @@ async function plan(db: D1Database) {
   return result.items[0];
 }
 describe('organizer closure merge', () => {
+  it('limits closure lookups to the requested records without hiding other identities', async () => {
+    const f = fixture();
+    try {
+      await executeOrganizerClosureMerge(f.db, await plan(f.db));
+      const scoped = (ids: number[]) => f.raw.prepare(durableOrganizerClosureSql(ids)).all().map(r => r.duplicate_id);
+      expect(scoped([102])).toEqual([2]);
+      expect(scoped([101])).toEqual([]);
+      expect(scoped([])).toEqual([]);
+      expect(() => durableOrganizerClosureSql([0])).toThrow('invalid_closure_record_ids');
+      f.raw.exec("UPDATE article_organizer_records SET pick_text='changed duplicate' WHERE id=102");
+      expect(scoped([102])).toEqual([]);
+      expect(f.raw.prepare(durableOrganizerClosureSql()).all().map(r => r.duplicate_id)).toEqual([]);
+    } finally { f.raw.close(); }
+  });
   it('backs up, fills gaps, copies history, retires the alias and reverses with stable original IDs', async () => {
     const f = fixture();
     try {

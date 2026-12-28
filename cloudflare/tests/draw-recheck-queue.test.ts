@@ -109,9 +109,9 @@ describe('bounded draw recheck and organizer queue', () => {
         if (sql.includes('SELECT r.id,r.issue_no AS issueNo')) throw new Error('D1: too many subrequests');
       });
       expect(await consumeDrawRecheckQueue(local.db, { recordBudget: 20 }))
-        .toMatchObject({ error: true, failureCode: 'runtime_limit', processedRecords: 0, pendingRecords: true });
+        .toMatchObject({ error: true, failureStage: 'eligibility', failureCode: 'eligibility_runtime_limit', processedRecords: 0, pendingRecords: true });
       expect(local.sqlite.prepare('SELECT state,attempts FROM draw_recheck_pending_records').get())
-        .toMatchObject({ state: 'pending', attempts: 1 });
+        .toMatchObject({ state: 'pending', attempts: 0 });
     } finally { local.sqlite.close(); }
   });
 
