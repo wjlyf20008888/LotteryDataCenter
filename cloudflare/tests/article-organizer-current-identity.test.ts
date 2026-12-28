@@ -25,7 +25,7 @@ describe('organizer current annual identity', () => {
     sourceId = Number((await env.DB.prepare("INSERT INTO sources(source_key,name,base_url,lottery_id,license_status,access_status,is_enabled,created_at,updated_at) VALUES('annual-query','测试','https://example.test','new_macau_mark_six','approved','allowed',1,?,?) RETURNING id").bind(now, now).first<{ id: number }>())?.id);
     columnId = Number((await env.DB.prepare("INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,is_enabled,created_at,updated_at) VALUES(?,'annual','测试','https://example.test','{}','{}',1,?,?) RETURNING id").bind(sourceId, now, now).first<{ id: number }>())?.id);
     await env.DB.prepare(`INSERT INTO collection_issue_state(lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at)
-      VALUES('new_macau_mark_six',1,13,0,'2026-12-31T13:32:32Z',?,?,'https://macaumarksix.com/api/macaujc2.com','fixture','confirmed',?)`).bind(now, now, now).run();
+      VALUES('new_macau_mark_six',1,13,0,'2027-01-01T13:32:32Z',?,?,'https://macaumarksix.com/api/macaujc2.com','fixture','confirmed',?)`).bind(now, now, now).run();
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
     for (const [index, year, epoch, key] of [
       [0, null, 13, '1'], [1, 2026, 1, '2026-1'], [2, null, null, '1'],
@@ -46,10 +46,18 @@ describe('organizer current annual identity', () => {
         const task = await env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,source_id,column_id,issue_epoch,payload_json,created_at,updated_at)
           VALUES(?,'collect',?,?,13,'{"currentIssue":1}',?,?) RETURNING id`).bind('task-' + index, sourceId, columnId, now, now).first<{ id: number }>();
         await env.DB.prepare(`INSERT INTO collector_ingest_ledger(ingest_idempotency_key,task_id,source_id,column_id,source_article_id,content_hash,status,created_at,updated_at)
-          VALUES(?,?,?,?,?,?,'committed',?,?)`).bind('ledger-' + index, task!.id, sourceId, columnId, 'article-' + index, index === 3 ? 'hash-3' : 'stale-hash', now, now).run();
+          VALUES(?,?,?,?,?,?,'committed',?,?)`).bind('ledger-' + index, task!.id, sourceId, columnId, 'article-' + index, [0, 3, 5].includes(index) ? 'hash-' + index : 'stale-hash', now, now).run();
       }
       await env.DB.prepare(`INSERT INTO article_organizer_records(series_id,issue_no,issue_key,issue_year,issue_epoch,article_id,mark,numbers_json,pick_text,updated_at)
         VALUES(?,1,?,?,?,?,'prediction','[7]','7尾',?)`).bind(series.id, key, year, epoch, articleId, now).run();
+      if (articleId != null) {
+        await env.DB.prepare(`INSERT INTO article_organizer_evidence_snapshots(record_id,source_id,column_id,issue_key,issue_no,issue_epoch,issue_year,article_id,
+          source_article_id,raw_title,body_fragment,pick_text,numbers_json,direction,evidence_hash,raw_article_deleted,captured_at)
+          SELECT r.id,s.source_id,s.column_id,r.issue_key,r.issue_no,r.issue_epoch,r.issue_year,a.id,a.source_article_id,
+            a.title,a.body_text,r.pick_text,r.numbers_json,s.direction,?,0,?
+          FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id
+          JOIN articles a ON a.id=r.article_id WHERE r.series_id=?`).bind('evidence-' + index, now, series.id).run();
+      }
     }
   }, 30_000);
 
@@ -67,6 +75,7 @@ describe('organizer current annual identity', () => {
   it('returns pending when records claim conflicting years for the same epoch', async () => {
     const db = env.DB;
     await db.prepare("UPDATE article_organizer_records SET issue_year=2026,issue_key='2026-1',issue_epoch=13 WHERE series_id=?").bind(seriesIds[5]).run();
+    await db.prepare("UPDATE article_organizer_evidence_snapshots SET issue_year=2026,issue_key='2026-1',issue_epoch=13 WHERE record_id IN (SELECT id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
     await db.prepare("UPDATE articles SET title='2026年第1期' WHERE id=(SELECT article_id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
     try {
       const result = await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'));
@@ -75,6 +84,8 @@ describe('organizer current annual identity', () => {
       expect(result.currentPredictions).toEqual([]);
     } finally {
       await db.prepare("UPDATE article_organizer_records SET issue_year=2027,issue_key='2027-1',issue_epoch=12 WHERE series_id=?").bind(seriesIds[5]).run();
+      await db.prepare("UPDATE article_organizer_evidence_snapshots SET issue_year=2027,issue_key='2027-1',issue_epoch=12 WHERE record_id IN (SELECT id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
+      await db.prepare("UPDATE articles SET title='2027年第1期' WHERE id=(SELECT article_id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
     }
   });
 });

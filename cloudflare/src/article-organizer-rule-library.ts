@@ -69,6 +69,23 @@ export interface NumberAttributeRow {
   statuses: Record<string, RuleCatalogStatus>;
 }
 
+/** The reference fixture covers 2026 only. Its year is not an issue/date boundary. */
+export const LOTTERY_MANAGER_2026_REFERENCE = {
+  project: 'LotteryManager V6.1',
+  year: 2026,
+  enginePath: 'src/LotteryManager.V6_1.Domain/NumberAttributes.cs',
+  engineSha256: '2D943FB47FA3981C66C9B335E52D241C81813D2CCA9BC2A89BFF95EDEDB6B2B1',
+  fixturePath: 'fixtures/attributes_2026.csv',
+  fixtureSha256: '567CDBF8335E9AACEBCFE399D472AB113776F50281288E49F9719465A605D3BC',
+} as const;
+
+export interface RuleEffectiveContext {
+  issue?: number;
+  /** Beijing calendar date in YYYY-MM-DD form, supplied by the caller. */
+  date?: string;
+  sourceKey?: string;
+}
+
 /** Normalize rule labels while preserving separators that carry value boundaries. */
 export function normalizeRuleText(value: string): string {
   return value.normalize('NFKC')
@@ -78,6 +95,7 @@ export function normalizeRuleText(value: string): string {
     .replace(/頭/g, '头')
     .replace(/單/g, '单')
     .replace(/雙/g, '双')
+    .replace(/[號數獸紅藍綠後雞]/g, (char) => '号数兽红蓝绿后鸡'['號數獸紅藍綠後雞'.indexOf(char)] ?? char)
     .replace(/[龍馬雞豬]/g, (char) => '龙马鸡猪'['龍馬雞豬'.indexOf(char)] ?? char)
     .replace(/\s+/g, '')
     .trim();
@@ -116,6 +134,16 @@ export function resolveOrganizerAnnualIdentity(input: OrganizerAnnualIdentityInp
   const year = input.issueYear ?? keyYear;
   if (year == null) return pending('年度身份未确认');
   return { status: 'resolved', issueNo: input.issueNo, issueYear: year, issueKey: `${year}-${input.issueNo}`, issueEpoch: input.issueEpoch ?? undefined };
+}
+
+/** Normalize spelling of the same attribute without supplying a number mapping. */
+export function normalizeAttributeValue(category: string, value: string): string {
+  const normalized = normalizeRuleText(value);
+  if (category === '波色' && /^[红蓝绿]$/u.test(normalized)) return `${normalized}波`;
+  if (['半波', '半半波', '波色大小'].includes(category) && /^[红蓝绿]波/u.test(normalized)) {
+    return normalized.replace('波', '');
+  }
+  return normalized;
 }
 
 /** LotteryManager NumberAttributeEngine projection. Only the 2026 baseline
@@ -170,8 +198,11 @@ export function lotteryManagerBaselineAttributes(year: number): NumberAttributeR
  * values in the pending-review state instead of falling back to hidden maps.
  */
 export function numbersForVerifiedAttribute(rows: readonly NumberAttributeRow[], category: string, value: string): number[] | undefined {
+  const normalized = normalizeAttributeValue(category, value);
+  if (!normalized || normalized === '待核验') return undefined;
   const matches = rows
-    .filter((row) => row.statuses[category] === 'verified' && row.values[category] !== '待核验' && row.values[category] === value)
+    .filter((row) => row.statuses[category] === 'verified' && typeof row.values[category] === 'string'
+      && normalizeAttributeValue(category, row.values[category]) === normalized)
     .map((row) => row.number)
     .filter((number) => Number.isInteger(number) && number >= 1 && number <= 49);
   return matches.length ? [...new Set(matches)].sort((a, b) => a - b) : undefined;
@@ -216,7 +247,7 @@ export function resolveFixedAttribute(column: string, number: number): string | 
   return undefined;
 }
 
-export interface RuleEvaluationContext {
+export interface RuleEvaluationContext extends RuleEffectiveContext {
   issueNo?: number;
   /** Calendar date in YYYY-MM-DD form, from the source's effective date. */
   effectiveDate?: string;
@@ -229,25 +260,28 @@ function validDate(value: string | undefined): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContext): boolean {
+function appliesToContext(entry: RuleCatalogEntry, context: RuleEvaluationContext): 'yes' | 'no' | 'unknown' {
   // These definitions vary by source. An unscoped row cannot establish one.
-  if (['前后肖', '号码段'].includes(entry.categoryKey) && !entry.sourceKey?.trim()) return false;
-  if (entry.sourceKey != null && (!entry.sourceKey.trim() || entry.sourceKey !== context.sourceKey)) return false;
+  if (['前后肖', '号码段'].includes(entry.categoryKey) && !entry.sourceKey?.trim()) return 'no';
+  if (entry.sourceKey != null && (!entry.sourceKey.trim() || entry.sourceKey !== context.sourceKey)) return 'no';
+  const issue = context.issueNo ?? context.issue;
+  const date = context.effectiveDate ?? context.date;
+  let unknown = false;
   const from = entry.effectiveIssueFrom;
   const to = entry.effectiveIssueTo;
   if (from != null || to != null) {
-    if (!Number.isSafeInteger(context.issueNo) || Number(context.issueNo) < 1) return false;
-    if (from != null && (!Number.isSafeInteger(from) || from < 1 || Number(context.issueNo) < from)) return false;
-    if (to != null && (!Number.isSafeInteger(to) || to < 1 || Number(context.issueNo) > to)) return false;
+    if ((from != null && (!Number.isSafeInteger(from) || from < 1)) || (to != null && (!Number.isSafeInteger(to) || to < 1)) || (from != null && to != null && from > to)) return 'unknown';
+    if (!Number.isSafeInteger(issue) || Number(issue) < 1) unknown = true;
+    else if ((from != null && Number(issue) < from) || (to != null && Number(issue) > to)) return 'no';
   }
   const dateFrom = entry.effectiveDateFrom;
   const dateTo = entry.effectiveDateTo;
   if (dateFrom != null || dateTo != null) {
-    if (!validDate(context.effectiveDate)) return false;
-    if (dateFrom != null && (!validDate(dateFrom) || context.effectiveDate < dateFrom)) return false;
-    if (dateTo != null && (!validDate(dateTo) || context.effectiveDate > dateTo)) return false;
+    if ((dateFrom != null && !validDate(dateFrom)) || (dateTo != null && !validDate(dateTo)) || (dateFrom != null && dateTo != null && dateFrom > dateTo)) return 'unknown';
+    if (!validDate(date)) unknown = true;
+    else if ((dateFrom != null && date < dateFrom) || (dateTo != null && date > dateTo)) return 'no';
   }
-  return true;
+  return unknown ? 'unknown' : 'yes';
 }
 
 function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluationContext): Map<string, string | null> {
@@ -255,9 +289,11 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
   for (const entry of entries) {
     if (!isVerifiedRule(entry) || !isOrganizerRuleYear(entry.effectiveYear) ||
         !Number.isSafeInteger(entry.number) || Number(entry.number) < 1 || Number(entry.number) > 49 ||
-        !entry.sourceReference.trim() || !entry.name.trim() || entry.name.trim() === '待核验' ||
-        !appliesToContext(entry, context)) continue;
+        !entry.sourceReference.trim() || !entry.name.trim() || entry.name.trim() === '待核验') continue;
     const key = `${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`;
+    const applicability = appliesToContext(entry, context);
+    if (applicability === 'no') continue;
+    if (applicability === 'unknown') { map.set(key, null); continue; }
     const value = entry.name.trim();
     // Conflicting verified values are ambiguous, independent of input order.
     if (!map.has(key)) map.set(key, value);
@@ -268,7 +304,9 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
 
 /** Build the 01–49 table without inventing annual or source-specific values. */
 export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleEvaluationContext = {}): NumberAttributeRow[] {
-  const lookup = valueLookup(entries, context);
+  const date = context.effectiveDate ?? context.date;
+  const validContext = date == null || (validDate(date) && Number(date.slice(0, 4)) === year);
+  const lookup = valueLookup(validContext && isOrganizerRuleYear(year) ? entries : [], context);
   return Array.from({ length: 49 }, (_, index) => {
     const number = index + 1;
     const values: Record<string, string> = {};
@@ -320,7 +358,16 @@ export function canonicalGameplayName(gameplay: string): string {
     '杀前后肖': '前后肖', '前肖': '前后肖', '后肖': '前后肖',
     '杀家禽野兽': '家禽野兽', '生肖组合': '生肖号码组合', '生肖号码': '生肖号码组合', '肖码组合': '生肖号码组合',
     '大小单双': '大小单双', '半单双': '大小单双',
+    '家禽/野兽': '家禽野兽', '家禽野兽': '家禽野兽', '合单': '合数单双', '合双': '合数单双',
+    '合数单': '合数单双', '合数双': '合数单双', '杀合单': '合数单双', '杀合双': '合数单双',
   };
-  return Object.prototype.hasOwnProperty.call(aliases, value) ? aliases[value] : value;
+  if (Object.prototype.hasOwnProperty.call(aliases, value)) return aliases[value];
+  const count = '[一二三四五六七八九十两0-9]+';
+  if (new RegExp(`^(?:杀|平特|平|正)?${count}肖$`, 'u').test(value)) return '生肖';
+  if (new RegExp(`^(?:杀|平特|平|正)?${count}尾$`, 'u').test(value)) return '尾数';
+  if (new RegExp(`^(?:杀|平特|平|正)?${count}头$`, 'u').test(value)) return '头数';
+  if (new RegExp(`^${count}行(?:中特|中|特)?$`, 'u').test(value)) return '五行';
+  if (new RegExp(`^(?:${count}不中|${count}中${count}|(?:杀|平|平码)?${count}码)$`, 'u').test(value)) return '号码';
+  return value;
 }
 

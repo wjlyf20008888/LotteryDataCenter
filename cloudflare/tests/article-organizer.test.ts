@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { articleOrganizerContent } from '../src/admin-view';
+import { buildCurrentNumberFrequency, type CurrentFrequencyRecord } from '../src/current-number-frequency';
 import { buildOrganizerScopeStats, classifyOrganizerPrediction, hasEffectiveOrganizerText, isEligibleOrganizerArticle, normalizeOrganizerTitle, organizeArticleRecords, type OrganizerArticle, type OrganizerData } from '../src/article-organizer';
 
 function article(id: number, issueNo: number, entries: Array<[number, string]>, columnId = 39, title = '【样例】平特一尾'): OrganizerArticle {
@@ -14,6 +15,22 @@ function article(id: number, issueNo: number, entries: Array<[number, string]>, 
 
 function withSourceYear(value: OrganizerArticle, year: number): OrganizerArticle {
   return { ...value, bodyText: value.bodyText.replace(/^(\d+期)/gmu, `${year}年$1`) };
+}
+
+function frequencyRecord(
+  seriesId: number, issueNo: number, numbers: number[], direction = '正选', pickText = `号码 ${numbers.join('、')}`,
+): CurrentFrequencyRecord {
+  const recordId = seriesId * 1000 + issueNo;
+  const articleId = recordId + 10000;
+  const issueKey = `2026:${issueNo}`;
+  const numbersJson = JSON.stringify(numbers);
+  return {
+    seriesId, sourceId: 1, columnId: 2, seriesKey: `series-${seriesId}`, seriesTitle: `系列${seriesId}`,
+    gameplay: '平特尾', subPlay: '一尾', direction, isReady: 1, windowSpan: 10, realCount: 10,
+    recognitionStatus: 'recognized', recordId, articleId, issueNo, issueKey, mark: 'prediction', pickText, numbersJson,
+    evidence: [{ id: recordId, recordId, sourceId: 1, columnId: 2, issueNo, issueKey, articleId,
+      direction, pickText, numbersJson }],
+  };
 }
 
 describe('article organizer rules', () => {
@@ -44,22 +61,32 @@ describe('article organizer rules', () => {
     expect(classifyOrganizerPrediction('5段', '绝杀特号段', '标题').numbers).toEqual([]);
   });
 
-  it('renders one series row with same-count number groups and a gameplay summary', () => {
+  it('counts each complete current series once per number and direction in the gameplay summary', () => {
+    const first = frequencyRecord(7, 356, [1, 11, 21]);
+    const second = frequencyRecord(8, 356, [1, 11]);
+    const incomplete = { ...frequencyRecord(9, 356, [31]), realCount: 9 };
+    const excluded = frequencyRecord(10, 356, [1], '排除');
+    const previous = frequencyRecord(11, 355, [31]);
+    const currentFrequency = buildCurrentNumberFrequency([first, first, second, incomplete, excluded, previous], 356, '2026:356');
+    expect(currentFrequency.status).toBe('ok');
+    expect(currentFrequency.series.map((row) => row.seriesId).sort((a, b) => a - b)).toEqual([7, 8, 10]);
+    expect(currentFrequency.totals.find((row) => row.number === 1)?.count).toBe(3);
+    expect(currentFrequency.totals.find((row) => row.number === 11)?.count).toBe(2);
+    expect(currentFrequency.totals.find((row) => row.number === 21)?.count).toBe(1);
+    expect(currentFrequency.totals.find((row) => row.number === 31)?.count).toBe(0);
+    expect(currentFrequency.groups.find((group) => group.direction === '正选')?.numbers
+      .find((row) => row.number === 1)).toMatchObject({ count: 2, seriesIds: [7, 8] });
     const data = {
       currentIssue: 356,
+      frequencyIssue: 356,
+      currentFrequency,
       lastRun: null,
       series: [
         { id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' },
         { id: 8, sourceName: '来源', columnName: '栏目', title: '系列标题二', gameplay: '平特尾', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 21, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' },
       ],
       records: [],
-      frequency: [
-        { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 1, count: 2 },
-        { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 11, count: 2 },
-        { seriesId: 7, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 21, count: 1 },
-        { seriesId: 8, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 1, count: 1 },
-        { seriesId: 8, gameplay: '平特尾', subPlay: '一尾', direction: '正选', number: 11, count: 1 },
-      ],
+      frequency: currentFrequency.entries.map((entry) => ({ ...entry })),
       rules: [],
       currentPredictions: [],
       automaticEnabled: false,
@@ -68,6 +95,10 @@ describe('article organizer rules', () => {
     const html = articleOrganizerContent(data, 'csrf-fixture', 'frequency');
     expect(html).toContain('玩法号码汇总');
     expect(html).toContain('2次：');
+    expect(html).toContain('1次：');
+    expect(html).toContain('<td>排除</td>');
+    expect(html).toContain('issueNo=356');
+    expect(html).not.toContain('issueNo=355');
     expect(html).toContain('01');
     expect(html).toContain('11');
     expect(html).toContain('21');
@@ -75,13 +106,16 @@ describe('article organizer rules', () => {
   });
 
   it('shows the latest organized issue when the control-plane issue has not been organized yet', () => {
+    const previous = { ...frequencyRecord(7, 355, [7, 17, 27, 37, 47], '正选', '7尾'), gameplay: '尾数' };
+    const currentFrequency = buildCurrentNumberFrequency([previous], 355, '2026:355');
     const data = {
       currentIssue: 356,
       frequencyIssue: 355,
+      currentFrequency,
       lastRun: null,
       series: [{ id: 7, sourceName: '来源', columnName: '栏目', title: '系列标题', gameplay: '尾数', subPlay: '一尾', direction: '正选', isReady: 1, currentArticleId: 20, windowSpan: 10, realCount: 10, gapCount: 0, recognitionStatus: 'recognized', reason: null, frequencyJson: '[]' }],
       records: [],
-      frequency: [{ seriesId: 7, gameplay: '尾数', subPlay: '一尾', direction: '正选', number: 7, count: 1 }],
+      frequency: currentFrequency.entries.map((entry) => ({ ...entry })),
       rules: [],
       currentPredictions: [{ seriesId: 7, issueNo: 355, pickText: '7尾', numbersJson: '[7,17,27,37,47]' }],
       automaticEnabled: false,

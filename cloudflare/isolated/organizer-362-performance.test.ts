@@ -36,14 +36,20 @@ async function replay(strategy: 'legacy' | 'optimized') {
     // in this isolated copy; the pinned incident backup remains unchanged.
     const migration = fileURLToPath(new URL('../migrations/0031_draw_results_by_year.sql', import.meta.url));
     expect(sqlite.prepare("SELECT 1 FROM sqlite_master WHERE name='draw_results'").get()).toBeUndefined();
-    sqlite.exec(readFileSync(migration, 'utf8')); sqlite.exec('PRAGMA foreign_keys=ON');
+    sqlite.exec(readFileSync(migration, 'utf8'));
+    for (const name of ['0032_draw_source_corroborations.sql', '0033_article_organizer_rule_value_source_key.sql']) {
+      sqlite.exec(readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8'));
+    }
+    sqlite.exec('PRAGMA foreign_keys=ON');
     function execute(sql: string, params: unknown[]) {
       calls++;
       // Reproduce the prior persistence SQL against an independent copy of
       // exactly the same backup. Recognition and all other SQL stay identical.
       if (strategy === 'legacy' && phase === 'first') {
         if (sql.startsWith('INSERT INTO article_organizer_series(')) {
-          sql = sql.replace("json_extract(j.value,'$[17]')", "'[]'");
+          // Newly quarantined series have no frequency rows to rebuild. Keep
+          // their explicitly materialized zero vector in both strategies.
+          sql = sql.replace("json_extract(j.value,'$[17]')", "CASE WHEN json_extract(j.value,'$[8]')='conflict' THEN json_extract(j.value,'$[17]') ELSE '[]' END");
         } else if (sql.startsWith('UPDATE article_organizer_series AS s SET ')) {
           sql = sql.replace("frequency_json=COALESCE(json_extract(j.value,'$[17]'),s.frequency_json)", 'frequency_json=s.frequency_json');
         } else if (sql.startsWith('WITH RECURSIVE nums(n)') && sql.includes("UPDATE article_organizer_runs SET status='invalid'")) {
@@ -87,7 +93,10 @@ async function replay(strategy: 'legacy' | 'optimized') {
         maxBatch = Math.max(maxBatch, stmts.length);
         if (stmts.some((s) => s.sql.includes("SELECT ?,'manual','invalid'"))) atomicBatches++;
         sqlite.exec('BEGIN');
-        try { const result = stmts.map((s) => execute(s.sql, s.params)); sqlite.exec('COMMIT'); return result; }
+        try { const result = stmts.map((s, index) => {
+          try { return execute(s.sql, s.params); }
+          catch (error) { throw new Error(`batch statement ${index}: ${s.sql.slice(0, 300)}: ${String(error)}`); }
+        }); sqlite.exec('COMMIT'); return result; }
         catch (e) { sqlite.exec('ROLLBACK'); throw e; }
       },
     };
@@ -159,7 +168,7 @@ async function replay(strategy: 'legacy' | 'optimized') {
     let upgradeRuns = 0;
     for (; upgradeRuns < 100; upgradeRuns++) {
       const version = String(sqlite.prepare('SELECT updated_by FROM article_organizer_scope WHERE id=1').get()?.updated_by ?? '');
-      if (version === 'organizer-v7-source-annual-scoped-rules') break;
+      if (version === 'organizer-v8-scoped-segments') break;
       const next = await organizeArticles(env, 'manual');
       expect(next.completed, next.error).toBe(true);
     }

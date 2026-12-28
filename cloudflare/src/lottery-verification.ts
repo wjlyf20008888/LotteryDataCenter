@@ -98,6 +98,17 @@ export function parseDrawNumbersJson(raw: unknown): ParsedDrawNumbers {
   return { orderedNumbers: numbers, positioned: false, status: 'unknown', reason: '仅有numbers字段，未声明前六位与特码位置' };
 }
 
+function hasReliableDrawIdentity(input: { issueKey: string; issueNo: number; issueYear?: number; drawDate?: string }): boolean {
+  if (!Number.isSafeInteger(input.issueNo) || input.issueNo < 1 || input.issueNo > 9999
+    || !Number.isSafeInteger(input.issueYear) || input.issueYear! < 2000 || input.issueYear! > 2100
+    || !input.drawDate || !/^\d{4}-\d{2}-\d{2}$/u.test(input.drawDate)
+    || Number(input.drawDate.slice(0, 4)) !== input.issueYear) return false;
+  const date = new Date(`${input.drawDate}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== input.drawDate) return false;
+  const key = /^(?:[A-Za-z0-9_-]+:)?(\d{4})[:-](\d{1,4})$/u.exec(input.issueKey);
+  return !key || (Number(key[1]) === input.issueYear && Number(key[2]) === input.issueNo);
+}
+
 export function toDrawRecord(input: {
   issueKey: string;
   issueNo: number;
@@ -119,10 +130,7 @@ export function toDrawRecord(input: {
     frontSix: parsed.frontSix,
     specialNumber: parsed.specialNumber,
     positioned: parsed.positioned,
-    identityReliable: input.identityReliable ?? (
-      Number.isSafeInteger(input.issueNo) && input.issueNo > 0
-      && Number.isSafeInteger(input.issueYear) && typeof input.drawDate === 'string' && input.drawDate.trim().length > 0
-    ),
+    identityReliable: input.identityReliable !== false && hasReliableDrawIdentity(input),
   };
 }
 
@@ -160,10 +168,9 @@ function hasValidPredictionNumbers(numbers: readonly number[]): boolean {
 
 function sameIssue(prediction: PredictionRecord, draw: DrawRecord): boolean {
   if (prediction.issueNo !== draw.issueNo) return false;
-  if (prediction.issueYear !== undefined && draw.issueYear !== undefined && prediction.issueYear !== draw.issueYear) return false;
-  if (prediction.issueYear !== undefined && draw.issueYear !== undefined) return true;
-  if (prediction.issueKey && draw.issueKey && prediction.issueKey !== draw.issueKey) return false;
-  return true;
+  if (!Number.isSafeInteger(prediction.issueYear) || prediction.issueYear !== draw.issueYear) return false;
+  const key = prediction.issueKey && /^(?:[A-Za-z0-9_-]+:)?(\d{4})[:-](\d{1,4})$/u.exec(prediction.issueKey);
+  return !key || (Number(key[1]) === prediction.issueYear && Number(key[2]) === prediction.issueNo);
 }
 
 export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord): VerificationResult {
@@ -176,10 +183,10 @@ export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord
   if (prediction.conflict) return { ...pendingResult(prediction, draw?.drawStatus ?? 'unknown', '证据冲突，保留冲突状态'), checkStatus: 'conflict' };
   if (prediction.recordStatus === 'gap') return pendingResult(prediction, draw?.drawStatus ?? 'unknown', `记录缺失：${prediction.missingKind ?? '未分类'}`);
   if (!draw) return pendingResult(prediction, 'unknown', '没有对应开奖记录');
+  if (draw.drawStatus === 'confirmed' && !draw.identityReliable) return pendingResult(prediction, draw.drawStatus, '开奖记录缺少可靠的年份/期号身份');
   if (!sameIssue(prediction, draw)) return pendingResult(prediction, draw.drawStatus, '预测记录与开奖记录不是同一期，拒绝交叉核对');
   if (draw.drawStatus === 'not_drawn') return pendingResult(prediction, draw.drawStatus, '该期尚未开奖');
   if (draw.drawStatus !== 'confirmed') return pendingResult(prediction, draw.drawStatus, '开奖记录未确认或格式无效');
-  if (!draw.identityReliable) return pendingResult(prediction, draw.drawStatus, '开奖记录缺少可靠的年份/期号身份');
   if (!hasValidPredictionNumbers(prediction.numbers) || prediction.direction === '待核') return pendingResult(prediction, draw.drawStatus, '预测号码或玩法方向尚未核验');
   const drawn = selectedDrawNumbers(draw, prediction.drawScope);
   if (!drawn) return pendingResult(prediction, draw.drawStatus, `开奖数据无法按${prediction.drawScope}定位`);

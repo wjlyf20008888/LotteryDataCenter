@@ -6,6 +6,12 @@ import { nowIso, type Env } from '../src/domain';
 import { organizeArticleRecords, organizeArticles, sourceArticleIssueYear, type OrganizerArticle } from '../src/article-organizer';
 import type { RuleCatalogEntry } from '../src/article-organizer-rule-library';
 
+async function runManual(env: Env) {
+  const result = await organizeArticles(env, 'manual');
+  if (!result.completed) throw new Error(result.error ?? 'organizer failed');
+  return result;
+}
+
 function article(bodyText: string, extra: Partial<OrganizerArticle> = {}): OrganizerArticle {
   return { id: 1, sourceId: 1, sourceKey: 'source-a', columnId: 2, columnName: '栏目',
     issueNo: 1, title: '五行资料', bodyText, contentHash: 'fixture', ...extra };
@@ -106,13 +112,13 @@ describe('local incremental contract checkpoint', () => {
     expect((await organizeArticles(env, 'manual')).completed).toBe(false);
     expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v6');
     await env.DB.prepare('DROP TRIGGER fail_scope_cursor').run();
-    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    expect(await runManual(env)).toMatchObject({ completed: true });
     expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toContain(':cursor:');
-    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
-    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v7-source-annual-scoped-rules');
+    expect(await runManual(env)).toMatchObject({ completed: true });
+    expect((await env.DB.prepare('SELECT updated_by AS v FROM article_organizer_scope WHERE id=1').first<{ v: string }>())?.v).toBe('organizer-v8-scoped-segments');
     expect((await env.DB.prepare("SELECT COUNT(*) AS n FROM article_organizer_records WHERE issue_key='2026-1'").first<{ n: number }>())?.n).toBe(34);
     const before = await env.DB.prepare('SELECT updated_at AS t FROM article_organizer_series ORDER BY id LIMIT 1').first<{ t: string }>();
-    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    expect(await runManual(env)).toMatchObject({ completed: true });
     const after = await env.DB.prepare('SELECT updated_at AS t FROM article_organizer_series ORDER BY id LIMIT 1').first<{ t: string }>();
     expect(after?.t).toBe(before?.t);
   }, 30_000);
@@ -128,13 +134,13 @@ describe('local incremental contract checkpoint', () => {
     const inserted = await env.DB.prepare(`INSERT INTO articles(lottery_id,source_id,source_column_id,archive_date,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction,is_deleted)
       VALUES('new_macau_mark_six',?,?,'2026-12-31',1,'element','五行资料','','2027年第1期 五行：【金】开 ??','https://example.test/element',?,?, 'element-hash','approved',1,0) RETURNING id`)
       .bind(sourceId, columnId, now, now).first<{ id: number }>();
-    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    expect(await runManual(env)).toMatchObject({ completed: true });
     const readNumbers = () => env.DB.prepare("SELECT numbers_json AS n FROM article_organizer_records WHERE article_id=? AND issue_key='2027-1'").bind(inserted!.id).first<{ n: string }>();
     expect((await readNumbers())?.n).toBe('[1]');
     const untouched = await env.DB.prepare("SELECT id,updated_at AS t FROM article_organizer_series WHERE gameplay='尾数' ORDER BY id LIMIT 1").first<{ id: number; t: string }>();
     await env.DB.prepare("UPDATE article_organizer_rule_values SET value=CASE number WHEN 1 THEN '木' ELSE '金' END,updated_at='2099-01-01T00:00:00.000Z' WHERE rule_id=? AND number IN (1,2)")
       .bind(catalog!.id).run();
-    expect((await organizeArticles(env, 'manual')).completed).toBe(true);
+    expect(await runManual(env)).toMatchObject({ completed: true });
     expect((await readNumbers())?.n).toBe('[2]');
     const same = await env.DB.prepare("SELECT updated_at AS t FROM article_organizer_series WHERE id=?").bind(untouched!.id).first<{ t: string }>();
     expect(same?.t).toBe(untouched?.t);

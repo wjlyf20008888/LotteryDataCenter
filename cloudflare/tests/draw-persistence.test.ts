@@ -61,7 +61,14 @@ describe('draw persistence with local D1', () => {
       JSON.stringify(keys), LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID);
     expect(JSON.stringify(plan)).toContain('idx_article_organizer_records_no_year');
     expect(JSON.stringify(plan)).toContain('issue_no=?');
-    expect(JSON.stringify(plan)).not.toMatch(/SCAN r(?:\s|")/u);
+    const steps = plan as Array<{ id: number; parent: number; detail: string }>;
+    const candidates = steps.find((step) => step.detail === 'MATERIALIZE candidates');
+    expect(candidates).toBeDefined();
+    // The outer query scans the bounded materialized candidates. The base
+    // records table inside the CTE must still use the issue-number index.
+    expect(steps.some((step) => step.parent === candidates?.id
+      && step.detail.includes('SEARCH r USING INDEX idx_article_organizer_records_no_year'))).toBe(true);
+    expect(steps.some((step) => step.parent === candidates?.id && /^SCAN r(?:\s|$)/u.test(step.detail))).toBe(false);
   });
 
   it('preserves legacy IDs and unknown years and excludes invalid draws from the view', async () => {

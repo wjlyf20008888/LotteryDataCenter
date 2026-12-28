@@ -3,12 +3,12 @@ import { fetchLatestDraw, type DrawFeedOptions } from '../src/draw-feed';
 import { syncLotteryDraws } from '../src/draw-sync';
 import { persistDrawResult } from '../src/draw-persistence';
 import { persistCurrentIssueState } from '../src/current-issue';
-import { reverifyAffectedDraws } from '../src/draw-reverification';
+import { recheckStoredDraws } from '../src/draw-recheck';
 import type { Env } from '../src/domain';
 
 vi.mock('../src/draw-persistence', () => ({ persistDrawResult: vi.fn() }));
 vi.mock('../src/current-issue', () => ({ persistCurrentIssueState: vi.fn() }));
-vi.mock('../src/draw-reverification', () => ({ reverifyAffectedDraws: vi.fn() }));
+vi.mock('../src/draw-recheck', () => ({ recheckStoredDraws: vi.fn() }));
 vi.mock('../src/resource-monitor', () => ({
   createD1UsageTracker: (db: unknown) => ({ db, results: [], calls: 0 }),
   summarizeD1Usage: () => ({ rowsRead: 0, rowsWritten: 0 }),
@@ -32,10 +32,12 @@ const secretError = () => new Error(`D1 failed with credentials ${fixtureUrl}`);
 beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(persistDrawResult).mockResolvedValue({ status: 'inserted', issueKey: 'test' });
-  vi.mocked(reverifyAffectedDraws).mockResolvedValue({
+  vi.mocked(recheckStoredDraws).mockResolvedValue({
+    checkedIssues: 1, skippedIssues: 0,
     requestedIssues: 1, matchedRecords: 0, updated: 0, unchanged: 0, skipped: 0,
-    concurrentChanges: 0, unresolvedLegacyRecords: 0, unprovenTiming: 0,
-    unverifiedDrawRecords: 0, supplementalUpdated: 0, supplementalUnchanged: 0,
+    concurrentChanges: 0, unresolvedLegacyRecords: 0, identityBackfilled: 0, identityCollisions: 0, unprovenTiming: 0,
+    unverifiedDrawRecords: 0, corroboratedIssues: 0, conflictingCorroborationIssues: 0, unknownCorroborationIssues: 0,
+    supplementalUpdated: 0, supplementalUnchanged: 0,
     provisionalUpdated: 0, provisionalUnchanged: 0,
   });
 });
@@ -107,7 +109,7 @@ describe('sanitized draw feed diagnostics', () => {
     expect(persistDrawResult).toHaveBeenCalledTimes(1);
     expect(persistDrawResult).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ issueNo: 362 }));
     expect(persistCurrentIssueState).not.toHaveBeenCalled();
-    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 362, issueYear: 2026 }]);
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 362, issueYear: 2026 }]);
   });
 
   it('does not advance the current issue when the stored latest draw conflicts', async () => {
@@ -115,7 +117,7 @@ describe('sanitized draw feed diagnostics', () => {
     const result = await syncLotteryDraws(env, now, options(healthy));
     expect(result).toMatchObject({ status: 'partial', conflicts: 1 });
     expect(persistCurrentIssueState).not.toHaveBeenCalled();
-    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), []);
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), []);
   });
 
   it('does not advance from a stale latest endpoint when history is ahead', async () => {
@@ -124,7 +126,7 @@ describe('sanitized draw feed diagnostics', () => {
     const result = await syncLotteryDraws(env, now, options(fetchImpl));
     expect(result).toMatchObject({ status: 'partial', errors: ['draw_feed_latest_stale'], inserted: 1 });
     expect(persistCurrentIssueState).not.toHaveBeenCalled();
-    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 363, issueYear: 2026 }]);
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [{ issueNo: 363, issueYear: 2026 }]);
   });
 
   it('includes the previous year in the recent window at the year boundary', async () => {
@@ -137,7 +139,7 @@ describe('sanitized draw feed diagnostics', () => {
     const result = await syncLotteryDraws(env, new Date('2027-01-02T15:00:00Z'), options(fetchImpl));
     expect(result).toMatchObject({ status: 'completed', latestIssue: 'new_macau_mark_six:2027:1', inserted: 2 });
     expect(fetchImpl).toHaveBeenCalledWith('https://example.test/history/2026', expect.anything());
-    expect(reverifyAffectedDraws).toHaveBeenCalledWith(expect.anything(), [
+    expect(recheckStoredDraws).toHaveBeenCalledWith(expect.anything(), [
       { issueNo: 1, issueYear: 2027 }, { issueNo: 365, issueYear: 2026 },
     ]);
     expect(persistCurrentIssueState).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ targetIssue: 2 }));
@@ -146,7 +148,7 @@ describe('sanitized draw feed diagnostics', () => {
   it.each([
     [persistDrawResult, 'draw_sync_db_draw'],
     [persistCurrentIssueState, 'draw_sync_db_current_issue'],
-    [reverifyAffectedDraws, 'draw_sync_db_reverification'],
+    [recheckStoredDraws, 'draw_sync_db_reverification'],
   ])('reports the failed database stage without exposing the database error', async (operation, code) => {
     vi.mocked(operation).mockRejectedValue(secretError());
     await expect(syncLotteryDraws(env, now, options(healthy))).rejects.toThrow(new RegExp(`^${code}$`));

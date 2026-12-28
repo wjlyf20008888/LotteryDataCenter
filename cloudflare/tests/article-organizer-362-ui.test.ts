@@ -190,12 +190,12 @@ function localD1() {
   record.run(120,12,362,'2026-362',103,'prediction','[2]','2号');
   const snapshot = sqlite.prepare(`INSERT INTO article_organizer_evidence_snapshots
     (record_id,source_id,column_id,issue_key,issue_no,article_id,raw_title,body_fragment,direction,
-     evidence_hash,raw_article_deleted,captured_at)
-    VALUES(?,1,1,?, ?, ?, ?, ?, ?, ?, ?, '2026-12-20T00:00:00Z')`);
-  snapshot.run(70,'2026-362',362,101,'原文甲','<script>甲</script>','排除','hash-a',0);
-  snapshot.run(70,'2026-362',362,102,'原文乙','已删除乙','排除','hash-b',1);
-  snapshot.run(71,'2026-361',361,101,'旧期','旧证据','排除','hash-old',0);
-  snapshot.run(80,'2026-362',362,103,'正选原文','正选证据','正选','hash-c',0);
+     pick_text,numbers_json,evidence_hash,raw_article_deleted,issue_year,issue_epoch,captured_at)
+    VALUES(?,1,1,?,?,?,?,?,?,?,?,?,?,2026,13,'2026-12-20T00:00:00Z')`);
+  snapshot.run(70,'2026-362',362,101,'原文甲','<script>甲</script>','排除','1尾','[1,11]','hash-a',0);
+  snapshot.run(70,'2026-362',362,102,'原文乙','已删除乙','排除','1尾','[1,11]','hash-b',1);
+  snapshot.run(71,'2026-361',361,101,'旧期','旧证据','排除','旧期','[1]','hash-old',0);
+  snapshot.run(80,'2026-362',362,103,'正选原文','正选证据','正选','1号','[1]','hash-c',0);
   // Raw deletion must leave the snapshot readable, with no live article link.
   sqlite.exec('PRAGMA foreign_keys=ON; DELETE FROM articles WHERE id=102');
   const queries: string[] = [];
