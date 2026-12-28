@@ -76,6 +76,17 @@ function contextYear(body: string, headings: Heading[], row: ContextRow): number
   return years.size > 1 ? -1 : years.size === 1 ? [...years][0] : null;
 }
 
+// Some retained snapshots concatenate several issue lines. The target line
+// must exist uniquely in the article; the remaining snapshot can be normalized
+// differently from the article and is not evidence for this record.
+function targetContextFragment(row: EvidenceState): string {
+  const line = row.fragment.split(/\r?\n/u)[0];
+  const heading = /^\s*(?:(\d{4})年\s*)?第?\s*(\d{1,4})\s*期/u.exec(line);
+  if (!heading || Number(heading[2]) !== row.issueNo || !row.pick || !line.includes(row.pick) || !row.body) return row.fragment;
+  const at = row.body.indexOf(line);
+  return at >= 0 && row.body.indexOf(line, at + 1) < 0 ? line : row.fragment;
+}
+
 
 type CorroborationResolver = (draw: {
   lotteryId: string; issueYear: number; issueNo: number; drawDate: string | null; numbersJson: string | null;
@@ -258,13 +269,15 @@ export async function prepareDrawYearContexts(db: Database, issues: readonly Iss
     const byRecord = new Map<number, { years: Set<number>; matches: number[]; all: number[] }>();
     for (const row of evidence) {
       if (row.articleId === null || row.body === null || row.title === null || !row.collectedAt || !row.fragment || !row.pick
-        || !row.fragment.includes(row.pick) || row.body.indexOf(row.fragment) < 0
-        || row.body.indexOf(row.fragment, row.body.indexOf(row.fragment) + 1) >= 0) continue;
+        || !row.fragment.includes(row.pick)) continue;
+      const fragment = targetContextFragment(row);
+      const at = row.body.indexOf(fragment);
+      if (at < 0 || row.body.indexOf(fragment, at + 1) >= 0) continue;
       const heads = sections(row.body);
       if (!heads) continue;
       const sequence = row.matches ? resolveDrawContextProof({ title: row.title, body: row.body, targetIssueNo: row.issueNo,
-        uniqueFragment: row.fragment, collectedAt: row.collectedAt, draws }) : null;
-      const explicit = contextYear(row.body, heads, { ...row, drawDates: JSON.stringify(
+        uniqueFragment: fragment, collectedAt: row.collectedAt, draws }) : null;
+      const explicit = contextYear(row.body, heads, { ...row, fragment, drawDates: JSON.stringify(
         draws.filter((d) => d.issueNo === row.issueNo && d.verification !== 'unverified').map((d) => d.drawDate)) });
       const year = sequence && explicit !== null && explicit !== sequence.year ? -1 : sequence?.year ?? explicit;
       if (year === null) continue;

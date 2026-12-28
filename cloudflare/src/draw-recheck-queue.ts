@@ -37,16 +37,16 @@ async function queueCounts(db: Database) {
  * refresh clears the lease and rotates the token, so an old worker cannot
  * remove or reschedule newly queued work. Failed rows remain for manual retry.
  */
-export async function consumeDrawRecheckQueue(db: Database, options: { recordBudget?: number } = {}) {
+export async function consumeDrawRecheckQueue(db: Database, options: { recordBudget?: number; reason?: 'multiline_year_context_retry' } = {}) {
   const budget = drawRecheckBudget(options.recordBudget);
   const owner = crypto.randomUUID();
   const now = Date.now();
   const claim = await db.prepare(`UPDATE draw_recheck_pending_records SET lease_owner=?,lease_until=?
     WHERE record_id IN (SELECT record_id FROM draw_recheck_pending_records
-      WHERE state='pending' AND retry_at<=? AND lease_until<=?
+      WHERE state='pending' AND retry_at<=? AND lease_until<=? ${options.reason ? 'AND reason=?' : ''}
       ORDER BY retry_at,record_id LIMIT ?)
     RETURNING record_id AS recordId,issue_no AS issueNo,queue_token AS queueToken`)
-    .bind(owner, now + leaseMs, now, now, budget).all<QueueRow>();
+    .bind(owner, now + leaseMs, now, now, ...(options.reason ? [options.reason] : []), budget).all<QueueRow>();
   if (!claim.success) throw new Error('draw_recheck_queue_claim_failed');
   const rows = claim.results ?? [];
   let processedRecords = 0;
@@ -109,7 +109,11 @@ export async function consumeDrawRecheckQueue(db: Database, options: { recordBud
       if (results.some((r) => !r.success)) throw new Error('draw_recheck_queue_ack_failed');
     }
   }
-  const counts = await queueCounts(db);
+  const counts = options.reason ? await db.prepare(`SELECT COALESCE(sum(state='pending'),0) AS pendingCount,
+    COALESCE(sum(state='failed'),0) AS failedRecords, count(DISTINCT CASE WHEN state='pending' THEN issue_no END) AS remainingIssues
+    FROM draw_recheck_pending_records WHERE reason=?`).bind(options.reason)
+    .first<{ pendingCount: number; failedRecords: number; remainingIssues: number }>() ??
+    { pendingCount: 0, failedRecords: 0, remainingIssues: 0 } : await queueCounts(db);
   return { summary, processedRecords, pendingRecords: counts.pendingCount > 0,
     remainingIssues: counts.remainingIssues, failedRecords: counts.failedRecords, error };
 }
