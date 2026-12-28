@@ -12,6 +12,10 @@ function article(id: number, issueNo: number, entries: Array<[number, string]>, 
   return { id, sourceId: 4, columnId, columnName: `栏目${columnId}`, issueNo, title: `${issueNo}期：${title}`, bodyText: body, contentHash: `hash-${id}` };
 }
 
+function withSourceYear(value: OrganizerArticle, year: number): OrganizerArticle {
+  return { ...value, bodyText: value.bodyText.replace(/^(\d+期)/gmu, `${year}年$1`) };
+}
+
 describe('article organizer rules', () => {
   it('normalizes issue prefixes without changing the meaningful title', () => {
     expect(normalizeOrganizerTitle('2026年第356期：平特一尾【已更新】')).toBe('平特一尾');
@@ -166,9 +170,9 @@ describe('article organizer rules', () => {
   });
 
   it('marks historical records against confirmed draw numbers', () => {
-    const current = { ...article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '平码尾数'),
+    const current = { ...withSourceYear(article(1, 356, [[356, '3尾'], [355, '7尾']], 39, '平码尾数'), 2026),
       collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
-    const draws = new Map([[355, { regularNumbers: [7, 18, 22, 31, 40, 45], specialNumber: 49,
+    const draws = new Map([['2026-355', { regularNumbers: [7, 18, 22, 31, 40, 45], specialNumber: 49,
       allNumbers: [7, 18, 22, 31, 40, 45, 49], positioned: true, drawDate: '2026-12-21' }]]);
     const [result] = organizeArticleRecords([current], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
@@ -176,9 +180,9 @@ describe('article organizer rules', () => {
   });
 
   it('applies exclusion direction as a no-hit condition and preserves conflicts', () => {
-    const excluded = { ...article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀平码一尾'),
+    const excluded = { ...withSourceYear(article(2, 356, [[356, '4尾'], [355, '4尾']], 39, '绝杀平码一尾'), 2026),
       collectedAt: '2026-12-20T00:00:00Z', updatedAt: '2026-12-20T00:00:00Z' };
-    const draws = new Map([[355, { regularNumbers: [1, 2, 3, 5, 6, 8], specialNumber: 49,
+    const draws = new Map([['2026-355', { regularNumbers: [1, 2, 3, 5, 6, 8], specialNumber: 49,
       allNumbers: [1, 2, 3, 5, 6, 8, 49], positioned: true, drawDate: '2026-12-21' }]]);
     const [result] = organizeArticleRecords([excluded], 356, [], draws);
     expect(result.records[1].verificationStatus).toBe('verified_hit');
