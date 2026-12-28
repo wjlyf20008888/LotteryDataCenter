@@ -2,7 +2,8 @@ import { LOTTERY_ID } from './domain';
 import { parseDrawNumbersJson, toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { DrawScope, PredictionRecord, VerificationResult } from './lottery-verification-model';
 import { canonicalGameplayName } from './article-organizer-rule-library';
-import { prepareDrawYearContexts, type RecordRange } from './draw-year-context';
+import { prepareDrawYearContexts, recordIdsPredicate, type RecordRange } from './draw-year-context';
+import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 
 /** Draw identity shared with draw_results. Organizer issue_key formats can differ. */
 export interface AffectedDrawIssue {
@@ -38,6 +39,7 @@ interface PlayInput {
   subPlay: string;
   sourceLabel: string;
   title?: string;
+  pickText?: string;
   direction: string;
 }
 
@@ -48,6 +50,7 @@ const SIMPLE_PLAYS = new Set([
   '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小',
   '大小单双', '前后肖', '号码段', '五行',
 ]);
+const FIXED_GAMEPLAYS = new Set(['号码','单双','头数','尾数','合数','合数单双']);
 const COMBINATIONS: Record<string, [number, number]> = {
   '一中一': [1, 1], '二中一': [2, 1], '二中二': [2, 2], '三中二': [3, 2], '三中三': [3, 3],
 };
@@ -58,6 +61,13 @@ export function resolveReverificationPlay(input: PlayInput): PlayRule | undefine
   // The record label takes precedence over the series title, which can mention other plays.
   const text = [input.sourceLabel, input.subPlay, input.gameplay]
     .map((value) => value.trim()).filter(Boolean).join(' / ');
+  // Stored selections can have been expanded using a different year's mapping.
+  // No historical rule version is attached to these rows, so even an explicit
+  // 特码/平码 scope cannot make an annual or source-defined mapping comparable.
+  if (/肖|五行|家禽|野兽|号码段|号段|号码分段/u.test(text)
+    || /[鼠牛虎兔龙龍蛇马馬羊猴鸡雞狗猪豬金木水火土]/u.test(input.pickText ?? '')) return undefined;
+  if (!FIXED_GAMEPLAYS.has(canonicalGameplayName(input.gameplay))
+    || /波色|红波|蓝波|绿波|半波|半半波|大小/u.test(text)) return undefined;
   if (/待识别|生肖号码组合|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
   const explicitScopes: DrawScope[] = [];
   if (/特码/u.test(text)) explicitScopes.push('seventh');
@@ -200,7 +210,7 @@ function snapshotDrawDateYear(column: string): string {
   return `(SELECT CASE WHEN pos>0 AND substr(tail,1,4) GLOB '[0-9][0-9][0-9][0-9]'
       AND substr(tail,5,1)='年' THEN CASE WHEN instr(rest,marker)=0 AND EXISTS (
         SELECT 1 FROM draw_results v WHERE v.lottery_id='${LOTTERY_ID.replaceAll("'", "''")}'
-          AND v.issue_year=CAST(substr(tail,1,4) AS INTEGER) AND v.issue_no=r.issue_no
+          AND v.source_verified=1 AND v.issue_year=CAST(substr(tail,1,4) AS INTEGER) AND v.issue_no=r.issue_no
           AND substr(tail,1,length(${expected}))=${expected}
           AND substr(tail,length(${expected})+1,1) IN ('日',' ','　',char(9),char(10),'星','）',')','，',',')
       ) THEN CAST(substr(tail,1,4) AS INTEGER) ELSE -1 END END
@@ -230,7 +240,7 @@ const ARTICLE_PROOF = `EXISTS (SELECT 1 FROM article_organizer_evidence_snapshot
     AND p.pick_text=r.pick_text AND p.numbers_json=r.numbers_json AND p.direction=ps.direction
     AND length(p.body_fragment)>0 AND instr(a.body_text,p.body_fragment)>0
     AND (${SNAPSHOT_YEAR('p', 'r.resolved_year')} OR EXISTS (
-      SELECT 1 FROM draw_year_contexts yc WHERE yc.record_id=r.id AND yc.issue_year=r.resolved_year
+      SELECT 1 FROM draw_year_contexts yc WHERE yc.record_id=r.id AND yc.token='ready' AND yc.sequence_dependencies IS NOT NULL AND yc.issue_year=r.resolved_year
         AND EXISTS (SELECT 1 FROM json_each(yc.snapshot_ids) WHERE value=p.id))))`;
 
 const KEY_HAS_YEAR = `(substr(r.issue_key,1,4) GLOB '[0-9][0-9][0-9][0-9]'
@@ -250,7 +260,7 @@ const PROVEN_YEAR = `(SELECT CASE WHEN min(y)=max(y) AND min(y) BETWEEN 2000 AND
   FROM (SELECT CASE k.kind WHEN 0 THEN ${snapshotHeaderYear('e.body_fragment')}
       WHEN 1 THEN ${snapshotHeaderYear('e.raw_title')} WHEN 2 THEN e.issue_year
       WHEN 3 THEN ${snapshotDrawDateYear('e.body_fragment')}
-      ELSE (SELECT yc.issue_year FROM draw_year_contexts yc WHERE yc.record_id=r.id
+      ELSE (SELECT yc.issue_year FROM draw_year_contexts yc WHERE yc.record_id=r.id AND yc.token='ready' AND yc.sequence_dependencies IS NOT NULL
         AND EXISTS (SELECT 1 FROM json_each(yc.snapshot_ids) WHERE value=e.id)) END AS y,
       k.kind, CASE WHEN e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json AND e.direction=es.direction THEN 1 ELSE 0 END AS matches
     FROM article_organizer_evidence_snapshots e
@@ -316,7 +326,7 @@ function recordRangeSql(range?: RecordRange): string {
   if (!range) return '';
   if (!Number.isSafeInteger(range.after) || !Number.isSafeInteger(range.through) || range.after < 0 || range.through < range.after)
     throw new Error('invalid_draw_record_range');
-  return ` AND r.id>${range.after} AND r.id<=${range.through}`;
+  return ` AND r.id>${range.after} AND r.id<=${range.through}${recordIdsPredicate(range)}`;
 }
 
 interface BackfillRow {
@@ -334,7 +344,8 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
   const issues = validateIssues(affectedIssues);
   const result = { updated: 0, collisions: 0, concurrentChanges: 0 };
   const rangeSql = recordRangeSql(range);
-  await prepareDrawYearContexts(db, issues, range);
+  const visible = visibleOrganizerSeries('s', await hasOrganizerClosureView(db));
+  await prepareDrawYearContexts(db, issues, range, resolveDrawCorroboration);
   for (let offset = 0; offset < issues.length; offset += 100) {
     const keys = JSON.stringify(issues.slice(offset, offset + 100));
     const candidates = await db.prepare(`WITH candidates AS MATERIALIZED (
@@ -349,7 +360,7 @@ export async function backfillProvenDrawIdentities(db: Database, affectedIssues:
       LEFT JOIN articles a ON a.id=r.article_id AND a.source_id=s.source_id
       JOIN draw_results d ON d.lottery_id=? AND d.issue_year=r.resolved_year AND d.issue_no=r.issue_no
       WHERE (r.resolved_year,r.issue_no) IN (SELECT json_extract(value,'$.issueYear'),json_extract(value,'$.issueNo') FROM json_each(?))
-        AND COALESCE(a.lottery_id,src.lottery_id)=? AND s.recognition_status='recognized'
+        AND COALESCE(a.lottery_id,src.lottery_id)=? AND s.recognition_status='recognized' AND ${visible}
         AND (r.issue_key=CAST(r.issue_no AS TEXT) OR r.issue_key=printf('%d-%d',r.resolved_year,r.issue_no)
           OR (r.issue_epoch IS NOT NULL AND r.issue_key=printf('epoch-%d-%d',r.issue_epoch,r.issue_no)))`)
       .bind(keys, LOTTERY_ID, keys, LOTTERY_ID).all<BackfillRow>();
@@ -427,6 +438,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
     provisionalUpdated: 0, provisionalUnchanged: 0,
   };
   if (!issues.length) return summary;
+  const visible = visibleOrganizerSeries('s', await hasOrganizerClosureView(db));
   const backfill = options.skipIdentityBackfill ? { updated: 0, collisions: 0, concurrentChanges: 0 }
     : await backfillProvenDrawIdentities(db, issues, options.recordRange);
   summary.identityBackfilled = backfill.updated;
@@ -477,7 +489,7 @@ export async function reverifyAffectedDraws(db: Database, affectedIssues: readon
           AND ${ZONED_TIMESTAMP('x.captured_at')}
           AND julianday(x.captured_at)<${DRAW_CUTOFF('d')}
         ORDER BY julianday(x.captured_at),x.id LIMIT 1)
-      WHERE (r.resolved_year IS NULL OR (r.resolved_year,r.issue_no) IN (
+      WHERE ${visible} AND (r.resolved_year IS NULL OR (r.resolved_year,r.issue_no) IN (
         SELECT json_extract(value,'$.issueYear'),json_extract(value,'$.issueNo') FROM json_each(?)))
         AND COALESCE(a.lottery_id,src.lottery_id)=?`)
       .bind(JSON.stringify(keys), LOTTERY_ID, JSON.stringify(keys), LOTTERY_ID).all<StoredRow>();

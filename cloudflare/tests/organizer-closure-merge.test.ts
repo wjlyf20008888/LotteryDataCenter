@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import {
   planOrganizerClosureMerge, executeOrganizerClosureMerge, rollbackOrganizerClosureMerge,
 } from '../src/organizer-closure-merge';
+import { visibleOrganizerSeries } from '../src/organizer-closure-visibility';
 
 const migration = (name: string) => readFileSync(new URL('../migrations/' + name, import.meta.url), 'utf8');
 function fixture() {
@@ -102,6 +103,8 @@ describe('organizer closure merge', () => {
       expect(op).toMatchObject({ state: 'active', idempotent: false });
       expect(f.raw.prepare('SELECT duplicate_id,target_id,state FROM article_organizer_closure_hidden_series').get())
         .toMatchObject({ duplicate_id: 2, target_id: 1, state: 'active' });
+      expect(f.raw.prepare(`SELECT s.id FROM article_organizer_series s WHERE ${visibleOrganizerSeries('s', true)} ORDER BY s.id`)
+        .all().map(row => row.id)).toEqual([1]);
       expect(f.raw.prepare('SELECT id,mark FROM article_organizer_records WHERE series_id=1 AND issue_no=361').get())
         .toMatchObject({ id: 103, mark: 'observed' });
       expect(f.raw.prepare('SELECT count(*) n FROM article_organizer_records WHERE series_id=2').get()).toMatchObject({ n: 3 });

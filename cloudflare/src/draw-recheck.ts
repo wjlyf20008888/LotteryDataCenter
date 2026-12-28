@@ -1,5 +1,6 @@
 import { LOTTERY_ID } from './domain';
 import { backfillProvenDrawIdentities, reverifyAffectedDraws, type AffectedDrawIssue } from './draw-reverification';
+import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 
 type Database = Pick<D1Database, 'prepare' | 'batch'>;
 interface CheckpointRow {
@@ -97,12 +98,15 @@ export async function recheckStoredDrawPage(db: Database, issue: AffectedDrawIss
     || !Number.isSafeInteger(afterRecordId) || afterRecordId < 0) throw new Error('invalid_draw_recheck_scope');
   const [draw] = await readCheckpoints(db, [issue]);
   if (!draw) throw new Error('draw_recheck_draw_missing');
-  const page = await db.prepare(`SELECT id FROM article_organizer_records WHERE issue_no=? AND id>?
-    ORDER BY id LIMIT 11`).bind(issue.issueNo, afterRecordId).all<{ id: number }>();
+  const visible = visibleOrganizerSeries('s', await hasOrganizerClosureView(db));
+  const page = await db.prepare(`SELECT r.id FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id
+    WHERE r.issue_no=? AND r.id>? AND ${visible} ORDER BY r.id LIMIT 11`).bind(issue.issueNo, afterRecordId).all<{ id: number }>();
   const ids = (page.results ?? []).map((row) => row.id);
   const hasMore = ids.length > 10;
   const through = ids[Math.min(ids.length, 10) - 1] ?? afterRecordId;
-  const summary = await reverifyAffectedDraws(db, ids.length ? [issue] : [], { recordRange: { after: afterRecordId, through } });
+  const summary = await reverifyAffectedDraws(db, ids.length ? [issue] : [], {
+    recordRange: ids.length ? { after: afterRecordId, through, ids: ids.slice(0, 10) } : undefined,
+  });
   const retry = summary.concurrentChanges > 0;
   return { summary, hasMore: retry || hasMore, retry,
     nextAfterRecordId: retry ? afterRecordId : hasMore ? through : null };
