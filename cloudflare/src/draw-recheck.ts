@@ -199,7 +199,7 @@ async function recheckScope(
     }
     // An invalidated generation already makes the work durable. Defer
     // rebuilding it until this request can actually examine its records.
-    if (examined >= budget && row.generation) continue;
+    if (!force && examined >= budget && row.generation) continue;
     if (!active) await startProgress(db, row);
     if (active && force && (row.progressState === 'failed' || (row.attempts ?? 0) > 0)) {
       // Explicit retry preserves the last durable cursor.
