@@ -2,6 +2,7 @@ import { LOTTERY_ID, nowIso, type Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { parseDrawNumbersJson } from './lottery-verification';
+import { D1_MAX_PARAMS, D1_SAFE_BATCH_SIZE, prepareD1BoundStatement, safeParameterChunks } from './d1-safe-batch';
 import {
   buildDefaultRuleCatalog,
   buildNumberAttributeRows,
@@ -868,24 +869,32 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   const seriesKeys = [...new Set((selection.seriesKeys ?? []).filter((value) => value.length > 0))];
   if (selection.articleIds && !articleIds.length) return [];
   if (selection.seriesKeys && !seriesKeys.length) return [];
-  // D1 has a relatively small practical bound-variable budget. A targeted
-  // run can legitimately contain hundreds of pending series, so keep each
-  // selection query bounded instead of constructing one giant OR predicate.
-  const seriesKeyChunks: string[][] = [];
-  if (!seriesKeys.length) seriesKeyChunks.push([]);
-  else for (let index = 0; index < seriesKeys.length; index += 24) seriesKeyChunks.push(seriesKeys.slice(index, index + 24));
-  const boundRows: Array<Record<string, unknown>> = [];
-  for (const seriesKeyChunk of seriesKeyChunks) {
-    const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR instr(oi.series_key, ? || '|')=1)`).join(' OR ');
-    const selectionParts = [
-      articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
-      seriesKeyChunk.length ? seriesSelection : '',
-      selection.issueOnly !== undefined ? 'a.issue_no=?' : '',
-      selection.minIssue !== undefined ? 'a.issue_no>=?' : '',
-    ].filter(Boolean);
-    const selectionSql = selectionParts.length ? `AND (${selectionParts.join(' OR ')})` : '';
-    const selectionParams = [...articleIds, ...seriesKeyChunk.flatMap((key) => [key, key]), ...(selection.issueOnly === undefined ? [] : [selection.issueOnly]), ...(selection.minIssue === undefined ? [] : [selection.minIssue])];
-    const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+  // Each selector contributes to an OR. Query article and series chunks
+  // independently, attaching issue predicates once. This avoids a Cartesian
+  // product of chunks while preserving the union of matching articles.
+  const fixedParams = 2 + (selection.issueOnly === undefined ? 0 : 1) + (selection.minIssue === undefined ? 0 : 1);
+  const selections: Array<{ sql: string; params: unknown[] }> = [];
+  for (const chunk of safeParameterChunks(articleIds, { fixedParams, paramsPerRow: 1 })) {
+    selections.push({ sql: `a.id IN (${chunk.map(() => '?').join(',')})`, params: chunk });
+  }
+  for (const chunk of safeParameterChunks(seriesKeys, { fixedParams, paramsPerRow: 2 })) {
+    selections.push({ sql: chunk.map(() => `(oi.series_key=? OR instr(oi.series_key, ? || '|')=1)`).join(' OR '), params: chunk.flatMap((key) => [key, key]) });
+  }
+  if (!selections.length) selections.push({ sql: '', params: [] });
+  const first = selections[0];
+  const issueParts: string[] = first.sql ? [first.sql] : [];
+  if (selection.issueOnly !== undefined) { issueParts.push('a.issue_no=?'); first.params.push(selection.issueOnly); }
+  if (selection.minIssue !== undefined) { issueParts.push('a.issue_no>=?'); first.params.push(selection.minIssue); }
+  first.sql = issueParts.join(' OR ');
+  if (!first.sql && (selection.articleIds !== undefined || selection.seriesKeys !== undefined)) return [];
+  if (!selections.length) {
+    if (selection.articleIds !== undefined || selection.seriesKeys !== undefined) return [];
+    selections.push({ sql: '', params: [] });
+  }
+  const boundRows = new Map<number, Record<string, unknown>>();
+  for (const selected of selections) {
+    const selectionSql = selected.sql ? `AND (${selected.sql})` : '';
+    const rows = await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT a.id,a.source_id AS sourceId,
         a.source_column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
         cat.kind AS categoryKind,a.issue_no AS issueNo,CAST(strftime('%Y',a.archive_date) AS INTEGER) AS issueYear,
         a.source_article_id AS sourceArticleId,a.source_url AS sourceUrl,a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash
@@ -898,31 +907,22 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
         AND a.issue_no > 0
         ${selectionSql}
-        ORDER BY a.collected_at,a.issue_no,a.id`).bind(LOTTERY_ID, LOTTERY_ID, ...selectionParams).all<Record<string, unknown>>());
-    boundRows.push(...(rows.results ?? []));
+        ORDER BY a.collected_at,a.issue_no,a.id`, [LOTTERY_ID, LOTTERY_ID, ...selected.params]).all<Record<string, unknown>>());
+    for (const row of rows.results ?? []) boundRows.set(Number(row.id), row);
   }
 
   // Only legacy rows without a materialized source-column link need the
   // compatibility lookup. It is intentionally a separate, much smaller query.
-  let legacyRows: { results?: Array<Record<string, unknown>> } = { results: [] };
+  const legacyRows = new Map<number, Record<string, unknown>>();
   const legacyExists = await withD1Retry(() => env.DB.prepare(`SELECT EXISTS(
       SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
       WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no > 0
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
     ) AS hasLegacy`).bind(LOTTERY_ID, LOTTERY_ID).first<{ hasLegacy: number }>());
   if (Number(legacyExists?.hasLegacy ?? 0) === 1) {
-    legacyRows.results = [];
-    for (const seriesKeyChunk of seriesKeyChunks) {
-      const seriesSelection = seriesKeyChunk.map(() => `(oi.series_key=? OR instr(oi.series_key, ? || '|')=1)`).join(' OR ');
-      const selectionParts = [
-        articleIds.length ? `a.id IN (${articleIds.map(() => '?').join(',')})` : '',
-        seriesKeyChunk.length ? seriesSelection : '',
-        selection.issueOnly !== undefined ? 'a.issue_no=?' : '',
-        selection.minIssue !== undefined ? 'a.issue_no>=?' : '',
-      ].filter(Boolean);
-      const selectionSql = selectionParts.length ? `AND (${selectionParts.join(' OR ')})` : '';
-      const selectionParams = [...articleIds, ...seriesKeyChunk.flatMap((key) => [key, key]), ...(selection.issueOnly === undefined ? [] : [selection.issueOnly]), ...(selection.minIssue === undefined ? [] : [selection.minIssue])];
-      const rows = await withD1Retry(() => env.DB.prepare(`SELECT a.id,a.source_id AS sourceId,
+    for (const selected of selections) {
+      const selectionSql = selected.sql ? `AND (${selected.sql})` : '';
+      const rows = await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT a.id,a.source_id AS sourceId,
         legacy.column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
         cat.kind AS categoryKind,
         a.issue_no AS issueNo,CAST(strftime('%Y',a.archive_date) AS INTEGER) AS issueYear,
@@ -947,12 +947,17 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
       WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no > 0
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
         ${selectionSql}
-      ORDER BY a.collected_at,a.issue_no,a.id`).bind(LOTTERY_ID, LOTTERY_ID, ...selectionParams).all<Record<string, unknown>>());
-      legacyRows.results.push(...(rows.results ?? []));
+      ORDER BY a.collected_at,a.issue_no,a.id`, [LOTTERY_ID, LOTTERY_ID, ...selected.params]).all<Record<string, unknown>>());
+      for (const row of rows.results ?? []) legacyRows.set(Number(row.id), row);
     }
   }
 
-  const rows = [...boundRows, ...(legacyRows.results ?? [])];
+  const byArticleOrder = (a: Record<string, unknown>, b: Record<string, unknown>): number => {
+    const aTime = String(a.collectedAt ?? '');
+    const bTime = String(b.collectedAt ?? '');
+    return (aTime < bTime ? -1 : aTime > bTime ? 1 : 0) || Number(a.issueNo) - Number(b.issueNo) || Number(a.id) - Number(b.id);
+  };
+  const rows = [...[...boundRows.values()].sort(byArticleOrder), ...[...legacyRows.values()].sort(byArticleOrder)];
   return rows.flatMap((row) => {
     const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
     if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
@@ -962,10 +967,8 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
 }
 
 async function readOrganizerSeriesKeys(env: Pick<Env, 'DB'>): Promise<string[]> {
-  try {
-    const rows = await withD1Retry(() => env.DB.prepare('SELECT series_key AS seriesKey FROM article_organizer_series').all<{ seriesKey: string }>());
-    return [...new Set((rows.results ?? []).map((row) => String(row.seriesKey)).filter(Boolean))];
-  } catch { return []; }
+  const rows = await withD1Retry(() => env.DB.prepare('SELECT series_key AS seriesKey FROM article_organizer_series').all<{ seriesKey: string }>());
+  return [...new Set((rows.results ?? []).map((row) => String(row.seriesKey)).filter(Boolean))];
 }
 
 async function readCurrentOrganizerArticleIds(env: Pick<Env, 'DB'>, currentIssue: number): Promise<number[]> {
@@ -1095,7 +1098,9 @@ type OrganizerChangeState = {
 };
 
 async function readOrganizerChangeState(env: Pick<Env, 'DB'>, currentIssue: number, previousFinishedAt?: string | null): Promise<OrganizerChangeState> {
-  try {
+  const inputs = await prepareD1BoundStatement(env.DB, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", ['article_organizer_inputs']).first();
+  if (!inputs) return { known: false, changed: 1, articleIds: [], seriesKeys: [], deletedArticleIds: [], rulesChanged: true };
+  const catalog = await prepareD1BoundStatement(env.DB, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", ['article_organizer_rule_catalog']).first();
     const checkpoint = await env.DB.prepare(`SELECT
       EXISTS(SELECT 1 FROM article_organizer_inputs LIMIT 1) AS hasCheckpoints,
       EXISTS(SELECT 1 FROM article_organizer_inputs WHERE is_eligible=1 AND series_key IS NULL) AS unmappedEligible
@@ -1116,11 +1121,12 @@ async function readOrganizerChangeState(env: Pick<Env, 'DB'>, currentIssue: numb
     const deletedRows = await env.DB.prepare(`SELECT i.article_id AS articleId,i.series_key AS previousSeriesKey
       FROM article_organizer_inputs i LEFT JOIN articles a ON a.id=i.article_id
       WHERE a.id IS NULL OR a.is_deleted=1`).all<{ articleId: number; previousSeriesKey: string | null }>();
-    const ruleRow = await env.DB.prepare(`SELECT MAX(changed) AS changed FROM (
+    const ruleRow = catalog ? await env.DB.prepare(`SELECT MAX(changed) AS changed FROM (
       SELECT EXISTS(SELECT 1 FROM article_organizer_rules WHERE updated_at>COALESCE(?,'')) AS changed
       UNION ALL
       SELECT EXISTS(SELECT 1 FROM article_organizer_rule_catalog WHERE updated_at>COALESCE(?,'')) AS changed
-    )`).bind(previousFinishedAt ?? null, previousFinishedAt ?? null).first<{ changed: number }>();
+    )`).bind(previousFinishedAt ?? null, previousFinishedAt ?? null).first<{ changed: number }>()
+      : await env.DB.prepare('SELECT EXISTS(SELECT 1 FROM article_organizer_rules WHERE updated_at>COALESCE(?,\'\')) AS changed').bind(previousFinishedAt ?? null).first<{ changed: number }>();
     const articleIds = [...new Set((changedRows.results ?? []).map((row) => Number(row.articleId)).filter((value) => Number.isSafeInteger(value) && value > 0))];
     const deletedArticleIds = [...new Set((deletedRows.results ?? []).map((row) => Number(row.articleId)).filter((value) => Number.isSafeInteger(value) && value > 0))];
     const seriesKeys = [...new Set([
@@ -1131,11 +1137,6 @@ async function readOrganizerChangeState(env: Pick<Env, 'DB'>, currentIssue: numb
     const hasCheckpoints = Number(checkpoint?.hasCheckpoints ?? 0) === 1 && Number(checkpoint?.unmappedEligible ?? 0) === 0;
     const changed = articleIds.length + deletedArticleIds.length + (rulesChanged ? 1 : 0);
     return { known: hasCheckpoints, changed, articleIds, seriesKeys, deletedArticleIds, rulesChanged };
-  } catch {
-    // The checkpoint table is introduced by 0025. A mixed-version Worker must
-    // fall back to the pre-optimization full scan rather than skip data.
-    return { known: false, changed: 1, articleIds: [], seriesKeys: [], deletedArticleIds: [], rulesChanged: true };
-  }
 }
 
 function id(): string {
@@ -1144,27 +1145,10 @@ function id(): string {
 
 type OrganizerBatchResult = { meta?: { last_row_id?: number } };
 
-// Preview D1 rejects prepared statements once the variable list grows beyond
-// its SQLite limit. Keep every key-based lookup below that limit; this also
-// keeps a large incremental run from failing only after its write phase has
-// already started.
-// Keep each generated statement comfortably below the smallest SQLite/D1
-// variable ceiling used by the local and Preview runtimes. Callers that use
-// composite predicates multiply this value by their bind count.
-const SQL_VARIABLE_CHUNK_SIZE = 20;
-
-function splitSqlVariableChunks<T>(values: readonly T[]): T[][] {
-  const chunks: T[][] = [];
-  for (let offset = 0; offset < values.length; offset += SQL_VARIABLE_CHUNK_SIZE) {
-    chunks.push(values.slice(offset, offset + SQL_VARIABLE_CHUNK_SIZE));
-  }
-  return chunks;
-}
-
 async function readRowsByInChunks<T>(db: Env['DB'], queryPrefix: string, column: string, values: readonly unknown[]): Promise<T[]> {
   const rows: T[] = [];
-  for (const chunk of splitSqlVariableChunks(values)) {
-    const result = await withD1Retry(() => db.prepare(`${queryPrefix} WHERE ${column} IN (${chunk.map(() => '?').join(',')})`).bind(...chunk).all<T>());
+  for (const chunk of safeParameterChunks(values, { paramsPerRow: 1, maxParams: 20 })) {
+    const result = await withD1Retry(() => prepareD1BoundStatement(db, `${queryPrefix} WHERE ${column} IN (${chunk.map(() => '?').join(',')})`, chunk).all<T>());
     rows.push(...(result.results ?? []));
   }
   return rows;
@@ -1172,9 +1156,13 @@ async function readRowsByInChunks<T>(db: Env['DB'], queryPrefix: string, column:
 
 async function readRowsBySeriesKeys<T>(db: Env['DB'], queryPrefix: string, values: readonly string[]): Promise<T[]> {
   const rows: T[] = [];
-  for (const chunk of splitSqlVariableChunks(values)) {
-    const predicates = chunk.map(() => '(series_key=? OR instr(series_key, ? || \'|\')=1)').join(' OR ');
-    const result = await withD1Retry(() => db.prepare(`${queryPrefix} WHERE ${predicates}`).bind(...chunk.flatMap((key) => [key, key])).all<T>());
+  // A single scan per group avoids one series-table scan per OR chunk.
+  for (let offset = 0; offset < values.length; offset += 1000) {
+    const keys = values.slice(offset, offset + 1000);
+    const json = JSON.stringify(keys);
+    const result = await withD1Retry(() => prepareD1BoundStatement(db, `${queryPrefix}
+      WHERE series_key IN (SELECT value FROM json_each(?))
+         OR EXISTS (SELECT 1 FROM json_each(?) k WHERE instr(series_key, k.value || '|')=1)`, [json, json]).all<T>());
     rows.push(...(result.results ?? []));
   }
   return rows;
@@ -1209,6 +1197,7 @@ async function withD1Retry<T>(operation: () => Promise<T>, attempts = 4): Promis
 
 async function runOrganizerBatches(db: Env['DB'], statements: D1PreparedStatement[], chunkSize = 500): Promise<OrganizerBatchResult[]> {
   const results: OrganizerBatchResult[] = [];
+  chunkSize = Math.min(chunkSize, D1_SAFE_BATCH_SIZE);
   for (let offset = 0; offset < statements.length; offset += chunkSize) {
     results.push(...await withD1Retry(() => db.batch(statements.slice(offset, offset + chunkSize))));
     // Batch size and retry handling provide the resource boundary. A fixed
@@ -1234,21 +1223,19 @@ async function deleteOrganizerTableInChunks(db: Env['DB'], table: 'article_organ
 
 async function deleteOrganizerSeriesByKeys(db: Env['DB'], seriesKeys: readonly string[]): Promise<void> {
   const keys = [...new Set(seriesKeys.filter(Boolean))];
-  for (const chunk of splitSqlVariableChunks(keys)) {
+  for (const chunk of safeParameterChunks(keys, { paramsPerRow: 2, maxParams: 40 })) {
     const predicates = chunk.map(() => '(series_key=? OR instr(series_key, ? || \'|\')=1)').join(' OR ');
-    await withD1Retry(() => db.prepare(`DELETE FROM article_organizer_series WHERE ${predicates}`).bind(...chunk.flatMap((key) => [key, key])).run());
+    await withD1Retry(() => prepareD1BoundStatement(db, `DELETE FROM article_organizer_series WHERE ${predicates}`, chunk.flatMap((key) => [key, key])).run());
   }
 }
 
-async function readMaterializedOrganizerScope(env: Pick<Env, 'DB'>): Promise<OrganizerScopeStats> {
-  const [materials, series] = await env.DB.batch([
-    env.DB.prepare(`SELECT
+const ORGANIZER_MATERIAL_SCOPE_SQL = `SELECT
       SUM(CASE WHEN is_comment=0 THEN 1 ELSE 0 END) AS rawMaterials,
       SUM(CASE WHEN is_comment=0 AND is_eligible=1 THEN 1 ELSE 0 END) AS validTextMaterials,
       SUM(CASE WHEN is_comment=0 AND is_pure_image=1 THEN 1 ELSE 0 END) AS excludedImageMaterials,
       SUM(CASE WHEN is_comment=1 THEN 1 ELSE 0 END) AS excludedCommentMaterials
-      FROM article_organizer_inputs`),
-    env.DB.prepare(`SELECT COUNT(*) AS seriesCount,
+      FROM article_organizer_inputs`;
+const ORGANIZER_SERIES_SCOPE_SQL = `SELECT COUNT(*) AS seriesCount,
       SUM(CASE WHEN gameplay<>'待识别' THEN 1 ELSE 0 END) AS recognizedGameplayMarker,
       COUNT(DISTINCT CASE WHEN gameplay<>'待识别' THEN gameplay END) AS recognizedGameplayCount,
       SUM(CASE WHEN real_count>=10 AND is_ready=1 THEN 1 ELSE 0 END) AS readySeriesCount,
@@ -1261,8 +1248,9 @@ async function readMaterializedOrganizerScope(env: Pick<Env, 'DB'>): Promise<Org
       SUM(CASE WHEN recognition_status='pending_review' AND reason LIKE '%规则%' THEN 1 ELSE 0 END) AS pendingRuleSeriesCount,
       SUM(CASE WHEN reason LIKE '%开奖%' THEN 1 ELSE 0 END) AS pendingDrawSeriesCount,
       SUM(CASE WHEN gameplay='待识别' THEN 1 ELSE 0 END) AS unknownSeriesCount
-      FROM article_organizer_series`),
-  ]);
+      FROM article_organizer_series`;
+
+function materializedOrganizerScope(materials: D1Result, series: D1Result): OrganizerScopeStats {
   const material = (materials.results as Array<Record<string, unknown>> ?? [])[0] ?? {};
   const summary = (series.results as Array<Record<string, unknown>> ?? [])[0] ?? {};
   return {
@@ -1287,13 +1275,52 @@ async function readMaterializedOrganizerScope(env: Pick<Env, 'DB'>): Promise<Org
 
 type OrganizerPersistMode = { full: boolean; affectedSeriesKeys?: readonly string[]; affectedArticleIds?: readonly number[] };
 
+class OrganizerCommitUncertainError extends Error {}
+
+// Keep the final atomic request small. Each JSON value stays below 512 KiB
+// and the complete checkpoint payload is capped at 4 MiB.
+function checkpointJsonChunks(rows: readonly unknown[][]): string[] {
+  const encoder = new TextEncoder();
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  const add = (part: readonly unknown[][]): void => {
+    const json = JSON.stringify(part);
+    const bytes = encoder.encode(json).byteLength;
+    if (bytes > 512 * 1024) {
+      if (part.length < 2) throw new Error('article_organizer_checkpoint_row_too_large');
+      const middle = Math.floor(part.length / 2);
+      add(part.slice(0, middle));
+      add(part.slice(middle));
+      return;
+    }
+    totalBytes += bytes;
+    if (totalBytes > 4 * 1024 * 1024 || chunks.length >= D1_SAFE_BATCH_SIZE - 6) {
+      throw new Error('article_organizer_checkpoint_batch_too_large');
+    }
+    chunks.push(json);
+  };
+  for (let offset = 0; offset < rows.length; offset += 250) add(rows.slice(offset, offset + 250));
+  return chunks;
+}
+
+async function hasOrganizerHistorySchema(db: Env['DB']): Promise<boolean> {
+  const result = await db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name IN
+    ('article_organizer_evidence_snapshots','article_organizer_run_changes','article_organizer_tombstones')`).all<{ name: string }>();
+  const count = new Set((result.results ?? []).map((row) => row.name)).size;
+  if (count !== 0 && count !== 3) throw new Error('article_organizer_history_schema_incomplete');
+  return count === 3;
+}
+
 type OrganizerPersistenceBackup = {
   full: boolean;
+  historyAvailable: boolean;
   seriesKeys: string[];
   series: Array<Record<string, unknown>>;
   records: Array<Record<string, unknown>>;
   frequency: Array<Record<string, unknown>>;
   evidence: Array<Record<string, unknown>>;
+  snapshots: Array<Record<string, unknown>>;
+  runChanges: Array<Record<string, unknown>>;
   inputs: Array<Record<string, unknown>>;
   inputIds: number[];
   scope: Record<string, unknown> | null;
@@ -1301,21 +1328,23 @@ type OrganizerPersistenceBackup = {
 
 function buildMultiRowStatements(db: Env['DB'], columns: number, rows: ReadonlyArray<ReadonlyArray<unknown>>, sqlPrefix: string, chunkSize: number, sqlSuffix = ''): D1PreparedStatement[] {
   const statements: D1PreparedStatement[] = [];
-  for (let offset = 0; offset < rows.length; offset += chunkSize) {
-    const chunk = rows.slice(offset, offset + chunkSize);
+  for (const chunk of safeParameterChunks(rows, { paramsPerRow: columns, maxParams: Math.min(D1_MAX_PARAMS, columns * chunkSize) })) {
+    if (chunk.some((row) => row.length !== columns)) throw new Error('article_organizer_insert_column_count_mismatch');
     const placeholders = chunk.map(() => `(${Array.from({ length: columns }, () => '?').join(',')})`).join(',');
-    statements.push(db.prepare(`${sqlPrefix} VALUES ${placeholders}${sqlSuffix}`).bind(...chunk.flatMap((row) => [...row])));
+    statements.push(prepareD1BoundStatement(db, `${sqlPrefix} VALUES ${placeholders}${sqlSuffix}`, chunk.flatMap((row) => [...row])));
   }
   return statements;
 }
 
 async function captureOrganizerPersistenceBackup(env: Pick<Env, 'DB'>, mode: OrganizerPersistMode): Promise<OrganizerPersistenceBackup> {
   const full = mode.full;
+  const historyAvailable = await hasOrganizerHistorySchema(env.DB);
   const keys = [...new Set((mode.affectedSeriesKeys ?? []).filter(Boolean))];
   const series = full
     ? await env.DB.prepare('SELECT id,source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,reason,current_article_id,first_issue,last_issue,window_span,real_count,gap_count,is_ready,frequency_json,raw_article_deleted,updated_at FROM article_organizer_series').all<Record<string, unknown>>()
     : { results: await readRowsBySeriesKeys<Record<string, unknown>>(env.DB, 'SELECT id,source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,reason,current_article_id,first_issue,last_issue,window_span,real_count,gap_count,is_ready,frequency_json,raw_article_deleted,updated_at FROM article_organizer_series', keys) };
-  const seriesIds = (series.results ?? []).map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0);
+  const uniqueSeries = [...new Map((series.results ?? []).map((row) => [Number(row.id), row])).values()];
+  const seriesIds = uniqueSeries.map((row) => Number(row.id)).filter((value) => Number.isSafeInteger(value) && value > 0);
   const records = full
     ? await env.DB.prepare('SELECT id,series_id,issue_no,issue_key,issue_epoch,issue_year,article_id,mark,missing_kind,numbers_json,pick_text,source_label,verification_status,verified_hit_count,evidence_json,updated_at FROM article_organizer_records').all<Record<string, unknown>>()
     : { results: await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT id,series_id,issue_no,issue_key,issue_epoch,issue_year,article_id,mark,missing_kind,numbers_json,pick_text,source_label,verification_status,verified_hit_count,evidence_json,updated_at FROM article_organizer_records', 'series_id', seriesIds) };
@@ -1326,53 +1355,89 @@ async function captureOrganizerPersistenceBackup(env: Pick<Env, 'DB'>, mode: Org
   const evidence = full
     ? await env.DB.prepare('SELECT id,record_id,article_id,raw_title,pick_text,numbers_json,direction,evidence_hash,created_at FROM article_organizer_evidence').all<Record<string, unknown>>()
     : { results: await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT id,record_id,article_id,raw_title,pick_text,numbers_json,direction,evidence_hash,created_at FROM article_organizer_evidence', 'record_id', recordIds) };
+  const snapshotQuery = 'SELECT id,record_id,source_id,column_id,issue_key,issue_no,issue_epoch,issue_year,article_id,source_article_id,source_url,author,raw_title,body_fragment,pick_text,numbers_json,direction,evidence_hash,raw_article_deleted,captured_at FROM article_organizer_evidence_snapshots';
+  const changeQuery = 'SELECT id,run_id,series_id,change_type,before_record_count,after_record_count,added_issue_count,updated_issue_count,evicted_issue_count,detail_json,created_at FROM article_organizer_run_changes';
+  const snapshots = !historyAvailable ? [] : full
+    ? (await env.DB.prepare(snapshotQuery).all<Record<string, unknown>>()).results ?? []
+    : await readRowsByInChunks<Record<string, unknown>>(env.DB, snapshotQuery, 'record_id', recordIds);
+  const runChanges = !historyAvailable ? [] : full
+    ? (await env.DB.prepare(changeQuery).all<Record<string, unknown>>()).results ?? []
+    : seriesIds.length
+      ? (await prepareD1BoundStatement(env.DB, `${changeQuery} WHERE series_id IN (SELECT value FROM json_each(?))`, [JSON.stringify(seriesIds)]).all<Record<string, unknown>>()).results ?? []
+      : [];
   const articleIds = [...new Set((mode.affectedArticleIds ?? []).filter((value) => Number.isSafeInteger(value) && value > 0))];
   const inputs = full
-    ? await env.DB.prepare('SELECT article_id,source_id,column_id,issue_no,content_hash,series_key,is_comment,is_pure_image,is_eligible,updated_checkpoint_at FROM article_organizer_inputs').all<Record<string, unknown>>()
-    : { results: await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT article_id,source_id,column_id,issue_no,content_hash,series_key,is_comment,is_pure_image,is_eligible,updated_checkpoint_at FROM article_organizer_inputs', 'article_id', articleIds) };
+    ? await env.DB.prepare('SELECT article_id,source_id,column_id,issue_no,content_hash,series_key,is_comment,is_pure_image,is_eligible,updated_checkpoint_at,issue_key,issue_epoch,issue_year FROM article_organizer_inputs').all<Record<string, unknown>>()
+    : { results: await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT article_id,source_id,column_id,issue_no,content_hash,series_key,is_comment,is_pure_image,is_eligible,updated_checkpoint_at,issue_key,issue_epoch,issue_year FROM article_organizer_inputs', 'article_id', articleIds) };
   const scope = await env.DB.prepare('SELECT * FROM article_organizer_scope WHERE id=1').first<Record<string, unknown>>();
-  return { full, seriesKeys: keys, series: series.results ?? [], records: records.results ?? [], frequency: frequency.results ?? [], evidence: evidence.results ?? [], inputs: inputs.results ?? [], inputIds: full ? (inputs.results ?? []).map((row) => Number(row.article_id)).filter((value) => Number.isSafeInteger(value) && value > 0) : articleIds, scope: scope ?? null };
+  return { full, historyAvailable, seriesKeys: keys, series: uniqueSeries, records: records.results ?? [], frequency: frequency.results ?? [], evidence: evidence.results ?? [], snapshots, runChanges, inputs: inputs.results ?? [], inputIds: full ? (inputs.results ?? []).map((row) => Number(row.article_id)).filter((value) => Number.isSafeInteger(value) && value > 0) : articleIds, scope: scope ?? null };
 }
 
-async function restoreOrganizerPersistenceBackup(env: Pick<Env, 'DB'>, backup: OrganizerPersistenceBackup): Promise<void> {
+async function restoreOrganizerPersistenceBackup(env: Pick<Env, 'DB'>, backup: OrganizerPersistenceBackup, runId: string): Promise<void> {
+  // Changes for this run may already have committed in an earlier batch.
+  if (backup.historyAvailable) {
+    await withD1Retry(() => prepareD1BoundStatement(env.DB, 'DELETE FROM article_organizer_run_changes WHERE run_id=?', [runId]).run());
+  }
   if (backup.full) {
     await deleteOrganizerTableInChunks(env.DB, 'article_organizer_evidence');
     await deleteOrganizerTableInChunks(env.DB, 'article_organizer_records');
-    try { await withD1Retry(() => env.DB.prepare('DELETE FROM article_organizer_frequency').run()); } catch { /* compatibility with pre-0025 fixtures */ }
+    await withD1Retry(() => env.DB.prepare('DELETE FROM article_organizer_frequency').run());
     await deleteOrganizerTableInChunks(env.DB, 'article_organizer_series');
     await withD1Retry(() => env.DB.prepare('DELETE FROM article_organizer_inputs').run());
   } else if (backup.seriesKeys.length) {
     await deleteOrganizerSeriesByKeys(env.DB, backup.seriesKeys);
   }
-  const insertRows = async (table: string, columns: string[], rows: Array<Record<string, unknown>>, chunkSize: number): Promise<void> => {
+  const insertRows = async (table: string, columns: string[], rows: Array<Record<string, unknown>>, chunkSize: number, suffix = ''): Promise<void> => {
     const values = rows.map((row) => columns.map((column) => row[column] ?? null));
-    await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, columns.length, values, `INSERT INTO ${table}(${columns.join(',')})`, chunkSize));
+    await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, columns.length, values, `INSERT INTO ${table}(${columns.join(',')})`, chunkSize, suffix));
   };
   await insertRows('article_organizer_series', ['id','source_id','column_id','series_key','raw_title','normalized_title','gameplay','sub_play','direction','recognition_status','reason','current_article_id','first_issue','last_issue','window_span','real_count','gap_count','is_ready','frequency_json','raw_article_deleted','updated_at'], backup.series, 4);
   await insertRows('article_organizer_records', ['id','series_id','issue_no','issue_key','issue_epoch','issue_year','article_id','mark','missing_kind','numbers_json','pick_text','source_label','verification_status','verified_hit_count','evidence_json','updated_at'], backup.records, 5);
   await insertRows('article_organizer_frequency', ['series_id','gameplay','sub_play','direction','number','count','updated_at'], backup.frequency, 10);
   await insertRows('article_organizer_evidence', ['id','record_id','article_id','raw_title','pick_text','numbers_json','direction','evidence_hash','created_at'], backup.evidence, 5);
-  if (backup.full) await insertRows('article_organizer_inputs', ['article_id','source_id','column_id','issue_no','content_hash','series_key','is_comment','is_pure_image','is_eligible','updated_checkpoint_at'], backup.inputs, 8);
-  else {
-    for (const chunk of splitSqlVariableChunks(backup.inputIds)) {
-      await env.DB.prepare(`DELETE FROM article_organizer_inputs WHERE article_id IN (${chunk.map(() => '?').join(',')})`).bind(...chunk).run();
-    }
-    if (backup.inputs.length) await insertRows('article_organizer_inputs', ['article_id','source_id','column_id','issue_no','content_hash','series_key','is_comment','is_pure_image','is_eligible','updated_checkpoint_at'], backup.inputs, 8);
+  if (backup.historyAvailable) {
+    await insertRows('article_organizer_evidence_snapshots', ['id','record_id','source_id','column_id','issue_key','issue_no','issue_epoch','issue_year','article_id','source_article_id','source_url','author','raw_title','body_fragment','pick_text','numbers_json','direction','evidence_hash','raw_article_deleted','captured_at'], backup.snapshots, 4);
+    // Deleting a series sets older run-change references to NULL. Restore
+    // those references without duplicating their existing history rows.
+    await insertRows('article_organizer_run_changes', ['id','run_id','series_id','change_type','before_record_count','after_record_count','added_issue_count','updated_issue_count','evicted_issue_count','detail_json','created_at'], backup.runChanges, 8, ' ON CONFLICT(id) DO UPDATE SET series_id=excluded.series_id');
   }
+  const inputColumns = ['article_id','source_id','column_id','issue_no','content_hash','series_key','is_comment','is_pure_image','is_eligible','updated_checkpoint_at','issue_key','issue_epoch','issue_year'];
+  if (backup.full) await insertRows('article_organizer_inputs', inputColumns, backup.inputs, 8);
+  else {
+    for (const chunk of safeParameterChunks(backup.inputIds, { paramsPerRow: 1, maxParams: 20 })) {
+      await prepareD1BoundStatement(env.DB, `DELETE FROM article_organizer_inputs WHERE article_id IN (${chunk.map(() => '?').join(',')})`, chunk).run();
+    }
+    if (backup.inputs.length) await insertRows('article_organizer_inputs', inputColumns, backup.inputs, 8);
+  }
+  await withD1Retry(() => env.DB.prepare('DELETE FROM article_organizer_scope').run());
   if (backup.scope) {
-    await withD1Retry(() => env.DB.prepare('DELETE FROM article_organizer_scope').run());
     const scopeColumns = ['id','raw_materials','valid_text_materials','excluded_image_materials','excluded_comment_materials','recognized_gameplay_count','series_count','ready_series_count','insufficient_series_count','pending_recognition_series_count','updated_at','updated_by'];
     const scopeValues = scopeColumns.map((column) => backup.scope?.[column] ?? null);
-    await env.DB.prepare(`INSERT INTO article_organizer_scope(${scopeColumns.join(',')}) VALUES(${scopeColumns.map(() => '?').join(',')})`).bind(...scopeValues).run();
+    await prepareD1BoundStatement(env.DB, `INSERT INTO article_organizer_scope(${scopeColumns.join(',')}) VALUES(${scopeColumns.map(() => '?').join(',')})`, scopeValues).run();
   }
 }
 
 async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number, articleCount: number, candidates: ReadonlyArray<OrganizerArticle>, rules: ReadonlyArray<OrganizerRule>, mode: OrganizerPersistMode): Promise<OrganizerScopeStats> {
-  const backup = await captureOrganizerPersistenceBackup(env, mode);
+  // Include new keys so rollback also removes series inserted by a failed run.
+  const backup = await captureOrganizerPersistenceBackup(env, {
+    ...mode,
+    affectedSeriesKeys: [...(mode.affectedSeriesKeys ?? []), ...results.flatMap((result) => [result.seriesKey, stableSeriesBaseKey(result.seriesKey)])],
+    affectedArticleIds: [...(mode.affectedArticleIds ?? []), ...candidates.map((article) => article.id)],
+  });
+  const writes = { dirty: false };
   try {
-    return await persistResultsUnsafe(env, runId, results, currentIssue, articleCount, candidates, rules, mode, backup);
+    return await persistResultsUnsafe(env, runId, results, currentIssue, articleCount, candidates, rules, mode, backup, writes);
   } catch (error) {
-    try { await restoreOrganizerPersistenceBackup(env, backup); } catch (restoreError) { console.error('article_organizer_restore_failed', restoreError); }
+    // Reads and statement preparation can fail before any mutation. Avoid
+    // replacing the backup in that case, especially for a full rebuild.
+    if (!writes.dirty || error instanceof OrganizerCommitUncertainError) throw error;
+    try {
+      await restoreOrganizerPersistenceBackup(env, backup, runId);
+    } catch (restoreError) {
+      const original = error instanceof Error ? error.message : String(error);
+      const recovery = restoreError instanceof Error ? restoreError.message : String(restoreError);
+      throw new Error(`${original}; article_organizer_restore_failed: ${recovery}`);
+    }
     throw error;
   }
 }
@@ -1386,13 +1451,13 @@ function snapshotFragment(article: OrganizerArticle, issueNo: number): string {
 
 type OrganizerChangeSummary = Record<string, number>;
 
-async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number, articleCount: number, candidates: ReadonlyArray<OrganizerArticle>, rules: ReadonlyArray<OrganizerRule>, mode: OrganizerPersistMode = { full: true }, backup: OrganizerPersistenceBackup): Promise<OrganizerScopeStats> {
+async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number, articleCount: number, candidates: ReadonlyArray<OrganizerArticle>, rules: ReadonlyArray<OrganizerRule>, mode: OrganizerPersistMode, backup: OrganizerPersistenceBackup, writes: { dirty: boolean }): Promise<OrganizerScopeStats> {
   const now = nowIso();
   const tombstones = new Map<string, { sourceId: number; columnId: number; deletedAt: string }>();
-  try {
+  if (backup.historyAvailable) {
     const rows = await env.DB.prepare('SELECT series_key AS seriesKey,source_id AS sourceId,column_id AS columnId,deleted_at AS deletedAt FROM article_organizer_tombstones').all<{ seriesKey: string; sourceId: number; columnId: number; deletedAt: string }>();
     for (const row of rows.results ?? []) tombstones.set(`${Number(row.sourceId)}|${Number(row.columnId)}|${String(row.seriesKey)}`, { sourceId: Number(row.sourceId), columnId: Number(row.columnId), deletedAt: String(row.deletedAt ?? '') });
-  } catch { /* migration is intentionally additive */ }
+  }
   const articlesById = new Map(candidates.map((article) => [article.id, article]));
   const tombstonesToRetire = new Map<string, { sourceId: number; columnId: number; seriesKey: string }>();
   const activeResults = results.filter((result) => {
@@ -1429,11 +1494,15 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
       .map((pair) => pair.split('|').map(Number))
       .filter((pair) => pair.length === 2 && pair.every((value) => Number.isSafeInteger(value)));
     if (pairs.length) {
-      const predicates = pairs.map(() => '(source_id=? AND column_id=?)').join(' OR ');
-      const rows = await env.DB.prepare(`SELECT id,source_id AS sourceId,column_id AS columnId,series_key AS seriesKey,gameplay,recognition_status AS recognitionStatus,direction FROM article_organizer_series
-        WHERE (${predicates}) ORDER BY id`).bind(...pairs.flat()).all<Record<string, unknown>>();
+      const identityResults: Array<Record<string, unknown>> = [];
+      for (const pairChunk of safeParameterChunks(pairs, { paramsPerRow: 2 })) {
+        const predicates = pairChunk.map(() => '(source_id=? AND column_id=?)').join(' OR ');
+        const rows = await prepareD1BoundStatement(env.DB, `SELECT id,source_id AS sourceId,column_id AS columnId,series_key AS seriesKey,gameplay,recognition_status AS recognitionStatus,direction FROM article_organizer_series
+          WHERE (${predicates}) ORDER BY id`, pairChunk.flat()).all<Record<string, unknown>>();
+        identityResults.push(...(rows.results ?? []));
+      }
       const usedLegacyIds = new Set<number>();
-      const identityRows = (rows.results ?? []).map((row) => ({
+      const identityRows = identityResults.map((row) => ({
         id: Number(row.id), sourceId: Number(row.sourceId), columnId: Number(row.columnId), seriesKey: String(row.seriesKey ?? ''),
         pending: String(row.gameplay ?? '') === '待识别' || String(row.recognitionStatus ?? '') === 'pending_review' || String(row.direction ?? '') === '待核',
       })).filter((row) => Number.isSafeInteger(row.id) && row.seriesKey && !tombstones.has(`${row.sourceId}|${row.columnId}|${row.seriesKey}`));
@@ -1444,7 +1513,8 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
         const match = identityRows.find((row) => row.pending && !usedLegacyIds.has(row.id)
           && row.sourceId === result.sourceId && row.columnId === result.columnId && stableSeriesBaseKey(row.seriesKey) === base);
         if (!match) continue;
-        await env.DB.prepare('UPDATE article_organizer_series SET series_key=?,updated_at=? WHERE id=?').bind(result.seriesKey, now, match.id).run();
+        writes.dirty = true;
+        await prepareD1BoundStatement(env.DB, 'UPDATE article_organizer_series SET series_key=?,updated_at=? WHERE id=?', [result.seriesKey, now, match.id]).run();
         usedLegacyIds.add(match.id);
       }
     }
@@ -1455,11 +1525,11 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
   };
   const readStableSeriesRows = async (): Promise<Array<{ id: number; sourceId: number; columnId: number; seriesKey: string; realCount: number; windowSpan: number }>> => {
     const rows: Array<{ id: number; sourceId: number; columnId: number; seriesKey: string; realCount: number; windowSpan: number }> = [];
-    for (const chunk of splitSqlVariableChunks(activeResults)) {
+    for (const chunk of safeParameterChunks(activeResults, { paramsPerRow: 3, maxParams: 60 })) {
       if (!chunk.length) continue;
       const predicates = chunk.map(() => '(source_id=? AND column_id=? AND series_key=?)').join(' OR ');
       const binds = chunk.flatMap((result) => [result.sourceId, result.columnId, result.seriesKey]);
-      const found = await env.DB.prepare(`SELECT id,source_id AS sourceId,column_id AS columnId,series_key AS seriesKey,real_count AS realCount,window_span AS windowSpan FROM article_organizer_series WHERE ${predicates} ORDER BY id`).bind(...binds).all<{ id: number; sourceId: number; columnId: number; seriesKey: string; realCount: number; windowSpan: number }>();
+      const found = await prepareD1BoundStatement(env.DB, `SELECT id,source_id AS sourceId,column_id AS columnId,series_key AS seriesKey,real_count AS realCount,window_span AS windowSpan FROM article_organizer_series WHERE ${predicates} ORDER BY id`, binds).all<{ id: number; sourceId: number; columnId: number; seriesKey: string; realCount: number; windowSpan: number }>();
       rows.push(...(found.results ?? []));
     }
     return rows;
@@ -1475,6 +1545,7 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
   }
   const newSeriesRows = activeResults.filter((result) => !stableRowByKey.has(`${result.sourceId}|${result.columnId}|${result.seriesKey}`)).map((result) => [result.sourceId,result.columnId,result.seriesKey,result.rawTitle,result.normalizedTitle,result.gameplay,result.subPlay,result.direction,result.recognitionStatus,result.reason ?? null,result.currentArticleId ?? null,result.records.length ? Math.min(...result.records.map((record) => record.issueNo)) : null,result.records.length ? Math.max(...result.records.map((record) => record.issueNo)) : null,result.windowSpan,result.realCount,result.gapCount,result.ready ? 1 : 0,JSON.stringify(result.frequency),0,now]);
   if (newSeriesRows.length) {
+    writes.dirty = true;
     await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 20, newSeriesRows, 'INSERT INTO article_organizer_series(source_id,column_id,series_key,raw_title,normalized_title,gameplay,sub_play,direction,recognition_status,reason,current_article_id,first_issue,last_issue,window_span,real_count,gap_count,is_ready,frequency_json,raw_article_deleted,updated_at)', 4), 10);
     summary.newSeries += newSeriesRows.length;
     stableRows = await readStableSeriesRows();
@@ -1572,8 +1643,9 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
     }
 
     if (!changed) continue;
-    const placeholders = result.records.length ? result.records.map(() => '?').join(',') : '';
-    if (placeholders) cleanupStatements.push(env.DB.prepare(`DELETE FROM article_organizer_records WHERE series_id=? AND issue_key NOT IN (${placeholders})`).bind(seriesId, ...[...newKeys]));
+    // A NOT IN cannot be split into independent deletes. JSON keeps the
+    // complete key set in one bind even for an unusually large window.
+    if (newKeys.size) cleanupStatements.push(prepareD1BoundStatement(env.DB, 'DELETE FROM article_organizer_records WHERE series_id=? AND issue_key NOT IN (SELECT value FROM json_each(?))', [seriesId, JSON.stringify([...newKeys])]));
     else cleanupStatements.push(env.DB.prepare('DELETE FROM article_organizer_records WHERE series_id=?').bind(seriesId));
     cleanupStatements.push(env.DB.prepare('DELETE FROM article_organizer_evidence WHERE record_id IN (SELECT id FROM article_organizer_records WHERE series_id=?)').bind(seriesId));
     if (frequencyChangedSeriesIds.has(seriesId)) cleanupStatements.push(env.DB.prepare('DELETE FROM article_organizer_frequency WHERE series_id=?').bind(seriesId));
@@ -1582,8 +1654,14 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
   for (const [seriesId, result] of changedResults) {
     seriesUpdateStatements.push(env.DB.prepare(`UPDATE article_organizer_series SET raw_title=?,normalized_title=?,gameplay=?,sub_play=?,direction=?,recognition_status=?,reason=?,current_article_id=?,first_issue=?,last_issue=?,window_span=?,real_count=?,gap_count=?,is_ready=?,frequency_json=?,raw_article_deleted=0,updated_at=? WHERE id=?`).bind(result.rawTitle,result.normalizedTitle,result.gameplay,result.subPlay,result.direction,result.recognitionStatus,result.reason ?? null,result.currentArticleId ?? null,result.records.length ? Math.min(...result.records.map((record) => record.issueNo)) : null,result.records.length ? Math.max(...result.records.map((record) => record.issueNo)) : null,result.windowSpan,result.realCount,result.gapCount,result.ready ? 1 : 0,JSON.stringify(result.frequency),now,seriesId));
   }
-  if (seriesUpdateStatements.length) await runOrganizerBatches(env.DB, seriesUpdateStatements, 50);
-  if (cleanupStatements.length) await runOrganizerBatches(env.DB, cleanupStatements, 50);
+  if (seriesUpdateStatements.length) {
+    writes.dirty = true;
+    await runOrganizerBatches(env.DB, seriesUpdateStatements, 50);
+  }
+  if (cleanupStatements.length) {
+    writes.dirty = true;
+    await runOrganizerBatches(env.DB, cleanupStatements, 50);
+  }
   const recordRows: unknown[][] = [];
   for (const [seriesId, result] of changedResults) {
     for (const record of result.records) {
@@ -1609,12 +1687,9 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
     ? await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT record_id AS recordId,article_id AS articleId,evidence_hash AS evidenceHash FROM article_organizer_evidence', 'record_id', materializedRecordIds)
     : [];
   const existingEvidenceKeys = new Set(existingEvidenceRows.map((row) => `${Number(row.recordId)}|${Number(row.articleId)}|${String(row.evidenceHash ?? '')}`));
-  let existingSnapshotRows: Array<Record<string, unknown>> = [];
-  if (shouldReadExistingEvidence) {
-    try {
-      existingSnapshotRows = await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT record_id AS recordId,evidence_hash AS evidenceHash FROM article_organizer_evidence_snapshots', 'record_id', materializedRecordIds);
-    } catch { /* compatibility with a pre-0028 local fixture */ }
-  }
+  const existingSnapshotRows = shouldReadExistingEvidence && backup.historyAvailable
+    ? await readRowsByInChunks<Record<string, unknown>>(env.DB, 'SELECT record_id AS recordId,evidence_hash AS evidenceHash FROM article_organizer_evidence_snapshots', 'record_id', materializedRecordIds)
+    : [];
   const existingSnapshotKeys = new Set(existingSnapshotRows.map((row) => `${Number(row.recordId)}|${String(row.evidenceHash ?? '')}`));
   const frequencyRows: unknown[][] = [];
   for (const [seriesId, result] of changedResults) {
@@ -1636,33 +1711,70 @@ async function persistResultsUnsafe(env: Pick<Env, 'DB'>, runId: string, results
         if (!existingEvidenceKeys.has(`${recordId}|${articleId}|${evidenceHash}`)) {
           evidenceRows.push([recordId,articleId,article.title,record.pickText,JSON.stringify(record.numbers),result.direction,evidenceHash,now]);
         }
-        if (!existingSnapshotKeys.has(`${recordId}|${evidenceHash}`)) {
+        if (backup.historyAvailable && !existingSnapshotKeys.has(`${recordId}|${evidenceHash}`)) {
           snapshotRows.push([recordId,result.sourceId,result.columnId,issue.issueKey,issue.issueNo,issue.issueEpoch ?? null,issue.issueYear ?? null,article.id,article.sourceArticleId ?? null,article.sourceUrl ?? null,article.author ?? null,article.title,snapshotFragment(article,record.issueNo),record.pickText,JSON.stringify(record.numbers),result.direction,evidenceHash,0,now]);
         }
       }
     }
   }
   if (evidenceRows.length) await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 8, evidenceRows, 'INSERT OR IGNORE INTO article_organizer_evidence(record_id,article_id,raw_title,pick_text,numbers_json,direction,evidence_hash,created_at)', 8), 10);
-  try { if (snapshotRows.length) await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 19, snapshotRows, 'INSERT OR IGNORE INTO article_organizer_evidence_snapshots(record_id,source_id,column_id,issue_key,issue_no,issue_epoch,issue_year,article_id,source_article_id,source_url,author,raw_title,body_fragment,pick_text,numbers_json,direction,evidence_hash,raw_article_deleted,captured_at)', 4), 7); } catch { /* compatibility with a not-yet-migrated fixture */ }
-  if (changeRows.length) {
-    try { await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 10, changeRows, 'INSERT INTO article_organizer_run_changes(run_id,series_id,change_type,before_record_count,after_record_count,added_issue_count,updated_issue_count,evicted_issue_count,detail_json,created_at)', 8)); } catch { /* compatibility with a not-yet-migrated fixture */ }
+  if (snapshotRows.length) await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 19, snapshotRows, 'INSERT INTO article_organizer_evidence_snapshots(record_id,source_id,column_id,issue_key,issue_no,issue_epoch,issue_year,article_id,source_article_id,source_url,author,raw_title,body_fragment,pick_text,numbers_json,direction,evidence_hash,raw_article_deleted,captured_at)', 4, ' ON CONFLICT(record_id,evidence_hash) DO NOTHING'), 7);
+  if (changeRows.length && backup.historyAvailable) {
+    await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 10, changeRows, 'INSERT INTO article_organizer_run_changes(run_id,series_id,change_type,before_record_count,after_record_count,added_issue_count,updated_issue_count,evicted_issue_count,detail_json,created_at)', 8));
   }
 
   const checkpoints = buildOrganizerInputCheckpoints(candidates, activeResults, rules);
   const checkpointRows = checkpoints.filter((checkpoint) => changedArticleIds.has(checkpoint.articleId)).map((checkpoint) => [checkpoint.articleId,checkpoint.sourceId,checkpoint.columnId,checkpoint.issueNo,checkpoint.contentHash,checkpoint.seriesKey,checkpoint.isComment,checkpoint.isPureImage,checkpoint.isEligible,now,checkpoint.issueKey,checkpoint.issueEpoch ?? null,checkpoint.issueYear ?? null]);
-  if (checkpointRows.length) await runOrganizerBatches(env.DB, buildMultiRowStatements(env.DB, 13, checkpointRows, `INSERT INTO article_organizer_inputs(article_id,source_id,column_id,issue_no,content_hash,series_key,is_comment,is_pure_image,is_eligible,updated_checkpoint_at,issue_key,issue_epoch,issue_year)`, 6, ` ON CONFLICT(article_id) DO UPDATE SET source_id=excluded.source_id,column_id=excluded.column_id,issue_no=excluded.issue_no,content_hash=excluded.content_hash,series_key=excluded.series_key,is_comment=excluded.is_comment,is_pure_image=excluded.is_pure_image,is_eligible=excluded.is_eligible,updated_checkpoint_at=excluded.updated_checkpoint_at,issue_key=excluded.issue_key,issue_epoch=excluded.issue_epoch,issue_year=excluded.issue_year`), 8);
-  await withD1Retry(() => env.DB.prepare('DELETE FROM article_organizer_inputs WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=article_organizer_inputs.article_id AND a.is_deleted=0)').run());
-  try { await env.DB.prepare(`UPDATE article_organizer_evidence_snapshots SET raw_article_deleted=1 WHERE article_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=article_organizer_evidence_snapshots.article_id AND a.is_deleted=0)`).run(); } catch { /* compatibility with a not-yet-migrated fixture */ }
-  const scope = await readMaterializedOrganizerScope(env);
-  try {
-    await withD1Retry(() => env.DB.prepare(`INSERT INTO article_organizer_scope(id,raw_materials,valid_text_materials,excluded_image_materials,excluded_comment_materials,recognized_gameplay_count,series_count,ready_series_count,insufficient_series_count,pending_recognition_series_count,updated_at,updated_by)
-      VALUES(1,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET raw_materials=excluded.raw_materials,valid_text_materials=excluded.valid_text_materials,excluded_image_materials=excluded.excluded_image_materials,excluded_comment_materials=excluded.excluded_comment_materials,recognized_gameplay_count=excluded.recognized_gameplay_count,series_count=excluded.series_count,ready_series_count=excluded.ready_series_count,insufficient_series_count=excluded.insufficient_series_count,pending_recognition_series_count=excluded.pending_recognition_series_count,updated_at=excluded.updated_at,updated_by=excluded.updated_by`).bind(scope.rawMaterials,scope.validTextMaterials,scope.excludedImageMaterials,scope.excludedCommentMaterials,scope.recognizedGameplayCount,scope.seriesCount,scope.readySeriesCount,scope.insufficientSeriesCount,scope.pendingRecognitionSeriesCount,now,ORGANIZER_ALGORITHM_VERSION).run());
-  } catch { /* keep compatibility with a not-yet-migrated local fixture */ }
+  // Advance checkpoints and mark completion in the same atomic D1 batch.
+  // A failure in any statement rolls back every checkpoint in this run.
+  const checkpointColumns = ['article_id','source_id','column_id','issue_no','content_hash','series_key','is_comment','is_pure_image','is_eligible','updated_checkpoint_at','issue_key','issue_epoch','issue_year'];
+  const checkpointProjection = checkpointColumns.map((_, index) => `json_extract(j.value,'$[${index}]')`).join(',');
+  const finalStatements = checkpointJsonChunks(checkpointRows).map((json) => prepareD1BoundStatement(env.DB, `INSERT INTO article_organizer_inputs(${checkpointColumns.join(',')})
+    SELECT ${checkpointProjection} FROM json_each(?) j WHERE 1
+    ON CONFLICT(article_id) DO UPDATE SET source_id=excluded.source_id,column_id=excluded.column_id,issue_no=excluded.issue_no,content_hash=excluded.content_hash,series_key=excluded.series_key,is_comment=excluded.is_comment,is_pure_image=excluded.is_pure_image,is_eligible=excluded.is_eligible,updated_checkpoint_at=excluded.updated_checkpoint_at,issue_key=excluded.issue_key,issue_epoch=excluded.issue_epoch,issue_year=excluded.issue_year`, [json]));
+  finalStatements.push(env.DB.prepare('DELETE FROM article_organizer_inputs WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=article_organizer_inputs.article_id AND a.is_deleted=0)'));
+  if (backup.historyAvailable) {
+    finalStatements.push(env.DB.prepare(`UPDATE article_organizer_evidence_snapshots SET raw_article_deleted=1 WHERE article_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=article_organizer_evidence_snapshots.article_id AND a.is_deleted=0)`));
+    for (const chunk of safeParameterChunks([...tombstonesToRetire.values()], { paramsPerRow: 3 })) {
+      const predicates = chunk.map(() => '(source_id=? AND column_id=? AND series_key=?)').join(' OR ');
+      finalStatements.push(prepareD1BoundStatement(env.DB, `DELETE FROM article_organizer_tombstones WHERE ${predicates}`, chunk.flatMap((row) => [row.sourceId, row.columnId, row.seriesKey])));
+    }
+  }
+  const scopeIndex = finalStatements.length;
+  finalStatements.push(env.DB.prepare(ORGANIZER_MATERIAL_SCOPE_SQL), env.DB.prepare(ORGANIZER_SERIES_SCOPE_SQL));
+  finalStatements.push(prepareD1BoundStatement(env.DB, `INSERT INTO article_organizer_scope(id,raw_materials,valid_text_materials,excluded_image_materials,excluded_comment_materials,recognized_gameplay_count,series_count,ready_series_count,insufficient_series_count,pending_recognition_series_count,updated_at,updated_by)
+    SELECT 1,COALESCE(m.rawMaterials,0),COALESCE(m.validTextMaterials,0),COALESCE(m.excludedImageMaterials,0),COALESCE(m.excludedCommentMaterials,0),s.recognizedGameplayCount,s.seriesCount,COALESCE(s.readySeriesCount,0),COALESCE(s.insufficientSeriesCount,0),COALESCE(s.pendingRecognitionSeriesCount,0),?,?
+    FROM (${ORGANIZER_MATERIAL_SCOPE_SQL}) m CROSS JOIN (${ORGANIZER_SERIES_SCOPE_SQL}) s WHERE 1
+    ON CONFLICT(id) DO UPDATE SET raw_materials=excluded.raw_materials,valid_text_materials=excluded.valid_text_materials,excluded_image_materials=excluded.excluded_image_materials,excluded_comment_materials=excluded.excluded_comment_materials,recognized_gameplay_count=excluded.recognized_gameplay_count,series_count=excluded.series_count,ready_series_count=excluded.ready_series_count,insufficient_series_count=excluded.insufficient_series_count,pending_recognition_series_count=excluded.pending_recognition_series_count,updated_at=excluded.updated_at,updated_by=excluded.updated_by`, [now, ORGANIZER_ALGORITHM_VERSION]));
   const changeSummary = JSON.stringify(summary);
-  const finalStatements = [...tombstonesToRetire.values()].map((tombstone) => env.DB.prepare('DELETE FROM article_organizer_tombstones WHERE source_id=? AND column_id=? AND series_key=?').bind(tombstone.sourceId, tombstone.columnId, tombstone.seriesKey));
-  finalStatements.push(env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL,change_summary_json=? WHERE run_id=?`).bind(currentIssue,scope.validTextMaterials,scope.seriesCount,now,changeSummary,runId));
-  await withD1Retry(() => env.DB.batch(finalStatements));
-  return scope;
+  finalStatements.push(prepareD1BoundStatement(env.DB, `UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=(SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),series_count=(SELECT series_count FROM article_organizer_scope WHERE id=1),finished_at=?,error=NULL,change_summary_json=? WHERE run_id=?`, [currentIssue,now,changeSummary,runId]));
+  if (finalStatements.length > D1_SAFE_BATCH_SIZE) throw new Error('article_organizer_final_batch_too_large');
+  try {
+    const finalResults = await env.DB.batch(finalStatements);
+    return materializedOrganizerScope(finalResults[scopeIndex], finalResults[scopeIndex + 1]);
+  } catch (error) {
+    // A lost response can follow a committed batch. Check the run before
+    // attempting recovery, and never replay an uncertain final request.
+    let status: { status: string } | null;
+    try {
+      status = await prepareD1BoundStatement(env.DB, 'SELECT status FROM article_organizer_runs WHERE run_id=?', [runId]).first<{ status: string }>();
+    } catch {
+      throw new OrganizerCommitUncertainError('article_organizer_commit_status_unverified');
+    }
+    if (status?.status === 'completed') {
+      try {
+        const scope = await env.DB.batch([env.DB.prepare(ORGANIZER_MATERIAL_SCOPE_SQL), env.DB.prepare(ORGANIZER_SERIES_SCOPE_SQL)]);
+        return materializedOrganizerScope(scope[0], scope[1]);
+      } catch {
+        throw new OrganizerCommitUncertainError('article_organizer_committed_scope_unverified');
+      }
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    if (status?.status !== 'running' || !/SQLITE_|constraint failed|SQL logic error|D1_ERROR:.*(?:constraint|trigger|abort)/i.test(message)) {
+      throw new OrganizerCommitUncertainError(`article_organizer_commit_status_unverified: ${message}`);
+    }
+    throw error;
+  }
 }
 
 type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted' | 'repair';
@@ -1786,6 +1898,9 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const failure = `${stage}: ${message}`.slice(0, 1000);
+    if (error instanceof OrganizerCommitUncertainError) {
+      return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false, error: failure };
+    }
     try {
       await withD1Retry(() => env.DB.prepare(`UPDATE article_organizer_runs SET status='failed',finished_at=?,error=? WHERE run_id=?`).bind(nowIso(),failure,runId).run());
     } catch (statusError) {
@@ -1822,11 +1937,10 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
 
 export async function clearOrganizerData(env: Pick<Env, 'DB'>, actor: string): Promise<void> {
   const now = nowIso();
-  try {
-    await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_tombstones(series_key,source_id,column_id,deleted_at,deleted_by,reason)
-      SELECT series_key,source_id,column_id,?,?,'clear' FROM article_organizer_series`).bind(now, actor).run();
-  } catch { /* compatibility with a not-yet-migrated fixture */ }
+  const historyAvailable = await hasOrganizerHistorySchema(env.DB);
   await env.DB.batch([
+    ...(historyAvailable ? [prepareD1BoundStatement(env.DB, `INSERT OR IGNORE INTO article_organizer_tombstones(series_key,source_id,column_id,deleted_at,deleted_by,reason)
+      SELECT series_key,source_id,column_id,?,?,'clear' FROM article_organizer_series`, [now, actor])] : []),
     env.DB.prepare('DELETE FROM article_organizer_evidence'),
     env.DB.prepare('DELETE FROM article_organizer_records'),
     env.DB.prepare('DELETE FROM article_organizer_series'),
@@ -1840,13 +1954,19 @@ export async function clearOrganizerData(env: Pick<Env, 'DB'>, actor: string): P
 export async function deleteOrganizerSeries(env: Pick<Env, 'DB'>, ids: number[], actor: string): Promise<number> {
   const uniqueIds = [...new Set(ids.filter((value) => Number.isSafeInteger(value) && value > 0))];
   if (!uniqueIds.length) throw new Error('请选择要删除的整理系列。');
-  try {
-    await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_tombstones(series_key,source_id,column_id,deleted_at,deleted_by,reason)
-      SELECT series_key,source_id,column_id,? ,?,'manual_delete' FROM article_organizer_series WHERE id IN (${uniqueIds.map(() => '?').join(',')})`).bind(nowIso(), actor, ...uniqueIds).run();
-  } catch { /* compatibility with a not-yet-migrated fixture */ }
-  const statements = uniqueIds.map((value) => env.DB.prepare('DELETE FROM article_organizer_series WHERE id=?').bind(value));
+  const historyAvailable = await hasOrganizerHistorySchema(env.DB);
+  const statements: D1PreparedStatement[] = [];
+  const deleteIndexes: number[] = [];
+  const now = nowIso();
+  for (const chunk of safeParameterChunks(uniqueIds, { fixedParams: 2, paramsPerRow: 1 })) {
+    const placeholders = chunk.map(() => '?').join(',');
+    if (historyAvailable) statements.push(prepareD1BoundStatement(env.DB, `INSERT OR IGNORE INTO article_organizer_tombstones(series_key,source_id,column_id,deleted_at,deleted_by,reason)
+      SELECT series_key,source_id,column_id,?,?,'manual_delete' FROM article_organizer_series WHERE id IN (${placeholders})`, [now, actor, ...chunk]));
+    deleteIndexes.push(statements.length);
+    statements.push(prepareD1BoundStatement(env.DB, `DELETE FROM article_organizer_series WHERE id IN (${placeholders})`, chunk));
+  }
   const results = await env.DB.batch(statements);
-  const deleted = results.reduce((sum, result) => sum + Number(result.meta.changes ?? 0), 0);
+  const deleted = deleteIndexes.reduce((sum, index) => sum + Number(results[index].meta.changes ?? 0), 0);
   await env.DB.prepare(`INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at) VALUES('article_organizer_delete',?,'article_organizer','batch',?,?)`).bind(actor, JSON.stringify({ ids: uniqueIds, deleted }), nowIso()).run();
   return deleted;
 }
@@ -2079,13 +2199,10 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
       if (query.seriesId) { recordWhere.push('s.id=?'); recordBinds.push(query.seriesId); }
       if (query.number) { recordWhere.push('EXISTS (SELECT 1 FROM json_each(r.numbers_json) n WHERE CAST(n.value AS INTEGER)=?)'); recordBinds.push(query.number); }
       const where = `${recordWhere.length ? ` WHERE ${recordWhere.join(' AND ')}` : ''} ORDER BY r.issue_key DESC,r.id DESC`;
-      try {
+      if (await hasOrganizerHistorySchema(env.DB)) {
         return await env.DB.prepare(`${base},snap.body_fragment AS snapshotBodyFragment,snap.raw_article_deleted AS snapshotRawArticleDeleted${joins} LEFT JOIN article_organizer_evidence_snapshots snap ON snap.record_id=r.id AND snap.id=(SELECT latest.id FROM article_organizer_evidence_snapshots latest WHERE latest.record_id=r.id ORDER BY latest.captured_at DESC,latest.id DESC LIMIT 1)${where}`).bind(...recordBinds).all<Record<string, unknown>>();
-      } catch {
-        // The fallback keeps the page readable while an older local fixture is
-        // being tested before migration 0028 is applied.
-        return await env.DB.prepare(`${base}${joins}${where}`).bind(...recordBinds).all<Record<string, unknown>>();
       }
+      return await env.DB.prepare(`${base}${joins}${where}`).bind(...recordBinds).all<Record<string, unknown>>();
     })() : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
     (async () => {
       try { return await env.DB.prepare('SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_scope,rule_type,sort_order,id').all<Record<string, unknown>>(); }
