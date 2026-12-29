@@ -16,12 +16,18 @@ export interface CommentRunnerScan {
 }
 export interface CommentRunnerCursor {
   schemaVersion: 1; runnerVersion?: 1; pageUrl: string; lastCommentKey?: string;
-  newestPostedAt?: string; updatedAt?: string; scan?: CommentRunnerScan;
+  newestPostedAt?: string; updatedAt?: string; scan?: CommentRunnerScan; reconciliation?: CommentReconciliation;
+}
+export interface CommentReconciliation {
+  version: 1; state: 'pending' | 'scanning' | 'blocked'; nextDueAt: string;
+  cycleStartedAt?: string; retentionCutoff?: string; lastTraversalEndedAt?: string; coverageGapBefore?: string;
+  scan?: { page: number; lastId?: string; lastTop?: number; offset: number; anchorKey?: string; restartCount?: number };
 }
 interface Target { sourceId: number; columnId: number }
 interface ContextRow extends Target {
   listUrl: string; baseUrl: string; cursorJson: string | null;
   rulesJson: string | null; rulesVersion: number | null; lastRunId: string | null; lastRunStatus: string | null;
+  syncStatus: string | null;
 }
 interface Issue { issueNo: number; epoch: number }
 interface RunRow {
@@ -31,8 +37,11 @@ interface RunRow {
 interface Lease {
   runId: string; sourceId: number; columnId: number; slotKey: string; startedAt: string;
   issueNo: number; epoch: number; rulesVersion: number; listUrl: string;
+  reconciliationStartedAt?: string; reconciliationRetentionCutoff?: string; currentRetentionCutoff?: string;
+  headStatus?: 'idle' | 'backoff' | 'error'; cursorHash?: string;
 }
 const LEASE_MS = 600_000;
+const RECONCILIATION_INTERVAL_MS = 15 * 60_000;
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_COMMENTS = 50;
@@ -176,17 +185,21 @@ async function verifyLease(secret: string, token: unknown): Promise<Lease> {
 }
 function slot(value: unknown, trigger?: Trigger): string {
   const s = stringValue(value, 120, 'invalid_slot');
-  const manual = /^comments:manual:(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.test(s);
-  const scheduled = /^comments:slot:\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(s) &&
-    Number.isFinite(Date.parse(s.slice('comments:slot:'.length)));
+  const base = baseSlot(s);
+  const manual = /^comments:manual:(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.test(base);
+  const timestamp = base.slice('comments:slot:'.length);
+  const scheduled = /^comments:slot:\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(base) &&
+    Number.isFinite(Date.parse(timestamp)) && new Date(timestamp).toISOString() === timestamp;
   if ((!manual && !scheduled) || (trigger === 'manual' && !manual) || (trigger === 'scheduled' && !scheduled)) fail(400, 'invalid_slot');
   return s;
 }
+function baseSlot(slotKey: string): string { return slotKey.endsWith(':reconcile') ? slotKey.slice(0, -':reconcile'.length) : slotKey; }
+function isReconciliationSlot(slotKey: string): boolean { return slotKey.endsWith(':reconcile'); }
 function requireCurrentScheduledSlot(slotKey: string): void {
   const now = new Date();
   const recognized = COMMENT_RUNNER_CRONS.some((schedule) => {
     const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', now });
-    return plan.run && plan.key === slotKey;
+    return plan.run && plan.key === baseSlot(slotKey);
   });
   if (!recognized) fail(409, 'slot_expired');
 }
@@ -214,7 +227,7 @@ async function issueState(env: Env): Promise<Issue | null> {
   return row && Number.isSafeInteger(row.issueNo) && row.issueNo > 0 && Number.isSafeInteger(row.epoch) ? row : null;
 }
 async function getContext(env: Env, target: Target): Promise<ContextRow | null> {
-  return await env.DB.prepare("SELECT c.source_id AS sourceId,c.id AS columnId,c.list_url AS listUrl,s.base_url AS baseUrl,st.cursor_json AS cursorJson,r.rules_json AS rulesJson,r.rules_version AS rulesVersion,lr.run_id AS lastRunId,lr.status AS lastRunStatus FROM source_columns c JOIN sources s ON s.id=c.source_id LEFT JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id LEFT JOIN comment_filter_rules r ON r.source_id=c.source_id AND r.column_id=c.id LEFT JOIN comment_sync_runs lr ON lr.run_id=(SELECT x.run_id FROM comment_sync_runs x WHERE x.source_id=c.source_id AND x.column_id=c.id ORDER BY x.started_at DESC,x.rowid DESC LIMIT 1) WHERE c.source_id=? AND c.id=? AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'")
+  return await env.DB.prepare("SELECT c.source_id AS sourceId,c.id AS columnId,c.list_url AS listUrl,s.base_url AS baseUrl,st.cursor_json AS cursorJson,st.status AS syncStatus,r.rules_json AS rulesJson,r.rules_version AS rulesVersion,lr.run_id AS lastRunId,lr.status AS lastRunStatus FROM source_columns c JOIN sources s ON s.id=c.source_id LEFT JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id LEFT JOIN comment_filter_rules r ON r.source_id=c.source_id AND r.column_id=c.id LEFT JOIN comment_sync_runs lr ON lr.run_id=(SELECT x.run_id FROM comment_sync_runs x WHERE x.source_id=c.source_id AND x.column_id=c.id ORDER BY x.started_at DESC,x.rowid DESC LIMIT 1) WHERE c.source_id=? AND c.id=? AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'")
     .bind(target.sourceId, target.columnId).first<ContextRow>();
 }
 function getCursor(row: ContextRow): CommentRunnerCursor | null {
@@ -230,6 +243,107 @@ function getCursor(row: ContextRow): CommentRunnerCursor | null {
       newestPostedAt: typeof cursor.newestPostedAt === 'string' ? cursor.newestPostedAt : undefined,
       scan: { page: 1, offset: 0, legacy: true } };
   return null;
+}
+function isoTime(value: unknown): string {
+  const text = dateString(value);
+  if (new Date(text).toISOString() !== text) fail(400, 'invalid_reconciliation');
+  return text;
+}
+function parseReconciliation(value: unknown): CommentReconciliation {
+  const r = record(value);
+  if (r.version !== 1 || (r.state !== 'pending' && r.state !== 'scanning' && r.state !== 'blocked')) fail(400, 'invalid_reconciliation');
+  const out: CommentReconciliation = { version: 1, state: r.state, nextDueAt: isoTime(r.nextDueAt) };
+  for (const key of ['cycleStartedAt', 'retentionCutoff', 'lastTraversalEndedAt', 'coverageGapBefore'] as const) {
+    if (r[key] != null) out[key] = isoTime(r[key]);
+  }
+  if (r.scan != null) {
+    const s = record(r.scan), page = positive(s.page);
+    if (page > 10000) fail(400, 'invalid_reconciliation_scan');
+    out.scan = { page, offset: nonnegative(s.offset, 10000, 'invalid_reconciliation_scan'),
+      lastId: optionalString(s.lastId, 256, 'invalid_reconciliation_scan'),
+      lastTop: s.lastTop == null ? undefined : nonnegative(s.lastTop, Number.MAX_SAFE_INTEGER, 'invalid_reconciliation_scan'),
+      anchorKey: optionalString(s.anchorKey, 512, 'invalid_reconciliation_scan'),
+      restartCount: s.restartCount == null ? undefined : nonnegative(s.restartCount, 3, 'invalid_reconciliation_scan') };
+    if ((out.scan.offset > 0 && !out.scan.anchorKey) || (page > 1 && !out.scan.lastId)) fail(400, 'invalid_reconciliation_scan');
+  }
+  if ((out.state === 'pending' && (out.scan || out.cycleStartedAt || out.retentionCutoff)) || (out.state === 'scanning' && (!out.scan || !out.cycleStartedAt)) ||
+      (out.retentionCutoff && out.cycleStartedAt && out.retentionCutoff > out.cycleStartedAt)) fail(400, 'invalid_reconciliation');
+  return out;
+}
+function reconciliationDue(cursor: CommentRunnerCursor | null, now: number): boolean {
+  if (!cursor?.reconciliation || cursor.scan?.legacy) return false;
+  let r: CommentReconciliation;
+  try { r = parseReconciliation(cursor.reconciliation); } catch { return false; }
+  return r.state !== 'blocked' && Date.parse(r.nextDueAt) <= now &&
+    (!r.lastTraversalEndedAt || Date.parse(r.lastTraversalEndedAt) + RECONCILIATION_INTERVAL_MS <= now);
+}
+function sameReconciliation(a: CommentReconciliation, b: CommentReconciliation): boolean {
+  return JSON.stringify(parseReconciliation(a)) === JSON.stringify(parseReconciliation(b));
+}
+function mergeHeadReconciliation(raw: unknown, prior: CommentRunnerCursor | null, head: CommentRunnerCursor,
+  status: Status, lease: Lease, now: string): CommentRunnerCursor {
+  const priorRec = prior?.reconciliation ? parseReconciliation(prior.reconciliation) : undefined;
+  const proposed = raw == null ? undefined : parseReconciliation(raw);
+  if (proposed && (!priorRec || !sameReconciliation(proposed, priorRec))) {
+    const s = prior?.scan;
+    const migratable = (!priorRec || (s?.legacy && priorRec.state === 'pending' && !priorRec.cycleStartedAt && !priorRec.scan && !priorRec.lastTraversalEndedAt)) &&
+      s && !s.searchingBoundary && (!s.legacy || !prior?.lastCommentKey || s.boundarySeen) &&
+      s.retentionCutoff && s.newestKey && Number.isSafeInteger(s.page) && s.page >= 1 && s.page <= 10000 &&
+      Number.isSafeInteger(s.offset) && s.offset >= 0 && s.offset <= 10000 && lease.currentRetentionCutoff;
+    if (!migratable || !s || !prior || !lease.currentRetentionCutoff || proposed.state !== 'scanning') fail(400, 'invalid_reconciliation_migration');
+    const oldCutoff = isoTime(s.retentionCutoff);
+    if (oldCutoff > lease.startedAt) fail(400, 'invalid_reconciliation_migration');
+    stringValue(s.newestKey, 512, 'invalid_reconciliation_migration');
+    const gap = oldCutoff < lease.currentRetentionCutoff && (!priorRec?.coverageGapBefore || priorRec.coverageGapBefore < lease.currentRetentionCutoff)
+      ? lease.currentRetentionCutoff : priorRec?.coverageGapBefore;
+    const expected: CommentReconciliation = { version: 1, state: 'scanning', nextDueAt: lease.startedAt,
+      cycleStartedAt: lease.startedAt, retentionCutoff: lease.currentRetentionCutoff,
+      ...(gap ? { coverageGapBefore: gap } : {}),
+      // Historical pagination may have skipped pages. Only a fresh traversal
+      // from page one can establish coverage of the current retention window.
+      scan: { page: 1, offset: 0, restartCount: 0 } };
+    if (!sameReconciliation(proposed, expected) || (status === 'partial' && head.lastCommentKey !== s.newestKey))
+      fail(400, 'invalid_reconciliation_migration');
+    // Migration may transfer a checkpoint, but cannot advance an existing due gate.
+    head.reconciliation = { ...expected, nextDueAt: priorRec && priorRec.nextDueAt > expected.nextDueAt
+      ? priorRec.nextDueAt : expected.nextDueAt };
+  } else if (priorRec) head.reconciliation = priorRec;
+  else if (status === 'completed') head.reconciliation = { version: 1, state: 'pending',
+    nextDueAt: new Date(Date.parse(now) + RECONCILIATION_INTERVAL_MS).toISOString() };
+  return head;
+}
+function mergeReconciliation(raw: unknown, prior: CommentRunnerCursor | null, status: Status, lease: Lease, now: string): CommentRunnerCursor {
+  if (!prior || !reconciliationDue(prior, Date.parse(lease.startedAt)) || !lease.reconciliationStartedAt)
+    fail(409, 'reconciliation_not_due');
+  const previous = parseReconciliation(prior.reconciliation), next = parseReconciliation(raw);
+  if ((status === 'partial' && next.state !== 'scanning') || (status === 'completed' && next.state === 'scanning'))
+    fail(400, 'invalid_reconciliation_status');
+  if ((next.state === 'pending' && !lease.reconciliationRetentionCutoff) ||
+      (next.state === 'scanning' && (!lease.reconciliationRetentionCutoff || next.cycleStartedAt !== lease.reconciliationStartedAt ||
+       next.retentionCutoff !== lease.reconciliationRetentionCutoff))) fail(400, 'invalid_reconciliation_cycle');
+  if (next.state === 'blocked' && next.scan && (!previous.scan ||
+      JSON.stringify(next.scan) !== JSON.stringify(previous.scan))) fail(400, 'invalid_reconciliation_scan');
+  if (next.state === 'scanning' && previous.scan && next.scan &&
+      ((next.scan.restartCount ?? 0) < (previous.scan.restartCount ?? 0) ||
+       ((next.scan.restartCount ?? 0) === (previous.scan.restartCount ?? 0) &&
+        (next.scan.page < previous.scan.page || (next.scan.page === previous.scan.page && next.scan.offset <= previous.scan.offset)))))
+    fail(400, 'reconciliation_no_progress');
+  const gap = next.coverageGapBefore ?? previous.coverageGapBefore;
+  const gapLimit = lease.currentRetentionCutoff ?? lease.reconciliationRetentionCutoff;
+  if (gap && ((previous.coverageGapBefore && gap < previous.coverageGapBefore) ||
+      (gap !== previous.coverageGapBefore && (!gapLimit || gap > gapLimit)))) fail(400, 'invalid_reconciliation_gap');
+  const reconciliation: CommentReconciliation = { version: 1, state: next.state,
+    nextDueAt: new Date(Date.parse(now) + RECONCILIATION_INTERVAL_MS).toISOString(),
+    ...(previous.lastTraversalEndedAt ? { lastTraversalEndedAt: previous.lastTraversalEndedAt } : {}),
+    ...(gap ? { coverageGapBefore: gap } : {}) };
+  if (next.state === 'pending') reconciliation.lastTraversalEndedAt = now;
+  else {
+    if (lease.reconciliationStartedAt) reconciliation.cycleStartedAt = lease.reconciliationStartedAt;
+    if (lease.reconciliationRetentionCutoff) reconciliation.retentionCutoff = lease.reconciliationRetentionCutoff;
+    const scan = next.state === 'blocked' ? previous.scan : next.scan;
+    if (scan) reconciliation.scan = scan;
+  }
+  return { ...prior, reconciliation };
 }
 
 /** Bound migration to the configured retention window when it is enabled.
@@ -259,6 +373,16 @@ async function preflight(env: Env, body: Record<string, unknown>, trigger: Trigg
   if (!await issueState(env)) fail(409, 'current_issue_unconfirmed');
   const key = 'cr:' + await hash(slotKey) + ':';
   const now = new Date().toISOString(), stale = new Date(Date.now() - LEASE_MS).toISOString();
+  if (isReconciliationSlot(slotKey)) {
+    const json = "CASE WHEN json_valid(st.cursor_json) THEN st.cursor_json ELSE '{}' END";
+    const rows = await env.DB.prepare("SELECT c.source_id AS sourceId,c.id AS columnId,c.list_url AS listUrl,s.base_url AS baseUrl,st.cursor_json AS cursorJson FROM source_columns c JOIN sources s ON s.id=c.source_id JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id WHERE c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved' AND st.status!='paused' AND (st.status!='running' OR st.updated_at<?) AND json_extract(" + json + ",'$.reconciliation.version')=1 AND json_extract(" + json + ",'$.reconciliation.state') IN ('pending','scanning') AND json_extract(" + json + ",'$.reconciliation.nextDueAt')<=? AND COALESCE(json_extract(" + json + ",'$.scan.legacy'),0)!=1 AND (? IS NULL OR (c.source_id=? AND c.id=?)) AND NOT EXISTS (SELECT 1 FROM comment_sync_runs r WHERE r.run_id=? || c.source_id || ':' || c.id) ORDER BY c.source_id,c.id LIMIT 101")
+      .bind(stale, now, target?.sourceId ?? null, target?.sourceId ?? null, target?.columnId ?? null, key)
+      .all<Target & { listUrl: string; baseUrl: string; cursorJson: string }>();
+    const due = (rows.results ?? []).filter((r) => reconciliationDue(parseObject(r.cursorJson) as unknown as CommentRunnerCursor, Date.parse(now)));
+    if (due.some((r) => !sourcePage(r.baseUrl, r.listUrl))) fail(422, 'unsupported_comment_source');
+    const targets = due.slice(0, 100).map(({ sourceId, columnId }) => ({ sourceId, columnId }));
+    return reply({ ok: true, enabled: true, hasWork: targets.length > 0, targets });
+  }
   const rows = await env.DB.prepare("SELECT c.source_id AS sourceId,c.id AS columnId,c.list_url AS listUrl,s.base_url AS baseUrl FROM source_columns c JOIN sources s ON s.id=c.source_id LEFT JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id WHERE c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved' AND (st.status IS NULL OR (st.status!='paused' AND (st.status!='running' OR st.updated_at<?) AND (?='manual' OR (COALESCE(st.last_error,'') NOT IN ('comment_legacy_key_invalid','comment_legacy_scope_missing','comment_legacy_search_limit','comment_legacy_key_not_stored','comment_legacy_source_boundary_missing','comment_legacy_collection_limit','comment_legacy_retention_unverified','comment_resume_anchor_missing','comment_flat_page_limit_exceeded','comment_response_limit_exceeded') AND (st.next_run_at IS NULL OR st.next_run_at<=?))))) AND (? IS NULL OR (c.source_id=? AND c.id=?)) AND NOT EXISTS (SELECT 1 FROM comment_sync_runs r WHERE r.run_id=? || c.source_id || ':' || c.id) ORDER BY c.source_id,c.id LIMIT 101")
     .bind(stale, trigger, now, target?.sourceId ?? null, target?.sourceId ?? null, target?.columnId ?? null, key)
     .all<Target & { listUrl: string; baseUrl: string }>();
@@ -276,8 +400,15 @@ async function claim(env: Env, secret: string, body: Record<string, unknown>, tr
   const issue = await issueState(env);
   if (!issue) fail(409, 'current_issue_unconfirmed');
   const cursor = getCursor(context);
-  const cutoff = await legacyRetentionCutoff(env, cursor);
-  if (cursor?.scan && !cursor.scan.retentionCutoff && cutoff) cursor.scan.retentionCutoff = cutoff;
+  const reconcile = isReconciliationSlot(slotKey);
+  if (reconcile && !reconciliationDue(cursor, Date.now())) return reply({ ok: true, enabled: true, claims: [] });
+  const cutoff = await legacyRetentionCutoff(env, null);
+  const reconciliationRetentionCutoff = reconcile
+    ? cursor?.reconciliation?.state === 'scanning' ? cursor.reconciliation.retentionCutoff : cutoff
+    : undefined;
+  if (!reconcile && cursor?.scan && !cursor.scan.retentionCutoff && cutoff) {
+    cursor.scan.retentionCutoff = cursor.updatedAt ? await legacyRetentionCutoff(env, cursor) ?? cutoff : cutoff;
+  }
   const runId = await runKey(slotKey, target);
   const now = new Date().toISOString(), stale = new Date(Date.now() - LEASE_MS).toISOString();
   const { sourceId, columnId } = target;
@@ -287,19 +418,25 @@ async function claim(env: Env, secret: string, body: Record<string, unknown>, tr
       .bind(now, sourceId, columnId, sourceId, columnId, stale),
     env.DB.prepare("UPDATE comment_sync_state SET status='idle',last_error='stale_run_recovered',next_run_at=NULL,backoff_seconds=0,updated_at=? WHERE source_id=? AND column_id=? AND status='running' AND updated_at<?")
       .bind(now, sourceId, columnId, stale),
-    env.DB.prepare("INSERT INTO comment_sync_runs(run_id,source_id,column_id,status,started_at) SELECT ?,?,?,'running',? FROM comment_sync_state st JOIN source_columns c ON c.id=st.column_id AND c.source_id=st.source_id JOIN sources s ON s.id=c.source_id WHERE st.source_id=? AND st.column_id=? AND st.status NOT IN ('running','paused') AND (?='manual' OR (COALESCE(st.last_error,'') NOT IN ('comment_legacy_key_invalid','comment_legacy_scope_missing','comment_legacy_search_limit','comment_legacy_key_not_stored','comment_legacy_source_boundary_missing','comment_legacy_collection_limit','comment_legacy_retention_unverified','comment_resume_anchor_missing','comment_flat_page_limit_exceeded','comment_response_limit_exceeded') AND (st.next_run_at IS NULL OR st.next_run_at<=?))) AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved' AND c.list_url=? AND st.cursor_json=COALESCE(?,'{}') ON CONFLICT(run_id) DO NOTHING")
-      .bind(runId, sourceId, columnId, now, sourceId, columnId, trigger, now, context.listUrl, context.cursorJson),
-    env.DB.prepare("UPDATE comment_sync_state SET status='running',updated_at=?,last_error=NULL,cursor_json=? WHERE source_id=? AND column_id=? AND changes()=1 AND EXISTS(SELECT 1 FROM comment_sync_runs WHERE run_id=? AND status='running' AND started_at=?)")
-      .bind(now, JSON.stringify(cursor ?? {}), sourceId, columnId, runId, now),
+    env.DB.prepare("INSERT INTO comment_sync_runs(run_id,source_id,column_id,status,started_at) SELECT ?,?,?,'running',? FROM comment_sync_state st JOIN source_columns c ON c.id=st.column_id AND c.source_id=st.source_id JOIN sources s ON s.id=c.source_id WHERE st.source_id=? AND st.column_id=? AND st.status NOT IN ('running','paused') AND (?=1 OR ?='manual' OR (COALESCE(st.last_error,'') NOT IN ('comment_legacy_key_invalid','comment_legacy_scope_missing','comment_legacy_search_limit','comment_legacy_key_not_stored','comment_legacy_source_boundary_missing','comment_legacy_collection_limit','comment_legacy_retention_unverified','comment_resume_anchor_missing','comment_flat_page_limit_exceeded','comment_response_limit_exceeded') AND (st.next_run_at IS NULL OR st.next_run_at<=?))) AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved' AND c.list_url=? AND st.cursor_json=COALESCE(?,'{}') ON CONFLICT(run_id) DO NOTHING")
+      .bind(runId, sourceId, columnId, now, sourceId, columnId, Number(reconcile), trigger, now, context.listUrl, context.cursorJson),
+    env.DB.prepare("UPDATE comment_sync_state SET status='running',updated_at=?,last_error=CASE WHEN ?=1 THEN last_error ELSE NULL END,cursor_json=? WHERE source_id=? AND column_id=? AND changes()=1 AND EXISTS(SELECT 1 FROM comment_sync_runs WHERE run_id=? AND status='running' AND started_at=?)")
+      .bind(now, Number(reconcile), JSON.stringify(cursor ?? {}), sourceId, columnId, runId, now),
   ]);
   if (results[3].meta.changes !== 1 || results[4].meta.changes !== 1) return reply({ ok: true, enabled: true, claims: [] });
   Object.assign(usage, { runId, sourceId, columnId });
   const lease: Lease = { ...target, runId, slotKey, startedAt: now, issueNo: issue.issueNo, epoch: issue.epoch,
-    rulesVersion: context.rulesVersion ?? 0, listUrl: context.listUrl };
+    rulesVersion: context.rulesVersion ?? 0, listUrl: context.listUrl, cursorHash: await hash(JSON.stringify(cursor ?? {})), currentRetentionCutoff: cutoff,
+    ...(reconcile ? { reconciliationStartedAt: cursor?.reconciliation?.cycleStartedAt ?? now, reconciliationRetentionCutoff,
+      currentRetentionCutoff: cutoff,
+      headStatus: context.syncStatus === 'backoff' || context.syncStatus === 'error' ? context.syncStatus
+        : cursor?.scan ? 'backoff' : 'idle' } : {}) };
   return reply({ ok: true, enabled: true, claims: [{ ...target, runId, leaseToken: await signLease(secret, lease),
     leaseExpiresAt: new Date(Date.parse(now) + LEASE_MS).toISOString(), listUrl: context.listUrl,
     rules: parseObject(context.rulesJson), rulesVersion: lease.rulesVersion, currentIssue: issue.issueNo,
-    cursor, legacyRetentionCutoff: cutoff, maxPages: 3, maxComments: MAX_COMMENTS, timeBudgetSeconds: 25, imageAllowedHosts: imageHosts(env) }] });
+    cursor, legacyRetentionCutoff: cutoff, reconciliationMigrationAt: now,
+    ...(reconcile ? { reconciliationStartedAt: lease.reconciliationStartedAt, reconciliationRetentionCutoff } : {}),
+    maxPages: 3, maxComments: MAX_COMMENTS, timeBudgetSeconds: 25, imageAllowedHosts: imageHosts(env) }] });
 }
 async function getRun(env: Env, lease: Lease): Promise<RunRow | null> {
   return await env.DB.prepare("SELECT run_id AS runId,source_id AS sourceId,column_id AS columnId,status,started_at AS startedAt,discovered_count AS discovered,inserted_count AS inserted,updated_count AS updated FROM comment_sync_runs WHERE run_id=? AND source_id=? AND column_id=?")
@@ -457,10 +594,10 @@ function receipt(run: RunRow): Response {
 }
 // The shared assertion table is empty outside transactions. A failed CHECK
 // rolls back the entire D1 batch, including comment and cursor changes.
-function leaseAssertion(env: Env, lease: Lease, now: string): D1PreparedStatement {
+function leaseAssertion(env: Env, lease: Lease, now: string, cursorJson: string | null): D1PreparedStatement {
   const stale = new Date(Date.parse(now) - LEASE_MS).toISOString();
-  return env.DB.prepare("INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,CASE WHEN EXISTS(SELECT 1 FROM comment_sync_runs r JOIN comment_sync_state st ON st.source_id=r.source_id AND st.column_id=r.column_id JOIN source_columns c ON c.id=r.column_id AND c.source_id=r.source_id JOIN sources s ON s.id=r.source_id WHERE r.run_id=? AND r.source_id=? AND r.column_id=? AND r.status='running' AND r.started_at=? AND st.status='running' AND st.updated_at=? AND st.updated_at>? AND c.is_enabled=1 AND c.column_key='多说评论' AND c.list_url=? AND s.is_enabled=1 AND s.license_status='approved' AND COALESCE((SELECT rules_version FROM comment_filter_rules WHERE source_id=r.source_id AND column_id=r.column_id),0)=? AND EXISTS(SELECT 1 FROM collection_issue_state WHERE lottery_id=? AND status='confirmed' AND issue_no=? AND issue_epoch=?)) THEN 1 ELSE 0 END)")
-    .bind(lease.runId, lease.sourceId, lease.columnId, lease.startedAt, lease.startedAt, stale, lease.listUrl,
+  return env.DB.prepare("INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,CASE WHEN EXISTS(SELECT 1 FROM comment_sync_runs r JOIN comment_sync_state st ON st.source_id=r.source_id AND st.column_id=r.column_id JOIN source_columns c ON c.id=r.column_id AND c.source_id=r.source_id JOIN sources s ON s.id=r.source_id WHERE r.run_id=? AND r.source_id=? AND r.column_id=? AND r.status='running' AND r.started_at=? AND st.status='running' AND st.updated_at=? AND st.updated_at>? AND st.cursor_json IS ? AND c.is_enabled=1 AND c.column_key='多说评论' AND c.list_url=? AND s.is_enabled=1 AND s.license_status='approved' AND COALESCE((SELECT rules_version FROM comment_filter_rules WHERE source_id=r.source_id AND column_id=r.column_id),0)=? AND EXISTS(SELECT 1 FROM collection_issue_state WHERE lottery_id=? AND status='confirmed' AND issue_no=? AND issue_epoch=?)) THEN 1 ELSE 0 END)")
+    .bind(lease.runId, lease.sourceId, lease.columnId, lease.startedAt, lease.startedAt, stale, cursorJson, lease.listUrl,
       lease.rulesVersion, LOTTERY_ID, lease.issueNo, lease.epoch);
 }
 
@@ -476,10 +613,20 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>, u
   const context = await getContext(env, lease), issue = await issueState(env);
   if (!context || context.listUrl !== lease.listUrl || (context.rulesVersion ?? 0) !== lease.rulesVersion ||
       !issue || issue.issueNo !== lease.issueNo || issue.epoch !== lease.epoch) fail(409, 'context_changed');
+  if (lease.cursorHash && await hash(context.cursorJson ?? '') !== lease.cursorHash) fail(409, 'cursor_changed');
   const now = new Date().toISOString();
-  const cursor = parseCursor(body.cursor, lease, status, now), stats = record(body.statistics);
-  if (status === 'partial' && getCursor(context)?.scan?.legacy && !cursor.scan?.legacy) fail(400, 'legacy_scan_marker_required');
-  if (status === 'partial' && (cursor.scan?.restartCount ?? 0) < (getCursor(context)?.scan?.restartCount ?? 0)) {
+  const priorCursor = getCursor(context), reconcile = isReconciliationSlot(lease.slotKey), inputCursor = record(body.cursor);
+  if (inputCursor.schemaVersion !== 1 || inputCursor.pageUrl !== lease.listUrl) fail(400, 'invalid_cursor');
+  const cursor = reconcile
+    ? mergeReconciliation(inputCursor.reconciliation, priorCursor, status, lease, now)
+    : mergeHeadReconciliation(inputCursor.reconciliation, priorCursor, parseCursor(inputCursor, lease, status, now), status, lease, now);
+  const stats = record(body.statistics);
+  const migrated = !reconcile && cursor.reconciliation?.state === 'scanning' && priorCursor?.reconciliation?.state !== 'scanning';
+  if (!reconcile && status === 'completed' && priorCursor?.scan?.legacy &&
+      (priorCursor.scan.searchingBoundary || (priorCursor.lastCommentKey ? !priorCursor.scan.boundarySeen : !priorCursor.scan.retentionCutoff)))
+    fail(400, 'legacy_boundary_proof_required');
+  if (!reconcile && !migrated && status === 'partial' && priorCursor?.scan?.legacy && !cursor.scan?.legacy) fail(400, 'legacy_scan_marker_required');
+  if (!reconcile && !migrated && status === 'partial' && (cursor.scan?.restartCount ?? 0) < (priorCursor?.scan?.restartCount ?? 0)) {
     fail(400, 'scan_restart_count_decreased');
   }
   const pages = nonnegative(stats.pagesScanned, 10000, 'invalid_statistics');
@@ -551,7 +698,7 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>, u
     }
     links.push({ key: item.key, imageId, order: item.order });
   }
-  const statements: D1PreparedStatement[] = [leaseAssertion(env, lease, new Date().toISOString())];
+  const statements: D1PreparedStatement[] = [leaseAssertion(env, lease, new Date().toISOString(), context.cursorJson)];
   // D1 permits 100 bound parameters per statement. Group five 18-column
   // rows at a time and avoid even an attempted insert for unchanged comments.
   for (let i = 0; i < changed.length; i += 5) {
@@ -582,9 +729,16 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>, u
       ") INSERT OR IGNORE INTO comment_images(comment_id,image_id,sort_order) SELECT c.id,refs.i,refs.o FROM refs JOIN collection_comments c ON c.comment_key=refs.k WHERE c.source_id=? AND c.column_id=?")
       .bind(...group.flatMap((link) => [link.key, link.imageId, link.order]), lease.sourceId, lease.columnId));
   }
-  const next = status === 'partial' ? new Date(Date.parse(now) + 60_000).toISOString() : null;
-  statements.push(env.DB.prepare("UPDATE comment_sync_state SET cursor_json=?,status=?,last_success_at=CASE WHEN ?='completed' THEN ? ELSE last_success_at END,next_run_at=?,backoff_seconds=0,last_error=NULL,updated_at=? WHERE source_id=? AND column_id=?")
-    .bind(JSON.stringify(cursor), status === 'completed' ? 'idle' : 'backoff', status, now, next, now, lease.sourceId, lease.columnId));
+  if (reconcile) {
+    // The shared running flag is a lease. Restore the head's status and leave
+    // its success, retry, error and checkpoint fields untouched.
+    statements.push(env.DB.prepare("UPDATE comment_sync_state SET cursor_json=?,status=?,updated_at=? WHERE source_id=? AND column_id=?")
+      .bind(JSON.stringify(cursor), lease.headStatus ?? 'idle', now, lease.sourceId, lease.columnId));
+  } else {
+    const next = status === 'partial' ? new Date(Date.parse(now) + 60_000).toISOString() : null;
+    statements.push(env.DB.prepare("UPDATE comment_sync_state SET cursor_json=?,status=?,last_success_at=CASE WHEN ?='completed' THEN ? ELSE last_success_at END,next_run_at=?,backoff_seconds=0,last_error=NULL,updated_at=? WHERE source_id=? AND column_id=?")
+      .bind(JSON.stringify(cursor), status === 'completed' ? 'idle' : 'backoff', status, now, next, now, lease.sourceId, lease.columnId));
+  }
   statements.push(env.DB.prepare("UPDATE comment_sync_runs SET status=?,pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=0,last_error=NULL,finished_at=? WHERE run_id=? AND status='running'")
     .bind(status, pages, discovered, inserted, updated, links.length, stored.size, now, lease.runId));
   statements.push(env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'));
@@ -609,12 +763,16 @@ async function failRun(env: Env, secret: string, body: Record<string, unknown>, 
     .bind(lease.sourceId, lease.columnId).first<{ seconds: number }>();
   const seconds = nextCommentBackoffSeconds(state?.seconds ?? 0);
   const guard = "EXISTS(SELECT 1 FROM comment_sync_runs r JOIN comment_sync_state st ON st.source_id=r.source_id AND st.column_id=r.column_id WHERE r.run_id=? AND r.status='running' AND r.started_at=? AND st.status='running' AND st.updated_at=?)";
+  const release = isReconciliationSlot(lease.slotKey)
+    ? env.DB.prepare("UPDATE comment_sync_state SET status=?,updated_at=? WHERE source_id=? AND column_id=?")
+      .bind(lease.headStatus ?? 'idle', now, lease.sourceId, lease.columnId)
+    : env.DB.prepare("UPDATE comment_sync_state SET status='backoff',last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?")
+      .bind(safeError, seconds, new Date(Date.parse(now) + seconds * 1000).toISOString(), now, lease.sourceId, lease.columnId);
   try {
     await env.DB.batch([
       env.DB.prepare("INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,CASE WHEN " + guard + " THEN 1 ELSE 0 END)")
         .bind(lease.runId, lease.startedAt, lease.startedAt),
-      env.DB.prepare("UPDATE comment_sync_state SET status='backoff',last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?")
-        .bind(safeError, seconds, new Date(Date.parse(now) + seconds * 1000).toISOString(), now, lease.sourceId, lease.columnId),
+      release,
       env.DB.prepare("UPDATE comment_sync_runs SET status='failed',last_error=?,finished_at=? WHERE run_id=? AND status='running'").bind(safeError, now, lease.runId),
       env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'),
     ]);

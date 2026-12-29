@@ -26,6 +26,27 @@ export interface CommentCursor {
   newestPostedAt?: string;
   updatedAt?: string;
   scan?: CommentScan;
+  reconciliation?: CommentReconciliation;
+}
+
+export interface ReconciliationScan {
+  page: number;
+  lastId?: string;
+  lastTop?: number;
+  offset: number;
+  anchorKey?: string;
+  restartCount?: number;
+}
+
+export interface CommentReconciliation {
+  version: 1;
+  state: 'pending' | 'scanning' | 'blocked';
+  nextDueAt: string;
+  cycleStartedAt?: string;
+  retentionCutoff?: string;
+  lastTraversalEndedAt?: string;
+  coverageGapBefore?: string;
+  scan?: ReconciliationScan;
 }
 
 export interface ScanOptions {
@@ -41,6 +62,11 @@ export interface ScanOptions {
   prepareComment?: (comment: RunnerComment) => Promise<boolean>;
   lookupKnown?: (keys: string[]) => Promise<Map<string, KnownComment>>;
   readPage: (page: number, lastId?: string, lastTop?: number) => Promise<RunnerCommentPage>;
+  /** Internal traversal mode. The default preserves the old scanner contract. */
+  phase?: 'head' | 'reconcile';
+  reconciliationStartedAt?: string;
+  reconciliationRetentionCutoff?: string;
+  reconciliationMigrationAt?: string;
 }
 
 // A migration must never turn a missing watermark into an unbounded history import.
@@ -51,6 +77,11 @@ const RETENTION_SCAN_MAX_PAGES = 100;
 const MAX_EXAMINED_PER_RUN = 250;
 const LOOKUP_CHUNK_SIZE = 50;
 const MAX_ANCHOR_RESTARTS = 3;
+const RECONCILIATION_INTERVAL_MS = 15 * 60_000;
+const MAX_TRAVERSAL_PAGES = 10_000;
+// The cursor stores a restart count, not a cumulative page count. Reserve
+// one quarter of the global budget per attempt whenever a restart is used.
+const RESTARTED_TRAVERSAL_PAGES = Math.floor(MAX_TRAVERSAL_PAGES / (MAX_ANCHOR_RESTARTS + 1));
 
 function validBoundary(key: string | undefined): key is string {
   return typeof key === 'string' && (/^native:[A-Za-z0-9_.:-]{1,200}$/.test(key) || /^fingerprint:[a-f0-9]{64}$/.test(key));
@@ -70,6 +101,7 @@ export interface ScanResult {
   comments: RunnerComment[];
   cursor: CommentCursor;
   statistics: { pagesScanned: number; discovered: number; deduplicated: number };
+  limitReached?: true;
 }
 
 function validateCursor(cursor: CommentCursor | null, listUrl: string): void {
@@ -139,9 +171,15 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       throw new Error('comment_legacy_key_not_stored');
     }
   }
-  const pageLimit = retentionTime !== undefined ? RETENTION_SCAN_MAX_PAGES
+  const pageLimit = options.phase === 'reconcile' && scan.restartCount ? RESTARTED_TRAVERSAL_PAGES
+    : options.phase === 'reconcile' || (options.phase === 'head' && !legacy) ? MAX_TRAVERSAL_PAGES
+    : retentionTime !== undefined ? RETENTION_SCAN_MAX_PAGES
     : scan.boundaryPage ? Math.min(10000, scan.boundaryPage + LEGACY_MAX_PAGES) : LEGACY_MAX_PAGES;
   if (!scan.searchingBoundary && scan.page > pageLimit) {
+    if (options.phase === 'reconcile') {
+      return { status: 'partial', comments: [], statistics: { pagesScanned: 0, discovered: 0, deduplicated: 0 },
+        cursor: { ...cursor!, scan }, limitReached: true };
+    }
     throw new Error(legacy ? 'comment_legacy_collection_limit' : 'comment_resume_anchor_missing');
   }
   const comments: RunnerComment[] = [];
@@ -176,6 +214,8 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     statistics.pagesScanned += 1;
     if (page.page !== scan.page) throw new Error('unexpected_comment_page');
     if (page.comments.length > MAX_FLAT_COMMENT_PAGE) throw new Error('comment_flat_page_limit_exceeded');
+    const headBoundaryOnPage = options.phase === 'head' && !legacy && boundary !== undefined
+      && page.comments.some((comment) => runnerCommentKey(comment) === boundary);
     if (scan.searchingBoundary) {
       if (page.comments.some((comment) => runnerCommentKey(comment) === legacyBoundary)) {
         scan = { page: 1, offset: 0, legacy: true, boundaryPage: page.page, retentionCutoff: scan.retentionCutoff,
@@ -204,7 +244,11 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
         const restartCount = scan.restartCount ?? 0;
         // Replaying the head is safe only with storage lookup for deduplication.
         // Persist the count even if this invocation has exhausted its page budget.
-        if (!options.lookupKnown || restartCount >= MAX_ANCHOR_RESTARTS) throw new Error('comment_resume_anchor_missing');
+        if (!options.lookupKnown || restartCount >= MAX_ANCHOR_RESTARTS
+          || (options.phase === 'reconcile' && scan.page > RESTARTED_TRAVERSAL_PAGES)) {
+          if (options.phase === 'reconcile') return { ...finish('partial'), limitReached: true };
+          throw new Error('comment_resume_anchor_missing');
+        }
         scan = { page: 1, offset: 0, ...(legacy ? { legacy: true as const } : {}),
           boundaryPage: scan.boundaryPage, retentionCutoff: scan.retentionCutoff, restartCount: restartCount + 1 };
         progress = true;
@@ -258,7 +302,7 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
         if (!comments.length) throw new Error('comment_image_budget_exceeded');
         return finish('partial');
       }
-      if (!expired && !scan.newestKey) {
+      if ((!expired || (options.phase === 'head' && !boundary && !cursor?.scan)) && !scan.newestKey) {
         scan.newestKey = key;
         scan.newestPostedAt = comment.postedAt;
       }
@@ -279,14 +323,28 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       // retention window, older retained records may still be missing. Continue
       // to the source end unless coverage of the whole window can be proved.
       // Replies are flattened beneath older parents, so the saved key does not prove coverage when retention is enabled.
-      if (key === boundary && retentionTime === undefined) return finish('completed');
+      if (!options.phase && key === boundary && retentionTime === undefined) return finish('completed');
+    }
+    // Persist legacy boundary proof before a head completion. The Worker can
+    // then verify the transition against the previously committed cursor.
+    if (options.phase === 'head' && legacy && legacyBoundary && scan.boundarySeen) {
+      if (!cursor?.scan?.boundarySeen) return finish('partial');
+      if (retentionTime === undefined) return finish('completed');
+    }
+    // Finish the boundary page, including replies following the saved key.
+    if (headBoundaryOnPage || (options.phase === 'head' && !boundary && !cursor?.scan && scan.newestKey)) {
+      return finish('completed');
     }
     progress = true;
     if (!page.hasNext) {
+      if (options.phase === 'head' && !legacy && boundary) throw new Error('comment_head_boundary_missing');
       if (legacy && (retentionTime === undefined || (legacyBoundary && !scan.boundarySeen))) throw new Error('comment_legacy_source_boundary_missing');
       return finish('completed');
     }
-    if (scan.page >= pageLimit) throw new Error(legacy ? 'comment_legacy_collection_limit' : 'comment_resume_anchor_missing');
+    if (scan.page >= pageLimit) {
+      if (options.phase === 'reconcile') return { ...finish('partial'), limitReached: true };
+      throw new Error(legacy ? 'comment_legacy_collection_limit' : 'comment_resume_anchor_missing');
+    }
     if (!page.nextLastId || scan.page >= 10000) throw new Error('missing_comment_page_anchor');
     scan = {
       page: scan.page + 1, lastId: page.nextLastId, lastTop: page.nextLastTop, offset: 0,
@@ -298,4 +356,103 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     if (examined >= examinedLimit || comments.length >= options.maxComments || imageUrls.size >= 10) return finish('partial');
   }
   return finish('partial');
+}
+
+function validIso(value: string | undefined, now: number): value is string {
+  if (!value) return false;
+  const time = Date.parse(value);
+  return Number.isFinite(time) && time <= now && new Date(time).toISOString() === value;
+}
+
+function reconciliationPosition(scan: CommentScan): ReconciliationScan {
+  return { page: scan.page, lastId: scan.lastId, lastTop: scan.lastTop, offset: scan.offset,
+    anchorKey: scan.anchorKey, restartCount: scan.restartCount };
+}
+
+/** Start a fresh traversal because historical pagination may have skipped pages. */
+function migrateTraversal(cursor: CommentCursor | null, migrationAt: string | undefined,
+  currentCutoff: string | undefined, now: number): CommentCursor | null {
+  const scan = cursor?.scan;
+  const prior = cursor?.reconciliation;
+  if (!cursor || !scan || !validIso(migrationAt, now) || !validIso(currentCutoff, now)
+    || !validIso(scan.retentionCutoff, now) || !validBoundary(scan.newestKey)
+    || scan.searchingBoundary || (scan.legacy && cursor.lastCommentKey && !scan.boundarySeen)
+    || (prior && (prior.state !== 'pending' || prior.scan || prior.cycleStartedAt || prior.lastTraversalEndedAt))
+    || (prior && !scan.legacy)
+    || !Number.isSafeInteger(scan.page) || scan.page < 1 || scan.page > MAX_TRAVERSAL_PAGES
+    || !Number.isSafeInteger(scan.offset) || scan.offset < 0 || scan.offset > MAX_FLAT_COMMENT_PAGE
+    || (scan.offset > 0 && !validBoundary(scan.anchorKey))
+    || (scan.page > 1 && (!scan.lastId || scan.lastId.length > 256))
+    || (scan.restartCount !== undefined && (!Number.isSafeInteger(scan.restartCount)
+      || scan.restartCount < 0 || scan.restartCount > MAX_ANCHOR_RESTARTS))) return cursor;
+  const gap = scan.retentionCutoff < currentCutoff
+    ? (prior?.coverageGapBefore && prior.coverageGapBefore > currentCutoff ? prior.coverageGapBefore : currentCutoff)
+    : prior?.coverageGapBefore;
+  return { schemaVersion: 1, runnerVersion: 1, pageUrl: cursor.pageUrl,
+    lastCommentKey: scan.newestKey, newestPostedAt: scan.newestPostedAt, updatedAt: cursor.updatedAt,
+    reconciliation: { version: 1, state: 'scanning', nextDueAt: migrationAt,
+      cycleStartedAt: migrationAt, retentionCutoff: currentCutoff,
+      ...(gap ? { coverageGapBefore: gap } : {}),
+      scan: { page: 1, offset: 0, restartCount: 0 } } };
+}
+
+/** Head and reconciliation checkpoints are independent. Never promote a deep watermark. */
+export async function scanRunnerHeadComments(options: ScanOptions): Promise<ScanResult> {
+  const now = options.now ?? Date.now;
+  const cursor = migrateTraversal(options.cursor, options.reconciliationMigrationAt, options.legacyRetentionCutoff, now());
+  const result = await scanRunnerComments({ ...options, cursor, phase: 'head' });
+  if (cursor?.reconciliation) result.cursor.reconciliation = cursor.reconciliation;
+  return result;
+}
+
+/** One bounded deep slice. An observed source end is a traversal end, not full coverage. */
+export async function scanRunnerReconciliation(options: ScanOptions): Promise<ScanResult> {
+  const now = options.now ?? Date.now;
+  const time = now();
+  const cursor = options.cursor;
+  validateCursor(cursor, options.listUrl);
+  const previous = cursor?.reconciliation;
+  if (!cursor || !previous || previous.version !== 1 || (previous.state !== 'pending' && previous.state !== 'scanning')
+    || !Number.isFinite(Date.parse(previous.nextDueAt)) || Date.parse(previous.nextDueAt) > time) {
+    throw new Error('comment_reconciliation_not_due');
+  }
+  const nextDueAt = () => new Date(now() + RECONCILIATION_INTERVAL_MS).toISOString();
+  const blocked = (reconciliation: CommentReconciliation): ScanResult => ({
+    status: 'completed', comments: [], statistics: { pagesScanned: 0, discovered: 0, deduplicated: 0 },
+    cursor: { ...cursor, reconciliation: { ...reconciliation, state: 'blocked', nextDueAt: nextDueAt() } },
+  });
+  const current = options.legacyRetentionCutoff;
+  const cutoff = previous.retentionCutoff ?? options.reconciliationRetentionCutoff;
+  const started = previous.cycleStartedAt ?? options.reconciliationStartedAt;
+  // Without a current retention policy, a deep sweep could import all history.
+  if (!validIso(current, time) || !validIso(cutoff, time) || !validIso(started, time)
+    || cutoff !== options.reconciliationRetentionCutoff || started !== options.reconciliationStartedAt
+    || Date.parse(current) < Date.parse(cutoff)
+    || (previous.state === 'scanning' && (!previous.scan || !previous.cycleStartedAt || !previous.retentionCutoff))
+    || (previous.state === 'pending' && (previous.scan || previous.cycleStartedAt || previous.retentionCutoff))) return blocked(previous);
+  const gap = Date.parse(current) > Date.parse(cutoff)
+    ? [previous.coverageGapBefore, current].filter((value): value is string => validIso(value, time))
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0] : previous.coverageGapBefore;
+  const scan = previous.scan;
+  const traversal: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: options.listUrl,
+    lastCommentKey: 'native:__reconciliation__',
+    scan: scan ? { ...scan, retentionCutoff: cutoff } : { page: 1, offset: 0, retentionCutoff: cutoff } };
+  const result = await scanRunnerComments({ ...options, cursor: traversal, phase: 'reconcile' });
+  const common = { version: 1 as const, nextDueAt: nextDueAt(),
+    ...(previous.lastTraversalEndedAt ? { lastTraversalEndedAt: previous.lastTraversalEndedAt } : {}),
+    ...(gap ? { coverageGapBefore: gap } : {}) };
+  let reconciliation: CommentReconciliation;
+  if (result.status === 'completed') {
+    reconciliation = { ...common, state: 'pending', lastTraversalEndedAt: new Date(now()).toISOString() };
+  } else if (result.limitReached) {
+    reconciliation = { ...previous, state: 'blocked', nextDueAt: nextDueAt(),
+      ...(gap ? { coverageGapBefore: gap } : {}) };
+  } else {
+    const nextScan = result.cursor.scan;
+    if (!nextScan) throw new Error('invalid_comment_scan');
+    reconciliation = { ...common, state: 'scanning',
+      cycleStartedAt: started, retentionCutoff: cutoff, scan: reconciliationPosition(nextScan) };
+  }
+  return { ...result, status: result.limitReached ? 'completed' : result.status,
+    cursor: { ...cursor, reconciliation } };
 }
