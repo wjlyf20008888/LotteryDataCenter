@@ -55,7 +55,8 @@ function compare(page: Page, first: Page) {
 /** One entry discovery, then page 1, cursor page 2, and an optional control.
  * Only numeric metadata and hash-comparison booleans leave this function.
  */
-export async function probeCommentPagination(readText: ReadText) {
+export async function probeCommentPagination(readText: ReadText, depth = 1) {
+  if (!Number.isSafeInteger(depth) || depth < 1 || depth > 3) throw new Error('probe_invalid_depth');
   const entry = await readText(LIST_URL, ENTRY_LIMIT);
   const server = commentServiceCandidates(entry)[0];
   const first = inspectPage(await readText(commentRecordUrl(server, 1), PAGE_LIMIT));
@@ -63,6 +64,7 @@ export async function probeCommentPagination(readText: ReadText) {
     first: Summary;
     cursor?: Summary & ReturnType<typeof compare>;
     control?: Summary & ReturnType<typeof compare> & { tailMatchesCursor: boolean };
+    chain?: Array<Summary & ReturnType<typeof compare> & { previousTailPresent: boolean; tailMatchesControl?: boolean }>;
   } = { first: summary(first, 1) };
   // Never invent a cursor value. Without both fields, the cursor experiment
   // cannot establish the behavior of the requested parameter pair.
@@ -73,6 +75,20 @@ export async function probeCommentPagination(readText: ReadText) {
     const control = inspectPage(await readText(commentRecordUrl(server, 2), PAGE_LIMIT));
     result.control = { ...summary(control, 2), ...compare(control, first),
       tailMatchesCursor: matches(tailHash(control), tailHash(cursor)) };
+  }
+  if (depth > 1 && cursor.tailId && cursor.total > 1) {
+    const chain: NonNullable<typeof result.chain> = [];
+    let previous = cursor;
+    for (let expected = 3; expected <= depth + 1 && previous.tailId && previous.total > 1; expected += 1) {
+      const next = inspectPage(await readText(commentRecordUrl(server, expected, previous.tailId, previous.tailTop), PAGE_LIMIT));
+      const item = { ...summary(next, expected), ...compare(next, first),
+        previousTailPresent: previous.tailId !== undefined && next.hashes.includes(digest(previous.tailId)) };
+      const control = inspectPage(await readText(commentRecordUrl(server, expected), PAGE_LIMIT));
+      chain.push({ ...item, tailMatchesControl: matches(tailHash(next), tailHash(control)) });
+      if (!next.tailId || next.tailId === previous.tailId) break;
+      previous = next;
+    }
+    result.chain = chain;
   }
   return result;
 }
@@ -92,7 +108,7 @@ async function main(): Promise<void> {
   try {
     let requests = 0;
     const result = await probeCommentPagination(async (url, limit) => {
-      if (++requests > 4 || deadline.aborted) throw new Error('probe_budget_exceeded');
+      if (++requests > 8 || deadline.aborted) throw new Error('probe_budget_exceeded');
       const response = await http.request(url, { timeoutMs: 8000, signal: deadline });
       try {
         if (!response.response.ok) {
@@ -101,7 +117,7 @@ async function main(): Promise<void> {
         }
         return await readResponseText(response.response, limit, url);
       } finally { response.release(); }
-    });
+    }, 3);
     process.stdout.write(JSON.stringify(result) + '\n');
     if (result.first.total > 1 && !result.cursor) process.exitCode = 1;
   } finally { await http.close().catch(() => undefined); }

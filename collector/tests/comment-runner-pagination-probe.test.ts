@@ -66,3 +66,14 @@ test('invalid payloads fail without including source data in errors', async () =
     (error: unknown) => error instanceof Error && error.message === 'probe_invalid_jsonp');
   assert.equal(f.calls.length, 2);
 });
+
+test('bounded cursor chain compares logical pages to unanchored controls without exposing IDs', async () => {
+  const f = fixture([jsonp(1, ['a', 'b'], 5), jsonp(1, ['c', 'd'], 4), jsonp(2, ['c', 'd'], 5),
+    jsonp(2, ['e', 'f'], 3), jsonp(3, ['e', 'f'], 5), jsonp(3, ['g', 'h'], 2), jsonp(4, ['g', 'h'], 5)]);
+  const result = await probeCommentPagination(f.read, 3);
+  assert.equal(f.calls.length, 8);
+  assert.deepEqual(result.chain?.map(p => [p.expectedPage, p.actualPage, p.tailMatchesControl]), [[3, 2, true], [4, 3, true]]);
+  assert.equal(f.calls[4].searchParams.get('lastid'), 'd');
+  assert.equal(f.calls[6].searchParams.get('lastid'), 'f');
+  await assert.rejects(probeCommentPagination(f.read, 4), /probe_invalid_depth/);
+});
