@@ -1,7 +1,7 @@
 import { HttpClient, readResponseText } from './http/client.js';
 import { UrlPolicy } from './security/url-policy.js';
 import { JINNIU_BASE_URL, JINNIU_COMMENT_PROFILE } from './parsing/jinniu-rules.js';
-import { parseRunnerCommentPage, type RunnerCommentPage } from './comment-runner-parser.js';
+import { MAX_COMMENT_RESPONSE_BYTES, parseRunnerCommentPage, type RunnerCommentPage } from './comment-runner-parser.js';
 
 export function validateCommentListUrl(raw: string): string {
   let url: URL;
@@ -98,7 +98,7 @@ export class CommentSource {
       }
       if (!this.server) throw new Error('comment_server_unavailable');
     }
-    const payload = await this.get(commentRecordUrl(this.server, page, lastId, lastTop), 8 * 1024 * 1024);
+    const payload = await this.get(commentRecordUrl(this.server, page, lastId, lastTop), MAX_COMMENT_RESPONSE_BYTES);
     return parseRunnerCommentPage(payload, this.listUrl, this.currentIssue, this.allowedHosts, page);
   }
 

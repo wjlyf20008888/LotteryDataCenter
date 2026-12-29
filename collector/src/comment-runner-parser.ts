@@ -3,6 +3,10 @@ import { load } from 'cheerio';
 import { resolveIssue } from './current-issue.js';
 import type { CommentCategory } from './comments/jinniu-comments.js';
 
+export const MAX_COMMENT_RESPONSE_BYTES = 8 * 1024 * 1024;
+// Cursor offsets support 10,000 flattened parents and replies per source page.
+export const MAX_FLAT_COMMENT_PAGE = 10_000;
+
 export interface RunnerComment {
   sourceCommentId?: string;
   replyToSourceCommentId?: string;
@@ -55,6 +59,7 @@ export interface RunnerCommentPage {
 /** Parse the same record.html JSONP shape used by the Worker, including replies. */
 export function parseRunnerCommentPage(payload: string, listUrl: string, currentIssue: number,
   allowedHosts: readonly string[], expectedPage: number): RunnerCommentPage {
+  if (Buffer.byteLength(payload, 'utf8') > MAX_COMMENT_RESPONSE_BYTES) throw new Error('comment_response_limit_exceeded');
   const match = /^\s*codexCommentResponse\s*\(([\s\S]*)\)\s*;?\s*$/.exec(payload);
   if (!match) throw new Error('invalid_comment_jsonp');
   let value: Record<string, unknown>;
@@ -67,6 +72,15 @@ export function parseRunnerCommentPage(payload: string, listUrl: string, current
     || total < 0 || total > 10000 || (total < page && !(page === 1 && total === 0 && value.data.length === 0))) {
     throw new Error('invalid_comment_pagination');
   }
+  // Bound raw entries before invoking the HTML parser for every reply.
+  let flatCount = value.data.length;
+  for (const parent of value.data) {
+    if (parent && typeof parent === 'object' && Array.isArray((parent as Record<string, unknown>).reference_data)) {
+      flatCount += ((parent as Record<string, unknown>).reference_data as unknown[]).length;
+    }
+    if (flatCount > MAX_FLAT_COMMENT_PAGE) throw new Error('comment_flat_page_limit_exceeded');
+  }
+  if (flatCount > MAX_FLAT_COMMENT_PAGE) throw new Error('comment_flat_page_limit_exceeded');
   const comments: RunnerComment[] = [];
   const hosts = allowedHosts.map((host) => host.toLowerCase());
   const parseItem = (raw: unknown, parentId?: string): void => {

@@ -207,4 +207,21 @@ describe('comment runner API with SQLite transactions', () => {
     expect(local.log.filter((s) => s.startsWith('INSERT INTO collection_comments')).length).toBe(10);
     expect(count('SELECT COUNT(*) FROM collection_comments')).toBe(50);
   });
+
+  it('stops scheduled retries on permanent scan limits while allowing an explicit manual retry', async () => {
+    const c = await claim();
+    await post('fail', { runId: c.runId, leaseToken: c.leaseToken, sourceId: 1, columnId: 2,
+      slotKey: 'comments:manual:1', error: 'comment_legacy_collection_limit' });
+    db.exec("UPDATE comment_sync_state SET next_run_at='2000-01-01T00:00:00.000Z'");
+    env.COMMENT_RUNNER_ACTIVE = 'true';
+    const now = new Date();
+    const minute = (now.getUTCHours() * 60 + now.getUTCMinutes() + 480) % 1440;
+    const interval = minute < 480 ? 20 : minute < 1080 ? 10 : 5;
+    const slot = 'comments:slot:' + new Date(Math.floor(now.getTime() / (interval * 60000)) * interval * 60000).toISOString();
+    const scheduled = claimBody(slot, 'scheduled');
+    expect((await post('claim', { ...scheduled, mode: 'preflight' })).body.targets).toEqual([]);
+    expect((await post('claim', scheduled)).body.claims).toEqual([]);
+    expect((await post('claim', { ...claimBody('comments:manual:2'), mode: 'preflight' })).body.targets).toEqual([{ sourceId: 1, columnId: 2 }]);
+    expect(await claim('comments:manual:2')).toBeDefined();
+  });
 });
