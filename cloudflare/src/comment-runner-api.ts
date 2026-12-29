@@ -12,7 +12,7 @@ type Status = 'completed' | 'partial';
 export interface CommentRunnerScan {
   page: number; lastId?: string; lastTop?: number; offset: number;
   anchorKey?: string; newestKey?: string; newestPostedAt?: string; legacy?: true; retentionCutoff?: string;
-  searchingBoundary?: true; boundaryPage?: number; boundarySeen?: true;
+  searchingBoundary?: true; boundaryPage?: number; boundarySeen?: true; restartCount?: number;
 }
 export interface CommentRunnerCursor {
   schemaVersion: 1; runnerVersion?: 1; pageUrl: string; lastCommentKey?: string;
@@ -346,6 +346,7 @@ function parseCursor(value: unknown, lease: Lease, status: Status, now: string):
     const s = record(c.scan), page = positive(s.page);
     if (page > 10000) fail(400, 'invalid_scan_page');
     cursor.scan = { page, offset: nonnegative(s.offset, 10000, 'invalid_scan_offset'),
+      restartCount: s.restartCount == null ? undefined : nonnegative(s.restartCount, 3, 'invalid_scan_restart_count'),
       ...(s.legacy === true ? { legacy: true as const } : {}),
       ...(s.searchingBoundary === true ? { searchingBoundary: true as const } : {}),
       ...(s.boundarySeen === true ? { boundarySeen: true as const } : {}),
@@ -478,6 +479,9 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>, u
   const now = new Date().toISOString();
   const cursor = parseCursor(body.cursor, lease, status, now), stats = record(body.statistics);
   if (status === 'partial' && getCursor(context)?.scan?.legacy && !cursor.scan?.legacy) fail(400, 'legacy_scan_marker_required');
+  if (status === 'partial' && (cursor.scan?.restartCount ?? 0) < (getCursor(context)?.scan?.restartCount ?? 0)) {
+    fail(400, 'scan_restart_count_decreased');
+  }
   const pages = nonnegative(stats.pagesScanned, 10000, 'invalid_statistics');
   const comments = await prepareComments(body.comments, lease, parseObject(context.rulesJson), env);
   const discovered = nonnegative(stats.discovered, 10000, 'invalid_statistics');

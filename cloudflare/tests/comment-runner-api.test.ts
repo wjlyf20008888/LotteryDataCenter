@@ -163,6 +163,24 @@ describe('comment runner API with SQLite transactions', () => {
     expect(JSON.parse(String(db.prepare('SELECT cursor_json FROM comment_sync_state').get()!.cursor_json)).scan).toEqual({ page: 2, offset: 3 });
   });
 
+  it('persists bounded scan restarts and rejects invalid or decreasing counts', async () => {
+    const c = await claim();
+    const body = { ...commitBody(c), status: 'partial', cursor: {
+      schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:1',
+      scan: { page: 1, offset: 0, restartCount: 3 },
+    } };
+    for (const restartCount of [-1, 4, 1.5, '2']) {
+      expect((await post('commit', { ...body, cursor: { ...body.cursor, scan: { ...body.cursor.scan, restartCount } } })).status).toBe(400);
+    }
+    expect((await post('commit', body)).body.status).toBe('partial');
+    expect(JSON.parse(String(db.prepare('SELECT cursor_json FROM comment_sync_state').get()!.cursor_json)).scan.restartCount).toBe(3);
+    const next = await claim('comments:manual:2');
+    expect(next.cursor.scan.restartCount).toBe(3);
+    const decreased = { ...commitBody(next, 'comments:manual:2'), status: 'partial',
+      cursor: { ...body.cursor, scan: { page: 2, offset: 0, restartCount: 2 } } };
+    expect((await post('commit', decreased)).body.error).toBe('scan_restart_count_decreased');
+  });
+
   it('validates uploaded bytes without fetching sources and reuses unchanged image links', async () => {
     const c = await claim();
     const comment = { ...draft(), imageUrls: [imageUrl] };

@@ -15,6 +15,7 @@ export interface CommentScan {
   searchingBoundary?: true;
   boundaryPage?: number;
   boundarySeen?: true;
+  restartCount?: number;
 }
 
 export interface CommentCursor {
@@ -49,6 +50,7 @@ const BOUNDARY_SEARCH_MAX_PAGES = 100;
 const RETENTION_SCAN_MAX_PAGES = 100;
 const MAX_EXAMINED_PER_RUN = 250;
 const LOOKUP_CHUNK_SIZE = 50;
+const MAX_ANCHOR_RESTARTS = 3;
 
 function validBoundary(key: string | undefined): key is string {
   return typeof key === 'string' && (/^native:[A-Za-z0-9_.:-]{1,200}$/.test(key) || /^fingerprint:[a-f0-9]{64}$/.test(key));
@@ -80,6 +82,7 @@ function validateCursor(cursor: CommentCursor | null, listUrl: string): void {
     || (scan.lastTop !== undefined && !Number.isSafeInteger(scan.lastTop))
     || (scan.searchingBoundary !== undefined && scan.searchingBoundary !== true)
     || (scan.boundarySeen !== undefined && scan.boundarySeen !== true)
+    || (scan.restartCount !== undefined && (!Number.isSafeInteger(scan.restartCount) || scan.restartCount < 0 || scan.restartCount > MAX_ANCHOR_RESTARTS))
     || (scan.boundaryPage !== undefined && (!Number.isSafeInteger(scan.boundaryPage) || scan.boundaryPage < 1 || scan.boundaryPage > 10000)))) throw new Error('invalid_comment_scan');
 }
 
@@ -127,7 +130,8 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
   if (legacy && legacyBoundary && !scan.boundaryPage && !scan.searchingBoundary) {
     // Locate the saved key before writing. A deleted source key must not
     // cause a historical import while the runner searches for it.
-    scan = { page: 1, offset: 0, legacy: true, searchingBoundary: true, retentionCutoff: scan.retentionCutoff };
+    scan = { page: 1, offset: 0, legacy: true, searchingBoundary: true, retentionCutoff: scan.retentionCutoff,
+      restartCount: scan.restartCount };
   }
   if (scan.searchingBoundary) {
     if (scan.page > BOUNDARY_SEARCH_MAX_PAGES) throw new Error('comment_legacy_search_limit');
@@ -147,7 +151,6 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
   let examined = 0;
   const examinedLimit = Math.min(MAX_EXAMINED_PER_RUN, options.maxComments * 5);
   const statistics = { pagesScanned: 0, discovered: 0, deduplicated: 0 };
-  let restarted = false;
   let progress = false;
   const finish = (status: 'completed' | 'partial'): ScanResult => ({
     status, comments, statistics,
@@ -175,14 +178,15 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     if (page.comments.length > MAX_FLAT_COMMENT_PAGE) throw new Error('comment_flat_page_limit_exceeded');
     if (scan.searchingBoundary) {
       if (page.comments.some((comment) => runnerCommentKey(comment) === legacyBoundary)) {
-        scan = { page: 1, offset: 0, legacy: true, boundaryPage: page.page, retentionCutoff: scan.retentionCutoff };
+        scan = { page: 1, offset: 0, legacy: true, boundaryPage: page.page, retentionCutoff: scan.retentionCutoff,
+          restartCount: scan.restartCount };
         return finish('partial');
       }
       if (!page.hasNext) throw new Error('comment_legacy_source_boundary_missing');
       if (scan.page >= BOUNDARY_SEARCH_MAX_PAGES) throw new Error('comment_legacy_search_limit');
       if (!page.nextLastId) throw new Error('missing_comment_page_anchor');
       scan = { page: scan.page + 1, lastId: page.nextLastId, lastTop: page.nextLastTop, offset: 0,
-        legacy: true, searchingBoundary: true, retentionCutoff: scan.retentionCutoff };
+        legacy: true, searchingBoundary: true, retentionCutoff: scan.retentionCutoff, restartCount: scan.restartCount };
       progress = true;
       continue;
     }
@@ -197,12 +201,13 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
         }
       }
       if (index === 0) {
-        // Retention scans have a lifetime page budget. Restarting them at
-        // page one would reset that budget on every shifted source page.
-        if (restarted || retentionTime !== undefined) throw new Error('comment_resume_anchor_missing');
-        restarted = true;
+        const restartCount = scan.restartCount ?? 0;
+        // Replaying the head is safe only with storage lookup for deduplication.
+        // Persist the count even if this invocation has exhausted its page budget.
+        if (!options.lookupKnown || restartCount >= MAX_ANCHOR_RESTARTS) throw new Error('comment_resume_anchor_missing');
         scan = { page: 1, offset: 0, ...(legacy ? { legacy: true as const } : {}),
-          boundaryPage: scan.boundaryPage, retentionCutoff: scan.retentionCutoff };
+          boundaryPage: scan.boundaryPage, retentionCutoff: scan.retentionCutoff, restartCount: restartCount + 1 };
+        progress = true;
         continue;
       }
       scan.offset = index;
@@ -273,7 +278,8 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       // A legacy checkpoint proves the prefix through that key only. With a
       // retention window, older retained records may still be missing. Continue
       // to the source end unless coverage of the whole window can be proved.
-      if (key === boundary && !(legacy && retentionTime !== undefined)) return finish('completed');
+      // Replies are flattened beneath older parents, so the saved key does not prove coverage when retention is enabled.
+      if (key === boundary && retentionTime === undefined) return finish('completed');
     }
     progress = true;
     if (!page.hasNext) {
@@ -287,6 +293,7 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       newestKey: scan.newestKey, newestPostedAt: scan.newestPostedAt,
       ...(legacy ? { legacy: true as const } : {}), retentionCutoff: scan.retentionCutoff,
       boundaryPage: scan.boundaryPage, boundarySeen: scan.boundarySeen,
+      restartCount: scan.restartCount,
     };
     if (examined >= examinedLimit || comments.length >= options.maxComments || imageUrls.size >= 10) return finish('partial');
   }

@@ -110,6 +110,7 @@ test('missing resume anchor restarts from head and page budget remains partial',
     scan: { page: 2, lastId: '5', offset: 2, anchorKey: 'native:3', newestKey: 'native:9' } };
   const calls: number[] = [];
   const result = await scanRunnerComments({ cursor, listUrl, maxPages: 2, maxComments: 50, deadline: Date.now() + 10000,
+    lookupKnown: async () => new Map(),
     readPage: async (page) => {
       calls.push(page);
       return { page, comments: [comment(10), comment(9)], hasNext: true, nextLastId: '9', nextLastTop: 1 };
