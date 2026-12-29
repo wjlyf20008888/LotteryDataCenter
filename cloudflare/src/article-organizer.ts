@@ -19,7 +19,7 @@ import {
   type OrganizerRuleMutationImpact, type OrganizerRuleImpactGate, type OrganizerRuleImpactPage,
 } from './organizer-rule-impact';
 import { D1_SAFE_BATCH_SIZE, prepareD1BoundStatement, safeParameterChunks } from './d1-safe-batch';
-import { readCatchUpCandidatePage } from './organizer-catchup-pagination';
+import { readCatchUpCandidatePage, readCatchUpHistoricalBindings, readCatchUpLegacyAliasSnapshots } from './organizer-catchup-pagination';
 import {
   hasPendingOrganizerReuseEvidence, planOrganizerSeriesKeyReuse, type ExistingOrganizerKeyIdentity, type OrganizerKeyEvidence,
   type OrganizerKeyIdentity, type OrganizerKeyScope,
@@ -158,6 +158,7 @@ export interface OrganizerRunResult {
   rowsWritten?: number;
   queryCount?: number;
   durationMs?: number;
+  queryDiagnostics?: Array<{ query: string; rowsRead: number; rowsWritten: number }>;
 }
 
 export type OrganizerCollectionStatus = 'queued' | 'running' | 'partial' | 'failed' | 'completed' | 'succeeded' | 'no_update' | 'cancelled' | 'retry_wait' | 'unknown';
@@ -1416,6 +1417,35 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
     if (new TextEncoder().encode(json).byteLength > 1_000_000) throw new Error('article_organizer_selection_too_large');
     return json;
   };
+  const recentIdsSql = `WITH wanted AS (SELECT value AS scope FROM json_each(?)),
+      matched AS ${catchUp ? 'MATERIALIZED ' : ''}(
+        SELECT w.scope,x.article_id,x.issue_no,x.issue_year FROM wanted w CROSS JOIN article_organizer_inputs x
+          WHERE x.series_key=w.scope
+      ), anchors AS (
+        SELECT scope,CASE WHEN count(DISTINCT CASE WHEN issue_no=? THEN issue_year END)=1
+          THEN max(CASE WHEN issue_no=? THEN issue_year END) END AS year FROM matched GROUP BY scope
+      ), ranked AS (
+        SELECT m.article_id,m.issue_no,DENSE_RANK() OVER (PARTITION BY m.scope ORDER BY m.issue_year DESC,m.issue_no DESC) AS rank
+        FROM matched m JOIN anchors a ON a.scope=m.scope
+        WHERE a.year IS NULL OR m.issue_year<a.year OR (m.issue_year=a.year AND m.issue_no<=?)
+          OR (m.issue_year IS NULL AND m.issue_no<=?)
+      ) SELECT article_id FROM ranked WHERE rank<=10 UNION SELECT article_id FROM matched WHERE issue_no=?`;
+  if (catchUp && recentSeriesKeys.length && !articleIds.length && !seriesKeys.length
+    && selection.issueOnly === undefined && selection.minIssue === undefined && rowLimit === undefined) {
+    // The materialized and legacy article queries otherwise each execute the
+    // full annual ranking. Resolve IDs once, then use bounded primary-key probes.
+    const ranked = await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT a.id
+      FROM (${recentIdsSql}) picked JOIN articles a ON a.id=picked.article_id
+      ORDER BY (a.source_column_id IS NULL),a.collected_at,a.issue_no,a.id`,
+    [bindList(recentSeriesKeys),currentIssue,currentIssue,currentIssue,currentIssue,currentIssue]).all<{ id: number }>());
+    const ids = (ranked.results ?? []).map(row => Number(row.id));
+    const articles: OrganizerArticle[] = [];
+    for (let offset = 0; offset < ids.length; offset += 1000) {
+      articles.push(...await readArticles(env, currentIssue, { articleIds: ids.slice(offset, offset + 1000) }, catchUp));
+    }
+    const order = new Map(ids.map((id, index) => [id, index]));
+    return articles.sort((a,b) => order.get(a.id)! - order.get(b.id)!);
+  }
   if (articleIds.length) {
     predicates.push('a.id IN (SELECT value FROM json_each(?))');
     params.push(bindList(articleIds));
@@ -1442,19 +1472,7 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
     // Rank distinct annual issue identities, not article rows. Duplicate source
     // articles must not consume the ten slots. Always include the current issue
     // so conflicting annual identities remain visible to the organizer.
-    predicates.push(`a.id IN (WITH wanted AS (SELECT value AS scope FROM json_each(?)),
-      matched AS (
-        SELECT w.scope,x.article_id,x.issue_no,x.issue_year FROM wanted w CROSS JOIN article_organizer_inputs x
-          WHERE x.series_key=w.scope
-      ), anchors AS (
-        SELECT scope,CASE WHEN count(DISTINCT CASE WHEN issue_no=? THEN issue_year END)=1
-          THEN max(CASE WHEN issue_no=? THEN issue_year END) END AS year FROM matched GROUP BY scope
-      ), ranked AS (
-        SELECT m.article_id,m.issue_no,DENSE_RANK() OVER (PARTITION BY m.scope ORDER BY m.issue_year DESC,m.issue_no DESC) AS rank
-        FROM matched m JOIN anchors a ON a.scope=m.scope
-        WHERE a.year IS NULL OR m.issue_year<a.year OR (m.issue_year=a.year AND m.issue_no<=?)
-          OR (m.issue_year IS NULL AND m.issue_no<=?)
-      ) SELECT article_id FROM ranked WHERE rank<=10 UNION SELECT article_id FROM matched WHERE issue_no=?)`);
+    predicates.push(`a.id IN (${recentIdsSql})`);
     params.push(bindList(recentSeriesKeys), currentIssue, currentIssue, currentIssue, currentIssue, currentIssue);
   }
   if (selection.issueOnly !== undefined) { predicates.push('a.issue_no=?'); params.push(selection.issueOnly); }
@@ -1527,10 +1545,8 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   const currentBindings = new Set<string>();
   for (let offset = 0; offset < currentIds.length; offset += 1000) {
     const ids = JSON.stringify(currentIds.slice(offset, offset + 1000));
-    const bindings = catchUp ? await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT a.id,sc.id AS columnId
-      FROM json_each(?) wanted JOIN articles a ON a.id=wanted.value
-      JOIN source_columns sc ON sc.source_id=a.source_id AND (a.source_column_id IS NULL OR sc.id=a.source_column_id)
-      WHERE ${historicalOrganizerBindingSql('a', 'sc.id', '?', { openTime: catchUp.target.openTime, source: catchUp.source })}`, [ids, catchUp.target.issueEpoch]).all<{ id: number; columnId: number }>() )
+    const bindings = catchUp ? { results: await withD1Retry(() => readCatchUpHistoricalBindings(env.DB,
+      currentIds.slice(offset, offset + 1000), { issueEpoch: catchUp.target.issueEpoch, openTime: catchUp.target.openTime, source: catchUp.source })) }
       : await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT DISTINCT a.id,l.column_id AS columnId
       FROM json_each(?) wanted JOIN articles a ON a.id=wanted.value
       JOIN collector_ingest_ledger l ON l.source_id=a.source_id AND l.source_article_id=a.source_article_id
@@ -2102,7 +2118,7 @@ async function resolveOrganizerClosureResults(db: Env['DB'], results: OrganizerS
 async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number, _articleCount: number, candidates: ReadonlyArray<OrganizerArticle>, rules: ReadonlyArray<OrganizerRule>, mode: OrganizerPersistMode, runIdentity: OrganizerRunIssueIdentity): Promise<OrganizerPersistenceScope> {
 
   const closure = await hasOrganizerClosureView(env.DB);
-  const routing = await resolveOrganizerClosureResults(env.DB, results, closure, currentIssue, Boolean(mode.ruleImpactPage));
+  const routing = await resolveOrganizerClosureResults(env.DB, results, closure, currentIssue, Boolean(mode.ruleImpactPage || mode.catchUp));
   results = routing.results;
 
   const view = await readOrganizerPersistenceView(env, {
@@ -2346,16 +2362,8 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     const snapshots: Array<Record<string, unknown>> = [];
     const legacySeries = [...legacyIds];
     if (view.historyAvailable) for (let offset = 0; offset < legacySeries.length; offset += 1000) {
-      const rows = await prepareD1BoundStatement(env.DB, `SELECT e.id,e.record_id,e.source_id,e.column_id,e.issue_key,
-        e.issue_no,e.issue_year,e.issue_epoch,e.raw_title,e.pick_text,e.numbers_json,e.direction,r.series_id FROM json_each(?) k
-        JOIN article_organizer_records r ON r.series_id=k.value
-        JOIN article_organizer_evidence_snapshots e ON e.record_id=r.id
-        WHERE r.issue_year IS NULL AND r.issue_epoch IS NULL AND r.issue_key=CAST(r.issue_no AS TEXT)
-          AND r.issue_no BETWEEN ? AND ? AND r.mark<>'missing' AND r.mark<>'conflict'
-          AND e.issue_key=r.issue_key AND e.issue_no=r.issue_no AND e.issue_year IS NULL AND e.issue_epoch IS NULL
-          AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json`,
-      [JSON.stringify(legacySeries.slice(offset, offset + 1000)), currentIssue - 9, currentIssue - 1]).all<Record<string, unknown>>();
-      snapshots.push(...(rows.results ?? []));
+      const rows = await readCatchUpLegacyAliasSnapshots(env.DB, legacySeries.slice(offset, offset + 1000), currentIssue - 9, currentIssue - 1);
+      snapshots.push(...rows);
     }
     for (const [index, next] of incomingIdentities.entries()) {
       if (next.recognitionStatus !== 'recognized' || seriesByKey.has(resultIdentity(active[index]))
@@ -3751,7 +3759,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
 export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: Exclude<OrganizerRunMode, 'catch_up'> = 'manual', options: { catchUp?: boolean } = {}): Promise<OrganizerRunResult> {
   invalidateOrganizerReadCache(env.DB);
   const startedAt = nowIso();
-  const tracker = createD1UsageTracker(env.DB);
+  const tracker = createD1UsageTracker(env.DB, undefined, Boolean(options.catchUp));
   const trackedEnv = { ...env, DB: tracker.db };
   let status = 'completed';
   try {
@@ -3784,7 +3792,8 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
       const metrics = await env.DB.prepare(`SELECT change_summary_json AS changeSummary,rows_read AS rowsRead,rows_written AS rowsWritten,query_count AS queryCount,duration_ms AS durationMs FROM article_organizer_runs WHERE run_id=?`).bind(result.runId).first<Record<string, unknown>>();
       const summary = metrics?.changeSummary ? JSON.parse(String(metrics.changeSummary)) as Record<string, unknown> : undefined;
       const changeSummary = summary ? Object.fromEntries(Object.entries(summary).filter((entry): entry is [string, number] => typeof entry[1] === 'number')) : undefined;
-      return { ...result, changeSummary, rowsRead: Number(metrics?.rowsRead ?? 0), rowsWritten: Number(metrics?.rowsWritten ?? 0), queryCount: Number(metrics?.queryCount ?? tracker.calls), durationMs: Number(metrics?.durationMs ?? 0) };
+      const queryDiagnostics = options.catchUp ? [...tracker.querySamples].sort((a, b) => b.rowsRead - a.rowsRead).slice(0, 5) : undefined;
+      return { ...result, changeSummary, rowsRead: Number(metrics?.rowsRead ?? 0), rowsWritten: Number(metrics?.rowsWritten ?? 0), queryCount: Number(metrics?.queryCount ?? tracker.calls), durationMs: Number(metrics?.durationMs ?? 0), ...(queryDiagnostics ? { queryDiagnostics } : {}) };
     } catch { return result; }
   } catch (error) {
     status = 'failed';

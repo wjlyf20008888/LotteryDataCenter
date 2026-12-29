@@ -28,7 +28,10 @@ function allOf(parts: readonly string[]): string {
 /** SQL relation with duplicate_id, target_id and operation_id. The snapshot
  * format is the same one written by the closure merge transaction.
  */
-export function durableOrganizerClosureSql(recordIds?: readonly number[], seriesIds?: readonly number[]): string {
+export function durableOrganizerClosureSql(recordIds?: readonly number[], seriesIds?: readonly number[], seriesAlias?: string): string {
+  if (seriesAlias !== undefined && (recordIds !== undefined || seriesIds !== undefined || !/^[a-zA-Z_][a-zA-Z0-9_]*$/u.test(seriesAlias))) {
+    throw new Error('invalid_closure_series_alias');
+  }
   if (recordIds?.some((id) => !Number.isSafeInteger(id) || id < 1) || (recordIds?.length ?? 0) > 100) {
     throw new Error('invalid_closure_record_ids');
   }
@@ -37,7 +40,7 @@ export function durableOrganizerClosureSql(recordIds?: readonly number[], series
   if (seriesIds && (recordIds !== undefined || seriesIds.length > 100 || seriesIds.some(id => !Number.isSafeInteger(id) || id < 1))) {
     throw new Error('invalid_closure_series_scope');
   }
-  const scope = seriesIds ? seriesIds.length ? `h.duplicate_id IN (${seriesIds.join(',')})` : '0=1'
+  const scope = seriesAlias ? `h.duplicate_id=${seriesAlias}.id` : seriesIds ? seriesIds.length ? `h.duplicate_id IN (${seriesIds.join(',')})` : '0=1'
     : recordIds === undefined ? '1=1' : recordIds.length === 0 ? '0=1'
     : `h.duplicate_id IN (SELECT series_id FROM article_organizer_records WHERE id IN (${recordIds.join(',')}))`;
   const sections = [
@@ -72,6 +75,5 @@ export function durableOrganizerClosureSql(recordIds?: readonly number[], series
 }
 
 export function visibleOrganizerSeries(alias: string, hasClosure: boolean): string {
-  return hasClosure ? `NOT EXISTS (SELECT 1 FROM (${durableOrganizerClosureSql()}) hidden
-    WHERE hidden.duplicate_id=${alias}.id)` : '1=1';
+  return hasClosure ? `NOT EXISTS (SELECT 1 FROM (${durableOrganizerClosureSql(undefined, undefined, alias)}) hidden)` : '1=1';
 }

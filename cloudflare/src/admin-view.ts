@@ -862,7 +862,11 @@ export function adminScript(): Response {
           if ((catchUpMode && (result.rowsRead >= 100000 || result.rowsWritten >= 20000))
             || read >= (catchUpMode ? 2000000 : 100000) || written >= (catchUpMode ? 250000 : 20000)
             || Date.now() - started >= (catchUpMode ? 900000 : 120000)) {
-            output.textContent += ' 已达到本次预算，续跑已暂停，可再次点击立即整理。'; return;
+            output.textContent += ' 已达到本次预算，续跑已暂停。';
+            if (catchUpMode && Array.isArray(result.queryDiagnostics)) {
+              output.textContent += ' 本批高消耗查询：' + result.queryDiagnostics.map(q => q.rowsRead + ' 行 ' + q.query).join('；');
+            }
+            return;
           }
           // Historical catch-up shares the D1 rolling resource window with
           // normal traffic. Give each committed page a full window to drain.

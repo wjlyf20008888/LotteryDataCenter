@@ -12,6 +12,8 @@ export interface D1UsageTracker {
   db: D1Database;
   results: unknown[];
   calls: number;
+  /** Optional request-local diagnostics. Never includes bound values. */
+  querySamples: Array<{ query: string; rowsRead: number; rowsWritten: number }>;
 }
 
 /**
@@ -19,37 +21,61 @@ export interface D1UsageTracker {
  * D1 batch results are retained as a single observed call and their individual
  * result metadata is flattened only when totals are calculated.
  */
-export function createD1UsageTracker(db: D1Database, beforeCall?: () => void): D1UsageTracker {
-  const tracker: D1UsageTracker = { db: undefined as unknown as D1Database, results: [], calls: 0 };
-  const prepared = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
-  const wrapStatement = (statement: D1PreparedStatement): D1PreparedStatement => {
+export function createD1UsageTracker(db: D1Database, beforeCall?: () => void, diagnostics = false): D1UsageTracker {
+  const tracker: D1UsageTracker = { db: undefined as unknown as D1Database, results: [], calls: 0, querySamples: [] };
+  const prepared = new WeakMap<D1PreparedStatement, { statement: D1PreparedStatement; sql: string }>();
+  const sample = (sql: string, result: unknown) => {
+    if (!diagnostics) return;
+    const meta = metaOf(result);
+    if (!meta) return;
+    const query = sql.replace(/'(?:''|[^'])*'/gu, '?').replace(/\s+/gu, ' ').trim().slice(0, 180);
+    tracker.querySamples.push({ query, rowsRead: Number(meta.rows_read ?? 0), rowsWritten: Number(meta.rows_written ?? 0) });
+  };
+  const wrapStatement = (statement: D1PreparedStatement, sql: string, bindings: unknown[] = []): D1PreparedStatement => {
     const wrapped = new Proxy(statement, {
       get(target, key) {
-        if (key === 'bind') return (...values: unknown[]) => wrapStatement(target.bind(...values));
+        if (key === 'bind') return (...values: unknown[]) => wrapStatement(target.bind(...values), sql, values);
         if (key === 'first' || key === 'all' || key === 'run' || key === 'raw') {
           return async (...args: unknown[]) => {
             beforeCall?.();
             tracker.calls += 1;
+            // first() discards D1 metadata. For diagnostic reads use the same
+            // SELECT through all(), preserving first(columnName) semantics.
+            if (diagnostics && key === 'first' && /^\s*(?:SELECT|WITH)\b/iu.test(sql)) {
+              const first = db.prepare(`SELECT * FROM (${sql.trim().replace(/;$/u, '')}) LIMIT 1`).bind(...bindings);
+              const result = await first.all<Record<string, unknown>>();
+              tracker.results.push(result); sample(sql, result);
+              const row = result.results?.[0];
+              if (!row) return null;
+              if (typeof args[0] === 'string') {
+                if (!(args[0] in row)) throw new Error('D1_COLUMN_NOTFOUND');
+                return row[args[0]];
+              }
+              return row;
+            }
             const result = await Reflect.apply(target[key], target, args);
             tracker.results.push(result);
+            sample(sql, result);
             return result;
           };
         }
         return Reflect.get(target, key, target);
       },
     });
-    prepared.set(wrapped, statement);
+    prepared.set(wrapped, { statement, sql });
     return wrapped;
   };
   tracker.db = new Proxy(db, {
     get(target, key) {
-      if (key === 'prepare') return (sql: string) => wrapStatement(target.prepare(sql));
+      if (key === 'prepare') return (sql: string) => wrapStatement(target.prepare(sql), sql);
       if (key === 'batch') {
         return async (statements: D1PreparedStatement[]) => {
           beforeCall?.();
           tracker.calls += 1;
-          const result = await target.batch(statements.map((statement) => prepared.get(statement) ?? statement));
+          const entries = statements.map(statement => prepared.get(statement));
+          const result = await target.batch(statements.map((statement, index) => entries[index]?.statement ?? statement));
           tracker.results.push(result);
+          result.forEach((item, index) => { if (entries[index]) sample(entries[index]!.sql, item); });
           return result;
         };
       }

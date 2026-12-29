@@ -93,7 +93,7 @@ describe('catch-up read budget', () => {
       expect(repeated, repeated.error).toMatchObject({ completed: true });
       expect(repeated.changeSummary?.newSeries).toBe(54);
       const plans = f.queries.filter(q => q.sql.includes('FROM articles a NOT INDEXED'));
-      expect(plans.some(q => q.sql.includes('WITH wanted AS'))).toBe(true);
+      expect(f.queries.some(q => q.sql.includes('WITH wanted AS (SELECT value AS scope'))).toBe(true);
       expect(plans.some(q => q.sql.includes('collector_ingest_ledger l'))).toBe(true);
       for (const q of plans) {
         expect(q.plan.some(p => /SEARCH a USING INTEGER PRIMARY KEY/.test(p)), q.plan.join('\n')).toBe(true);
