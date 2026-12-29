@@ -80,6 +80,43 @@ function pendingMappingReason(category: string, rows: readonly NumberAttributeRo
 const ZODIAC = '鼠牛虎兔龙蛇马羊猴鸡狗猪';
 const NUMBER_WORDS = '一二三四五六七八九十百两';
 
+/** Only accept a literal zodiac + numbers pair. A slash can also separate
+ * independent plays, so it cannot establish a combination by itself. */
+function isZodiacNumberPair(text: string): boolean {
+  const match = normalizeRuleText(text).match(new RegExp(
+    `^([${ZODIAC}]{1,12})\\+(\\d{1,2}(?:[,，、.·]\\d{1,2})*)$`, 'u',
+  ));
+  if (!match || new Set(match[1]).size !== match[1].length) return false;
+  const numbers = match[2].split(/[,，、.·]/u).map(Number);
+  return numbers.every((number) => number >= 1 && number <= 49) && new Set(numbers).size === numbers.length;
+}
+
+function declaredPlayCount(text: string, unit: '肖' | '码'): number | undefined {
+  const match = text.match(new RegExp(`([一二三四五六七八九十两0-9]+)${unit}`, 'u'))?.[1];
+  if (!match) return undefined;
+  if (/^\d+$/u.test(match)) return Number(match);
+  const words = ['零', '一', '二', '三', '四', '五', '六', '七', '八', '九', '十', '十一', '十二'];
+  const count = words.indexOf(match.replace('两', '二'));
+  return count < 0 ? NaN : count;
+}
+
+/** The backup contains compact lists such as 金木水 and 土,火,金。.
+ * Require at least two distinct elements before inferring an unlabelled play. */
+function isElementList(text: string): boolean {
+  const value = normalizeRuleText(text).replace(/[。.]$/u, '');
+  if (!/^[金木水火土]+(?:[,，、][金木水火土]+)*$/u.test(value)) return false;
+  const elements = value.replace(/[,，、]/gu, '');
+  return elements.length >= 2 && new Set(elements).size === elements.length;
+}
+
+/** The selected group can change each issue even when the series is 前后肖. */
+function frontBackGroup(text: string): { group: string; animals: string[] } | undefined {
+  const value = normalizeRuleText(text);
+  const match = value.match(new RegExp(`^(前肖|后肖)\\+([${ZODIAC}]+)$`, 'u'));
+  if (!match || new Set(match[2]).size !== match[2].length) return undefined;
+  return { group: match[1], animals: [...match[2]] };
+}
+
 function directionForText(text: string): RuleRecognitionDirection {
   if (/不中/u.test(text)) return '不中';
   if (/杀|绝杀|杀号|不出|不取|不选|不入|不要|避开|禁|剔除|排除|干掉|砍/u.test(text)) return '排除';
@@ -93,8 +130,10 @@ function countLabel(text: string, unit: string): string | undefined {
 
 function stableSubPlay(gameplay: string, label: string, text: string): string {
   if (gameplay === '前后肖') {
-    const source = /前肖|后肖|前后肖/u.test(label) ? label : text;
-    const separate = source.replace(/前后肖/gu, '');
+    // A group selected in the prediction can change each issue. Keep the
+    // series key generic unless the label itself identifies a fixed group.
+    const source = /前肖|后肖|前后/u.test(label) ? label : /(?:前肖|后肖)\+/u.test(text) ? '' : text;
+    const separate = source.replace(/前后生肖|前后肖/gu, '');
     const front = /前肖/u.test(separate);
     const back = /后肖/u.test(separate);
     return front === back ? '前后肖' : front ? '前肖' : '后肖';
@@ -124,7 +163,7 @@ function detectGameplay(text: string, pickText = ''): string {
   if (/半半波/u.test(text)) return '半半波';
   if (/半波/u.test(text)) return '半波';
   if (/波色大小|波大|波小/u.test(text)) return '波色大小';
-  if (/前肖|后肖|前后肖/u.test(text)) return '前后肖';
+  if (/前肖|后肖|前后肖|前后生肖/u.test(text)) return '前后肖';
   // These names require source-defined groupings and must not be treated as
   // individual zodiac animals merely because they contain 肖.
   if (/天肖|地肖|四季肖|春肖|夏肖|秋肖|冬肖/u.test(text)) return '待识别';
@@ -145,17 +184,26 @@ function detectGameplay(text: string, pickText = ''): string {
 }
 
 function detectPickGameplay(text: string): string {
+  if (isZodiacNumberPair(text)) return '生肖号码组合';
+  if (isElementList(text)) return '五行';
   const tokens = text.split(/[，,、/+／|｜]+/u).filter(Boolean);
   if (tokens.length && tokens.every((token) => /^[红蓝绿]波?[大小][单双]$/u.test(token))) return '半半波';
   if (tokens.length && tokens.every((token) => /^[红蓝绿]波?[大小]$/u.test(token))) return '波色大小';
   if (tokens.length && tokens.every((token) => /^[红蓝绿]波?[单双]$/u.test(token))) return '半波';
   if (tokens.length && tokens.every((token) => /^[大小][单双]$/u.test(token))) return '大小单双';
-  if (new RegExp(`^[${ZODIAC}]+[+／/]\\d{1,2}$`, 'u').test(text)) return '生肖号码组合';
   return detectGameplay(text, text);
 }
 
 function extractValues(pickText: string, gameplay: string): string[] {
   const text = pickText.normalize('NFKC').replace(/\s*\(\s*\?+\s*\)\s*$/u, '');
+  if (gameplay === '前后肖') {
+    const selected = frontBackGroup(text);
+    if (selected) return [selected.group, ...selected.animals];
+  }
+  if (gameplay === '生肖号码组合' && isZodiacNumberPair(text)) return [normalizeRuleText(text)];
+  if (gameplay === '五行' && isElementList(text)) {
+    return [...normalizeRuleText(text).replace(/[,，、。.]/gu, '')];
+  }
   if (gameplay === '波色') {
     const compact = normalizeRuleText(text).replace(/[，,、；;/+／|｜]/gu, '');
     if (/^(?:[红蓝绿]波?)+$/u.test(compact)) return [...compact.replace(/波/gu, '')].map(wave => wave + '波');
@@ -246,7 +294,16 @@ export function recognizeOrganizerRuleShape(
   const mixedLabels = /[\/／|｜；;]/u.test(label) && !/^家禽\s*[/／]\s*野兽$/u.test(label);
   const seoLabel = isSeoLabel(label);
   const pickIsZodiac = new RegExp(`^[${ZODIAC}]+$`, 'u').test(normalizedPick);
-  const detectedLabelGameplay = mixedLabels || seoLabel ? '待识别' : detectGameplay(normalizedLabel);
+  // In source labels “三行仲/主一行” and “特码前后为” occur alongside
+  // explicit element/group values. The value is required to disambiguate 行
+  // and 前后 from unrelated prose.
+  const elementValue = /^[金木水火土][金木水火土,，、]*[。.]?$/u.test(normalizedPick);
+  const countedElementLabel = /[一二三四两1-5]行/u.test(normalizedLabel) && elementValue;
+  const groupedZodiacValue = new RegExp(`^(?:前肖|后肖)\\+[${ZODIAC}]+$`, 'u').test(normalizedPick);
+  const detectedLabelGameplay = mixedLabels || seoLabel ? '待识别'
+    : countedElementLabel ? '五行'
+    : /前后/u.test(normalizedLabel) && groupedZodiacValue ? '前后肖'
+    : detectGameplay(normalizedLabel);
   // “五不中/六不中” can carry either numeric or zodiac evidence.  Let the
   // actual body value disambiguate it instead of hard-coding it as 号码.
   const labelGameplay = detectedLabelGameplay === '号码' && /不中/u.test(normalizedLabel) && pickIsZodiac
@@ -267,11 +324,37 @@ export function recognizeOrganizerRuleShape(
   const shapeStatus = statusForGameplay(gameplay, verifiedCategories);
   const compatible = labelOwnsPrediction || labelGameplay === pickGameplay || pickGameplay === '待识别'
     || (labelGameplay === '前后肖' && pickGameplay === '生肖')
+    || (labelGameplay === '生肖' && pickGameplay === '生肖号码组合' && isZodiacNumberPair(normalizedPick))
     || (labelGameplay === '合数' && pickGameplay === '合数单双')
     || (labelGameplay === '波色' && ['半波', '波色大小', '半半波'].includes(pickGameplay))
     || /^\d{1,2}$/u.test(normalizedPick);
   const conflicting = labelGameplay !== '待识别' && !compatible;
-  const uncertain = /[?？]/u.test(pickText) || mixedLabels || seoLabel || conflicting;
+  // 五行 is the category name and does not declare five selected values.
+  const elementCount = gameplay === '五行' ? normalizedLabel.match(/([一二三四两1-5])行/u)?.[1] : undefined;
+  const elementCounts: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4 };
+  const expectedElements = elementCount ? elementCounts[elementCount] ?? Number(elementCount) : undefined;
+  const elementCharacters = normalizedPick.replace(/[,，、。.]/gu, '');
+  const duplicateElements = gameplay === '五行' && elementValue
+    && new Set(elementCharacters).size !== elementCharacters.length;
+  // Some source headings omit the play name. An element list can identify a
+  // candidate family, but cannot prove the heading's intended rule on its own.
+  const unlabelledElements = gameplay === '五行' && isElementList(normalizedPick) && labelGameplay !== '五行';
+  const badElementCount = duplicateElements || expectedElements != null
+    && (!elementValue || values.length !== expectedElements || new Set(values).size !== values.length);
+  const malformedPair = new RegExp(`^[${ZODIAC}]+\\+`, 'u').test(normalizedPick) && !isZodiacNumberPair(normalizedPick);
+  const selectedGroup = frontBackGroup(normalizedPick);
+  const fixedGroup = normalizedLabel.replace(/前后生肖|前后肖/gu, '').match(/前肖|后肖/u)?.[0];
+  const groupConflict = !!selectedGroup && !!fixedGroup && selectedGroup.group !== fixedGroup;
+  const pair = gameplay === '生肖号码组合' && isZodiacNumberPair(normalizedPick)
+    ? normalizedPick.split('+') : undefined;
+  const animalCount = pair ? declaredPlayCount(normalizedLabel, '肖') : undefined;
+  const numberCount = pair ? declaredPlayCount(normalizedLabel, '码') : undefined;
+  const pairCountConflict = !!pair && ((animalCount != null && animalCount !== pair[0].length)
+    || (numberCount != null && numberCount !== pair[1].split(/[,，、.·]/u).length));
+  // Alternatives and mixed number/animal strings do not establish a number
+  // list, even when the label or the first character suggests 号码.
+  const invalidNumberValues = gameplay === '号码' && !parseNumberValues(values).length;
+  const uncertain = /[?？]/u.test(pickText) || mixedLabels || seoLabel || conflicting || badElementCount || unlabelledElements || malformedPair || groupConflict || pairCountConflict || invalidNumberValues;
   // Keep the argument for API compatibility. Titles are never prediction evidence.
   void title;
   return {

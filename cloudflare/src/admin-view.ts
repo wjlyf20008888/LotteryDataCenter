@@ -1908,7 +1908,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       <td>${escapeHtml(rule.condition)}</td></tr>`).join('')}</tbody></table></section>` : '';
   const cacheNotice = data.readCache?.stale ? `<p class="notice" role="status">数据库繁忙，显示上次成功读取的缓存（${escapeHtml(adminDate(data.readCache.updatedAt))}）。请稍后刷新。</p>` : '';
   const pageControls = tab === 'titles' ? organizerPagination(data, search, tab) : '';
-  return `<div class="organizer-content">${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${body}${historicalFiveElements}${pageControls}${playPolicySection}${closurePanel}</div>`;
+  const legacyReviewAction = tab === 'rules' ? `<section class="panel"><h2>其他玩法存量核查</h2><p class="muted">仅修正有一致原文证据的旧分类，保留系列、历史记录及证据；未核验号码转换的资料不参与号码统计。</p><form class="inline-form" method="post" action="/admin/article-organizer/legacy-rule-review" onsubmit="return confirm('确认核查并修正本批符合条件的旧分类？')">${csrfField(csrf)}<input type="hidden" name="afterSeriesId" value="${Math.max(0, Number(search.get('nextCursor') ?? 0) || 0)}"><button class="secondary" type="submit">${search.has('nextCursor') ? '继续核查下一批' : '核查并修正其他玩法'}</button></form></section>` : '';
+  return `<div class="organizer-content">${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${legacyReviewAction}${body}${historicalFiveElements}${pageControls}${playPolicySection}${closurePanel}</div>`;
 }
 
 export function settingsContent(session: AdminSession): string {

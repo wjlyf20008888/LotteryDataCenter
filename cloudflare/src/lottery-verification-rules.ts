@@ -4,7 +4,7 @@ import { ORGANIZER_PLAY_DEFINITIONS, ORGANIZER_COMBINATION_THRESHOLDS, organizer
 import { isOtherIdentifiedGameplay } from './organizer-rule-category';
 
 /** Bump when scope, timing, or verification policy changes. */
-export const VERIFICATION_POLICY_VERSION = 'verification-policy-v2';
+export const VERIFICATION_POLICY_VERSION = 'verification-policy-v3';
 
 export interface VerificationPlayInput {
   gameplay: string;
@@ -16,14 +16,23 @@ export interface VerificationPlayInput {
 const SIMPLE_PLAYS = new Set(ORGANIZER_PLAY_DEFINITIONS
   .filter(rule => rule.scopePolicy === 'explicit').flatMap(rule => [rule.name, rule.canonical]));
 
+/** Source labels may use traditional characters for the same explicit scope. */
+function normalizeVerificationLabel(value: string): string {
+  return value.trim().replace(/特碼/gu, '特码').replace(/平碼/gu, '平码')
+    .replace(/號碼/gu, '号码').replace(/組合/gu, '组合').replace(/待識別/gu, '待识别');
+}
+
 /** Resolve only explicitly stated scopes. Selection count alone cannot establish a draw scope. */
 export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
   if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
   if (isOtherIdentifiedGameplay(canonicalGameplayName(input.gameplay)) || input.gameplay === '其他') return undefined;
-  const text = [input.sourceLabel, input.subPlay, input.gameplay].map(value => value.trim()).filter(Boolean).join(' / ');
+  const text = [input.sourceLabel, input.subPlay, input.gameplay].map(normalizeVerificationLabel).filter(Boolean).join(' / ');
   if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
   const scopes: DrawScope[] = organizerExplicitDrawScopes(text);
-  if (scopes.length !== 1) return undefined;
+  // Organizer classifications can contain a derived scope. Only the original
+  // record label establishes it for verification.
+  const sourceScopes = organizerExplicitDrawScopes(normalizeVerificationLabel(input.sourceLabel));
+  if (scopes.length !== 1 || sourceScopes.length !== 1 || sourceScopes[0] !== scopes[0]) return undefined;
   const groups = [...text.matchAll(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/gu)].map(match => match[0]);
   const distinctGroups = [...new Set(groups)];
   if (distinctGroups.length) {

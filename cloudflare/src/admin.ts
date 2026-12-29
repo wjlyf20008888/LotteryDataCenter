@@ -19,6 +19,7 @@ import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCl
 import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
+import { reviewLegacyOrganizerRules } from './organizer-legacy-rule-review';
 import { executeOrganizerClosureMerge, planOrganizerClosureMerge, reviewOrganizerClosureCandidates, rollbackOrganizerClosureMerge } from './organizer-closure-merge';
 import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { trackOrganizerPageUsage } from './organizer-page-usage';
@@ -696,13 +697,27 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     try {
+      if (path === '/admin/article-organizer/legacy-rule-review') {
+        const afterSeriesId = Number(form.get('afterSeriesId') ?? 0);
+        if (!Number.isSafeInteger(afterSeriesId) || afterSeriesId < 0) return errorResponse('系列游标无效。', 400);
+        const tracker = createD1UsageTracker(env.DB), started = new Date().toISOString();
+        let status = 'failed';
+        try {
+          const result = await reviewLegacyOrganizerRules({ ...env, DB: tracker.db }, { afterSeriesId, limit: 100, actor: session.username });
+          status = 'completed';
+          if (result.updated) invalidateOrganizerReadCache(env.DB);
+          const params = new URLSearchParams({ tab: 'rules', legacyReviewed: '1', scanned: String(result.scanned), updated: String(result.updated), skipped: String(result.skipped) });
+          if (result.hasMore && result.nextCursor != null) params.set('nextCursor', String(result.nextCursor));
+          return redirect(`/admin/article-organizer?${params}`);
+        } finally { await recordResourceUsage(env, 'article.organizer.legacy_rule_review', tracker.results, started, status); }
+      }
       if (path === '/admin/article-organizer/run') {
         const requestedMode = form.get('mode');
         const mode = requestedMode === 'reprocess' || requestedMode === 'targeted' || requestedMode === 'repair' ? requestedMode : 'manual';
@@ -1047,7 +1062,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         }
         return errorResponse(`文章整理读取失败：${message}`, 503);
       }
-      const notice = url.searchParams.get('fiveImported') === '1' ? '历史五行候选已导入为待核验，未启用。'
+      const notice = url.searchParams.get('legacyReviewed') === '1' ? `其他玩法局部核查：检查 ${Number(url.searchParams.get('scanned') ?? 0)} 个，修正 ${Number(url.searchParams.get('updated') ?? 0)} 个，跳过 ${Number(url.searchParams.get('skipped') ?? 0)} 个。`
+        : url.searchParams.get('fiveImported') === '1' ? '历史五行候选已导入为待核验，未启用。'
         : url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
         : url.searchParams.has('deleted') ? `已物理删除 ${Number(url.searchParams.get('deleted') ?? 0)} 个整理系列，原始文章没有修改。`
         : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'

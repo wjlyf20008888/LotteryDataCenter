@@ -21,6 +21,17 @@ const prediction = { issueYear: 2026, issueNo: 361, numbers: [49], direction: '�
   drawScope: 'seventh' as const, recordStatus: 'observed' as const };
 
 describe('verification scope and timing evidence', () => {
+  it('does not promote a derived 平码 label over ambiguous backup source text', () => {
+    // Records 48181, 48184 and 48186 in the 2026-12-29 local sample audit.
+    // Their source lines say 仲平特 and 开1个准, without defining the draw positions.
+    for (const issue of [357, 354, 352]) {
+      expect(resolveVerificationPlay({
+        sourceLabel: `${issue}期 提供《高级4碼仲平特》 : `,
+        subPlay: '平码·四码', gameplay: '平码直列', direction: '正选',
+      })).toBeUndefined();
+    }
+  });
+
   it('requires an explicit, unambiguous scope and supported combination', () => {
     expect(play('特码出肖令', '生肖')).toEqual({ scope: 'seventh', requiredHitCount: 1 });
     expect(play('平码三中二', '号码')).toEqual({ scope: 'front_six', requiredHitCount: 2, selectionCount: 3 });
@@ -30,6 +41,25 @@ describe('verification scope and timing evidence', () => {
     }
     expect(play('平码三中二', '号码', '排除')).toBeUndefined();
     expect(play('全七位', '待识别')).toBeUndefined();
+  });
+
+  it('recognizes explicit traditional scope labels without inferring scope from a count', () => {
+    // The local archive contains labels such as「澳門賽馬會【特碼范围】」.
+    expect(play('359期 澳门賽馬會【特碼范围】', '号码直列'))
+      .toEqual({ scope: 'seventh', requiredHitCount: 1 });
+    expect(play('平碼三中二', '号码')).toEqual({ scope: 'front_six', selectionCount: 3, requiredHitCount: 2 });
+    for (const label of ['三十碼', '平碼／特碼', '全七位特碼', '特碼生肖號碼組合', '待識別特碼']) {
+      expect(play(label)).toBeUndefined();
+    }
+  });
+
+  it('does not use a derived organizer scope when the source label does not establish it', () => {
+    // Archived labels include 独平 and 八码中平, with 平码 supplied by the classifier.
+    for (const label of ['359期【赵大叔】独平', '359期 赛马会提供:《八码中平》']) {
+      expect(play(label, '平码直列', '正选', '平码·八码')).toBeUndefined();
+    }
+    expect(play('359期 特码范围', '号码', '正选', '平码·八码')).toBeUndefined();
+    expect(play('', '平码直列', '正选', '平码·八码')).toBeUndefined();
   });
 
   it('compares timezone-aware instants and treats the cutoff as post-draw', () => {
