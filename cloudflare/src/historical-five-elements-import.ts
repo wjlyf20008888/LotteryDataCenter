@@ -125,7 +125,7 @@ export async function importHistoricalFiveElementsCandidates(
     INSERT INTO article_organizer_rule_values(rule_id,effective_year,number,value,verification_status,
       source_reference,notes,source_key,created_at,updated_at)
     SELECT eligible.id,?,json_extract(j.value,'$.number'),json_extract(j.value,'$.element'),'pending_review',?,?,NULL,?,?
-    FROM eligible CROSS JOIN json_each(?) j`, [...gate.params, catalog.id, input.year, sourceReference, note, now, now, rows]);
+    FROM eligible CROSS JOIN json_each(?) j RETURNING number`, [...gate.params, catalog.id, input.year, sourceReference, note, now, now, rows]);
 
   const updateVersion = prepareD1BoundStatement(env.DB, `UPDATE article_organizer_rule_catalog SET version=?,updated_at=?
     WHERE id=? AND rule_key='builtin.五行' AND rule_kind='annual' AND verification_status='pending_review' AND is_enabled=0
@@ -150,6 +150,8 @@ export async function importHistoricalFiveElementsCandidates(
   const result = await mutateOrganizerRuleWithImpact(env.DB, insert,
     { operation: 'create', after: { kind: 'catalog_year', ruleKey: 'builtin.五行', year: input.year } },
     actor, now, false, [updateVersion, saveVersion]);
-  if (Number(result.meta.changes ?? 0) !== 49) throw new Error('五行目录状态已变化或所选年度已有值，导入已拒绝。');
+  // D1 can report meta.changes=0 for a WITH ... INSERT even after committing
+  // the rows. RETURNING is the statement's authoritative inserted-row result.
+  if (result.results?.length !== 49) throw new Error('五行目录状态已变化或所选年度已有值，导入已拒绝。');
   return { year: input.year, inserted: 49, version };
 }
