@@ -44,6 +44,14 @@
 - 只有在版本关联、测试和环境隔离均有证据时才能进入发布流程。
 - 版本关联至少记录根 Commit SHA、Source tree SHA-256、Collector checkout SHA/tree hash、构建产物 SHA-256、Worker Version ID、Deployment ID 和环境；取不到的字段写明未验证，不得猜测。
 
+## GitHub 仓库迁移与绑定预检
+
+- 本项目有效运行配置为 `cloudflare/wrangler.admin-preview.toml`。默认 `cloudflare/wrangler.toml` 的 Production 目标保留为历史占位，本轮不得修改其行为或用作验收目标。
+- 仓库迁移后核对有效 Wrangler 配置中的 `GITHUB_OWNER`、`GITHUB_REPO`、工作流和 ref，并与当前仓库身份一致。历史文档和测试样例中的旧名称须按用途判断；Cloudflare workers.dev 子域不是 GitHub owner。
+- 保留现有 GitHub App 三项绑定 `GITHUB_APP_ID`、`GITHUB_APP_INSTALLATION_ID`、`GITHUB_APP_PRIVATE_KEY`。迁移本身不授权删除、覆盖、轮换或重新写入 Secrets。
+- 在恢复分发前，通过现有 GitHub App 预检核对签名、安装令牌、目标仓库访问及身份、默认分支、工作流和 Actions 写权限。确认安装覆盖迁移后的仓库；预检失败或无法验证时停止人工分发并报告缺项，不更改现有调度开关。
+- 预检仅报告脱敏诊断与绑定存在性，不输出凭据。线上绑定变更、重新安装 App 和实际分发须另行取得明确授权。
+
 ## 基线门禁
 
 - scripts/verify-baseline.mjs 只检查当前 checkout：必须能够验证 origin/main、当前提交范围、工作区改动、删除文件、部署文件允许列表、全量文本敏感内容和当前迁移命名；不得依赖用户电脑上的其他 Worktree。

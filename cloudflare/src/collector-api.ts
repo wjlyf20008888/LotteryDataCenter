@@ -5,6 +5,7 @@ import { nowIso, sha256Hex, type CollectorParsingRules, type CollectorResumeStat
 import { dispatchDueCollectorBatch, dispatchStaleSeconds } from './github-dispatch';
 import { normalizeCollectorListUrl, normalizeCollectorRules } from './collection-config';
 import { persistCurrentIssueState, resolveCurrentIssue, type CurrentIssueBinding } from './current-issue';
+import { buildGithubRunUrl } from './github-run-url';
 
 const maxJsonBytes = 2 * 1024 * 1024;
 const maxArticlesPerResult = 100;
@@ -425,7 +426,7 @@ async function saveProgress(request: Request, env: Env, taskId: number, executio
 function githubRunUrl(env: Env, runId: string): string | null {
   const owner = boundedString(env.GITHUB_OWNER, 100);
   const repo = boundedString(env.GITHUB_REPO, 100);
-  return owner && repo ? `https://github.com/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/runs/${encodeURIComponent(runId)}` : null;
+  return buildGithubRunUrl(owner, repo, runId);
 }
 
 async function queueCollectorRun(request: Request, env: Env, executionMode: ExecutionMode = 'normal'): Promise<Response> {

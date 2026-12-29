@@ -7,6 +7,7 @@ import { collectorRunStatusLabels } from './admin-labels';
 import { getCollectionControls, isControlEffective, setCollectionControl } from './collection-control';
 import { persistCurrentIssueState, resolveCurrentIssue } from './current-issue';
 import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
+import { normalizeStoredGithubRunUrl } from './github-run-url';
 
 async function jsonBody(request: Request): Promise<Record<string, unknown> | null> {
   const declared = Number(request.headers.get('content-length') ?? '0');
@@ -216,6 +217,7 @@ async function dispatchDetail(env: Env, taskId: number): Promise<Record<string, 
   const sourceUpdateStatus = sourceUpdateDiagnostic(task, runStatistics);
   const dispatch = {
     ...legacyRow,
+    githubRunUrl: normalizeStoredGithubRunUrl(legacyRow.githubRunUrl),
     taskIds: parseTaskIds(legacyRow.taskIdsJson),
     dispatchState: state,
     dispatchLabel: dispatchDisplayLabel(legacyRow, state),

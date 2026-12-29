@@ -9,10 +9,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: baseline-guard-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   baseline:
     name: Non-business baseline guards
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -35,11 +40,12 @@ jobs:
           path: build/lottery-data-center-build-metadata.json
           if-no-files-found: error
       - name: Run non-business regression assertions
-        run: node --test tests/baseline-invariants.test.mjs
+        run: node --test tests/baseline-invariants.test.mjs tests/actions-cost-guard.test.mjs
 
   cloudflare:
     name: Cloudflare typecheck and unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - name: Check out pinned Collector integration dependency
@@ -69,6 +75,7 @@ jobs:
   collector:
     name: Collector typecheck and unit tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
