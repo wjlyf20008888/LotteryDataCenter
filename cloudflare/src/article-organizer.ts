@@ -1941,18 +1941,23 @@ async function readOrganizerPersistenceView(env: Pick<Env, 'DB'>, mode: Organize
   return { historyAvailable, series: uniqueSeries, records, frequency };
 }
 
-async function resolveOrganizerClosureResults(db: Env['DB'], results: OrganizerSeriesResult[], closure: boolean, currentIssue: number): Promise<{
-  results: OrganizerSeriesResult[]; guards: unknown[][];
+async function resolveOrganizerClosureResults(db: Env['DB'], results: OrganizerSeriesResult[], closure: boolean, currentIssue: number, bounded = false): Promise<{
+  results: OrganizerSeriesResult[]; guards: unknown[][]; closureSql?: string;
 }> {
   if (!closure || !results.length) return { results, guards: [] };
   const scopes = results.map((r) => [r.sourceId, r.columnId, r.seriesKey]);
+  const ids = bounded ? (await prepareD1BoundStatement(db, `SELECT DISTINCT d.id FROM json_each(?) j
+    CROSS JOIN article_organizer_series d ON d.source_id=json_extract(j.value,'$[0]')
+      AND d.column_id=json_extract(j.value,'$[1]') AND d.series_key=json_extract(j.value,'$[2]')`,
+  [JSON.stringify(scopes)]).all<{ id: number }>()).results?.map(row => Number(row.id)) ?? [] : undefined;
+  const closureSql = durableOrganizerClosureSql(undefined, ids);
   const rows = await prepareD1BoundStatement(db, `SELECT json_extract(j.value,'$[0]') AS sourceId,
       json_extract(j.value,'$[1]') AS columnId,json_extract(j.value,'$[2]') AS seriesKey,
       h.operation_id AS operationId,h.target_id AS targetId,t.series_key AS targetKey,
       t.gameplay,t.sub_play AS subPlay,t.direction,t.normalized_title AS normalizedTitle
     FROM json_each(?) j LEFT JOIN article_organizer_series d ON d.source_id=json_extract(j.value,'$[0]')
       AND d.column_id=json_extract(j.value,'$[1]') AND d.series_key=json_extract(j.value,'$[2]')
-    LEFT JOIN (${durableOrganizerClosureSql()}) h ON h.duplicate_id=d.id
+    LEFT JOIN (${closureSql}) h ON h.duplicate_id=d.id
     LEFT JOIN article_organizer_series t ON t.id=h.target_id`, [JSON.stringify(scopes)]).all<Record<string, unknown>>();
   const routes = new Map<string, Record<string, unknown>>();
   for (const row of rows.results ?? []) {
@@ -1994,13 +1999,13 @@ async function resolveOrganizerClosureResults(db: Env['DB'], results: OrganizerS
     resolved.set(key, { ...previous, records: window, windowSpan: window.length, realCount,
       gapCount: window.length - realCount, ready: previous.ready && routed.ready, frequency });
   }
-  return { results: [...resolved.values()], guards };
+  return { results: [...resolved.values()], guards, closureSql };
 }
 
 async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, results: OrganizerSeriesResult[], currentIssue: number, _articleCount: number, candidates: ReadonlyArray<OrganizerArticle>, rules: ReadonlyArray<OrganizerRule>, mode: OrganizerPersistMode, runIdentity: OrganizerRunIssueIdentity): Promise<OrganizerPersistenceScope> {
 
   const closure = await hasOrganizerClosureView(env.DB);
-  const routing = await resolveOrganizerClosureResults(env.DB, results, closure, currentIssue);
+  const routing = await resolveOrganizerClosureResults(env.DB, results, closure, currentIssue, Boolean(mode.ruleImpactPage));
   results = routing.results;
 
   const view = await readOrganizerPersistenceView(env, {
@@ -2022,7 +2027,7 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   plan.add("INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE NOT EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id=? AND status='running') OR EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id<>? AND status='running')", [runId, currentIssue, now, runId, runId]);
   if (closure) {
     const guards = routing.guards.map((row) => [...row, runId]);
-    const routeMatch = `FROM article_organizer_series d JOIN (${durableOrganizerClosureSql()}) h
+    const routeMatch = `FROM article_organizer_series d JOIN (${routing.closureSql ?? durableOrganizerClosureSql()}) h
       ON h.duplicate_id=d.id WHERE d.source_id=${jsonField(0)}
       AND d.column_id=${jsonField(1)} AND d.series_key=${jsonField(2)}`;
     plan.rows(guards, `UPDATE article_organizer_runs SET status='invalid' WHERE run_id IN
@@ -2718,9 +2723,9 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     const invalidations = recheckSeries.map(([ref]) => [ref, 'organizer:' + runId, LOTTERY_ID]);
     plan.rows(invalidations, `INSERT INTO draw_recheck_checkpoints(issue_id,draw_updated_at,corroboration_count,corroboration_updated_at,checked_at)
       SELECT DISTINCT d.id,'organizer_invalidated',0,NULL,${jsonField(1)} FROM json_each(?) j
-      JOIN article_organizer_series s ON s.id=${compactSeriesId()}
-      JOIN article_organizer_records r ON r.series_id=s.id
-      JOIN issues d ON d.issue_no=r.issue_no AND (r.issue_year IS NULL OR d.issue_year=r.issue_year)
+      CROSS JOIN article_organizer_series s ON s.id=${compactSeriesId()}
+      CROSS JOIN article_organizer_records r ON r.series_id=s.id
+      CROSS JOIN issues d ON d.issue_no=r.issue_no AND (r.issue_year IS NULL OR d.issue_year=r.issue_year)
       WHERE d.lottery_id=${jsonField(2)} AND d.issue_year BETWEEN 2000 AND 2100
       ON CONFLICT(issue_id) DO UPDATE SET draw_updated_at=excluded.draw_updated_at,corroboration_count=0,
         corroboration_updated_at=NULL,checked_at=excluded.checked_at`);
@@ -2730,8 +2735,8 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     // Queue those records in the same transaction as their checkpoint invalidation.
     plan.rows(recheckSeries.map(([ref]) => [ref, now, LOTTERY_ID]), `INSERT INTO draw_recheck_pending_records(record_id,issue_no,queued_at,reason)
       SELECT r.id,r.issue_no,${jsonField(1)},'organizer' FROM json_each(?) j
-      JOIN article_organizer_series s ON s.id=${compactSeriesId()}
-      JOIN article_organizer_records r ON r.series_id=s.id JOIN sources src ON src.id=s.source_id
+      CROSS JOIN article_organizer_series s ON s.id=${compactSeriesId()}
+      CROSS JOIN article_organizer_records r ON r.series_id=s.id CROSS JOIN sources src ON src.id=s.source_id
       LEFT JOIN articles a ON a.id=r.article_id WHERE s.recognition_status='recognized' AND r.mark='observed'
       AND r.verification_status IN ('unverified','verified_hit','verified_miss')
       AND COALESCE(a.lottery_id,src.lottery_id)=${jsonField(2)}

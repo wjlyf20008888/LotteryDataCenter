@@ -136,9 +136,15 @@ describe('organizer closure merge', () => {
       expect(scoped([102])).toEqual([2]);
       expect(scoped([101])).toEqual([]);
       expect(scoped([])).toEqual([]);
+      const seriesScoped = (ids: number[]) => f.raw.prepare(durableOrganizerClosureSql(undefined, ids)).all().map(r => r.duplicate_id);
+      expect(seriesScoped([2])).toEqual([2]);
+      expect(seriesScoped([1])).toEqual([]);
+      expect(seriesScoped([])).toEqual([]);
+      expect(() => durableOrganizerClosureSql(undefined, [0])).toThrow('invalid_closure_series_scope');
       expect(() => durableOrganizerClosureSql([0])).toThrow('invalid_closure_record_ids');
       f.raw.exec("UPDATE article_organizer_records SET pick_text='changed duplicate' WHERE id=102");
       expect(scoped([102])).toEqual([]);
+      expect(seriesScoped([2])).toEqual([]);
       expect(f.raw.prepare(durableOrganizerClosureSql()).all().map(r => r.duplicate_id)).toEqual([]);
     } finally { f.raw.close(); }
   });

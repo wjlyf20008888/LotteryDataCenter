@@ -261,7 +261,8 @@ describe('durable organizer rule impacts', () => {
           .bind(source!.id, column!.id, issue, title, issue + '期：' + title, body, body, now, now, title).run();
       }
       vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('offline fixture')));
-      expect(await organizeArticles(env, 'reprocess')).toMatchObject({ completed: true });
+      const rebuilt = await organizeArticles(env, 'reprocess');
+      expect(rebuilt, JSON.stringify(rebuilt)).toMatchObject({ completed: true });
       const records = await db.prepare('SELECT r.id,s.gameplay FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id ORDER BY r.id')
         .all<{ id: number; gameplay: string }>();
       expect(records.results.map(r => r.gameplay).sort()).toEqual(['大小单双', '尾数'].sort());

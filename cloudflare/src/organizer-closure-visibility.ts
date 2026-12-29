@@ -28,13 +28,17 @@ function allOf(parts: readonly string[]): string {
 /** SQL relation with duplicate_id, target_id and operation_id. The snapshot
  * format is the same one written by the closure merge transaction.
  */
-export function durableOrganizerClosureSql(recordIds?: readonly number[]): string {
+export function durableOrganizerClosureSql(recordIds?: readonly number[], seriesIds?: readonly number[]): string {
   if (recordIds?.some((id) => !Number.isSafeInteger(id) || id < 1) || (recordIds?.length ?? 0) > 100) {
     throw new Error('invalid_closure_record_ids');
   }
   // A bounded recheck only needs aliases of the requested records' series.
   // Resolve that relationship at execution time so concurrent moves remain fenced.
-  const scope = recordIds === undefined ? '1=1' : recordIds.length === 0 ? '0=1'
+  if (seriesIds && (recordIds !== undefined || seriesIds.length > 100 || seriesIds.some(id => !Number.isSafeInteger(id) || id < 1))) {
+    throw new Error('invalid_closure_series_scope');
+  }
+  const scope = seriesIds ? seriesIds.length ? `h.duplicate_id IN (${seriesIds.join(',')})` : '0=1'
+    : recordIds === undefined ? '1=1' : recordIds.length === 0 ? '0=1'
     : `h.duplicate_id IN (SELECT series_id FROM article_organizer_records WHERE id IN (${recordIds.join(',')}))`;
   const sections = [
     ['series','article_organizer_series','c.id=dup.id',"json_extract(j.value,'$.id')=dup.id"],
