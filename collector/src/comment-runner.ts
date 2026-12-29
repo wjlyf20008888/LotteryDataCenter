@@ -19,6 +19,7 @@ export interface CommentClaim extends CommentTarget {
   rules: Record<string, unknown>;
   rulesVersion: number;
   cursor: CommentCursor | null;
+  legacyRetentionCutoff?: string;
   maxPages: number;
   maxComments: number;
   timeBudgetSeconds: number;
@@ -39,6 +40,10 @@ export function parseCommentClaim(value: unknown, target: CommentTarget): Commen
     || Number(value.currentIssue) < 1 || Number(value.currentIssue) > 9999
     || !record(value.rules) || !Number.isSafeInteger(value.rulesVersion)
     || (value.cursor !== null && !record(value.cursor))
+    || (value.legacyRetentionCutoff !== undefined && (typeof value.legacyRetentionCutoff !== 'string'
+      || !Number.isFinite(Date.parse(value.legacyRetentionCutoff))
+      || new Date(value.legacyRetentionCutoff).toISOString() !== value.legacyRetentionCutoff
+      || Date.parse(value.legacyRetentionCutoff) > Date.now()))
     || !Number.isSafeInteger(value.maxPages) || Number(value.maxPages) < 1 || Number(value.maxPages) > 10
     || !Number.isSafeInteger(value.maxComments) || Number(value.maxComments) < 1 || Number(value.maxComments) > 50
     || !Number.isSafeInteger(value.timeBudgetSeconds) || Number(value.timeBudgetSeconds) < 1 || Number(value.timeBudgetSeconds) > 120
@@ -73,6 +78,7 @@ const diagnosticCodes = new Set([
   'unexpected_comment_page', 'comment_time_budget_exceeded', 'comment_resume_anchor_missing',
   'comment_attachment_limit_exceeded', 'comment_payload_limit_exceeded', 'comment_image_budget_exceeded',
   'missing_comment_page_anchor', 'comment_field_too_large', 'comment_image_url_rejected',
+  'comment_legacy_boundary_unverified', 'comment_legacy_retention_unverified',
   'comment_image_download_failed', 'comment_image_invalid',
 ]);
 
@@ -144,6 +150,7 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
           ?? new CommentSource(claim.listUrl, claim.currentIssue, claim.imageAllowedHosts, deadline);
         resultBatch = await scanRunnerComments({
           cursor: claim.cursor, listUrl: claim.listUrl, maxPages: claim.maxPages, maxComments: claim.maxComments, deadline,
+          legacyRetentionCutoff: claim.legacyRetentionCutoff,
           readPage: (page, lastId, lastTop) => source!.readPage(page, lastId, lastTop),
           prepareComment: (comment) => {
             const existing = knownComments.get(runnerCommentKey(comment))?.imageUrls ?? [];

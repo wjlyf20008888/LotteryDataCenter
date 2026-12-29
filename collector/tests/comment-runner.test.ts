@@ -11,6 +11,7 @@ import { createHash } from 'node:crypto';
 
 const shared = await import(new URL('../../../collector/src/comment-runner-preflight.mjs', import.meta.url).href) as typeof import('../src/comment-runner-preflight.mjs');
 const listUrl = JINNIU_BASE_URL + 'pinglun.html';
+const retentionCutoff = '2020-01-01T00:00:00.000Z';
 const config: CommentRunnerConfig = {
   token: 'local-test-token', trigger: 'scheduled', slotKey: 'comments:slot:2026-12-30T00:00:00.000Z', workerId: 'test-runner',
 };
@@ -21,7 +22,8 @@ function comment(id: number, imageUrls: string[] = []): RunnerComment {
 function claim(): CommentClaim {
   return { sourceId: 1, columnId: 2, runId: 'server-run', leaseToken: 'signed-lease',
     leaseExpiresAt: new Date(Date.now() + 600000).toISOString(), listUrl, currentIssue: 349,
-    rules: {}, rulesVersion: 1, cursor: { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl }, maxPages: 3, maxComments: 50, timeBudgetSeconds: 25,
+    rules: {}, rulesVersion: 1, cursor: { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl }, legacyRetentionCutoff: retentionCutoff,
+    maxPages: 3, maxComments: 50, timeBudgetSeconds: 25,
     imageAllowedHosts: ['images.example.com'] };
 }
 function json(value: unknown, status = 200): Response {
@@ -119,14 +121,15 @@ test('missing resume anchor restarts from head and page budget remains partial',
   assert.equal(result.cursor.scan?.newestKey, 'native:10');
 });
 
-test('legacy completed or partial cursors never treat the last processed key as a high-water mark', async () => {
+test('legacy migration with retention checks the whole retained window for gaps', async () => {
   const pages = [[comment(10), comment(9), comment(8)], [comment(7), comment(6), comment(5)], [comment(4)]];
   const stored = new Set(['native:10', 'native:9', 'native:8', 'native:7']);
   const prepared: string[] = [];
   const emitted: string[] = [];
   let cursor: CommentCursor = { schemaVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:8' };
   for (let attempt = 0; attempt < 10; attempt += 1) {
-    const result = await scanRunnerComments({ cursor, listUrl, maxPages: 3, maxComments: 2, deadline: Date.now() + 10000,
+    const result = await scanRunnerComments({ cursor, listUrl, legacyRetentionCutoff: retentionCutoff,
+      maxPages: 3, maxComments: 2, deadline: Date.now() + 10000,
       readPage: async (page) => ({ page, comments: pages[page - 1], hasNext: page < pages.length,
         nextLastId: String(pages[page - 1].at(-1)?.sourceCommentId) }),
       lookupKnown: async (keys) => new Map(keys.filter((key) => stored.has(key)).map((key) => [key, {
@@ -139,7 +142,7 @@ test('legacy completed or partial cursors never treat the last processed key as 
     assert.equal(cursor.runnerVersion, 1);
     if (result.status === 'completed') break;
     assert.equal(cursor.scan?.legacy, true);
-    assert.equal(cursor.lastCommentKey, undefined);
+    assert.equal(cursor.lastCommentKey, 'native:8');
   }
   assert.equal(cursor.scan, undefined);
   assert.equal(cursor.lastCommentKey, 'native:10');
@@ -162,7 +165,7 @@ test('manual claim resumes the persisted migration cursor and sends only unknown
     if (body.mode === 'preflight') return json({ ok: true, enabled: true, hasWork: true, targets: [{ sourceId: 1, columnId: 2 }] });
     if (body.mode === 'claim') return json({ ok: true, enabled: true, claims: [{ ...claim(),
       cursor: { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl,
-        scan: { page: 2, lastId: '8', offset: 0, newestKey: 'native:10', legacy: true } } }] });
+        scan: { page: 2, lastId: '8', offset: 0, newestKey: 'native:10', legacy: true, retentionCutoff } } }] });
     if (body.mode === 'lookup') return json({ ok: true, existingComments: [{ commentKey: 'native:7',
       contentHash: runnerCommentHash(comment(7)), likeCount: null, imageUrls: [] }] });
     if (endpoint === 'commit') return json({ ok: true, status: 'completed' });
@@ -186,7 +189,7 @@ test('changed existing comments are emitted while unchanged image links are reus
   const url = 'https://images.example.com/a.png';
   const original = comment(7, [url]);
   const changed = { ...original, bodyText: '349期 修改后的内容' };
-  const result = await scanRunnerComments({ cursor: { schemaVersion: 1, pageUrl: listUrl }, listUrl,
+  const result = await scanRunnerComments({ cursor: { schemaVersion: 1, pageUrl: listUrl }, listUrl, legacyRetentionCutoff: retentionCutoff,
     maxPages: 3, maxComments: 50, deadline: Date.now() + 10000,
     readPage: async () => ({ page: 1, comments: [changed, comment(6)], hasNext: false }),
     lookupKnown: async () => new Map([
@@ -201,12 +204,12 @@ test('changed existing comments are emitted while unchanged image links are reus
 test('image and payload limits checkpoint before uncommitted comments', async () => {
   const urls = Array.from({ length: 11 }, (_, i) => 'https://images.example.com/' + i);
   const page = [comment(3, urls.slice(0, 6)), comment(2, urls.slice(6, 10)), comment(1, [urls[10]])];
-  const result = await scanRunnerComments({ cursor: null, listUrl, maxPages: 3, maxComments: 50, deadline: Date.now() + 10000, lookupKnown: async () => new Map(),
+  const result = await scanRunnerComments({ cursor: null, listUrl, legacyRetentionCutoff: retentionCutoff, maxPages: 3, maxComments: 50, deadline: Date.now() + 10000, lookupKnown: async () => new Map(),
     readPage: async () => ({ page: 1, comments: page, hasNext: false }) });
   assert.equal(result.status, 'partial');
   assert.deepEqual(result.comments.map(runnerCommentKey), ['native:3', 'native:2']);
   assert.equal(result.cursor.scan?.anchorKey, 'native:2');
-  await assert.rejects(scanRunnerComments({ cursor: null, listUrl, maxPages: 3, maxComments: 50, deadline: Date.now() + 10000, lookupKnown: async () => new Map(),
+  await assert.rejects(scanRunnerComments({ cursor: null, listUrl, legacyRetentionCutoff: retentionCutoff, maxPages: 3, maxComments: 50, deadline: Date.now() + 10000, lookupKnown: async () => new Map(),
     readPage: async () => ({ page: 1, comments: [comment(4, urls)], hasNext: false }) }), /attachment_limit/);
 });
 
@@ -235,7 +238,7 @@ test('image bytes are verified, hashed, deduplicated and bounded before checkpoi
 });
 
 test('image budget checkpoint does not advance past the next comment', async () => {
-  const result = await scanRunnerComments({ cursor: null, listUrl, maxPages: 3, maxComments: 50, deadline: Date.now() + 10000, lookupKnown: async () => new Map(),
+  const result = await scanRunnerComments({ cursor: null, listUrl, legacyRetentionCutoff: retentionCutoff, maxPages: 3, maxComments: 50, deadline: Date.now() + 10000, lookupKnown: async () => new Map(),
     readPage: async () => ({ page: 1, comments: [comment(2), comment(1)], hasNext: false }),
     prepareComment: async (item) => item.sourceCommentId !== '1' });
   assert.equal(result.status, 'partial');

@@ -1,5 +1,5 @@
 import { storeImageFromResponse } from './collector';
-import { recordResourceUsage } from './resource-monitor';
+import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 import { COMMENT_RUNNER_CRONS, planCommentRunner } from './comment-runner-schedule';
 import { JINNIU_BASE_URL } from '../../collector/src/parsing/jinniu-rules';
 import { isCommentSchedulerEffective } from './collection-control';
@@ -11,7 +11,8 @@ type Trigger = 'manual' | 'scheduled';
 type Status = 'completed' | 'partial';
 export interface CommentRunnerScan {
   page: number; lastId?: string; lastTop?: number; offset: number;
-  anchorKey?: string; newestKey?: string; newestPostedAt?: string; legacy?: true;
+  anchorKey?: string; newestKey?: string; newestPostedAt?: string; legacy?: true; retentionCutoff?: string;
+  searchingBoundary?: true; boundaryPage?: number; boundarySeen?: true;
 }
 export interface CommentRunnerCursor {
   schemaVersion: 1; runnerVersion?: 1; pageUrl: string; lastCommentKey?: string;
@@ -37,6 +38,51 @@ const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_COMMENTS = 50;
 const MAX_IMAGES = 10;
 const PATH = '/api/collector/comments/';
+
+// D1 first() returns the row without metadata. Route it through all() so the
+// request tracker sees the same query's metadata, including in shared helpers.
+function measuredFirstDatabase(tracker: ReturnType<typeof createD1UsageTracker>, coverage: { unreportedSqlStatements: number }): D1Database {
+  const db = tracker.db;
+  // A rejected D1 operation has no result metadata. Count submitted statements
+  // and mark their usage as unavailable instead of silently omitting them.
+  const unreported = (count: number) => {
+    coverage.unreportedSqlStatements += count;
+    tracker.results.push(Array.from({ length: count }, () => null));
+  };
+  const statements = new WeakMap<D1PreparedStatement, D1PreparedStatement>();
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const execute = async (method: 'all' | 'run' | 'raw', args: unknown[]) => {
+      try { return await Reflect.apply(statement[method], statement, args); }
+      catch (error) { unreported(1); throw error; }
+    };
+    const wrapped = new Proxy(statement, {
+      get(target, key) {
+        if (key === 'bind') return (...values: unknown[]) => wrap(target.bind(...values));
+        if (key === 'first') return async (column?: string) => {
+          const result = await execute('all', []) as D1Result<Record<string, unknown>>;
+          const row = result.results?.[0] ?? null;
+          if (column === undefined || row === null) return row;
+          if (!(column in row)) throw new Error('D1_COLUMN_NOT_FOUND');
+          return row[column];
+        };
+        if (key === 'all' || key === 'run' || key === 'raw') return (...args: unknown[]) => execute(key, args);
+        return Reflect.get(target, key, target);
+      },
+    });
+    statements.set(wrapped, statement);
+    return wrapped;
+  };
+  return new Proxy(db, {
+    get(target, key) {
+      if (key === 'prepare') return (sql: string) => wrap(target.prepare(sql));
+      if (key === 'batch') return async (batch: D1PreparedStatement[]) => {
+        try { return await target.batch(batch.map((s) => statements.get(s) ?? s)); }
+        catch (error) { unreported(batch.length); throw error; }
+      };
+      return Reflect.get(target, key, target);
+    },
+  });
+}
 
 class ApiError extends Error {
   constructor(readonly status: number, readonly code: string) { super(code); }
@@ -175,11 +221,29 @@ function getCursor(row: ContextRow): CommentRunnerCursor | null {
   const cursor = parseObject(row.cursorJson);
   if (cursor.schemaVersion === 1 && cursor.pageUrl === row.listUrl && cursor.runnerVersion === 1)
     return cursor as unknown as CommentRunnerCursor;
-  // Legacy cursors cannot prove complete coverage. Scan from the head and
-  // look up existing keys without rewriting their historical content.
+  // Preserve the old checkpoint identity. The Runner verifies it against
+  // stored comments before accepting it as a migration boundary.
   if ((cursor.schemaVersion === 1 && cursor.pageUrl === row.listUrl) || (row.lastRunId && !row.lastRunId.startsWith('cr:')))
-    return { schemaVersion: 1, runnerVersion: 1, pageUrl: row.listUrl, scan: { page: 1, offset: 0, legacy: true } };
+    return { schemaVersion: 1, runnerVersion: 1, pageUrl: row.listUrl,
+      lastCommentKey: cursor.schemaVersion === 1 && cursor.pageUrl === row.listUrl
+        && typeof cursor.lastCommentKey === 'string' ? cursor.lastCommentKey : undefined,
+      newestPostedAt: typeof cursor.newestPostedAt === 'string' ? cursor.newestPostedAt : undefined,
+      scan: { page: 1, offset: 0, legacy: true } };
   return null;
+}
+
+/** Bound migration to the configured retention window when it is enabled.
+ * The cutoff is pinned in the checkpoint, so midnight cannot move it mid-run. */
+async function legacyRetentionCutoff(env: Env, cursor: CommentRunnerCursor | null): Promise<string | undefined> {
+  const rows = await env.DB.prepare("SELECT setting_key AS key,setting_value AS value FROM comment_retention_settings WHERE setting_key IN ('enabled','retention_days')")
+    .all<{ key: string; value: string }>();
+  const settings = new Map((rows.results ?? []).map((row) => [row.key, row.value]));
+  if (settings.get('enabled') !== '1') return undefined;
+  const days = Math.max(1, Math.min(3650, Math.floor(Number(settings.get('retention_days')) || 4)));
+  const prior = cursor?.scan && cursor.updatedAt ? Date.parse(cursor.updatedAt) : NaN;
+  const anchor = Number.isFinite(prior) && prior <= Date.now() ? prior : Date.now();
+  const day = 86_400_000, beijingOffset = 28_800_000;
+  return new Date(Math.floor((anchor + beijingOffset) / day) * day - beijingOffset - (days - 1) * day).toISOString();
 }
 function imageHosts(env: Env): string[] {
   return [...new Set((env.IMAGE_ALLOWED_HOSTS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter((s) => s && !/[*:/]/.test(s)))];
@@ -203,7 +267,8 @@ async function preflight(env: Env, body: Record<string, unknown>, trigger: Trigg
     .map(({ sourceId, columnId }) => ({ sourceId, columnId }));
   return reply({ ok: true, enabled: true, hasWork: targets.length > 0, targets });
 }
-async function claim(env: Env, secret: string, body: Record<string, unknown>, trigger: Trigger, slotKey: string): Promise<Response> {
+async function claim(env: Env, secret: string, body: Record<string, unknown>, trigger: Trigger, slotKey: string,
+  usage: Record<string, unknown>): Promise<Response> {
   const target = targetFrom(body);
   const context = await getContext(env, target);
   if (!context) fail(404, 'comment_target_unavailable');
@@ -211,6 +276,8 @@ async function claim(env: Env, secret: string, body: Record<string, unknown>, tr
   const issue = await issueState(env);
   if (!issue) fail(409, 'current_issue_unconfirmed');
   const cursor = getCursor(context);
+  const cutoff = await legacyRetentionCutoff(env, cursor);
+  if (cursor?.scan && !cursor.scan.retentionCutoff && cutoff) cursor.scan.retentionCutoff = cutoff;
   const runId = await runKey(slotKey, target);
   const now = new Date().toISOString(), stale = new Date(Date.now() - LEASE_MS).toISOString();
   const { sourceId, columnId } = target;
@@ -226,13 +293,13 @@ async function claim(env: Env, secret: string, body: Record<string, unknown>, tr
       .bind(now, JSON.stringify(cursor ?? {}), sourceId, columnId, runId, now),
   ]);
   if (results[3].meta.changes !== 1 || results[4].meta.changes !== 1) return reply({ ok: true, enabled: true, claims: [] });
-  await recordResourceUsage(env, 'comments.runner.claim', results, now, 'completed', { runId, sourceId, columnId });
+  Object.assign(usage, { runId, sourceId, columnId });
   const lease: Lease = { ...target, runId, slotKey, startedAt: now, issueNo: issue.issueNo, epoch: issue.epoch,
     rulesVersion: context.rulesVersion ?? 0, listUrl: context.listUrl };
   return reply({ ok: true, enabled: true, claims: [{ ...target, runId, leaseToken: await signLease(secret, lease),
     leaseExpiresAt: new Date(Date.parse(now) + LEASE_MS).toISOString(), listUrl: context.listUrl,
     rules: parseObject(context.rulesJson), rulesVersion: lease.rulesVersion, currentIssue: issue.issueNo,
-    cursor, maxPages: 3, maxComments: MAX_COMMENTS, timeBudgetSeconds: 25, imageAllowedHosts: imageHosts(env) }] });
+    cursor, legacyRetentionCutoff: cutoff, maxPages: 3, maxComments: MAX_COMMENTS, timeBudgetSeconds: 25, imageAllowedHosts: imageHosts(env) }] });
 }
 async function getRun(env: Env, lease: Lease): Promise<RunRow | null> {
   return await env.DB.prepare("SELECT run_id AS runId,source_id AS sourceId,column_id AS columnId,status,started_at AS startedAt,discovered_count AS discovered,inserted_count AS inserted,updated_count AS updated FROM comment_sync_runs WHERE run_id=? AND source_id=? AND column_id=?")
@@ -247,8 +314,9 @@ async function checkedLease(env: Env, secret: string, body: Record<string, unkno
   if (!run || run.startedAt !== lease.startedAt) fail(409, 'lease_lost');
   return { lease, run };
 }
-async function lookup(env: Env, secret: string, body: Record<string, unknown>): Promise<Response> {
+async function lookup(env: Env, secret: string, body: Record<string, unknown>, usage: Record<string, unknown>): Promise<Response> {
   const { lease, run } = await checkedLease(env, secret, body);
+  Object.assign(usage, { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId });
   if (run.status !== 'running' || Date.now() >= Date.parse(lease.startedAt) + LEASE_MS) fail(409, 'lease_lost');
   if (!Array.isArray(body.keys) || body.keys.length > MAX_COMMENTS) fail(400, 'invalid_keys');
   const keys = [...new Set(body.keys.map((k) => stringValue(k, 512, 'invalid_key')))];
@@ -260,7 +328,7 @@ async function lookup(env: Env, secret: string, body: Record<string, unknown>): 
   const rows = await env.DB.prepare("SELECT comment_key AS commentKey,content_hash AS contentHash,like_count AS likeCount FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key IN (" + placeholders + ")")
     .bind(lease.sourceId, lease.columnId, ...keys).all<{ commentKey: string; contentHash: string; likeCount: number | null }>();
   const found = rows.results ?? [];
-  const images = found.length ? await env.DB.prepare("SELECT c.comment_key AS commentKey,i.source_url AS sourceUrl FROM collection_comments c JOIN comment_images ci ON ci.comment_id=c.id JOIN images i ON i.id=ci.image_id AND i.is_deleted=0 WHERE c.source_id=? AND c.column_id=? AND c.comment_key IN (" + placeholders + ") ORDER BY ci.sort_order,i.id")
+  const images = found.length ? await env.DB.prepare("SELECT c.comment_key AS commentKey,i.source_url AS sourceUrl FROM collection_comments c CROSS JOIN comment_images ci ON ci.comment_id=c.id CROSS JOIN images i ON i.id=ci.image_id AND i.is_deleted=0 WHERE c.source_id=? AND c.column_id=? AND c.comment_key IN (" + placeholders + ") ORDER BY ci.sort_order,i.id")
     .bind(lease.sourceId, lease.columnId, ...keys).all<{ commentKey: string; sourceUrl: string }>() : null;
   const links = new Map<string, string[]>();
   for (const image of images?.results ?? []) links.set(image.commentKey, [...(links.get(image.commentKey) ?? []), image.sourceUrl]);
@@ -279,11 +347,20 @@ function parseCursor(value: unknown, lease: Lease, status: Status, now: string):
     if (page > 10000) fail(400, 'invalid_scan_page');
     cursor.scan = { page, offset: nonnegative(s.offset, 10000, 'invalid_scan_offset'),
       ...(s.legacy === true ? { legacy: true as const } : {}),
+      ...(s.searchingBoundary === true ? { searchingBoundary: true as const } : {}),
+      ...(s.boundarySeen === true ? { boundarySeen: true as const } : {}),
+      boundaryPage: s.boundaryPage == null ? undefined : positive(s.boundaryPage),
+      retentionCutoff: s.retentionCutoff == null ? undefined : dateString(s.retentionCutoff),
       lastId: optionalString(s.lastId, 256, 'invalid_scan'),
       lastTop: s.lastTop == null ? undefined : nonnegative(s.lastTop, Number.MAX_SAFE_INTEGER, 'invalid_scan'),
       anchorKey: optionalString(s.anchorKey, 512, 'invalid_scan'),
       newestKey: optionalString(s.newestKey, 512, 'invalid_scan'),
       newestPostedAt: s.newestPostedAt == null ? undefined : dateString(s.newestPostedAt) };
+    if ((cursor.scan.boundaryPage !== undefined && cursor.scan.boundaryPage > 10000)
+      || ((cursor.scan.searchingBoundary || cursor.scan.boundarySeen || cursor.scan.boundaryPage) && !cursor.scan.legacy)) fail(400, 'invalid_scan');
+    if (cursor.scan.retentionCutoff && (
+      new Date(cursor.scan.retentionCutoff).toISOString() !== cursor.scan.retentionCutoff
+      || Date.parse(cursor.scan.retentionCutoff) > Date.parse(now))) fail(400, 'invalid_scan');
   }
   if (status === 'partial' && !cursor.scan) fail(400, 'partial_scan_required');
   return cursor;
@@ -386,8 +463,9 @@ function leaseAssertion(env: Env, lease: Lease, now: string): D1PreparedStatemen
       lease.rulesVersion, LOTTERY_ID, lease.issueNo, lease.epoch);
 }
 
-async function commit(env: Env, secret: string, body: Record<string, unknown>): Promise<Response> {
+async function commit(env: Env, secret: string, body: Record<string, unknown>, usage: Record<string, unknown>): Promise<Response> {
   const { lease, run } = await checkedLease(env, secret, body);
+  Object.assign(usage, { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId });
   const status = body.status;
   if (status !== 'completed' && status !== 'partial') fail(400, 'invalid_status');
   if (run.status === status) return receipt(run);
@@ -434,7 +512,7 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>): 
   const hashes = [...new Set([...uploads.values()].map((i) => i.sha256))];
   const linked = new Set<string>();
   if (keys.length && urls.length) {
-    const rows = await env.DB.prepare("SELECT c.comment_key AS commentKey,i.sha256,i.source_url AS sourceUrl FROM collection_comments c JOIN comment_images ci ON ci.comment_id=c.id JOIN images i ON i.id=ci.image_id WHERE c.source_id=? AND c.column_id=? AND i.is_deleted=0 AND c.comment_key IN (" +
+    const rows = await env.DB.prepare("SELECT c.comment_key AS commentKey,i.sha256,i.source_url AS sourceUrl FROM collection_comments c CROSS JOIN comment_images ci ON ci.comment_id=c.id CROSS JOIN images i ON i.id=ci.image_id WHERE c.source_id=? AND c.column_id=? AND i.is_deleted=0 AND c.comment_key IN (" +
       keys.map(() => '?').join(',') + ") AND (i.source_url IN (" + urls.map(() => '?').join(',') + ")" +
       (hashes.length ? " OR i.sha256 IN (" + hashes.map(() => '?').join(',') + ")" : '') + ")")
       .bind(lease.sourceId, lease.columnId, ...keys, ...urls, ...hashes)
@@ -488,8 +566,10 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>): 
   const replies = comments.filter((c) => c.draft.replyToSourceCommentId);
   for (let i = 0; i < replies.length; i += 40) {
     const group = replies.slice(i, i + 40);
+    // Resolve only the supplied keys through the two unique indexes. Updating
+    // by rowid avoids visiting every child in the source column for each batch.
     statements.push(env.DB.prepare("WITH refs(k,p) AS (VALUES " + group.map(() => '(?,?)').join(',') +
-      ") UPDATE collection_comments AS child SET reply_to_id=(SELECT parent.id FROM refs JOIN collection_comments parent ON parent.source_comment_id=refs.p WHERE refs.k=child.comment_key AND parent.source_id=child.source_id AND parent.column_id=child.column_id AND parent.id<>child.id) WHERE child.source_id=? AND child.column_id=? AND EXISTS(SELECT 1 FROM refs JOIN collection_comments parent ON parent.source_comment_id=refs.p WHERE refs.k=child.comment_key AND parent.source_id=child.source_id AND parent.column_id=child.column_id AND parent.id<>child.id AND parent.id IS NOT child.reply_to_id)")
+      "), resolved AS MATERIALIZED (SELECT child.id AS child_id,parent.id AS parent_id FROM refs CROSS JOIN collection_comments AS child ON child.source_id=? AND child.column_id=? AND child.comment_key=refs.k CROSS JOIN collection_comments AS parent ON parent.source_id=child.source_id AND parent.column_id=child.column_id AND parent.source_comment_id=refs.p AND parent.id<>child.id) UPDATE collection_comments SET reply_to_id=(SELECT parent_id FROM resolved WHERE child_id=collection_comments.id) WHERE id IN (SELECT child_id FROM resolved) AND reply_to_id IS NOT (SELECT parent_id FROM resolved WHERE child_id=collection_comments.id)")
       .bind(...group.flatMap((c) => [c.key, c.draft.replyToSourceCommentId!]), lease.sourceId, lease.columnId));
   }
   for (let i = 0; i < links.length; i += 32) {
@@ -504,20 +584,18 @@ async function commit(env: Env, secret: string, body: Record<string, unknown>): 
   statements.push(env.DB.prepare("UPDATE comment_sync_runs SET status=?,pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=0,last_error=NULL,finished_at=? WHERE run_id=? AND status='running'")
     .bind(status, pages, discovered, inserted, updated, links.length, stored.size, now, lease.runId));
   statements.push(env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'));
-  let results: D1Result[];
-  try { results = await env.DB.batch(statements); }
+  try { await env.DB.batch(statements); }
   catch {
     const latest = await getRun(env, lease);
     if (latest?.status === status) return receipt(latest);
     return fail(409, 'commit_lease_lost');
   }
-  await recordResourceUsage(env, 'comments.runner.commit', results, now, 'completed',
-    { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId, inserted, updated,
-      deduplicated: discovered - inserted - updated, images: stored.size });
+  Object.assign(usage, { inserted, updated, deduplicated: discovered - inserted - updated, images: stored.size });
   return reply({ ok: true, status, inserted, updated, deduplicated: discovered - inserted - updated });
 }
-async function failRun(env: Env, secret: string, body: Record<string, unknown>): Promise<Response> {
+async function failRun(env: Env, secret: string, body: Record<string, unknown>, usage: Record<string, unknown>): Promise<Response> {
   const { lease, run } = await checkedLease(env, secret, body);
+  Object.assign(usage, { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId, deduplicated: 0 });
   if (run.status === 'failed') return reply({ ok: true, status: 'failed' });
   if (run.status !== 'running' || Date.now() >= Date.parse(lease.startedAt) + LEASE_MS) fail(409, 'lease_lost');
   const error = stringValue(body.error, 500, 'invalid_error');
@@ -527,9 +605,8 @@ async function failRun(env: Env, secret: string, body: Record<string, unknown>):
     .bind(lease.sourceId, lease.columnId).first<{ seconds: number }>();
   const seconds = nextCommentBackoffSeconds(state?.seconds ?? 0);
   const guard = "EXISTS(SELECT 1 FROM comment_sync_runs r JOIN comment_sync_state st ON st.source_id=r.source_id AND st.column_id=r.column_id WHERE r.run_id=? AND r.status='running' AND r.started_at=? AND st.status='running' AND st.updated_at=?)";
-  let results: D1Result[];
   try {
-    results = await env.DB.batch([
+    await env.DB.batch([
       env.DB.prepare("INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,CASE WHEN " + guard + " THEN 1 ELSE 0 END)")
         .bind(lease.runId, lease.startedAt, lease.startedAt),
       env.DB.prepare("UPDATE comment_sync_state SET status='backoff',last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?")
@@ -542,12 +619,10 @@ async function failRun(env: Env, secret: string, body: Record<string, unknown>):
     if (latest?.status === 'failed') return reply({ ok: true, status: 'failed' });
     return fail(409, 'lease_lost');
   }
-  await recordResourceUsage(env, 'comments.runner.fail', results, now, 'failed',
-    { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId, deduplicated: 0 });
   return reply({ ok: true, status: 'failed' });
 }
-/** Mount before the general collector handler. All routes are Preview-only. */
-export async function handleCommentRunnerApi(request: Request, env: RunnerEnv, url: URL): Promise<Response> {
+async function dispatchCommentRunnerApi(request: Request, env: RunnerEnv, url: URL,
+  usage: { operation: string; detail: Record<string, unknown> }): Promise<Response> {
   try {
     if (env.WORKER_ENVIRONMENT !== 'preview') fail(404, 'not_found');
     if (![PATH + 'claim', PATH + 'commit', PATH + 'fail'].includes(url.pathname)) fail(404, 'not_found');
@@ -557,7 +632,8 @@ export async function handleCommentRunnerApi(request: Request, env: RunnerEnv, u
     if (request.headers.get('authorization') !== 'Bearer ' + secret) fail(401, 'collector_authorization_required');
     const body = await readBody(request);
     if (url.pathname === PATH + 'claim') {
-      if (body.mode === 'lookup') return await lookup(env, secret, body);
+      usage.operation = body.mode === 'lookup' ? 'comments.runner.lookup' : body.mode === 'preflight' ? 'comments.runner.preflight' : 'comments.runner.claim';
+      if (body.mode === 'lookup') return await lookup(env, secret, body, usage.detail);
       const trigger = body.trigger;
       if (trigger !== 'manual' && trigger !== 'scheduled') fail(400, 'invalid_trigger');
       stringValue(body.workerId, 128, 'invalid_worker_id');
@@ -568,11 +644,35 @@ export async function handleCommentRunnerApi(request: Request, env: RunnerEnv, u
       if (body.mode === 'preflight') return await preflight(env, body, trigger, slotKey, enabled);
       if (body.mode !== 'claim') fail(400, 'invalid_mode');
       if (!enabled) return reply({ ok: true, enabled: false, claims: [] });
-      return await claim(env, secret, body, trigger, slotKey);
+      return await claim(env, secret, body, trigger, slotKey, usage.detail);
     }
-    return url.pathname === PATH + 'commit' ? await commit(env, secret, body) : await failRun(env, secret, body);
+    return url.pathname === PATH + 'commit' ? await commit(env, secret, body, usage.detail) : await failRun(env, secret, body, usage.detail);
   } catch (error) {
     if (error instanceof ApiError) return reply({ ok: false, error: error.code }, error.status);
     return reply({ ok: false, error: 'comment_runner_internal_error' }, 500);
+  }
+}
+
+/** Mount before the general collector handler. All routes are Preview-only. */
+export async function handleCommentRunnerApi(request: Request, env: RunnerEnv, url: URL): Promise<Response> {
+  const tracker = createD1UsageTracker(env.DB);
+  const coverage = { unreportedSqlStatements: 0 };
+  const trackedEnv = { ...env, DB: measuredFirstDatabase(tracker, coverage) };
+  const started = new Date().toISOString();
+  const usage = { operation: url.pathname === PATH + 'commit' ? 'comments.runner.commit' : 'comments.runner.fail',
+    detail: {} as Record<string, unknown> };
+  let status = 'failed';
+  try {
+    const response = await dispatchCommentRunnerApi(request, trackedEnv, url, usage);
+    if (response.ok && usage.operation !== 'comments.runner.fail') status = 'completed';
+    return response;
+  } finally {
+    // Use the original binding for the single accounting write. Flatten
+    // batches so query_count counts statements, while retaining each
+    // statement's metadata exactly once.
+    if (tracker.calls > 0) {
+      await recordResourceUsage(env, usage.operation, tracker.results.flat(), started, status,
+        { ...usage.detail, queryCalls: tracker.calls, ...coverage });
+    }
   }
 }

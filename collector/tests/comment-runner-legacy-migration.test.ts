@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { runnerCommentHash, runnerCommentKey, type RunnerComment } from '../src/comment-runner-parser.js';
+import { scanRunnerComments, type CommentCursor, type KnownComment, type ScanOptions } from '../src/comment-runner-scan.js';
+
+const listUrl = 'https://source.example/pinglun.html';
+const now = Date.parse('2026-12-30T12:00:00.000Z');
+const cutoff = '2026-12-26T16:00:00.000Z'; // Beijing midnight, four retained calendar days.
+function comment(id: number, postedAt = '2026-12-30T00:00:00.000Z'): RunnerComment {
+  return { sourceCommentId: String(id), identityKind: 'native-id', author: 'author', postedAt,
+    bodyText: 'comment ' + id, category: 'conversation', imageUrls: [], sourceUrl: listUrl };
+}
+function setup(pages: RunnerComment[][], known: RunnerComment[] = []) {
+  const calls: number[] = [];
+  const stored = new Map<string, KnownComment>(known.map((item) => [runnerCommentKey(item), {
+    contentHash: runnerCommentHash(item), likeCount: null, imageUrls: [],
+  }]));
+  const options: Omit<ScanOptions, 'cursor'> = {
+    listUrl, maxPages: 2, maxComments: 50, deadline: now + 10000, now: () => now,
+    readPage: async (page) => {
+      calls.push(page);
+      const items = pages[page - 1];
+      assert.ok(items, 'unexpected page');
+      return { page, comments: items, hasNext: page < pages.length, nextLastId: items.at(-1)?.sourceCommentId };
+    },
+    lookupKnown: async (keys) => new Map(keys.flatMap((key) => stored.has(key) ? [[key, stored.get(key)!] as const] : [])),
+  };
+  return { options, calls };
+}
+const legacy = (key?: string): CommentCursor => ({ schemaVersion: 1, pageUrl: listUrl, lastCommentKey: key });
+
+test('legacy migration verifies the saved boundary and stops without visiting older pages', async () => {
+  const boundary = comment(3);
+  const { options, calls } = setup([[comment(5), comment(4)], [boundary, comment(2)], [comment(1)]], [comment(4), boundary]);
+  const search = await scanRunnerComments({ ...options, cursor: legacy('native:3'), maxPages: 1 });
+  assert.equal(search.cursor.scan?.searchingBoundary, true);
+  assert.deepEqual(search.comments, []);
+  const verified = await scanRunnerComments({ ...options, cursor: search.cursor, maxPages: 1 });
+  assert.equal(verified.cursor.scan?.boundaryPage, 2);
+  assert.deepEqual(verified.comments, []);
+  const first = await scanRunnerComments({ ...options, cursor: verified.cursor, maxPages: 1 });
+  assert.equal(first.status, 'partial');
+  assert.equal(first.cursor.lastCommentKey, 'native:3');
+  assert.equal(first.cursor.scan?.legacy, true);
+  assert.deepEqual(first.comments.map(runnerCommentKey), ['native:5']);
+  const second = await scanRunnerComments({ ...options, cursor: first.cursor });
+  assert.equal(second.status, 'completed');
+  assert.equal(second.cursor.lastCommentKey, 'native:5');
+  assert.deepEqual(second.comments.map(runnerCommentKey), []);
+  assert.deepEqual(calls, [1, 2, 1, 2]);
+});
+
+test('a known row alone cannot replace the saved boundary or hide a gap', async () => {
+  const { options, calls } = setup([[comment(5), comment(4)], [comment(3), comment(2)]], [comment(4), comment(1)]);
+  await assert.rejects(scanRunnerComments({ ...options, cursor: legacy('native:1') }), /comment_legacy_boundary_unverified/);
+  assert.deepEqual(calls, [1, 2]);
+  const missing = setup([[comment(1)]]);
+  await assert.rejects(scanRunnerComments({ ...missing.options, cursor: legacy('native:1') }), /comment_legacy_boundary_unverified/);
+});
+
+test('missing boundary and retention policy fails before accessing the source', async () => {
+  const { options, calls } = setup([[comment(1)]]);
+  for (const cursor of [null, legacy(), legacy('unrecognized')]) {
+    await assert.rejects(scanRunnerComments({ ...options, cursor }), /comment_legacy_boundary_unverified/);
+  }
+  assert.deepEqual(calls, []);
+});
+
+test('retention skips expired content, preserves the cutoff across slots and handles unordered timestamps', async () => {
+  const old = comment(4, '2026-12-26T15:59:59.999Z');
+  const edge = comment(3, cutoff);
+  const { options, calls } = setup([[old, comment(5)], [edge, comment(2, '2026-12-26T15:00:00.000Z')]]);
+  const first = await scanRunnerComments({ ...options, cursor: null, legacyRetentionCutoff: cutoff, maxPages: 1 });
+  assert.equal(first.status, 'partial');
+  assert.equal(first.cursor.scan?.retentionCutoff, cutoff);
+  assert.deepEqual(first.comments.map(runnerCommentKey), ['native:5']);
+  assert.equal(first.statistics.discovered, 1);
+  const second = await scanRunnerComments({ ...options, cursor: first.cursor, legacyRetentionCutoff: '2026-12-27T16:00:00.000Z' });
+  assert.equal(second.status, 'completed');
+  assert.deepEqual(second.comments.map(runnerCommentKey), []);
+  assert.equal(second.statistics.discovered, 0);
+  assert.deepEqual(calls, [1, 2]);
+});
+
+test('a known legacy boundary cannot hide missing retained comments behind it', async () => {
+  const boundary = comment(4);
+  const { options, calls } = setup([[comment(5), boundary], [comment(3), comment(2, '2026-12-26T15:00:00.000Z')]], [boundary]);
+  const search = await scanRunnerComments({ ...options, cursor: legacy('native:4'), legacyRetentionCutoff: cutoff });
+  const result = await scanRunnerComments({ ...options, cursor: search.cursor, legacyRetentionCutoff: cutoff });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.comments.map(runnerCommentKey), ['native:5', 'native:3']);
+  assert.deepEqual(calls, [1, 1, 2]);
+});
+
+test('normal scans do not reinsert expired comments after the saved boundary disappears', async () => {
+  const { options, calls } = setup([[comment(5)], [comment(4, '2026-12-26T15:00:00.000Z'), comment(3, cutoff)]]);
+  const cursor: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:99' };
+  const first = await scanRunnerComments({ ...options, cursor, legacyRetentionCutoff: cutoff, maxPages: 1 });
+  assert.equal(first.status, 'partial');
+  assert.equal(first.cursor.scan?.retentionCutoff, cutoff);
+  const second = await scanRunnerComments({ ...options, cursor: first.cursor, legacyRetentionCutoff: cutoff });
+  assert.equal(second.status, 'completed');
+  assert.deepEqual(second.comments.map(runnerCommentKey), ['native:3']);
+  assert.deepEqual(calls, [1, 2]);
+});
+
+test('normal scans also stop at the persistent fallback limit when the boundary is missing', async () => {
+  const { options, calls } = setup(Array.from({ length: 11 }, (_, i) => [comment(100 - i, '2026-12-26T15:00:00.000Z')]));
+  let cursor: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:1' };
+  for (let i = 0; i < 4; i += 1) {
+    const result = await scanRunnerComments({ ...options, cursor, legacyRetentionCutoff: cutoff });
+    assert.equal(result.status, 'partial');
+    assert.deepEqual(result.comments, []);
+    cursor = result.cursor;
+  }
+  await assert.rejects(scanRunnerComments({ ...options, cursor, legacyRetentionCutoff: cutoff }), /comment_resume_anchor_missing/);
+  assert.equal(Math.max(...calls), 10);
+});
+
+test('missing or invalid persisted retention metadata fails closed', async () => {
+  const { options } = setup([[comment(5)], [comment(4)]]);
+  const first = await scanRunnerComments({ ...options, cursor: null, legacyRetentionCutoff: cutoff, maxPages: 1 });
+  const broken: CommentCursor = { ...first.cursor, scan: { ...first.cursor.scan!, retentionCutoff: undefined } };
+  await assert.rejects(scanRunnerComments({ ...options, cursor: broken, legacyRetentionCutoff: cutoff }), /comment_legacy_retention_unverified/);
+  for (const invalid of ['invalid', '2027-01-01T00:00:00.000Z']) {
+    await assert.rejects(scanRunnerComments({ ...options, cursor: null, legacyRetentionCutoff: invalid }), /comment_legacy_retention_unverified/);
+  }
+  const invalidDate = setup([[comment(1, '')]]);
+  await assert.rejects(scanRunnerComments({ ...invalidDate.options, cursor: null, legacyRetentionCutoff: cutoff }), /comment_legacy_retention_unverified/);
+});
+
+test('the migration page cap applies across continuations and never marks an unverified scan complete', async () => {
+  const pages = Array.from({ length: 12 }, (_, i) => [comment(100 - i)]);
+  const { options, calls } = setup(pages);
+  let cursor = legacy();
+  for (let i = 0; i < 4; i += 1) {
+    const result = await scanRunnerComments({ ...options, cursor, maxPages: 2, legacyRetentionCutoff: cutoff });
+    assert.equal(result.status, 'partial');
+    cursor = result.cursor;
+  }
+  await assert.rejects(scanRunnerComments({ ...options, cursor, maxPages: 2, legacyRetentionCutoff: cutoff }), /comment_legacy_boundary_unverified/);
+  assert.equal(Math.max(...calls), 10);
+  await assert.rejects(scanRunnerComments({ ...options, cursor: { ...cursor, scan: { page: 11, offset: 0, legacy: true } } }), /comment_legacy_boundary_unverified/);
+});
+
+test('a verified deep boundary allows more than ten pages with bounded writes per slot', async () => {
+  const boundary = comment(1);
+  const pages = Array.from({ length: 13 }, (_, i) => [i === 12 ? boundary : comment(100 - i)]);
+  const { options } = setup(pages, [boundary]);
+  let cursor = legacy('native:1');
+  let result;
+  for (let i = 0; i < 20; i += 1) {
+    result = await scanRunnerComments({ ...options, cursor, maxPages: 2 });
+    assert.ok(result.statistics.pagesScanned <= 2);
+    cursor = result.cursor;
+    if (result.status === 'completed') break;
+  }
+  assert.equal(result?.status, 'completed');
+  assert.equal(cursor.lastCommentKey, 'native:100');
+});
+
+test('oversized legacy pages fail before processing and never advance the cursor', async () => {
+  const { options } = setup([Array.from({ length: 101 }, (_, i) => comment(i + 1))]);
+  await assert.rejects(scanRunnerComments({ ...options, cursor: legacy('native:1') }), /comment_legacy_boundary_unverified/);
+});

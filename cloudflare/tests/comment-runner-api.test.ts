@@ -56,6 +56,7 @@ beforeEach(() => {
   db = new DatabaseSync(':memory:');
   db.exec("PRAGMA foreign_keys=ON; CREATE TABLE sources(id INTEGER PRIMARY KEY,base_url TEXT,is_enabled INTEGER,license_status TEXT); CREATE TABLE source_columns(id INTEGER PRIMARY KEY,source_id INTEGER,column_key TEXT,list_url TEXT,is_enabled INTEGER); CREATE TABLE images(id INTEGER PRIMARY KEY,sha256 TEXT UNIQUE,source_url TEXT,is_deleted INTEGER DEFAULT 0); CREATE TABLE collection_issue_state(lottery_id TEXT PRIMARY KEY,issue_no INTEGER,issue_epoch INTEGER,status TEXT); CREATE TABLE collection_write_assertions(assertion_id INTEGER PRIMARY KEY CHECK(assertion_id=1),ok INTEGER NOT NULL CHECK(ok=1)); CREATE TABLE comment_scheduler_control(id INTEGER PRIMARY KEY,enabled INTEGER,updated_at TEXT,updated_by TEXT,last_result TEXT,last_error TEXT); CREATE TABLE resource_usage_events(id INTEGER PRIMARY KEY,operation TEXT,started_at TEXT,finished_at TEXT,rows_read INTEGER,rows_written INTEGER,query_count INTEGER,status TEXT,detail_json TEXT);");
   db.exec(readFileSync(new URL('../migrations/0019_jinniu_comments.sql', import.meta.url), 'utf8'));
+  db.exec(readFileSync(new URL('../migrations/0022_comment_retention.sql', import.meta.url), 'utf8'));
   db.exec("INSERT INTO collection_issue_state VALUES('new_macau_mark_six',349,3,'confirmed'); INSERT INTO comment_scheduler_control VALUES(1,1,'2026-12-16','operator','applied',NULL);");
   db.prepare("INSERT INTO sources VALUES(1,?,1,'approved')").run(JINNIU_BASE_URL);
   db.prepare("INSERT INTO source_columns VALUES(2,1,'多说评论',?,1)").run(listUrl);
@@ -134,7 +135,8 @@ describe('comment runner API with SQLite transactions', () => {
     const before = db.prepare('SELECT updated_at FROM collection_comments').get()!.updated_at;
     const events = count('SELECT COUNT(*) FROM resource_usage_events');
     expect((await post('commit', payload)).body).toEqual(first.body);
-    expect(count('SELECT COUNT(*) FROM resource_usage_events')).toBe(events);
+    expect(count('SELECT COUNT(*) FROM resource_usage_events')).toBe(events + 1);
+    expect(db.prepare('SELECT rows_written FROM resource_usage_events ORDER BY id DESC LIMIT 1').get()!.rows_written).toBe(0);
     const c2 = await claim('comments:manual:2');
     const second = await post('commit', commitBody(c2, 'comments:manual:2'));
     expect(second.body).toMatchObject({ inserted: 0, updated: 0, deduplicated: 1 });
@@ -189,7 +191,7 @@ describe('comment runner API with SQLite transactions', () => {
     db.prepare("INSERT INTO comment_sync_runs(run_id,source_id,column_id,status,started_at) VALUES('legacy',1,2,'completed',?)").run(new Date().toISOString());
     const c = await claim();
     expect(c.cursor).toMatchObject({ runnerVersion: 1, scan: { page: 1, offset: 0, legacy: true } });
-    expect(c.cursor.lastCommentKey).toBeUndefined();
+    expect(c.cursor.lastCommentKey).toBe('native:old');
     const lookup = { mode: 'lookup', runId: c.runId, leaseToken: c.leaseToken, slotKey: 'comments:manual:1', sourceId: 1, columnId: 2, keys: ['native:1'] };
     expect((await post('claim', lookup)).body.existingKeys).toEqual([]);
     expect((await post('claim', { ...lookup, columnId: 3 })).status).toBe(403);
