@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { describe, expect, it } from 'vitest';
 import {
-  planOrganizerClosureMerge, executeOrganizerClosureMerge, rollbackOrganizerClosureMerge,
+  planOrganizerClosureMerge, reviewOrganizerClosureCandidate, executeOrganizerClosureMerge, rollbackOrganizerClosureMerge,
 } from '../src/organizer-closure-merge';
 import { durableOrganizerClosureSql, visibleOrganizerSeries } from '../src/organizer-closure-visibility';
 
@@ -94,6 +94,40 @@ async function plan(db: D1Database) {
   return result.items[0];
 }
 describe('organizer closure merge', () => {
+  it('reports structural identity separately from canonical gameplay aliases', async () => {
+    const f = fixture();
+    try {
+      const safe = await reviewOrganizerClosureCandidate(f.db, pair);
+      expect(safe.classification).toBe('safe_duplicate');
+      expect(safe.identityComparison).toMatchObject({
+        sameSource: true, sameColumn: true, sameNormalizedTitle: true,
+        sameCanonicalGameplay: true, sameSubPlay: true, sameDirection: true,
+      });
+
+      f.raw.exec("UPDATE article_organizer_series SET sub_play='生肖·六肖' WHERE id=2");
+      const differentSubPlay = await reviewOrganizerClosureCandidate(f.db, pair);
+      expect(differentSubPlay).toMatchObject({ classification: 'different_identity', reason: 'identity_mismatch', canMerge: false });
+      expect(differentSubPlay.identityComparison).toMatchObject({ sameCanonicalGameplay: true, sameSubPlay: false, sameDirection: true });
+
+      f.raw.exec("UPDATE article_organizer_series SET sub_play='杀一肖',gameplay='波色' WHERE id=2");
+      const differentGameplay = await reviewOrganizerClosureCandidate(f.db, pair);
+      expect(differentGameplay.classification).toBe('different_identity');
+      expect(differentGameplay.identityComparison).toMatchObject({ sameCanonicalGameplay: false, sameSubPlay: false });
+    } finally { f.raw.close(); }
+  });
+  it('keeps same-identity content conflicts pending with a concrete reason', async () => {
+    const f = fixture();
+    try {
+      f.raw.exec("UPDATE article_organizer_records SET pick_text='虎' WHERE id=102");
+      const review = await reviewOrganizerClosureCandidate(f.db, pair);
+      expect(review).toMatchObject({ classification: 'manual_pending_conflict', reviewStatus: 'manual_pending', canMerge: false, reason: 'record_value_conflict' });
+      expect(review.identityComparison).toMatchObject({ sameCanonicalGameplay: true, sameSubPlay: true, sameDirection: true });
+      expect(f.raw.prepare('SELECT count(*) AS count FROM article_organizer_closure_operations').get()).toMatchObject({ count: 0 });
+      const planned = await planOrganizerClosureMerge(f.db, [pair]);
+      expect(planned.items).toEqual([]);
+      expect(planned.blocked).toEqual([{ ...pair, reason: 'record_value_conflict' }]);
+    } finally { f.raw.close(); }
+  });
   it('limits closure lookups to the requested records without hiding other identities', async () => {
     const f = fixture();
     try {
@@ -163,12 +197,12 @@ describe('organizer closure merge', () => {
     } finally { f.raw.close(); }
   });
   it.each([
-    ["UPDATE article_organizer_records SET pick_text='different' WHERE id=102", 'identity_or_evidence_unproven'],
+    ["UPDATE article_organizer_records SET pick_text='different' WHERE id=102", 'record_value_conflict'],
     ["UPDATE article_organizer_evidence_snapshots SET issue_year=NULL WHERE record_id=102", 'identity_or_evidence_unproven'],
     ["UPDATE article_organizer_series SET direction='正选' WHERE id=2", 'identity_mismatch'],
     ["INSERT INTO article_organizer_tombstones VALUES('1|2|挂牌|杀肖|排除',1,2,'now','admin','manual_delete')", 'tombstone_present'],
-    ["UPDATE article_organizer_records SET mark='conflict' WHERE id=105", 'identity_or_evidence_unproven'],
-    ["UPDATE article_organizer_records SET pick_text='different' WHERE id=104", 'identity_or_evidence_unproven'],
+    ["UPDATE article_organizer_records SET mark='conflict' WHERE id=105", 'record_value_conflict'],
+    ["UPDATE article_organizer_records SET pick_text='different' WHERE id=104", 'record_value_conflict'],
   ])('blocks unsafe evidence and identities: %s', async (change,reason) => {
     const f = fixture();
     try {

@@ -60,6 +60,15 @@ export type ClosureCandidateReview = ClosurePair & {
   reviewStatus: 'eligible' | 'manual_pending' | 'not_available';
   canMerge: boolean;
   reason: string | null;
+  identityComparison: {
+    sameSource: boolean;
+    sameColumn: boolean;
+    sameNormalizedTitle: boolean;
+    sameGameplay: boolean;
+    sameCanonicalGameplay: boolean;
+    sameSubPlay: boolean;
+    sameDirection: boolean;
+  } | null;
   planHash?: string;
   target: ClosureSeriesEvidence | null;
   duplicate: ClosureSeriesEvidence | null;
@@ -226,6 +235,47 @@ function compareEvidence(target: ClosureEvidenceRecord[], duplicate: ClosureEvid
     recordsWithoutSnapshot: [...target, ...duplicate].filter(row => row.snapshotCount === 0).map(row => row.id),
   };
 }
+function normalizeIdentityText(value: string): string {
+  return value.normalize('NFKC').replace(/\s+/gu, '');
+}
+function equivalentSubPlay(a: Row, b: Row): boolean {
+  const left = normalizeIdentityText(str(a, 'sub_play')), right = normalizeIdentityText(str(b, 'sub_play'));
+  if (!left || !right || left === '待识别' || right === '待识别') return false;
+  if (left === right) return true;
+  const x = left.split('·'), y = right.split('·');
+  return x.length === 2 && y.length === 2 && Boolean(x[1]) && x[1] === y[1]
+    && x[0] === normalizeIdentityText(str(a, 'gameplay'))
+    && y[0] === normalizeIdentityText(str(b, 'gameplay'));
+}
+function compareSeriesIdentity(a: Row, b: Row): NonNullable<ClosureCandidateReview['identityComparison']> {
+  return {
+    sameSource: a.source_id === b.source_id,
+    sameColumn: a.column_id === b.column_id,
+    sameNormalizedTitle: a.normalized_title === b.normalized_title,
+    sameGameplay: a.gameplay === b.gameplay,
+    sameCanonicalGameplay: canonicalGameplayName(str(a, 'gameplay')) === canonicalGameplayName(str(b, 'gameplay')),
+    sameSubPlay: equivalentSubPlay(a, b),
+    sameDirection: a.direction === b.direction,
+  };
+}
+function structuralIdentityMatches(comparison: NonNullable<ClosureCandidateReview['identityComparison']>): boolean {
+  return comparison.sameSource && comparison.sameColumn && comparison.sameNormalizedTitle
+    && comparison.sameCanonicalGameplay && comparison.sameSubPlay && comparison.sameDirection;
+}
+function recordConflictReason(target: ClosureEvidenceRecord[], duplicate: ClosureEvidenceRecord[]): string | null {
+  const targetByIssue = new Map(target.map(row => [row.issueKey, row]));
+  for (const row of duplicate) {
+    const old = targetByIssue.get(row.issueKey);
+    if (old && (old.issueNo !== row.issueNo || old.issueYear !== row.issueYear || old.issueEpoch !== row.issueEpoch
+      || old.pickText !== row.pickText || old.numbersJson !== row.numbersJson)) return 'record_value_conflict';
+  }
+  const targetHashes = new Set(target.flatMap(row => row.snapshotHashes));
+  const duplicateHashes = new Set(duplicate.flatMap(row => row.snapshotHashes));
+  if ([...targetHashes].some(hash => duplicateHashes.has(hash))) return null;
+  if (target.some(row => row.issueKey && duplicate.some(other => other.issueKey === row.issueKey
+    && row.snapshotCount > 0 && other.snapshotCount > 0))) return 'record_evidence_conflict';
+  return null;
+}
 async function hash(value: string): Promise<string> {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value));
   return [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('');
@@ -326,8 +376,8 @@ function prepare(pair: ClosurePair, read: Awaited<ReturnType<typeof readSnapshot
   const target = s.series.find(r => r.id === pair.targetId), duplicate = s.series.find(r => r.id === pair.duplicateId);
   if (!target || !duplicate) throw new Error('series_not_found');
   if (s.tombstones.length) throw new Error('tombstone_present');
-  if (target.source_id !== duplicate.source_id || target.column_id !== duplicate.column_id
-    || target.normalized_title !== duplicate.normalized_title || target.direction !== duplicate.direction)
+  const identityComparison = compareSeriesIdentity(target, duplicate);
+  if (!structuralIdentityMatches(identityComparison))
     throw new Error('identity_mismatch');
   const a = identity(target,s), b = identity(duplicate,s);
   // An identical source observation proves duplication without asserting a year.
@@ -339,7 +389,13 @@ function prepare(pair: ClosurePair, read: Awaited<ReturnType<typeof readSnapshot
   const drIds = new Set(s.records.filter(r => r.series_id === duplicate.id).map(r => r.id));
   if (!s.snapshots.some(x => trIds.has(x.record_id) && s.snapshots.some(y => drIds.has(y.record_id) && sameObservation(x,y))))
     throw new Error('identity_or_evidence_unproven');
-  if (!sameIdentity(a,b)) throw new Error('identity_or_evidence_unproven');
+  if (!sameIdentity(a,b)) {
+    const reason = recordConflictReason(
+      s.records.filter(r => r.series_id === target.id).map(r => evidenceRecord(r,s)),
+      s.records.filter(r => r.series_id === duplicate.id).map(r => evidenceRecord(r,s)),
+    );
+    throw new Error(reason ?? 'identity_or_evidence_unproven');
+  }
   const base = (key: string) => JSON.stringify(key.split('|').slice(0,-2));
   const competing = s.group.filter(r => r.id !== target.id && r.id !== duplicate.id
     && base(str(r,'series_key')) === base(a.seriesKey)
@@ -508,6 +564,7 @@ export async function reviewOrganizerClosureCandidate(
       reviewStatus: reason === 'series_not_found' || reason === 'scope_too_large' ? 'not_available' : 'manual_pending',
       canMerge: false,
       reason,
+      identityComparison: null,
       target: null,
       duplicate: null,
       records: { target: [], duplicate: [] },
@@ -531,6 +588,7 @@ export async function reviewOrganizerClosureCandidate(
     return {
       ...base,
       classification: 'safe_duplicate', reviewStatus: 'eligible', canMerge: true, reason: null, planHash,
+      identityComparison: targetRow && duplicateRow ? compareSeriesIdentity(targetRow, duplicateRow) : null,
     };
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'review_unavailable';
@@ -541,6 +599,7 @@ export async function reviewOrganizerClosureCandidate(
       reviewStatus: reason === 'series_not_found' || reason === 'scope_too_large' ? 'not_available' : 'manual_pending',
       canMerge: false,
       reason,
+      identityComparison: targetRow && duplicateRow ? compareSeriesIdentity(targetRow, duplicateRow) : null,
     };
   }
 }

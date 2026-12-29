@@ -1087,6 +1087,28 @@ export function adminScript(): Response {
     const csrf = drawPanel.getAttribute('data-csrf') || '';
     const retry = document.getElementById('draw-multiline-retry');
     const retryStatus = document.getElementById('draw-multiline-status');
+    const resume = document.getElementById('draw-resume-pending');
+    const resumeStatus = document.getElementById('draw-resume-status');
+    resume?.addEventListener('click', async () => {
+      resume.disabled = true;
+      let processed = 0, checked = 0, read = 0, written = 0;
+      try {
+        for (let batch = 1; batch <= 16; batch++) {
+          const response = await fetch('/api/admin/issues/recheck', { method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ mode: 'resume_pending' }) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+          processed += data.processedRecords; checked += data.checkedIssues;
+          read += data.usage.rowsRead; written += data.usage.rowsWritten;
+          resumeStatus.textContent = '已处理 ' + processed + ' 条，完成 ' + checked + ' 期。D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
+          if (data.failed) { resumeStatus.textContent += ' 存在失败任务，已暂停。'; break; }
+          if (!data.pending) { resumeStatus.textContent += ' 已有续跑任务处理结束。'; break; }
+          if (!data.advanced) { resumeStatus.textContent += ' 当前无可推进任务，已暂停，保留进度。'; break; }
+          if (read >= 250000 || written >= 10000 || batch === 16) { resumeStatus.textContent += ' 已达到本次安全预算，可稍后继续。'; break; }
+        }
+      } catch (error) { resumeStatus.textContent += ' 已暂停：' + error.message + '。已完成进度保留。'; }
+      finally { resume.disabled = false; }
+    });
     retry?.addEventListener('click', async () => {
       retry.disabled = true;
       retryStatus.textContent = '正在处理已标记的多行证据…';
@@ -1742,7 +1764,10 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const selectedColumn = data.query?.columnId ?? '';
     const columnOptions = (data.availableColumns ?? []).map((column) => `<option value="${column.id}"${String(column.id) === selectedColumn ? ' selected' : ''}>${escapeHtml(column.name)}</option>`).join('');
     const qv = (key: keyof NonNullable<OrganizerData['query']>): string => String(data.query?.[key] ?? '');
-    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(qv('sourceId'))}"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columnOptions}</select></label><label>完整度<select name="completeness"><option value="">全部</option><option value="complete"${qv('completeness') === 'complete' ? ' selected' : ''}>实际完整十期</option><option value="window"${qv('completeness') === 'window' ? ' selected' : ''}>窗口覆盖十期</option><option value="incomplete"${qv('completeness') === 'incomplete' ? ' selected' : ''}>不足十期</option><option value="gaps"${qv('completeness') === 'gaps' ? ' selected' : ''}>含漏期</option></select></label><label>命中次数<input name="hits" type="number" min="0" value="${escapeHtml(qv('hits'))}"></label><label>未中次数<input name="misses" type="number" min="0" value="${escapeHtml(qv('misses'))}"></label><label>漏期数量<input name="gaps" type="number" min="0" value="${escapeHtml(qv('gaps'))}"></label><label>命中率下限<input name="hitRateMin" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMin'))}"></label><label>命中率上限<input name="hitRateMax" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMax'))}"></label><label>当前期号<input name="currentIssue" type="number" min="1" value="${escapeHtml(qv('currentIssue'))}" placeholder="有当期预测"></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=${tab === 'titles' ? 'titles' : 'overview'}">清除筛选</a></div></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>当期内容 / 号码归集</th><th>方向</th><th>窗口覆盖</th><th>真实记录</th><th>缺失</th><th>命中</th><th>未中</th><th>命中率</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 15 : 14}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
+    const recognitionStatus = qv('recognitionStatus');
+    const recognitionOptions = [['', '全部识别状态'], ['recognized', '已识别'], ['pending_rule', '待规则核验'], ['unknown', '真正待识别'], ['pending', '全部待核验'], ['conflict', '内容冲突']];
+    const recognitionSelect = `<label>识别状态<select name="recognitionStatus">${recognitionOptions.map(([value, label]) => `<option value="${value}"${recognitionStatus === value ? ' selected' : ''}>${label}</option>`).join('')}</select></label>`;
+    body = `<section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="${tab === 'titles' ? 'titles' : 'overview'}"><div class="form-grid"><label>标题或玩法搜索<input name="q" value="${escapeHtml(query)}" placeholder="例如：平特、平码"></label><label>来源 ID<input name="sourceId" type="number" min="1" value="${escapeHtml(qv('sourceId'))}"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columnOptions}</select></label>${recognitionSelect}<label>完整度<select name="completeness"><option value="">全部</option><option value="complete"${qv('completeness') === 'complete' ? ' selected' : ''}>实际完整十期</option><option value="window"${qv('completeness') === 'window' ? ' selected' : ''}>窗口覆盖十期</option><option value="incomplete"${qv('completeness') === 'incomplete' ? ' selected' : ''}>不足十期</option><option value="gaps"${qv('completeness') === 'gaps' ? ' selected' : ''}>含漏期</option></select></label><label>命中次数<input name="hits" type="number" min="0" value="${escapeHtml(qv('hits'))}"></label><label>未中次数<input name="misses" type="number" min="0" value="${escapeHtml(qv('misses'))}"></label><label>漏期数量<input name="gaps" type="number" min="0" value="${escapeHtml(qv('gaps'))}"></label><label>命中率下限<input name="hitRateMin" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMin'))}"></label><label>命中率上限<input name="hitRateMax" type="number" min="0" max="100" step="0.1" value="${escapeHtml(qv('hitRateMax'))}"></label><label>当前期号<input name="currentIssue" type="number" min="1" value="${escapeHtml(qv('currentIssue'))}" placeholder="有当期预测"></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/article-organizer?tab=${tab === 'titles' ? 'titles' : 'overview'}">清除筛选</a></div></form></section><section class="panel table-wrap"><div class="actions"><h2>${tab === 'titles' ? '栏目与标题归集' : '玩法总览'}</h2>${deletePanel}</div><table><thead><tr>${selectionHeader}<th>来源</th><th>栏目</th><th>标题归集</th><th>玩法</th><th>当期内容 / 号码归集</th><th>方向</th><th>窗口覆盖</th><th>真实记录</th><th>缺失</th><th>命中</th><th>未中</th><th>命中率</th><th>状态</th><th>说明</th></tr></thead><tbody>${rows || `<tr><td colspan="${tab === 'overview' ? 15 : 14}">暂无整理结果，请先执行“立即整理”。</td></tr>`}</tbody></table></section>`;
   }
   const yearControl = data.ruleYearControl;
   const yearOptions = (yearControl?.candidates ?? []).map((year) => `<option value="${year}"${year === yearControl?.currentYear ? ' selected' : ''}>${year}年</option>`).join('');
@@ -1816,6 +1841,8 @@ function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string
     <div class="actions"><button type="button" id="draw-recheck-start"${options ? '' : ' disabled'}>开始或继续核对</button>
       <button type="button" class="secondary" id="draw-recheck-reset">从头核对</button><button type="button" class="secondary" id="draw-recheck-stop" disabled>本页后暂停</button></div>
     <p id="draw-recheck-progress" role="status" aria-live="polite">选择期号后开始核对。</p>
+    <div class="actions"><button type="button" class="secondary" id="draw-resume-pending">继续已有核对任务</button></div>
+    <p id="draw-resume-status" role="status" aria-live="polite">按保存的游标分批继续，达到安全预算后暂停。</p>
     <div class="actions"><button type="button" class="secondary" id="draw-multiline-retry">处理多行证据待核对队列</button></div>
     <p id="draw-multiline-status" role="status" aria-live="polite">只处理已标记的多行证据，每批20条，最多十六批。</p></section>`;
 }

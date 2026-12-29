@@ -185,6 +185,7 @@ export interface OrganizerData {
     pattern?: string;
     replacement?: string;
     gameplay?: string;
+    recognitionStatus?: string;
     verificationStatus?: string;
     ruleYear?: string;
     catalogId?: string;
@@ -3428,6 +3429,7 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     issueNo: search.get('issueNo') ?? '', issueKey: search.get('issueKey') ?? '',
     ruleId: search.get('ruleId') ?? '', ruleScope: search.get('ruleScope') ?? '', ruleType: search.get('ruleType') ?? '',
     pattern: search.get('pattern') ?? '', replacement: search.get('replacement') ?? '', gameplay: search.get('gameplay') ?? '',
+    recognitionStatus: search.get('recognitionStatus') ?? '',
     verificationStatus: search.get('verificationStatus') ?? '', ruleYear: search.get('ruleYear') ?? '', catalogId: search.get('catalogId') ?? '',
   };
   const seriesWhere: string[] = [visibility];
@@ -3446,6 +3448,11 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
   if (query.hitRateMin !== '') { seriesWhere.push('CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN NULL ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END>=?'); seriesBinds.push(query.hitRateMin); }
   if (query.hitRateMax !== '') { seriesWhere.push('CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN NULL ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END<=?'); seriesBinds.push(query.hitRateMax); }
   if (query.currentIssue) { seriesWhere.push("EXISTS (SELECT 1 FROM article_organizer_records cr WHERE cr.series_id=s.id AND cr.issue_no=? AND cr.mark='prediction')"); seriesBinds.push(query.currentIssue); }
+  if (query.recognitionStatus === 'recognized') seriesWhere.push("s.recognition_status='recognized'");
+  if (query.recognitionStatus === 'pending') seriesWhere.push("s.recognition_status='pending_review'");
+  if (query.recognitionStatus === 'pending_rule') seriesWhere.push("s.recognition_status='pending_review' AND s.reason LIKE '%规则%'");
+  if (query.recognitionStatus === 'unknown') seriesWhere.push("s.gameplay='待识别'");
+  if (query.recognitionStatus === 'conflict') seriesWhere.push("s.recognition_status='conflict'");
   // The organizer page used to read every record, snapshot and frequency row
   // for every tab.  Keep the overview's precomputed series stats, but only
   // load the expensive detail datasets on the tab that renders them.
@@ -3536,6 +3543,6 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     ? await readOrganizerRuleCatalog(env, selectedRuleYear)
     : { catalog: [], entries: [], numberAttributes: [], activeYear: LOTTERY_MANAGER_2026_REFERENCE.year };
   const seriesRows = series.results ?? [];
-  const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue);
+  const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue || query.recognitionStatus);
   return { currentIssue, frequencyIssue: frequencyRead.issueNo, currentFrequency: frequencyRead.currentFrequency, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequencyRead.rows, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, ruleYearControl, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
 }

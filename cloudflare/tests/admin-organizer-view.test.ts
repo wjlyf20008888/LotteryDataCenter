@@ -97,4 +97,12 @@ describe('organizer admin view', () => {
     expect(html).toContain('生成合并预览');
     expect(html).toContain('执行已通过预览的合并');
   });
+
+  it('exposes separate pending-rule and truly-unrecognized series filters', () => {
+    const html = articleOrganizerContent(fixture(), 'csrf', 'overview');
+    expect(html).toContain('name="recognitionStatus"');
+    expect(html).toContain('value="pending_rule"');
+    expect(html).toContain('待规则核验');
+    expect(html).toContain('真正待识别');
+  });
 });
