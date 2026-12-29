@@ -226,3 +226,54 @@ test('flat page and byte limits fail before processing', async () => {
   assert.throws(() => parseRunnerCommentPage(payload, listUrl, 349, [], 1), /comment_flat_page_limit_exceeded/);
   assert.throws(() => parseRunnerCommentPage('x'.repeat(8 * 1024 * 1024 + 1), listUrl, 349, [], 1), /comment_response_limit_exceeded/);
 });
+
+test('a moving page restarts from the head and deduplicates committed comments', async () => {
+  let source = Array.from({ length: 70 }, (_, i) => comment(100 - i));
+  const stored = new Map<string, KnownComment>();
+  const written: string[] = [];
+  const { options } = setup([]);
+  const scanOptions = { ...options, maxPages: 1, legacyRetentionCutoff: cutoff,
+    readPage: async (page: number) => ({ page, comments: source, hasNext: false }),
+    lookupKnown: async (keys: string[]) => new Map(keys.flatMap((key) => stored.has(key) ? [[key, stored.get(key)!] as const] : [])),
+  };
+  let cursor: CommentCursor | null = null;
+  const run = async () => {
+    const result = await scanRunnerComments({ ...scanOptions, cursor });
+    for (const item of result.comments) {
+      const key = runnerCommentKey(item);
+      assert.ok(!stored.has(key), 'duplicate write');
+      written.push(key);
+      stored.set(key, { contentHash: runnerCommentHash(item), likeCount: null, imageUrls: [] });
+    }
+    cursor = JSON.parse(JSON.stringify(result.cursor)) as CommentCursor;
+    return result;
+  };
+  assert.equal((await run()).status, 'partial');
+  source = [comment(101), ...source.filter((item) => item.sourceCommentId !== '51')];
+  const restarted = await run();
+  assert.equal(restarted.status, 'partial');
+  assert.equal(restarted.cursor.scan?.restartCount, 1);
+  assert.equal(restarted.cursor.scan?.retentionCutoff, cutoff);
+  let completed = false;
+  for (let i = 0; i < 4; i += 1) {
+    if ((await run()).status === 'completed') { completed = true; break; }
+  }
+  assert.equal(completed, true);
+  assert.equal(written.length, 71);
+  assert.equal(new Set(written).size, written.length);
+});
+
+test('restart count survives serialization and fails after three shifts', async () => {
+  const { options } = setup([[comment(5), comment(4)]]);
+  const cursor: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:1',
+    scan: { page: 1, offset: 1, anchorKey: 'native:99', restartCount: 2, retentionCutoff: cutoff } };
+  const restarted = await scanRunnerComments({ ...options, cursor, maxPages: 1, legacyRetentionCutoff: cutoff });
+  assert.equal(restarted.status, 'partial');
+  assert.equal(restarted.cursor.scan?.restartCount, 3);
+  assert.equal(restarted.cursor.scan?.offset, 0);
+  const shifted: CommentCursor = JSON.parse(JSON.stringify(restarted.cursor));
+  shifted.scan = { ...shifted.scan!, offset: 1, anchorKey: 'native:99' };
+  await assert.rejects(scanRunnerComments({ ...options, cursor: shifted, legacyRetentionCutoff: cutoff }), /comment_resume_anchor_missing/);
+  await assert.rejects(scanRunnerComments({ ...options, cursor: { ...shifted, scan: { ...shifted.scan, restartCount: 4 } } }), /invalid_comment_scan/);
+  await assert.rejects(scanRunnerComments({ ...options, cursor, lookupKnown: undefined }), /comment_resume_anchor_missing/);
+});
