@@ -68,6 +68,11 @@ test('source discovery restricts endpoints and pagination uses the source anchor
   const configUrls = Buffer.from(encodeURIComponent('https://service.example/,http://unsafe.example/')).toString('base64');
   assert.deepEqual(commentServiceCandidates('configUrls: decodeURIComponent(atob("' + configUrls + '"))'), ['https://service.example/com/']);
   assert.throws(() => commentServiceCandidates('configUrls: decodeURIComponent(atob("bad"))'));
+  const configured = Buffer.from(encodeURIComponent('https://one.example:17466/,https://two.example/,https://three.example/,https://four.example/,https://five.example/,https://unsafe.example:1234/')).toString('base64');
+  assert.deepEqual(commentServiceCandidates('configUrls: decodeURIComponent(atob("' + configured + '"))'), [
+    'https://one.example:17466/com/', 'https://two.example/com/', 'https://three.example/com/',
+    'https://four.example/com/', 'https://five.example/com/',
+  ]);
   assert.throws(() => validateCommentListUrl('https://evil.example/pinglun.html'));
   const url = new URL(commentRecordUrl('https://service.example/com/', 2, '123', 9));
   assert.equal(url.pathname, '/com/record.html');

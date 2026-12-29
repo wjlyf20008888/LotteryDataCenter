@@ -60,9 +60,27 @@ export interface RunnerDependencies {
   imageDownload?: CommentImageDownload;
 }
 
-function safeFailure(error: unknown): string {
-  // Network errors may contain URLs or credentials. Only known fixed codes
-  // cross the control-plane boundary.
+const diagnosticCodes = new Set([
+  'comment_runner_disabled', 'invalid_control_plane_origin', 'missing_ingest_token', 'invalid_trigger',
+  'invalid_slot_key', 'invalid_target', 'invalid_worker_id', 'control_plane_unavailable',
+  'invalid_control_endpoint', 'invalid_control_response', 'invalid_preflight_response',
+  'invalid_claim_response', 'invalid_comment_claim', 'invalid_comment_lookup', 'invalid_commit_response',
+  'comment_lease_expired', 'unsupported_comment_source', 'invalid_comment_list_url',
+  'invalid_comment_server_config', 'comment_server_config_missing', 'comment_server_config_encoding',
+  'comment_server_config_no_https', 'comment_server_config_too_many', 'comment_server_unavailable',
+  'invalid_comment_jsonp', 'invalid_comment_json', 'invalid_comment_data', 'invalid_comment_pagination',
+  'invalid_comment_cursor', 'invalid_comment_scan', 'invalid_comment_limits', 'comment_legacy_lookup_required',
+  'unexpected_comment_page', 'comment_time_budget_exceeded', 'comment_resume_anchor_missing',
+  'comment_attachment_limit_exceeded', 'comment_payload_limit_exceeded', 'comment_image_budget_exceeded',
+  'missing_comment_page_anchor', 'comment_field_too_large', 'comment_image_url_rejected',
+  'comment_image_download_failed', 'comment_image_invalid',
+]);
+
+type FailureStage = 'config' | 'preflight' | 'claim' | 'scan' | 'commit' | 'fail';
+export interface CommentRunnerFailure { stage: FailureStage; code: string }
+
+function safeFailure(error: unknown, fallback: string): string {
+  // Never forward arbitrary exception messages, including messages that look like codes.
   const message = error instanceof Error ? error.message : '';
   if (error instanceof Error && error.name === 'UnsafeUrlError') return 'comment_source_url_rejected';
   if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) return 'comment_source_timeout';
@@ -71,16 +89,31 @@ function safeFailure(error: unknown): string {
   if (typeof code === 'string' && ['ECONNRESET', 'ETIMEDOUT', 'ENOTFOUND', 'EAI_AGAIN'].includes(code)) {
     return 'comment_source_' + code.toLowerCase();
   }
-  return /^(?:unsupported_comment_source|invalid_comment_[a-z_]+|comment_[a-z_]+(?:_\d{3})?|missing_comment_[a-z_]+|unexpected_comment_page)$/.test(message)
-    ? message : 'comment_source_failed';
+  if (diagnosticCodes.has(message)) return message;
+  const http = /^(control_plane_http|comment_source_http)_(\d{3})$/.exec(message);
+  if (http) {
+    const status = Number(http[2]);
+    if (status >= 400 && status <= 599 && [400, 401, 403, 404, 408, 409, 410, 413, 422, 429, 500, 502, 503, 504].includes(status)) {
+      return http[1] + '_' + status;
+    }
+    return http[1] + '_error';
+  }
+  return fallback;
+}
+
+class RunnerStageError extends Error {
+  constructor(readonly failure: CommentRunnerFailure) { super(failure.code); }
 }
 
 export async function executeCommentRunner(config: CommentRunnerConfig, deps: RunnerDependencies = {}):
-  Promise<{ status: 'disabled' | 'no_work' | 'completed' | 'partial' | 'failed'; completed: number; partial: number; failed: number }> {
+  Promise<{ status: 'disabled' | 'no_work' | 'completed' | 'partial' | 'failed'; completed: number; partial: number; failed: number; failures?: CommentRunnerFailure[] }> {
   const request = (endpoint: 'claim' | 'commit' | 'fail', body: Record<string, unknown>) =>
     control.commentControlRequest(config, endpoint, body, deps.fetchImpl);
-  const preflight = await control.commentPreflight(config, deps.fetchImpl);
+  let preflight;
+  try { preflight = await control.commentPreflight(config, deps.fetchImpl); }
+  catch (error) { throw new RunnerStageError({ stage: 'preflight', code: safeFailure(error, 'comment_preflight_failed') }); }
   const counts = { completed: 0, partial: 0, failed: 0 };
+  const failures: CommentRunnerFailure[] = [];
   if (!preflight.enabled) return { status: 'disabled', ...counts };
   if (!preflight.hasWork) return { status: 'no_work', ...counts };
   const seen = new Set<string>();
@@ -89,6 +122,7 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
     if (seen.has(key)) continue;
     seen.add(key);
     let claim: CommentClaim | undefined;
+    let stage: FailureStage = 'claim';
     try {
       const result = await request('claim', {
         mode: 'claim', workerId: config.workerId, runId: control.commentInvocationId(config.slotKey, target.sourceId, target.columnId),
@@ -98,6 +132,7 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
         || (!result.enabled && result.claims.length)) throw new Error('invalid_claim_response');
       if (!result.claims.length) continue;
       claim = parseCommentClaim(result.claims[0], target);
+      stage = 'scan';
       const deadline = Math.min(Date.now() + claim.timeBudgetSeconds * 1000, Date.parse(claim.leaseExpiresAt) - 1000);
       const images = new CommentImages(claim.imageAllowedHosts, deadline, deps.imageDownload);
       const knownComments = new Map<string, KnownComment>();
@@ -138,10 +173,16 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
           },
         });
       } catch (error) {
-        await request('fail', { runId: claim.runId, sourceId: claim.sourceId, columnId: claim.columnId,
-          leaseToken: claim.leaseToken, slotKey: config.slotKey, error: safeFailure(error), retryable: true });
-        throw new Error('comment_scan_failed');
+        const code = safeFailure(error, 'comment_source_failed');
+        try {
+          await request('fail', { runId: claim.runId, sourceId: claim.sourceId, columnId: claim.columnId,
+            leaseToken: claim.leaseToken, slotKey: config.slotKey, error: code, retryable: true });
+        } catch (releaseError) {
+          failures.push({ stage: 'fail', code: safeFailure(releaseError, 'comment_fail_report_failed') });
+        }
+        throw new RunnerStageError({ stage: 'scan', code });
       } finally { await source?.close(); await images.close(); }
+      stage = 'commit';
       if (Date.now() >= Date.parse(claim.leaseExpiresAt)) throw new Error('comment_lease_expired');
       const body = { runId: claim.runId, sourceId: claim.sourceId, columnId: claim.columnId,
         leaseToken: claim.leaseToken, slotKey: config.slotKey, currentIssue: claim.currentIssue,
@@ -162,18 +203,27 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
       }
       if (committed.status !== resultBatch.status) throw new Error('invalid_commit_response');
       counts[resultBatch.status] += 1;
-    } catch { counts.failed += 1; }
+    } catch (error) {
+      counts.failed += 1;
+      failures.push(error instanceof RunnerStageError ? error.failure
+        : { stage, code: safeFailure(error, 'comment_' + stage + '_failed') });
+    }
   }
-  return { status: counts.failed ? 'failed' : counts.partial ? 'partial' : counts.completed ? 'completed' : 'no_work', ...counts };
+  return { status: counts.failed ? 'failed' : counts.partial ? 'partial' : counts.completed ? 'completed' : 'no_work',
+    ...counts, ...(failures.length ? { failures } : {}) };
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  let stage: FailureStage = 'config';
   try {
-    const result = await executeCommentRunner(control.readCommentRunnerConfig());
+    const config = control.readCommentRunnerConfig();
+    stage = 'preflight';
+    const result = await executeCommentRunner(config);
     console.log(JSON.stringify(result));
     if (result.status === 'failed') process.exitCode = 1;
-  } catch {
-    console.error('comment_runner_failed');
+  } catch (error) {
+    const failure = error instanceof RunnerStageError ? error.failure : { stage, code: safeFailure(error, 'comment_runner_failed') };
+    console.error(JSON.stringify({ status: 'failed', failures: [failure] }));
     process.exitCode = 1;
   }
 }

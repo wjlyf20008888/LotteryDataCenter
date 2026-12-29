@@ -17,18 +17,22 @@ export function commentServiceCandidates(html: string): string[] {
   if (!encoded || encoded.length > 8192) throw new Error('comment_server_config_missing');
   let decoded: string;
   try { decoded = decodeURIComponent(Buffer.from(encoded, 'base64').toString('utf8')); }
-  catch { throw new Error('invalid_comment_server_config'); }
+  catch { throw new Error('comment_server_config_encoding'); }
   const candidates: string[] = [];
   for (const value of decoded.split(',')) {
     try {
       const url = new URL(value.trim());
+      // The configured Jinniu source uses HTTPS port 17466. Only its public
+      // page may nominate service endpoints; DNS/IP validation still runs
+      // before each request in HttpClient.
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash
-        || (url.port && url.port !== '443')) continue;
+        || (url.port && url.port !== '443' && url.port !== '17466')) continue;
       url.pathname = url.pathname.replace(/\/?$/, '/') + 'com/';
       if (!candidates.includes(url.toString())) candidates.push(url.toString());
     } catch { /* Ignore invalid candidates. */ }
   }
-  if (!candidates.length || candidates.length > 4) throw new Error('invalid_comment_server_config');
+  if (!candidates.length) throw new Error('comment_server_config_no_https');
+  if (candidates.length > 12) throw new Error('comment_server_config_too_many');
   return candidates;
 }
 
