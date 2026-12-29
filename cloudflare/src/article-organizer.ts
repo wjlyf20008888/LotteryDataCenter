@@ -19,6 +19,7 @@ import {
   type OrganizerRuleMutationImpact, type OrganizerRuleImpactGate, type OrganizerRuleImpactPage,
 } from './organizer-rule-impact';
 import { D1_SAFE_BATCH_SIZE, prepareD1BoundStatement, safeParameterChunks } from './d1-safe-batch';
+import { readCatchUpCandidatePage } from './organizer-catchup-pagination';
 import {
   hasPendingOrganizerReuseEvidence, planOrganizerSeriesKeyReuse, type ExistingOrganizerKeyIdentity, type OrganizerKeyEvidence,
   type OrganizerKeyIdentity, type OrganizerKeyScope,
@@ -1380,6 +1381,19 @@ function historicalOrganizerBindingSql(article: string, column: string, epoch: s
       AND julianday(json_extract(${payload},'$.currentIssueResolution.openTime'))=julianday('${openTime}'))`;
 }
 
+// The existing article index is selective only after source and column are
+// bound. Keep the legacy NULL-column arm separate so neither arm scans the
+// complete article table. Final publication additionally checks the full
+// relation to catch inconsistent source/column links.
+function catchUpScopedArticleIdsSql(predicate: string, join = ''): string {
+  const filter = `a.is_deleted=0 AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)) AND (${predicate})`;
+  return `SELECT a.id FROM sources s CROSS JOIN source_columns sc
+    CROSS JOIN articles a INDEXED BY idx_articles_source_column ${join}
+    WHERE sc.source_id=s.id AND a.source_id=s.id AND a.source_column_id=sc.id AND ${filter}
+    UNION ALL SELECT a.id FROM sources s CROSS JOIN articles a INDEXED BY idx_articles_source_column ${join}
+    WHERE a.source_id=s.id AND a.source_column_id IS NULL AND ${filter}`;
+}
+
 async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selection: OrganizerArticleSelection = {}, catchUp?: OrganizerCatchUpGuard): Promise<OrganizerArticle[]> {
   const rowLimit = selection.maxRows;
   if (rowLimit !== undefined && (!Number.isSafeInteger(rowLimit) || rowLimit < 1 || rowLimit > 1000)) {
@@ -1454,7 +1468,7 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
         a.source_column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
         cat.kind AS categoryKind,a.issue_no AS issueNo,
         a.source_article_id AS sourceArticleId,a.source_url AS sourceUrl,a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash
-      FROM articles a
+      FROM articles a ${catchUp ? 'NOT INDEXED' : ''}
       JOIN sources s ON s.id=a.source_id
       JOIN source_columns sc ON sc.id=a.source_column_id
       LEFT JOIN categories cat ON cat.id=a.category_id
@@ -1470,7 +1484,9 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   // Only legacy rows without a materialized source-column link need the
   // compatibility lookup. It is intentionally a separate, much smaller query.
   const legacyRows = new Map<number, Record<string, unknown>>();
-  const legacyExists = await withD1Retry(() => env.DB.prepare(`SELECT EXISTS(
+  // A bounded selection can probe the selected article IDs directly. Avoid a
+  // separate global existence check on every catch-up page.
+  const legacyExists = catchUp ? { hasLegacy: 1 } : await withD1Retry(() => env.DB.prepare(`SELECT EXISTS(
       SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
       WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no > 0
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
@@ -1479,25 +1495,17 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
     for (const selected of selections) {
       const selectionSql = selected.sql ? `AND (${selected.sql})` : '';
       const rows = await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT a.id,a.source_id AS sourceId,s.source_key AS sourceKey,
-        legacy.column_id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
+        sc.id AS columnId,sc.name AS columnName,sc.column_key AS columnKey,sc.rules_json AS rulesJson,
         cat.kind AS categoryKind,
         a.issue_no AS issueNo,
         a.source_article_id AS sourceArticleId,a.source_url AS sourceUrl,a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.title,a.body_text AS bodyText,a.body_html AS bodyHtml,a.content_hash AS contentHash,
         s.lottery_id AS lotteryId
-      FROM articles a
+      FROM articles a ${catchUp ? 'NOT INDEXED' : ''}
       JOIN sources s ON s.id=a.source_id
-      JOIN (
-        SELECT source_id,source_article_id,column_id
-        FROM (
-          SELECT l.source_id,l.source_article_id,l.column_id,
-            ROW_NUMBER() OVER (PARTITION BY l.source_id,l.source_article_id
-              ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC) AS rowNumber
-          FROM collector_ingest_ledger l
-          WHERE l.status='committed' AND l.column_id IS NOT NULL
-        ) ranked
-        WHERE rowNumber=1
-      ) legacy ON legacy.source_id=a.source_id AND legacy.source_article_id=a.source_article_id
-      JOIN source_columns sc ON sc.id=legacy.column_id
+      JOIN source_columns sc ON sc.id=(SELECT l.column_id FROM collector_ingest_ledger l
+        WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id
+          AND l.status='committed' AND l.column_id IS NOT NULL
+        ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC LIMIT 1)
       LEFT JOIN categories cat ON cat.id=a.category_id
       WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no > 0
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
@@ -1572,10 +1580,14 @@ async function readDraws(env: Pick<Env, 'DB'>, _currentIssue: number): Promise<M
   return draws;
 }
 
-async function readCollectionStatuses(env: Pick<Env, 'DB'>, currentIssue: number): Promise<Map<string, OrganizerCollectionStatus>> {
+async function readCollectionStatuses(env: Pick<Env, 'DB'>, currentIssue: number, columnIds?: readonly number[]): Promise<Map<string, OrganizerCollectionStatus>> {
+  if (columnIds && !columnIds.length) return new Map();
   try {
-    const rows = await withD1Retry(() => env.DB.prepare(`SELECT source_id AS sourceId,column_id AS columnId,status,json_extract(payload_json,'$.currentIssue') AS issueNo
-      FROM collection_tasks WHERE column_id IS NOT NULL AND json_extract(payload_json,'$.currentIssue') BETWEEN ? AND ? ORDER BY updated_at DESC`).bind(currentIssue - 9, currentIssue).all<Record<string, unknown>>());
+    const source = columnIds ? `json_each(?) wanted CROSS JOIN collection_tasks t INDEXED BY idx_collection_tasks_dynamic
+      ON t.column_id=wanted.value` : 'collection_tasks t';
+    const params = columnIds ? [JSON.stringify([...new Set(columnIds)]), currentIssue - 9, currentIssue] : [currentIssue - 9, currentIssue];
+    const rows = await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT t.source_id AS sourceId,t.column_id AS columnId,t.status,json_extract(t.payload_json,'$.currentIssue') AS issueNo
+      FROM ${source} WHERE t.column_id IS NOT NULL AND json_extract(t.payload_json,'$.currentIssue') BETWEEN ? AND ? ORDER BY t.updated_at DESC`, params).all<Record<string, unknown>>());
     const statuses = new Map<string, OrganizerCollectionStatus>();
     for (const row of rows.results ?? []) {
       const sourceId = Number(row.sourceId); const columnId = Number(row.columnId); const issueNo = Number(row.issueNo);
@@ -2115,11 +2127,19 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     const invalidRun = "INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE ";
     plan.add(invalidRun + `NOT EXISTS (SELECT 1 FROM collection_issue_state WHERE lottery_id=? AND issue_no=?
       AND issue_epoch=? AND open_time IS ? AND source=? AND status='confirmed' AND latest_draw_issue=?)
-      OR EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id WHERE a.is_deleted=0 AND a.issue_no>?
-        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)))`,
+      OR EXISTS (SELECT 1 FROM (${catchUpScopedArticleIdsSql('a.issue_no>?')}) LIMIT 1)`,
       [runId,currentIssue,now,LOTTERY_ID,guard.control.issueNo,guard.control.issueEpoch,guard.controlOpenTime,
-        guard.source,guard.target.issueNo,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID]);
-    plan.add(invalidRun + `EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+        guard.source,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID,guard.target.issueNo]);
+    if (!mode.catchUpPage.more) plan.add(invalidRun + `EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+      WHERE a.is_deleted=0 AND a.issue_no>? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)))`,
+      [runId,currentIssue,now,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID]);
+    // Each page proves its own selected articles. The final page also checks
+    // the entire target, including articles inserted behind the cursor.
+    plan.add(invalidRun + `EXISTS (SELECT 1 FROM json_each(?) k WHERE NOT EXISTS (
+      SELECT 1 FROM articles a WHERE a.id=k.value AND a.is_deleted=0 AND a.issue_no=?
+      AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: guard.target.openTime, source: guard.source })}))`,
+      [runId,currentIssue,now,JSON.stringify(mode.catchUpPage.articleIds),guard.target.issueNo,guard.target.issueEpoch]);
+    if (!mode.catchUpPage.more) plan.add(invalidRun + `EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
       WHERE a.is_deleted=0 AND a.issue_no=? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
       AND NOT ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: guard.target.openTime, source: guard.source })})`,
       [runId,currentIssue,now,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID,guard.target.issueEpoch]);
@@ -3044,10 +3064,15 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     plan.rows(retire, 'DELETE FROM article_organizer_tombstones WHERE EXISTS (SELECT 1 FROM json_each(?) j WHERE source_id=' + jsonField(0)
       + ' AND column_id=' + jsonField(1) + ' AND series_key=' + jsonField(2) + ')');
   }
+  // A catch-up page is not a published scope. Reconcile the complete scope
+  // once, in the final page's transaction, rather than scanning every input
+  // and series for each checkpoint. Until then readers retain the last
+  // reconciled scope. A failed final transaction leaves the cursor intact.
+  const deferScope = Boolean(mode.catchUpPage?.more);
   // A full reprocess already materializes both the ordered window and current
   // frequency. Do not restart the frequency migration on the next manual run.
   const scopeVersion = mode.full ? ORGANIZER_FREQUENCY_VERSION : mode.scopeVersion;
-  if (!mode.ruleImpactPage) plan.add('INSERT INTO article_organizer_scope(id,raw_materials,valid_text_materials,excluded_image_materials,excluded_comment_materials,recognized_gameplay_count,series_count,ready_series_count,insufficient_series_count,pending_recognition_series_count,updated_at,updated_by) '
+  if (!mode.ruleImpactPage && !deferScope) plan.add('INSERT INTO article_organizer_scope(id,raw_materials,valid_text_materials,excluded_image_materials,excluded_comment_materials,recognized_gameplay_count,series_count,ready_series_count,insufficient_series_count,pending_recognition_series_count,updated_at,updated_by) '
     + 'SELECT 1,COALESCE(m.rawMaterials,0),COALESCE(m.validTextMaterials,0),COALESCE(m.excludedImageMaterials,0),COALESCE(m.excludedCommentMaterials,0),COALESCE(s.recognizedGameplayCount,0),s.seriesCount,COALESCE(s.readySeriesCount,0),COALESCE(s.insufficientSeriesCount,0),COALESCE(s.pendingRecognitionSeriesCount,0),?,'
     + (scopeVersion !== undefined ? '?' : 'COALESCE((SELECT updated_by FROM article_organizer_scope WHERE id=1),?)') + ' FROM ('
     + ORGANIZER_MATERIAL_SCOPE_SQL + ') m CROSS JOIN (' + organizerSeriesScopeSql(closure) + ') s WHERE 1 '
@@ -3055,7 +3080,7 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     + 'WHERE article_organizer_scope.raw_materials IS NOT excluded.raw_materials OR article_organizer_scope.valid_text_materials IS NOT excluded.valid_text_materials OR article_organizer_scope.excluded_image_materials IS NOT excluded.excluded_image_materials OR article_organizer_scope.excluded_comment_materials IS NOT excluded.excluded_comment_materials OR article_organizer_scope.recognized_gameplay_count IS NOT excluded.recognized_gameplay_count OR article_organizer_scope.series_count IS NOT excluded.series_count OR article_organizer_scope.ready_series_count IS NOT excluded.ready_series_count OR article_organizer_scope.insufficient_series_count IS NOT excluded.insufficient_series_count OR article_organizer_scope.pending_recognition_series_count IS NOT excluded.pending_recognition_series_count OR article_organizer_scope.updated_by IS NOT excluded.updated_by',
     [now, scopeVersion ?? 'organizer-partial']);
   const scopeIndex = plan.statements.length;
-  plan.add(mode.ruleImpactPage ? `SELECT COALESCE((SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),0) AS validTextMaterials,
+  plan.add(mode.ruleImpactPage || deferScope ? `SELECT COALESCE((SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),0) AS validTextMaterials,
     COALESCE((SELECT series_count FROM article_organizer_scope WHERE id=1),0) AS seriesCount` : ORGANIZER_PERSISTED_SCOPE_SQL);
   if (mode.ruleImpactPage) plan.statements.push(...prepareOrganizerRuleImpactProgress(env.DB, mode.ruleImpactPage, runId, now));
 
@@ -3068,8 +3093,35 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
           _catchUp: { cursor: mode.catchUpPage.cursor, target: runIdentity, control: mode.catchUp.control } })
         : mode.targetedOperation ? { operation: mode.targetedOperation } : mode.rolloverPage ? { operation: 'roll_window_page', _rollover: { ...mode.rolloverPage, target: runIdentity } }
         : { _issueIdentity: runIdentity }) });
-  const completeRunSql = "UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=(SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),series_count=(SELECT series_count FROM article_organizer_scope WHERE id=1),finished_at=?,error=NULL,change_summary_json=";
-  if (mode.rolloverFinalFromRunId) {
+  const completeRunSql = "UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=COALESCE((SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),0),series_count=COALESCE((SELECT series_count FROM article_organizer_scope WHERE id=1),0),finished_at=?,error=NULL,change_summary_json=";
+  if (mode.catchUp && mode.catchUpPage && !mode.catchUpPage.more) {
+    // Sum only committed pages for this baseline and exact target. A later
+    // catch-up of the same target keeps its already published totals.
+    const fields = ['newSeries','updatedSeries','newHistoricalRecords','newCurrentRecords',
+      'becameComplete','stillIncomplete','evictedRecords','skippedSeries','failedSeries'] as const;
+    let previousTotals: Partial<OrganizerChangeSummary> = {};
+    try {
+      const previous = JSON.parse(mode.catchUp.previousSummary ?? '{}');
+      if (previous.operation === 'catch_up' && compareOrganizerRunIdentities(previous._catchUp?.target, runIdentity) === 'same'
+        && compareOrganizerRunIdentities(previous._catchUp?.control, mode.catchUp.control) === 'same') {
+        previousTotals = Object.fromEntries(fields.map(field => [field,
+          Number.isSafeInteger(previous[field]) && previous[field] >= 0 ? previous[field] : 0]));
+      }
+    } catch { /* An invalid prior summary cannot contribute totals. */ }
+    const safeSummary = "CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END";
+    const totals = fields.map(field => `COALESCE(SUM(CAST(json_extract(${safeSummary},'$.${field}') AS INTEGER)),0) AS ${field}`).join(',');
+    const pairs = fields.map(field => `'$.${field}',? + totals.${field}`).join(',');
+    plan.add(`WITH totals AS (SELECT ${totals} FROM article_organizer_runs
+      WHERE status='completed' AND json_extract(${safeSummary},'$.operation')='catch_up_page'
+        AND json_extract(${safeSummary},'$._catchUp.fromRunId') IS ?
+        AND json_extract(${safeSummary},'$._catchUp.target.issueNo')=?
+        AND json_extract(${safeSummary},'$._catchUp.target.issueEpoch')=?
+        AND json_extract(${safeSummary},'$._catchUp.target.openTime')=?
+        AND json_extract(${safeSummary},'$._catchUp.control.openTime')=?)
+      ${completeRunSql}json_set(?,${pairs}) FROM totals WHERE run_id=? AND status='running'`,
+      [mode.catchUp.previousRunId,currentIssue,runIdentity.issueEpoch,runIdentity.openTime,mode.catchUp.control.openTime,
+        currentIssue,now,runSummary,...fields.map(field => summary[field] + (previousTotals[field] ?? 0)),runId]);
+  } else if (mode.rolloverFinalFromRunId) {
     // Sum committed pages inside the final transaction. Only pages for this
     // baseline and exact target belong to this rollover. The final row keeps
     // _issueIdentity and is never included in the page sum.
@@ -3241,21 +3293,18 @@ async function readOrganizerCatchUpGuard(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_AP
   if (!validDraw(targetDraw) || !validDraw(precedingDraw) || cutoff === undefined || precedingTime === undefined
     || precedingTime >= cutoff || cutoff !== Date.parse(control.openTime))
     throw new Error('article_organizer_catchup_draw_unverified');
-  const newer = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
-    WHERE a.is_deleted=0 AND a.issue_no>? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)) LIMIT 1`,
-    [issueNo, LOTTERY_ID, LOTTERY_ID]).first();
+  const newerArgs = [LOTTERY_ID,LOTTERY_ID,issueNo];
+  const newer = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM (${catchUpScopedArticleIdsSql('a.issue_no>?')}) LIMIT 1`,
+    [...newerArgs,...newerArgs]).first();
   if (newer) throw new Error('article_organizer_catchup_newer_articles');
   const target = { issueNo, issueEpoch: control.issueEpoch - 1, openTime: new Date(precedingTime).toISOString() };
-  const binding = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
-    WHERE a.is_deleted=0 AND a.issue_no=? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
-      AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: target.openTime, source: authority })} LIMIT 1`,
-    [issueNo, LOTTERY_ID, LOTTERY_ID, control.issueEpoch - 1]).first();
+  const bindingArgs = [LOTTERY_ID,LOTTERY_ID,issueNo,control.issueEpoch - 1];
+  const binding = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM (${catchUpScopedArticleIdsSql(
+    'a.issue_no=? AND ' + historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: target.openTime, source: authority })
+  )}) LIMIT 1`, [...bindingArgs,...bindingArgs]).first();
   if (!binding) throw new Error('article_organizer_catchup_binding_unverified');
-  const unbound = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
-    WHERE a.is_deleted=0 AND a.issue_no=? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
-    AND NOT ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: target.openTime, source: authority })} LIMIT 1`,
-    [issueNo,LOTTERY_ID,LOTTERY_ID,target.issueEpoch]).first();
-  if (unbound) throw new Error('article_organizer_catchup_binding_unverified');
+  // Prove each selected page before writing; the final transaction checks
+  // every target article, including rows inserted behind a saved cursor.
   const previous = await readLastCompletedOrganizerRun(env.DB);
   if (previous) {
     let recorded: OrganizerRunIssueIdentity | undefined;
@@ -3386,17 +3435,34 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       }
       const cursor = cursorPage ? Number(cursorPage.cursor) : completedCursor;
       if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('article_organizer_catchup_cursor_invalid');
-      const ids = await prepareD1BoundStatement(env.DB, `SELECT a.id FROM articles a JOIN sources s ON s.id=a.source_id
-        LEFT JOIN article_organizer_inputs i ON i.article_id=a.id WHERE a.is_deleted=0 AND a.issue_no=?
-        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)) AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?',
-          { openTime: catchUp.target.openTime, source: catchUp.source })}
-        AND (a.id>? OR i.article_id IS NULL OR i.content_hash IS NOT a.content_hash OR i.updated_checkpoint_at<a.updated_at)
-        ORDER BY a.id LIMIT 49`, [currentIssue,LOTTERY_ID,LOTTERY_ID,runIdentity.issueEpoch,cursor]).all<{ id: number }>();
-      const allIds = (ids.results ?? []).map(row => Number(row.id));
+      const forward = await readCatchUpCandidatePage(env.DB, { lotteryId: LOTTERY_ID, issueNo: currentIssue,
+        afterId: cursor, limit: 48 });
+      let allIds = forward.ids;
+      let hasMore = forward.hasMore;
+      if (!hasMore && cursor > 0) {
+        // Edits or inserts behind the durable ID cursor must be revisited.
+        // Only scan the indexed target prefix after the forward pass ends.
+        const dirtyArgs = [LOTTERY_ID,LOTTERY_ID,currentIssue,cursor];
+        const dirtySql = catchUpScopedArticleIdsSql(
+          'a.issue_no=? AND a.id<=? AND (i.article_id IS NULL OR i.content_hash IS NOT a.content_hash OR i.updated_checkpoint_at<a.updated_at)',
+          'LEFT JOIN article_organizer_inputs i ON i.article_id=a.id');
+        const dirty = await prepareD1BoundStatement(env.DB, `SELECT id FROM (${dirtySql}) ORDER BY id LIMIT 49`,
+          [...dirtyArgs,...dirtyArgs]).all<{ id: number }>();
+        const dirtyIds = (dirty.results ?? []).map(row => Number(row.id));
+        if (allIds.length) hasMore = dirtyIds.length > 0;
+        else { allIds = dirtyIds.slice(0,48); hasMore = dirtyIds.length > 48; }
+      }
       const rules = await readRules(env);
       const catalog = await readOrganizerRuleCatalog(env);
       for (let size = Math.min(48, allIds.length);;) {
         const selected = allIds.slice(0, size);
+        if (selected.length) {
+          const unbound = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM json_each(?) k WHERE NOT EXISTS (
+            SELECT 1 FROM articles a WHERE a.id=k.value AND a.is_deleted=0 AND a.issue_no=?
+            AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: catchUp.target.openTime, source: catchUp.source })}) LIMIT 1`,
+          [JSON.stringify(selected),currentIssue,catchUp.target.issueEpoch]).first();
+          if (unbound) throw new Error('article_organizer_catchup_binding_unverified');
+        }
         const targetArticles = selected.length ? await readArticles(env, currentIssue, { articleIds: selected }, catchUp) : [];
         const keys = [...new Set(targetArticles.filter(isEligibleOrganizerArticle).map(a => stableGroupKey(a, normalizeOrganizerTitle(a.title, rules))))];
         const recent = keys.length ? await readArticles(env, currentIssue, { recentSeriesKeys: keys }, catchUp) : [];
@@ -3404,12 +3470,12 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
         const articles = candidates.filter(isEligibleOrganizerArticle);
         const knownSeriesKeys = await readKnownOrganizerKeys(env.DB, keys);
         const draws = await readDraws(env, currentIssue);
-        const statuses = await readCollectionStatuses(env, currentIssue);
+        const statuses = await readCollectionStatuses(env, currentIssue, articles.map(a => a.columnId));
         const results = organizeArticleRecords(articles, currentIssue, rules, draws, statuses, [], {
           entries: catalog.entries, fixedCatalog: catalog.catalog, attributeYear: catalog.activeYear,
           historicalCatchUp: true, knownSeriesKeys,
         }).filter(result => keys.includes(organizerCheckpointKey(result.seriesKey)));
-        const more = size < allIds.length;
+        const more = hasMore || size < allIds.length;
         const nextCursor = Math.max(cursor, ...selected);
         stage = 'persist_catchup';
         try {
@@ -3701,7 +3767,7 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
     let result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, executionMode, 10, catchUp);
     // Bound work per request. Committed page cursors are durable; the next
     // invocation resumes without advancing the overall issue identity early.
-    for (let page = 1; page < 4 && result.pending; page++) {
+    for (let page = 1; !catchUp && page < 4 && result.pending; page++) {
       result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, executionMode, 10, catchUp);
     }
     if (result.pending) result = { ...result, error: catchUp ? 'article_organizer_catchup_pending' : 'article_organizer_rollover_pending' };

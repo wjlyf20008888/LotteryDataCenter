@@ -96,11 +96,13 @@ describe('catch-up organizer UI', () => {
       'organizer-manual-status': output, 'organizer-manual-catchup': checkbox };
     const results = [pending, complete];
     const fetch = vi.fn(async (_url: string, _options: RequestInit) => ({ ok: true, json: async () => results.shift() }));
+    const delay = vi.fn((fn: () => void, _ms: number) => fn());
     new Function('document', 'window', 'fetch', 'URLSearchParams', 'FormData', section)(
-      { getElementById: (id: string) => elements[id] }, { setTimeout: (fn: () => void) => fn() }, fetch, URLSearchParams,
+      { getElementById: (id: string) => elements[id] }, { setTimeout: delay }, fetch, URLSearchParams,
       class { *[Symbol.iterator]() { yield ['csrf', 'valid']; yield ['mode', 'manual']; yield ['catchUp', '1']; } });
     await handlers.submit({ preventDefault() {} });
     expect(fetch).toHaveBeenCalledTimes(2);
+    expect(delay).toHaveBeenCalledWith(expect.any(Function), 11000);
     for (const [, options] of fetch.mock.calls) {
       const body = new URLSearchParams(String(options.body));
       expect(body.get('csrf')).toBe('valid');

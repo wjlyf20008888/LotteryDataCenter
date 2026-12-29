@@ -840,7 +840,7 @@ export function adminScript(): Response {
       let read = 0, written = 0, requests = 0;
       output.textContent = '正在开始整理。';
       try {
-        while (!stopping && requests < 12) {
+        while (!stopping && requests < (body.get('catchUp') === '1' ? 40 : 12)) {
           const response = await fetch(manualForm.action, { method: 'POST', credentials: 'same-origin',
             headers: { accept: 'application/json' }, body: new URLSearchParams(body) });
           const result = await response.json();
@@ -858,10 +858,15 @@ export function adminScript(): Response {
           output.textContent = '已执行 ' + requests + ' 次请求，' + (body.get('catchUp') === '1' ? '补整理' : '整理') + '第 ' + result.currentIssue + ' 期，已存系列 ' + result.seriesCount + ' 个，D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
           if (result.completed) { output.textContent += ' 已完成，请刷新页面查看最新结果。'; return; }
           if (stopping) break;
-          if (read >= 100000 || written >= 20000 || Date.now() - started >= 120000) {
+          const catchUpMode = body.get('catchUp') === '1';
+          if ((catchUpMode && (result.rowsRead >= 100000 || result.rowsWritten >= 20000))
+            || read >= (catchUpMode ? 2000000 : 100000) || written >= (catchUpMode ? 250000 : 20000)
+            || Date.now() - started >= (catchUpMode ? 900000 : 120000)) {
             output.textContent += ' 已达到本次预算，续跑已暂停，可再次点击立即整理。'; return;
           }
-          await new Promise(resolve => window.setTimeout(resolve, 500));
+          // Historical catch-up shares the D1 rolling resource window with
+          // normal traffic. Give each committed page a full window to drain.
+          await new Promise(resolve => window.setTimeout(resolve, body.get('catchUp') === '1' ? 11000 : 500));
         }
         output.textContent += stopping ? ' 已停止，可再次点击立即整理继续。' : ' 已达到本次请求上限，续跑已暂停，可再次点击立即整理。';
       } catch (error) {

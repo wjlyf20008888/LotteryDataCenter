@@ -235,8 +235,10 @@ describe('historical catch-up', () => {
     const f = fixture(52);
     try {
       f.failFinal();
-      expect(await organizeArticles(f.env,'manual',{ catchUp: true })).toMatchObject({ completed: false });
+      expect(await organizeArticles(f.env,'manual',{ catchUp: true })).toMatchObject({ completed: false, pending: true });
       const count = () => Number(f.sqlite.prepare("SELECT count(*) n FROM article_organizer_records WHERE issue_no=363 AND mark='prediction'").get()!.n);
+      expect(count()).toBe(48);
+      expect(await organizeArticles(f.env,'manual',{ catchUp: true })).toMatchObject({ completed: false });
       expect(count()).toBe(48);
       expect(await organizeArticles(f.env,'manual',{ catchUp: true })).toMatchObject({ completed: true });
       expect(count()).toBe(52);
@@ -251,16 +253,30 @@ describe('historical catch-up', () => {
       let result = await organizeArticles(f.env,'manual',{ catchUp: true });
       expect(result).toMatchObject({ completed: false, pending: true, error: 'article_organizer_catchup_pending' });
       let requests = 1;
-      while (result.pending && requests < 10) {
+      while (result.pending && requests < 40) {
         result = await organizeArticles(f.env,'manual',{ catchUp: true });
         requests++;
       }
       expect(result).toMatchObject({ completed: true, currentIssue: 363 });
-      expect(requests).toBe(7);
+      expect(requests).toBe(27);
       expect(Number(f.sqlite.prepare("SELECT count(*) n FROM article_organizer_records WHERE issue_no=363 AND mark='prediction'").get()!.n)).toBe(1278);
       expect(Number(f.sqlite.prepare("SELECT count(*) n FROM article_organizer_runs WHERE status='completed' AND json_extract(change_summary_json,'$.operation')='catch_up_page'").get()!.n)).toBe(26);
     } finally { f.sqlite.close(); }
   }, 120000);
+
+  it('revisits changed target articles behind the cursor without including other issues', async () => {
+    const f = fixture(52);
+    try {
+      expect(await organizeArticles(f.env,'manual',{ catchUp: true })).toMatchObject({ completed: false, pending: true });
+      f.sqlite.prepare("UPDATE articles SET issue_no=362,updated_at=? WHERE id=1").run('2026-12-29T12:40:00.000Z');
+      f.sqlite.prepare("UPDATE articles SET updated_at=? WHERE id=2").run('2026-12-29T12:40:00.000Z');
+      let result = await organizeArticles(f.env,'manual',{ catchUp: true });
+      for (let i=0; result.pending && i<5; i++) result = await organizeArticles(f.env,'manual',{ catchUp: true });
+      expect(result).toMatchObject({ completed: true });
+      expect(Number(f.sqlite.prepare("SELECT count(*) n FROM article_organizer_records WHERE issue_no=363 AND mark='prediction'").get()!.n)).toBe(52);
+      expect(Number(f.sqlite.prepare("SELECT count(*) n FROM article_organizer_records WHERE issue_no=362 AND mark='prediction'").get()!.n)).toBe(0);
+    } finally { f.sqlite.close(); }
+  });
 
   it('rejects newer articles, a newer completed run, and changed control during commit', async () => {
     const f = fixture();
