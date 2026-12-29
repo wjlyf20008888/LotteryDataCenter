@@ -6,6 +6,7 @@ import { runCollectionQueue } from './collector';
 import { handleCollectorApi } from './collector-api';
 import { isControlEffective } from './collection-control';
 import { runJinniuCommentScheduler } from './comment-scheduler';
+import { handleCommentRunnerApi, isCommentRunnerActive } from './comment-runner-api';
 import { handleClientApi } from './client-api';
 import { cleanupExpiredComments } from './comment-admin';
 import { runAutomaticOrganizerIfDue } from './article-organizer';
@@ -48,6 +49,7 @@ export default {
       }
       if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) return await handleAdminPage(request, env, url);
       if (url.pathname.startsWith('/api/admin/')) return privateResponse(await handleAdminApi(request, env, url.pathname));
+      if (url.pathname.startsWith('/api/collector/comments/')) return privateResponse(await handleCommentRunnerApi(request, env, url));
       if (url.pathname.startsWith('/api/collector/')) return privateResponse(await handleCollectorApi(request, env, url));
       if (url.pathname.startsWith('/api/client/v1/')) return await handleClientApi(request, env, url.pathname);
       if (!url.pathname.startsWith('/api/v1/')) return errorResponse('not found', 404);
@@ -141,7 +143,7 @@ export default {
       return;
     }
     if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);
-    if (env.COMMENT_SYNC_ENABLED === 'true') await runJinniuCommentScheduler(env, now);
+    if (env.COMMENT_SYNC_ENABLED === 'true' && !isCommentRunnerActive(env)) await runJinniuCommentScheduler(env, now);
     if (env.SCHEDULED_JOBS_ENABLED === 'true') await runAutomaticOrganizerIfDue(env, now);
     // Comment retention is an independent 02:00 Beijing job.  Do not query
     // the retention table on every unrelated cron tick or when the migration

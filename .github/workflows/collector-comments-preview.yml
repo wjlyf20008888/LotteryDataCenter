@@ -1,0 +1,157 @@
+name: Collector comments preview
+run-name: Collector comments preview [${{ inputs.requestId || github.run_id }}]
+
+on:
+  schedule:
+    - cron: '*/20 16-23 * * *'
+    - cron: '*/10 0-9 * * *'
+    - cron: '*/5 10-15 * * *'
+  workflow_dispatch:
+    inputs:
+      sourceId:
+        description: Preview source ID
+        required: true
+        type: string
+      columnId:
+        description: Preview comment column ID
+        required: true
+        type: string
+      requestId:
+        description: Optional lowercase UUID v4 for dispatch correlation
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# Beijing 00-08 every 20m, 08-18 every 10m, 18-24 every 5m (156 slots/day).
+# GitHub may delay or drop events. Only the current slot is eligible.
+# To activate after Preview acceptance, set the repository variable
+# COMMENT_RUNNER_SCHEDULE_ENABLED=true and the Worker gate
+# COMMENT_RUNNER_ACTIVE=true. The existing comment scheduler must be effective.
+# Coordinate the Worker switch
+# with the legacy Worker scheduler to avoid overlapping collection.
+# Leave the variable unset and the Worker gate disabled until acceptance.
+# Manual dispatch on main is independent of the schedule variable and still
+# requires authorized Preview configuration and server-side claim approval.
+# Missing credentials, invalid inputs or failed preflight stop the run.
+# Disabled, duplicate or empty claims skip installation and collection.
+# No pull-request event can enter this job or access its environment secrets.
+jobs:
+
+  comments:
+    if: >-
+      ${{ github.ref == 'refs/heads/main' &&
+          (github.event_name == 'workflow_dispatch' ||
+           (github.event_name == 'schedule' && vars.COMMENT_RUNNER_SCHEDULE_ENABLED == 'true')) }}
+    # GitHub keeps at most one pending run in this group and may replace it.
+    # Retry a replaced manual dispatch with the same requestId.
+    concurrency:
+      group: collector-comments-preview
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: collector-preview
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Resolve current slot or manual target
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          SOURCE_ID: ${{ inputs.sourceId }}
+          COLUMN_ID: ${{ inputs.columnId }}
+          REQUEST_ID: ${{ inputs.requestId }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          import { planCommentRunner } from './cloudflare/src/comment-runner-schedule.ts';
+          const plan = planCommentRunner({
+            event: process.env.EVENT_NAME,
+            schedule: process.env.EVENT_SCHEDULE,
+            runId: process.env.RUN_ID,
+            runAttempt: process.env.RUN_ATTEMPT,
+            sourceId: process.env.SOURCE_ID,
+            columnId: process.env.COLUMN_ID,
+            requestId: process.env.REQUEST_ID,
+            now: new Date(),
+          });
+          if (!plan.run) {
+            if (process.env.EVENT_NAME === 'workflow_dispatch') {
+              console.error('Invalid manual target, request ID or run ID.');
+              process.exit(1);
+            }
+            console.log('Skipping comment runner: ' + plan.reason);
+            appendFileSync(process.env.GITHUB_OUTPUT, 'run=false\n');
+          } else {
+            appendFileSync(process.env.GITHUB_OUTPUT,
+              'run=true\nkey=' + plan.key + '\ntrigger=' +
+              (plan.trigger === 'schedule' ? 'scheduled' : 'manual') + '\n');
+          }
+          NODE
+
+      - name: Check preview for eligible work
+        id: preflight
+        if: steps.plan.outputs.run == 'true'
+        env:
+          COLLECTOR_API_BASE_URL: https://lottery-data-center-preview.liming12345688.workers.dev
+          COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+          COMMENT_RUNNER_ENABLED: 'true'
+          COMMENT_RUNNER_SLOT_KEY: ${{ steps.plan.outputs.key }}
+          COMMENT_RUNNER_TRIGGER: ${{ steps.plan.outputs.trigger }}
+          COMMENT_RUNNER_SOURCE_ID: ${{ inputs.sourceId }}
+          COMMENT_RUNNER_COLUMN_ID: ${{ inputs.columnId }}
+        run: node collector/src/comment-runner-preflight.mjs
+
+      - name: Install dependencies
+        if: steps.preflight.outputs.has_work == 'true'
+        run: npm ci
+
+      - name: Build collector
+        if: steps.preflight.outputs.has_work == 'true'
+        run: npm run build
+
+      - name: Reject a slot that expired during preflight or build
+        id: freshness
+        if: steps.preflight.outputs.has_work == 'true'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_SCHEDULE: ${{ github.event.schedule }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          PLANNED_KEY: ${{ steps.plan.outputs.key }}
+        run: |
+          node --experimental-strip-types --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs';
+          import { planCommentRunner } from './cloudflare/src/comment-runner-schedule.ts';
+          let current = process.env.EVENT_NAME === 'workflow_dispatch';
+          if (process.env.EVENT_NAME === 'schedule') {
+            const plan = planCommentRunner({
+              event: 'schedule', schedule: process.env.EVENT_SCHEDULE,
+              runAttempt: process.env.RUN_ATTEMPT, now: new Date(),
+            });
+            current = plan.run && plan.key === process.env.PLANNED_KEY;
+          }
+          if (!current) console.log('Skipping expired comment slot.');
+          appendFileSync(process.env.GITHUB_OUTPUT, 'current=' + current + '\n');
+          NODE
+
+      - name: Run authorized preview comments
+        if: steps.freshness.outputs.current == 'true'
+        env:
+          COLLECTOR_API_BASE_URL: https://lottery-data-center-preview.liming12345688.workers.dev
+          COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+          COMMENT_RUNNER_ENABLED: 'true'
+          COMMENT_RUNNER_SLOT_KEY: ${{ steps.plan.outputs.key }}
+          COMMENT_RUNNER_TRIGGER: ${{ steps.plan.outputs.trigger }}
+          COMMENT_RUNNER_SOURCE_ID: ${{ inputs.sourceId }}
+          COMMENT_RUNNER_COLUMN_ID: ${{ inputs.columnId }}
+        run: node dist/collector/src/comment-runner.js

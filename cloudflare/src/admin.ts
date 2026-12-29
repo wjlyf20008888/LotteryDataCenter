@@ -12,7 +12,8 @@ import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCo
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, getCommentSchedulerControl, setCollectionControl, setCommentSchedulerControl } from './collection-control';
 import { runGitHubPreflight, type GitHubPreflightResult, type GitHubDiagnosticCode, type GitHubDiagnosticStage } from './github-app';
-import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
+import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, setCommentRetentionSettings, updateCommentRules } from './comment-admin';
+import { dispatchCommentRunner, getCommentRunnerStatus, parseCommentRunnerTarget } from './comment-runner-dispatch';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
@@ -944,20 +945,14 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
-    const syncBody = { commentColumn: form.get('commentColumn') ?? '', currentIssue: form.get('currentIssue') ? Number(form.get('currentIssue')) : undefined };
-    // Keep the request to one durable batch. The admin page continues through
-    // the persisted cursor with separate authenticated requests; a single
-    // long-lived waitUntil chain must not be used as the completion mechanism.
-    const result = await runManualCommentSync(env, syncBody, { maxBatches: 1 });
-    const params = new URLSearchParams({ sync: result.status });
-    if (result.runId) params.set('runId', result.runId);
-    params.set('inserted', String(result.inserted));
-    params.set('updated', String(result.updated));
-    params.set('deduplicated', String(result.deduplicated));
-    params.set('continuations', String(result.continuations ?? 0));
-    if (result.error) params.set('error', result.error);
-    if (form.get('commentColumn')) params.set('commentColumn', form.get('commentColumn')!);
-    return redirect(`/admin/comments?${params.toString()}`);
+    try {
+      const target = parseCommentRunnerTarget(form.get('commentColumn'));
+      await dispatchCommentRunner(env, target.sourceId, target.columnId);
+      return redirect('/admin/comments?sync=queued');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'comment_runner_dispatch_failed';
+      return redirect(`/admin/comments?${new URLSearchParams({ sync: 'failed', error: message })}`);
+    }
   }
   if (path === '/admin/comments/sync/reset-cursor') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
@@ -1131,6 +1126,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       content = commentAdminContent(await listAdminComments(env, commentQuery), commentQuery, csrf, {
         columns: await listCommentAdminColumns(env),
         commentScheduler,
+        runnerActive: env.WORKER_ENVIRONMENT === 'preview' && env.COMMENT_RUNNER_ACTIVE === 'true',
         retention: await getCommentRetentionSettings(env),
         cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });
@@ -1425,11 +1421,23 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     if (!input) return errorResponse('请求 JSON 无效。');
     try { return await updateCommentRules(env, JSON.parse(input) as Record<string, unknown>); } catch { return errorResponse('请求 JSON 无效。'); }
   }
+  if (path === '/api/admin/comment-runner/status') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    try { return jsonResponse(await getCommentRunnerStatus(env, new URL(request.url).searchParams.get('requestId') ?? '')); }
+    catch { return jsonResponse({ error: 'comment_runner_status_unavailable' }, 503); }
+  }
   if (path === '/api/admin/comment-sync') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     const input = await smallBody(request, 'application/json');
     if (!input) return errorResponse('请求 JSON 无效。');
-    try { return await triggerCommentSync(env, JSON.parse(input) as Record<string, unknown>); } catch { return errorResponse('请求 JSON 无效。'); }
+    try {
+      const body = JSON.parse(input) as Record<string, unknown>;
+      const target = parseCommentRunnerTarget(body.commentColumn);
+      return jsonResponse({ status: 'queued', ...await dispatchCommentRunner(env, target.sourceId, target.columnId) }, 202);
+    } catch (error) {
+      const message = error instanceof Error && /^[a-z0-9_]+$/.test(error.message) ? error.message : 'comment_runner_dispatch_failed';
+      return jsonResponse({ status: 'failed', error: message }, 409);
+    }
   }
   if (path === '/api/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');

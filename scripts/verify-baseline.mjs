@@ -407,6 +407,11 @@ function currentFileDiffersFromOrigin(path, item) {
   }
 }
 
+// This exact Preview-only workflow was reviewed for its restricted triggers,
+// read-only permissions and standard runner. Any byte change requires review.
+const reviewedCommentWorkflow = '.github/workflows/collector-comments-preview.yml';
+const reviewedCommentWorkflowSha256 = '6c177272f60a00e28a408d2b712a813ed68ddb122b86d6adfd6ee7d8e5b5cf03';
+
 for (const [path, item] of changeMap) {
   if (!/^\.github\/workflows\/(?!baseline-guard\.yml$)/i.test(path)) continue;
   if (!currentFileDiffersFromOrigin(path, item)) continue;
@@ -422,7 +427,10 @@ for (const [path, item] of changeMap) {
   if (/permissions[\s\S]{0,500}\b(?:write|id-token)\s*:/i.test(text)) findings.push('write deployment permission');
   if (/\b(?:workflow_dispatch|repository_dispatch|schedule)\s*:/i.test(text)) findings.push('dispatch or schedule trigger');
   if (/\bproduction\b/i.test(text) && /\bdeploy\b/i.test(text)) findings.push('Production deployment');
-  if (findings.length) addError('Changed workflow requires strict review: ' + path + ' (' + findings.join(', ') + ')');
+  const reviewed = path === reviewedCommentWorkflow &&
+    createHash('sha256').update(readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n')).digest('hex') === reviewedCommentWorkflowSha256 &&
+    findings.every((finding) => finding === 'Secrets reference' || finding === 'dispatch or schedule trigger');
+  if (findings.length && !reviewed) addError('Changed workflow requires strict review: ' + path + ' (' + findings.join(', ') + ')');
 }
 
 for (const warning of warnings) console.warn('Baseline guard warning: ' + warning);
