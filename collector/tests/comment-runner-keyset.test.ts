@@ -44,9 +44,11 @@ test('source passes the requested lastid and last_top through to the parser', as
     server: 'https://service.example/com/', listUrl, currentIssue: 349, allowedHosts: [],
     get: async (url: string) => { urls.push(new URL(url)); return payload(1, 2, ['c']); },
   }) as unknown as CommentSource;
-  const result = await source.readPage(2, 'b', 7);
-  assert.equal(result.page, 2);
+  const result = await source.readPage(7, 'b', 7);
+  assert.equal(result.page, 7);
   assert.equal(result.hasNext, true);
+  assert.equal(urls[0].searchParams.get('page'), '2');
   assert.equal(urls[0].searchParams.get('lastid'), 'b');
   assert.equal(urls[0].searchParams.get('last_top'), '7');
+  await assert.rejects(source.readPage(7), /missing_comment_page_anchor/);
 });

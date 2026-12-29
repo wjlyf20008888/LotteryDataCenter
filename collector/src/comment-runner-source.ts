@@ -98,7 +98,11 @@ export class CommentSource {
       }
       if (!this.server) throw new Error('comment_server_unavailable');
     }
-    const payload = await this.get(commentRecordUrl(this.server, page, lastId, lastTop), MAX_COMMENT_RESPONSE_BYTES);
+    if (page > 1 && !lastId) throw new Error('missing_comment_page_anchor');
+    // The source applies both lastid and the page offset. Advancing both
+    // skips pages, so use page 2 for every keyset continuation.
+    const sourcePage = page > 1 ? 2 : 1;
+    const payload = await this.get(commentRecordUrl(this.server, sourcePage, lastId, lastTop), MAX_COMMENT_RESPONSE_BYTES);
     return parseRunnerCommentPage(payload, this.listUrl, this.currentIssue, this.allowedHosts, page, page > 1 ? lastId : undefined);
   }
 
