@@ -89,6 +89,8 @@ export interface OrganizerArticle {
   issueIdentityConflict?: boolean;
   /** Whether the committed ingestion task is bound to the current control epoch. */
   currentIssueVerified?: boolean;
+  /** The committed content was collected and last updated before the verified draw. */
+  historicalPredictionProven?: boolean;
   sourceArticleId?: string;
   sourceUrl?: string;
   collectedAt?: string;
@@ -823,6 +825,17 @@ function numbersForDraw(record: OrganizerIssueRecord, drawValue: OrganizerDrawVa
   return drawValue.allNumbers;
 }
 
+function organizerZonedTime(value?: string): number | undefined {
+  const parts = value && /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
+  if (!parts) return undefined;
+  const date = new Date(`${parts[1]}T00:00:00Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== parts[1]
+    || Number(parts[2]) > 23 || Number(parts[3]) > 59 || Number(parts[4]) > 59
+    || (parts[5] !== 'Z' && (Number(parts[6]) > 14 || Number(parts[7]) > 59 || (Number(parts[6]) === 14 && Number(parts[7]) !== 0)))) return undefined;
+  const time = Date.parse(value!);
+  return Number.isFinite(time) ? time : undefined;
+}
+
 function verifyRecord(record: OrganizerIssueRecord, drawValue: OrganizerDrawValue | undefined, gameplay?: string, direction: OrganizerDirection = '正选', article?: OrganizerArticle): OrganizerIssueRecord {
   if (record.mark === 'prediction' || record.mark === 'missing') return record;
   if (record.mark === 'conflict') return { ...record, verificationStatus: 'conflict' };
@@ -833,24 +846,14 @@ function verifyRecord(record: OrganizerIssueRecord, drawValue: OrganizerDrawValu
     return { ...record, verificationStatus: 'unverified', verifiedHitCount: undefined };
   // Match draw-reverification's trusted source and zoned timestamp checks.
   // Without an exact reliable time, do not certify this record as pre-draw.
-  const zonedTime = (value?: string): number | undefined => {
-    const parts = value && /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-](\d{2}):(\d{2}))$/u.exec(value);
-    if (!parts) return undefined;
-    const date = new Date(`${parts[1]}T00:00:00Z`);
-    if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== parts[1]
-      || Number(parts[2]) > 23 || Number(parts[3]) > 59 || Number(parts[4]) > 59
-      || (parts[5] !== 'Z' && (Number(parts[6]) > 14 || Number(parts[7]) > 59 || (Number(parts[6]) === 14 && Number(parts[7]) !== 0)))) return undefined;
-    const time = Date.parse(value!);
-    return Number.isFinite(time) ? time : undefined;
-  };
   const date = drawValue.drawDate;
-  const cutoff = zonedTime(drawValue.drawTime);
+  const cutoff = organizerZonedTime(drawValue.drawTime);
   const trusted = record.issueYear != null && (drawValue.drawSource === 'https://macaumarksix.com/api/macaujc2.com'
     || drawValue.drawSource === `https://history.macaumarksix.com/history/macaujc2/y/${record.issueYear}`);
   if (!trusted || !date || !date.startsWith(`${record.issueYear}-`) || cutoff === undefined
     || new Date(cutoff + 8 * 3_600_000).toISOString().slice(0, 10) !== date)
     return { ...record, verificationStatus: 'unverified', verifiedHitCount: undefined };
-  const before = (value?: string) => { const time = zonedTime(value); return time !== undefined && time < cutoff; };
+  const before = (value?: string) => { const time = organizerZonedTime(value); return time !== undefined && time < cutoff; };
   if (!before(article?.collectedAt) || !before(article?.updatedAt)) return { ...record, verificationStatus: 'unverified', verifiedHitCount: undefined };
   const drawNumbers = rule.scope === 'front_six' ? drawValue.regularNumbers
     : rule.scope === 'seventh' ? (drawValue.specialNumber === undefined ? [] : [drawValue.specialNumber]) : drawValue.allNumbers;
@@ -877,6 +880,7 @@ export interface OrganizerRuleContext {
   attributeYear?: number;
   /** Materialized segment keys provide identity when a later article has one label. */
   knownSeriesKeys?: readonly string[];
+  historicalCatchUp?: boolean;
 }
 
 function completeOrganizerAttributes(rows: readonly NumberAttributeRow[]): NumberAttributeRow[] {
@@ -1036,13 +1040,19 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       const candidate = byIssue.get(issue.issueKey);
       const isCurrent = hasCurrent && !currentAmbiguous && (issue.issueKey === currentIdentity.issueKey || (!hasExplicitEpoch && issue.issueNo === currentIssue));
       if (candidate) {
-        const mark = candidate.prediction.mark === 'conflict' ? 'conflict' : isCurrent ? 'prediction' : currentAmbiguous && issue.issueNo === currentIssue ? 'unverified' : candidate.prediction.mark;
+        // A question mark after “开” means the result was pending, and can
+        // still accompany an explicit pick. The pick itself must be present.
+        const predictionAllowed = !ruleContext.historicalCatchUp || (candidate.article.currentIssueVerified === true
+          && candidate.article.historicalPredictionProven === true && candidate.prediction.mark !== 'conflict'
+          && Boolean(candidate.prediction.pickText.trim()) && !/[?？]/u.test(candidate.prediction.pickText));
+        const mark = candidate.prediction.mark === 'conflict' ? 'conflict' : isCurrent && predictionAllowed ? 'prediction'
+          : (currentAmbiguous || !predictionAllowed) && issue.issueNo === currentIssue ? 'unverified' : candidate.prediction.mark;
 
-        const verificationStatus = isCurrent ? 'not_applicable' : 'unverified';
+        const verificationStatus = isCurrent && predictionAllowed ? 'not_applicable' : 'unverified';
         const draw = issue.issueYear === undefined ? undefined
           : draws.get(`${issue.issueYear}-${issue.issueNo}`) ?? draws.get(issue.issueKey);
         const record: OrganizerIssueRecord = { issueNo: issue.issueNo, issueKey: issue.issueKey, issueEpoch: issue.issueEpoch, issueYear: issue.issueYear, articleId: candidate.article.id, mark, pickText: candidate.prediction.pickText, numbers: candidate.classification.numbers, sourceLabel: candidate.prediction.label, verificationStatus, evidenceArticleIds: candidate.articleIds };
-        records.push(verifyRecord(record, candidate.classification.reason || currentAmbiguous ? undefined : draw,
+        records.push(verifyRecord(record, candidate.classification.reason || currentAmbiguous || (!predictionAllowed && issue.issueNo === currentIssue) ? undefined : draw,
           candidate.classification.gameplay, candidate.classification.direction, candidate.article));
       } else if (isCurrent) {
         // A new effective issue without a collected article is not a real
@@ -1347,7 +1357,30 @@ async function readPendingOrganizerSeriesKeys(env: Pick<Env, 'DB'>): Promise<str
   }))];
 }
 
-async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selection: OrganizerArticleSelection = {}): Promise<OrganizerArticle[]> {
+// A historical task must bind the exact committed content, source and column to
+// the preceding control epoch. Article dates alone cannot establish that identity.
+function historicalOrganizerBindingSql(article: string, column: string, epoch: string, identity: { openTime: string; source: string }): string {
+  const payload = "CASE WHEN json_valid(t.payload_json) THEN t.payload_json ELSE '{}' END";
+  const source = identity.source.replace(/'/gu, "''");
+  const openTime = identity.openTime.replace(/'/gu, "''");
+  return `EXISTS (SELECT 1 FROM collector_ingest_ledger l JOIN collection_tasks t ON t.id=l.task_id
+    AND t.source_id=l.source_id AND t.column_id=l.column_id
+    WHERE l.status='committed' AND l.source_id=${article}.source_id AND l.source_article_id=${article}.source_article_id
+      AND l.content_hash=${article}.content_hash AND (${column} IS NULL OR l.column_id=${column})
+      AND t.execution_mode='normal' AND t.issue_epoch=${epoch}
+      AND json_extract(${payload},'$.currentIssue')=${article}.issue_no
+      AND json_extract(${payload},'$.currentIssueResolution.basis')='next-scheduled-after-latest-draw'
+      AND json_extract(${payload},'$.currentIssueResolution.targetIssue')=${article}.issue_no
+      AND json_extract(${payload},'$.currentIssueResolution.latestDrawIssue')=${article}.issue_no-1
+      AND json_extract(${payload},'$.issueEpoch')=t.issue_epoch
+      AND (json_extract(${payload},'$.currentIssueResolution.issueEpoch') IS NULL OR json_extract(${payload},'$.currentIssueResolution.issueEpoch')=t.issue_epoch)
+      AND json_extract(${payload},'$.currentIssueResolution.source')='${source}'
+      AND (substr(json_extract(${payload},'$.currentIssueResolution.openTime'),-1)='Z'
+        OR substr(json_extract(${payload},'$.currentIssueResolution.openTime'),-6,1) IN ('+','-'))
+      AND julianday(json_extract(${payload},'$.currentIssueResolution.openTime'))=julianday('${openTime}'))`;
+}
+
+async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selection: OrganizerArticleSelection = {}, catchUp?: OrganizerCatchUpGuard): Promise<OrganizerArticle[]> {
   const rowLimit = selection.maxRows;
   if (rowLimit !== undefined && (!Number.isSafeInteger(rowLimit) || rowLimit < 1 || rowLimit > 1000)) {
     throw new RangeError('article_organizer_selection_limit');
@@ -1486,7 +1519,11 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
   const currentBindings = new Set<string>();
   for (let offset = 0; offset < currentIds.length; offset += 1000) {
     const ids = JSON.stringify(currentIds.slice(offset, offset + 1000));
-    const bindings = await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT DISTINCT a.id,l.column_id AS columnId
+    const bindings = catchUp ? await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT a.id,sc.id AS columnId
+      FROM json_each(?) wanted JOIN articles a ON a.id=wanted.value
+      JOIN source_columns sc ON sc.source_id=a.source_id AND (a.source_column_id IS NULL OR sc.id=a.source_column_id)
+      WHERE ${historicalOrganizerBindingSql('a', 'sc.id', '?', { openTime: catchUp.target.openTime, source: catchUp.source })}`, [ids, catchUp.target.issueEpoch]).all<{ id: number; columnId: number }>() )
+      : await withD1Retry(() => prepareD1BoundStatement(env.DB, `SELECT DISTINCT a.id,l.column_id AS columnId
       FROM json_each(?) wanted JOIN articles a ON a.id=wanted.value
       JOIN collector_ingest_ledger l ON l.source_id=a.source_id AND l.source_article_id=a.source_article_id
         AND l.content_hash=a.content_hash AND l.status='committed'
@@ -1501,7 +1538,12 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
     if (![sourceId, columnId, issueNo].every(Number.isSafeInteger) || issueNo <= 0) return [];
     const title = String(row.title ?? ''), bodyText = String(row.bodyText ?? '');
     const years = sourceArticleIssueYears(title, bodyText, issueNo);
-    return [{ id: Number(row.id), sourceId, sourceKey: String(row.sourceKey ?? ''), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo, issueYear: years.size === 1 ? [...years][0] : undefined, issueIdentityConflict: years.size > 1, currentIssueVerified: issueNo === currentIssue ? currentBindings.has(row.id + '|' + columnId) : false, sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), title, bodyText, bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? '') }];
+    const bound = issueNo === currentIssue && currentBindings.has(row.id + '|' + columnId);
+    const year = years.size === 1 ? [...years][0] : bound && catchUp && !years.size ? catchUp.year : undefined;
+    const identityConflict = years.size > 1 || Boolean(bound && catchUp && year !== catchUp.year);
+    const collected = organizerZonedTime(String(row.collectedAt ?? ''));
+    const updated = organizerZonedTime(String(row.updatedAt ?? ''));
+    return [{ id: Number(row.id), sourceId, sourceKey: String(row.sourceKey ?? ''), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo, issueYear: year, issueEpoch: bound && catchUp && !identityConflict ? catchUp.target.issueEpoch : undefined, issueIdentityConflict: identityConflict, currentIssueVerified: bound && !identityConflict, historicalPredictionProven: Boolean(catchUp && bound && !identityConflict && collected !== undefined && updated !== undefined && collected <= updated && updated < catchUp.cutoff), sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), title, bodyText, bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? '') }];
   });
 }
 
@@ -1834,6 +1876,8 @@ type OrganizerPersistMode = {
   rolloverPage?: { fromRunId: string; cursor: string };
   rolloverFinalFromRunId?: string;
   targetedOperation?: 'targeted' | 'repair';
+  catchUp?: OrganizerCatchUpGuard;
+  catchUpPage?: { cursor: number; fromCursor: number; articleIds: number[]; more: boolean };
 };
 
 
@@ -1960,15 +2004,18 @@ async function readOrganizerPersistenceView(env: Pick<Env, 'DB'>, mode: Organize
   const ids = uniqueSeries.map((row) => Number(row.id));
   const recordSql = 'SELECT id,series_id,issue_no,issue_key,issue_epoch,issue_year,article_id,mark,missing_kind,numbers_json,pick_text,source_label,verification_status,verified_hit_count,evidence_json,updated_at FROM article_organizer_records';
   const frequencySql = 'SELECT series_id,gameplay,sub_play,direction,number,count,updated_at FROM article_organizer_frequency';
-  // Only the proposed window and synthetic gaps can affect this plan. Older
-  // observed records are retained in place without loading their payloads.
+  // Catch-up can encounter a window saved before annual keys existed. Read
+  // its numeric slots as well; the caller must not assign them a year.
   const issueKeys = [...new Set(results.flatMap((result) => result.records.map((record) => record.issueKey ?? String(record.issueNo))))];
   const records: Array<Record<string, unknown>> = [];
-  if (issueKeys.length) {
+  if (issueKeys.length || (mode.catchUp && mode.catchUp.target.issueNo >= 10)) {
     const keys = JSON.stringify(issueKeys);
+    const catchUpWindow = mode.catchUp && mode.catchUp.target.issueNo >= 10 ? mode.catchUp.target.issueNo : undefined;
     for (let offset = 0; offset < ids.length; offset += 1000) {
       const rows = await prepareD1BoundStatement(env.DB, recordSql + ` WHERE series_id IN (SELECT value FROM json_each(?))
-        AND (mark='missing' OR issue_key IN (SELECT value FROM json_each(?)))`, [JSON.stringify(ids.slice(offset, offset + 1000)), keys])
+        AND ${catchUpWindow === undefined ? "(mark='missing' OR issue_key IN (SELECT value FROM json_each(?)))"
+          : '(issue_no BETWEEN ? AND ? OR issue_key IN (SELECT value FROM json_each(?)))'}`,
+      [JSON.stringify(ids.slice(offset, offset + 1000)), ...(catchUpWindow === undefined ? [keys] : [catchUpWindow - 9, catchUpWindow, keys])])
         .all<Record<string, unknown>>();
       records.push(...(rows.results ?? []));
     }
@@ -2063,6 +2110,53 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   // The invalid status deliberately violates the existing CHECK if this run
   // has been fenced or removed. The guard and all writes share the transaction.
   plan.add("INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE NOT EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id=? AND status='running') OR EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id<>? AND " + ORGANIZER_WRITER_RUNNING + ')', [runId, currentIssue, now, runId, runId]);
+  if (mode.catchUp && mode.catchUpPage) {
+    const guard = mode.catchUp;
+    const invalidRun = "INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE ";
+    plan.add(invalidRun + `NOT EXISTS (SELECT 1 FROM collection_issue_state WHERE lottery_id=? AND issue_no=?
+      AND issue_epoch=? AND open_time IS ? AND source=? AND status='confirmed' AND latest_draw_issue=?)
+      OR EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id WHERE a.is_deleted=0 AND a.issue_no>?
+        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)))`,
+      [runId,currentIssue,now,LOTTERY_ID,guard.control.issueNo,guard.control.issueEpoch,guard.controlOpenTime,
+        guard.source,guard.target.issueNo,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID]);
+    plan.add(invalidRun + `EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+      WHERE a.is_deleted=0 AND a.issue_no=? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+      AND NOT ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: guard.target.openTime, source: guard.source })})`,
+      [runId,currentIssue,now,guard.target.issueNo,LOTTERY_ID,LOTTERY_ID,guard.target.issueEpoch]);
+    for (const draw of guard.draws) plan.add(invalidRun + `NOT EXISTS (SELECT 1 FROM draw_results WHERE id=? AND lottery_id=?
+      AND issue_year=? AND issue_no=? AND draw_date IS ? AND draw_time IS ? AND source_ref IS ?
+      AND numbers_json IS ? AND updated_at IS ? AND source_verified=?)`,
+      [runId,currentIssue,now,draw.id,LOTTERY_ID,draw.issueYear,draw.issueNo,draw.drawDate,draw.drawTime,draw.source,draw.numbers,draw.updatedAt,draw.sourceVerified]);
+    plan.add(invalidRun + `(${lastCompletedOrganizerRunSql('run_id')}) IS NOT ?`, [runId,currentIssue,now,guard.previousRunId]);
+    if (guard.previousRunId) plan.add(invalidRun + `NOT EXISTS (SELECT 1 FROM article_organizer_runs
+      WHERE run_id=? AND status='completed' AND change_summary_json IS ?)`,
+      [runId,currentIssue,now,guard.previousRunId,guard.previousSummary]);
+    const proven = new Set(results.flatMap(result => result.records.filter(record => record.issueNo === currentIssue && record.mark === 'prediction')
+      .map(record => record.articleId)));
+    const byId = new Map(candidates.map(article => [article.id, article]));
+    const proofs: unknown[][] = [];
+    for (const articleId of proven) {
+      const article = articleId == null ? undefined : byId.get(articleId);
+      if (!article?.historicalPredictionProven || !article.currentIssueVerified) throw new Error('article_organizer_catchup_prediction_unproven');
+      proofs.push([article.id,article.sourceId,article.columnId,article.contentHash,article.collectedAt,article.updatedAt,runId]);
+    }
+    plan.rows(proofs, `UPDATE article_organizer_runs SET status='invalid' WHERE run_id IN (SELECT ${jsonField(6)}
+      FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=${jsonField(0)} AND a.is_deleted=0
+        AND a.source_id=${jsonField(1)} AND (a.source_column_id IS NULL OR a.source_column_id=${jsonField(2)})
+        AND a.issue_no=${currentIssue} AND a.content_hash IS ${jsonField(3)} AND a.collected_at IS ${jsonField(4)}
+        AND a.updated_at IS ${jsonField(5)} AND ${historicalOrganizerBindingSql('a', jsonField(2), String(guard.target.issueEpoch),
+          { openTime: guard.target.openTime, source: guard.source })}))`);
+    if (!mode.catchUpPage.more) {
+      const page = mode.catchUpPage;
+      plan.add(invalidRun + `EXISTS (SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+        LEFT JOIN article_organizer_inputs i ON i.article_id=a.id WHERE a.is_deleted=0 AND a.issue_no=?
+        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)) AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?',
+          { openTime: guard.target.openTime, source: guard.source })}
+        AND (a.id>? OR i.article_id IS NULL OR i.content_hash IS NOT a.content_hash OR i.updated_checkpoint_at<a.updated_at)
+        AND a.id NOT IN (SELECT value FROM json_each(?)))`,
+        [runId,currentIssue,now,currentIssue,LOTTERY_ID,LOTTERY_ID,guard.target.issueEpoch,page.fromCursor,JSON.stringify(page.articleIds)]);
+    }
+  }
   if (closure) {
     const guards = routing.guards.map((row) => [...row, runId]);
     const routeMatch = `FROM article_organizer_series d JOIN (${routing.closureSql ?? durableOrganizerClosureSql()}) h
@@ -2173,7 +2267,7 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   // view intentionally loads only the proposed window, so it cannot be used
   // for the all-record count and concurrent-change guards below.
   const aliasRecords = aliasIds.size ? await readRowsByInChunks<Record<string, unknown>>(env.DB,
-    'SELECT id,series_id,issue_key,mark,pick_text,source_label,article_id,updated_at FROM article_organizer_records',
+    'SELECT id,series_id,issue_key,issue_no,issue_year,issue_epoch,mark,numbers_json,pick_text,source_label,article_id,updated_at FROM article_organizer_records',
     'series_id', [...aliasIds]) : [];
   const aliasRecordById = new Map(aliasRecords.map((r) => [Number(r.id),r]));
   const aliasEvidence = await readRowsByInChunks<Record<string, unknown>>(env.DB,
@@ -2221,6 +2315,63 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   const blockedScopes = [...active.map((r) => ({ sourceId: r.sourceId, columnId: r.columnId, seriesKey: r.seriesKey })),
     ...oldIdentities].filter((r) => tombstones.has(r.sourceId + '|' + r.columnId + '|' + r.seriesKey));
   const aliasPlans = planOrganizerSeriesKeyReuse(incomingIdentities, oldIdentities, blockedScopes, canonicalGameplayName);
+  const legacyAliasProofs: Record<string, unknown>[] = [];
+  if (mode.catchUp) {
+    // A legacy series may have no raw articles in the input index, so the
+    // evidence intersection used by the general alias planner is unavailable.
+    // Reuse only a unique recognized identity whose key differs solely in a
+    // canonical gameplay spelling. Never use this for pending or split keys.
+    const legacyIds = new Set(aliasRecords.filter((r) => r.issue_year == null && r.issue_epoch == null
+      && r.issue_key === String(r.issue_no) && r.mark !== 'missing').map((r) => Number(r.series_id)));
+    const snapshots: Array<Record<string, unknown>> = [];
+    const legacySeries = [...legacyIds];
+    if (view.historyAvailable) for (let offset = 0; offset < legacySeries.length; offset += 1000) {
+      const rows = await prepareD1BoundStatement(env.DB, `SELECT e.id,e.record_id,e.source_id,e.column_id,e.issue_key,
+        e.issue_no,e.issue_year,e.issue_epoch,e.raw_title,e.pick_text,e.numbers_json,e.direction,r.series_id FROM json_each(?) k
+        JOIN article_organizer_records r ON r.series_id=k.value
+        JOIN article_organizer_evidence_snapshots e ON e.record_id=r.id
+        WHERE r.issue_year IS NULL AND r.issue_epoch IS NULL AND r.issue_key=CAST(r.issue_no AS TEXT)
+          AND r.issue_no BETWEEN ? AND ? AND r.mark<>'missing' AND r.mark<>'conflict'
+          AND e.issue_key=r.issue_key AND e.issue_no=r.issue_no AND e.issue_year IS NULL AND e.issue_epoch IS NULL
+          AND e.pick_text=r.pick_text AND e.numbers_json=r.numbers_json`,
+      [JSON.stringify(legacySeries.slice(offset, offset + 1000)), currentIssue - 9, currentIssue - 1]).all<Record<string, unknown>>();
+      snapshots.push(...(rows.results ?? []));
+    }
+    for (const [index, next] of incomingIdentities.entries()) {
+      if (next.recognitionStatus !== 'recognized' || seriesByKey.has(resultIdentity(active[index]))
+        || aliasPlans.some((p) => p.incomingIndex === index)) continue;
+      const compatible = oldIdentities.filter((old) => old.sourceId === next.sourceId && old.columnId === next.columnId
+        && stableSeriesBaseKey(old.seriesKey) === stableSeriesBaseKey(next.seriesKey)
+        && old.recognitionStatus === 'recognized' && old.direction === next.direction
+        && canonicalGameplayName(old.gameplay) === canonicalGameplayName(next.gameplay));
+      if (!compatible.some((old) => legacyIds.has(old.id))) continue;
+      const old = compatible[0];
+      const keyParts = old.seriesKey.split('|');
+      const oldShape = structuralPlay(old.gameplay, old.subPlay), nextShape = structuralPlay(next.gameplay, next.subPlay);
+      const uniqueIncoming = incomingIdentities.filter((r) => r.sourceId === next.sourceId && r.columnId === next.columnId
+        && stableSeriesBaseKey(r.seriesKey) === stableSeriesBaseKey(next.seriesKey)
+        && canonicalGameplayName(r.gameplay) === canonicalGameplayName(next.gameplay) && r.direction === next.direction).length === 1;
+      if (compatible.length !== 1 || !uniqueIncoming || tombstones.has(old.sourceId + '|' + old.columnId + '|' + old.seriesKey)
+        || flat(old.normalizedTitle) !== flat(next.normalizedTitle) || keyParts.at(-1) !== next.direction
+        || flat(canonicalGameplayName(keyParts.at(-2) ?? '')) !== flat(canonicalGameplayName(next.gameplay))
+        || !(clean(old.subPlay) === clean(next.subPlay) || (oldShape !== undefined && oldShape === nextShape)))
+        throw new Error('article_organizer_catchup_series_identity_ambiguous');
+      const proof = snapshots.find((s) => Number(s.series_id) === old.id && Number(s.source_id) === next.sourceId
+        && Number(s.column_id) === next.columnId && s.direction === next.direction
+        && flat(normalizeOrganizerTitle(String(s.raw_title), rules)) === flat(next.normalizedTitle));
+      if (!proof) throw new Error('article_organizer_catchup_series_identity_unproven');
+      legacyAliasProofs.push(proof);
+      aliasPlans.push({ incomingIndex: index, existingId: old.id, persistedKey: old.seriesKey });
+    }
+  }
+  if (legacyAliasProofs.length) {
+    const fields = ['id','record_id','source_id','column_id','issue_key','issue_no','issue_year','issue_epoch',
+      'raw_title','pick_text','numbers_json','direction'];
+    plan.rows(legacyAliasProofs.map((s) => [...fields.map((field) => s[field] ?? null),runId]),
+      "UPDATE article_organizer_runs SET status='invalid' WHERE run_id IN (SELECT " + jsonField(fields.length)
+      + ' FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM article_organizer_evidence_snapshots e WHERE '
+      + fields.map((field, index) => 'e.' + field + ' IS ' + jsonField(index)).join(' AND ') + '))');
+  }
   const aliasPlanByIndex = new Map(aliasPlans.map((p) => [p.incomingIndex,p]));
   const usedIds = new Set(active.map((result) => Number(seriesByKey.get(resultIdentity(result))?.id ?? 0)).filter(Boolean));
   const baseCounts = new Map<string, number>();
@@ -2229,10 +2380,12 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     baseCounts.set(base, (baseCounts.get(base) ?? 0) + 1);
   }
   const renames: unknown[][] = [];
+  const legacyAliasIds = new Set(aliasRecords.filter((r) => r.issue_year == null && r.issue_epoch == null
+    && r.issue_key === String(r.issue_no) && r.mark !== 'missing').map((r) => Number(r.series_id)));
   for (const [index, result] of active.entries()) {
     if (seriesByKey.has(resultIdentity(result))) continue;
     // A split cannot assign the old ID to an arbitrary child.
-    if (segmentBase(result.seriesKey)) continue;
+    if (segmentBase(result.seriesKey) && !mode.catchUp) continue;
     if (baseCounts.get(identity(result.sourceId, result.columnId, stableSeriesBaseKey(result.seriesKey))) !== 1) continue;
     const alias = aliasPlanByIndex.get(index);
     if (alias) {
@@ -2241,6 +2394,13 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
       usedIds.add(alias.existingId);
       seriesByKey.set(resultIdentity(result), existing);
       renames.push([alias.existingId, result.seriesKey, now]);
+      continue;
+    }
+    if (segmentBase(result.seriesKey)) {
+      if (mode.catchUp && aliasRows.some((row) => legacyAliasIds.has(Number(row.id))
+        && row.recognition_status === 'pending_review' && Number(row.source_id) === result.sourceId
+        && Number(row.column_id) === result.columnId && stableSeriesBaseKey(String(row.series_key)) === stableSeriesBaseKey(result.seriesKey)))
+        throw new Error('article_organizer_catchup_series_identity_unproven');
       continue;
     }
     const pending = view.series.filter((row) => !usedIds.has(Number(row.id))
@@ -2258,6 +2418,8 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
       usedIds.add(Number(legacy.id));
       seriesByKey.set(resultIdentity(result), legacy);
       renames.push([legacy.id, result.seriesKey, now]);
+    } else if (mode.catchUp && pending.some((row) => legacyAliasIds.has(Number(row.id)))) {
+      throw new Error('article_organizer_catchup_series_identity_unproven');
     }
   }
   // A delete, tombstone, or series update may occur while the plan is being
@@ -2357,6 +2519,24 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     const records = recordsBySeries.get(id) ?? new Map<string, Record<string, unknown>>();
     records.set(String(row.issue_key), row);
     recordsBySeries.set(id, records);
+  }
+  if (mode.catchUp && currentIssue >= 10) {
+    // The window projection depends on saved records, including legacy keys.
+    // Fence both changes and newly inserted rows before writing its counts.
+    const windowRows = view.records.filter((r) => Number(r.issue_no) >= currentIssue - 9 && Number(r.issue_no) <= currentIssue);
+    const counts = new Map<number, number>();
+    for (const row of windowRows) counts.set(Number(row.series_id), (counts.get(Number(row.series_id)) ?? 0) + 1);
+    const ids = [...new Set(active.map((r) => Number(seriesByKey.get(resultIdentity(r))?.id ?? 0)).filter(Boolean))];
+    plan.rows(ids.map((id) => [id, counts.get(id) ?? 0, currentIssue - 9, currentIssue, runId]),
+      "UPDATE article_organizer_runs SET status='invalid' WHERE run_id IN (SELECT " + jsonField(4)
+      + ' FROM json_each(?) j WHERE (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=' + jsonField(0)
+      + ' AND r.issue_no BETWEEN ' + jsonField(2) + ' AND ' + jsonField(3) + ')<>' + jsonField(1) + ')');
+    const fields = ['id','series_id','issue_no','issue_key','issue_year','issue_epoch','article_id','mark','missing_kind',
+      'numbers_json','pick_text','source_label','verification_status','verified_hit_count','evidence_json','updated_at'];
+    plan.rows(windowRows.map((r) => [...fields.map((field) => r[field] ?? null),runId]),
+      "UPDATE article_organizer_runs SET status='invalid' WHERE run_id IN (SELECT " + jsonField(fields.length)
+      + ' FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM article_organizer_records r WHERE '
+      + fields.map((field, index) => 'r.' + field + ' IS ' + jsonField(index)).join(' AND ') + '))');
   }
   // Historical evidence and snapshots already in D1 need no payload. Read
   // their identities only, including for retained records whose raw article
@@ -2471,9 +2651,44 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     // Match the complete stored key only and retain the original row verbatim.
     const preserved = new Set<string>();
     let legacyIdentityUnresolved = false;
+    const catchUpWindow = mode.catchUp && currentIssue >= 10 ? mode.catchUp : undefined;
+    const savedWindow = new Map<number, Record<string, unknown>>();
+    if (catchUpWindow) {
+      for (const row of oldRecords.values()) {
+        const no = Number(row.issue_no);
+        if (no < currentIssue - 9 || no > currentIssue) continue;
+        if (row.issue_year != null && Number(row.issue_year) !== catchUpWindow.year) continue;
+        const legacy = row.issue_year == null && row.issue_epoch == null && row.issue_key === String(no);
+        const scoped = Number(row.issue_year) === catchUpWindow.year && row.issue_key === `${catchUpWindow.year}-${no}`;
+        if ((!legacy && !scoped) || savedWindow.has(no) || (legacy && no === currentIssue))
+          throw new Error('article_organizer_catchup_record_identity_ambiguous');
+        savedWindow.set(no, row);
+      }
+    }
+    const retain = (old: Record<string, unknown>): OrganizerIssueRecord => {
+      const key = String(old.issue_key);
+      preserved.add(key);
+      if (catchUpWindow && old.issue_year == null && old.mark !== 'missing') legacyIdentityUnresolved = true;
+      return { issueNo: Number(old.issue_no), issueKey: key,
+        issueEpoch: old.issue_epoch == null ? undefined : Number(old.issue_epoch),
+        issueYear: old.issue_year == null ? undefined : Number(old.issue_year),
+        articleId: old.article_id == null ? undefined : Number(old.article_id),
+        mark: old.mark as OrganizerIssueRecord['mark'],
+        missingKind: old.missing_kind == null ? undefined : old.missing_kind as OrganizerIssueRecord['missingKind'],
+        numbers: JSON.parse(String(old.numbers_json)), pickText: String(old.pick_text ?? ''),
+        sourceLabel: String(old.source_label ?? ''), verificationStatus: old.verification_status as OrganizerIssueRecord['verificationStatus'],
+        verifiedHitCount: old.verified_hit_count == null ? undefined : Number(old.verified_hit_count), evidenceArticleIds: [] };
+    };
     const effectiveRecords = proposed.records.map((record): OrganizerIssueRecord => {
       let key = record.issueKey ?? String(record.issueNo);
       let preserveLegacy = false;
+      const saved = savedWindow.get(record.issueNo);
+      if (saved && record.issueNo < currentIssue && (saved.issue_year == null || (saved.mark !== 'missing' && record.mark === 'missing'))) {
+        if (record.mark !== 'missing' && saved.mark !== 'missing' && (clean(String(saved.pick_text ?? '')) !== clean(record.pickText)
+          || JSON.stringify(JSON.parse(String(saved.numbers_json))) !== JSON.stringify(record.numbers)))
+          throw new Error('article_organizer_catchup_record_content_conflict');
+        return retain(saved);
+      }
       if (!oldRecords.has(key) && record.mark !== 'missing') {
         // Old keys may have been derived from archive_date. Do not rekey or
         // duplicate an existing observation on the strength of an issue number.
@@ -2493,24 +2708,21 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
       }
       const old = oldRecords.get(key);
       if ((!preserveLegacy && record.mark !== 'missing') || !old || old.mark === 'missing') return record;
-      preserved.add(key);
-      return { issueNo: Number(old.issue_no), issueKey: key,
-        issueEpoch: old.issue_epoch == null ? undefined : Number(old.issue_epoch),
-        issueYear: old.issue_year == null ? undefined : Number(old.issue_year),
-        articleId: old.article_id == null ? undefined : Number(old.article_id),
-        mark: old.mark as OrganizerIssueRecord['mark'],
-        missingKind: old.missing_kind == null ? undefined : old.missing_kind as OrganizerIssueRecord['missingKind'],
-        numbers: JSON.parse(String(old.numbers_json)), pickText: String(old.pick_text ?? ''),
-        sourceLabel: String(old.source_label ?? ''), verificationStatus: old.verification_status as OrganizerIssueRecord['verificationStatus'],
-        verifiedHitCount: old.verified_hit_count == null ? undefined : Number(old.verified_hit_count), evidenceArticleIds: [] };
+      return retain(old);
     });
+    if (catchUpWindow) {
+      const included = new Set(effectiveRecords.map((r) => r.issueNo));
+      for (const [no, row] of savedWindow) if (!included.has(no)) effectiveRecords.push(retain(row));
+    }
     // Only the proposed current prediction identifies the current issue.
     // A preserved legacy row may have a different key or an old prediction mark.
     const currentNumbers = new Set(effectiveRecords.flatMap((record, index) =>
-      proposed.records[index].issueNo === currentIssue && proposed.records[index].mark === 'prediction'
+      proposed.records[index]?.issueNo === currentIssue && proposed.records[index].mark === 'prediction'
         && record.mark === 'prediction' && proposed.records[index].numbers.length ? record.numbers : []));
     const result = preserved.size ? { ...proposed, records: effectiveRecords,
-      ...(legacyIdentityUnresolved ? { ready: false, recognitionStatus: 'pending_review' as const, reason: '旧期号键年度身份待核验' } : {}),
+      ...(legacyIdentityUnresolved ? { ready: false, ...(catchUpWindow ? {} : { recognitionStatus: 'pending_review' as const }),
+        reason: catchUpWindow ? proposed.reason ?? '旧期号键年度身份待核验' : '旧期号键年度身份待核验' } : {}),
+      ...(catchUpWindow ? { windowSpan: effectiveRecords.length } : {}),
       realCount: effectiveRecords.filter((r) => r.mark !== 'missing').length,
       gapCount: effectiveRecords.filter((r) => r.mark === 'missing').length,
       ready: !legacyIdentityUnresolved && (proposed.ready || (proposed.windowSpan === 10 && !proposed.reason && proposed.direction !== '待核'
@@ -2532,14 +2744,16 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     const updated = result.records.filter((record) => oldRecords.has(record.issueKey ?? String(record.issueNo)) && recordChanged(record));
     // Records own historical evidence and snapshots through cascading foreign
     // keys. Keep their IDs even after they leave the current ten-issue window.
-    const evicted = [...oldRecords].filter(([key, row]) => !keys.has(key) && row.mark === 'missing' && !protectedRecordIds.has(Number(row.id))).map(([, row]) => row);
+    const evicted = catchUpWindow ? [] : [...oldRecords].filter(([key, row]) => !keys.has(key) && row.mark === 'missing' && !protectedRecordIds.has(Number(row.id))).map(([, row]) => row);
     const oldFrequency = frequencyBySeries.get(id) ?? new Map<number, Record<string, unknown>>();
     const nextFrequency = new Map(result.frequency.filter((item) => item.count > 0).map((item) => [item.number, item.count]));
     const frequencyChanged = !existing || oldFrequency.size !== nextFrequency.size || [...nextFrequency].some(([number, count]) => {
       const old = oldFrequency.get(number);
       return !old || Number(old.count) !== count || old.gameplay !== result.gameplay || old.sub_play !== result.subPlay || old.direction !== result.direction;
     });
-    const metadataChanged = !existing || [
+    const metadataChanged = !existing || Boolean(catchUpWindow && (
+      (existing.first_issue ?? null) !== (result.records.length ? Math.min(...result.records.map((r) => r.issueNo)) : null)
+      || (existing.last_issue ?? null) !== (result.records.length ? Math.max(...result.records.map((r) => r.issueNo)) : null))) || [
       existing.raw_title,existing.normalized_title,existing.gameplay,existing.sub_play,existing.direction,existing.recognition_status,
       existing.reason ?? '',existing.current_article_id ?? '',Number(existing.window_span),Number(existing.real_count),Number(existing.gap_count),Number(existing.is_ready),
     ].join('|') !== [
@@ -2847,7 +3061,12 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
 
   const runSummary = JSON.stringify({ ...summary, ...(mode.ruleImpactPage ? { operation: 'rule_impact',
       processedSeries: mode.ruleImpactPage.seriesIds.length, impactScan: 0 } : {}),
-      ...(mode.targetedOperation ? { operation: mode.targetedOperation } : mode.rolloverPage ? { operation: 'roll_window_page', _rollover: { ...mode.rolloverPage, target: runIdentity } }
+      ...(mode.catchUp && mode.catchUpPage ? (mode.catchUpPage.more
+        ? { operation: 'catch_up_page', _catchUp: { cursor: mode.catchUpPage.cursor, fromRunId: mode.catchUp.previousRunId,
+          target: runIdentity, control: mode.catchUp.control } }
+        : { operation: 'catch_up', _issueIdentity: mode.catchUp.publishIdentity,
+          _catchUp: { cursor: mode.catchUpPage.cursor, target: runIdentity, control: mode.catchUp.control } })
+        : mode.targetedOperation ? { operation: mode.targetedOperation } : mode.rolloverPage ? { operation: 'roll_window_page', _rollover: { ...mode.rolloverPage, target: runIdentity } }
         : { _issueIdentity: runIdentity }) });
   const completeRunSql = "UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=(SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),series_count=(SELECT series_count FROM article_organizer_scope WHERE id=1),finished_at=?,error=NULL,change_summary_json=";
   if (mode.rolloverFinalFromRunId) {
@@ -2947,12 +3166,114 @@ function snapshotSourceSlices(article: OrganizerArticle, issueNo: number): Array
 
 type OrganizerChangeSummary = Record<string, number>;
 
-type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted' | 'repair' | 'rule_impact';
+type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted' | 'repair' | 'rule_impact' | 'catch_up';
 
 export interface OrganizerRunIssueIdentity {
   issueNo: number;
   issueEpoch: number;
   openTime: string;
+}
+
+type OrganizerCatchUpGuard = {
+  control: OrganizerRunIssueIdentity;
+  controlOpenTime: string;
+  source: string;
+  target: OrganizerRunIssueIdentity;
+  year: number;
+  cutoff: number;
+  draws: OrganizerCatchUpDraw[];
+  previousRunId: string | null;
+  previousSummary: string | null;
+  publishIdentity: OrganizerRunIssueIdentity;
+};
+
+type OrganizerCatchUpDraw = { id: number; issueYear: number; issueNo: number; drawDate: string;
+  drawTime: string; source: string; numbers: string; updatedAt: string; sourceVerified: number };
+
+type CompletedOrganizerRun = { runId: string; currentIssue: number; articleCount: number; seriesCount: number;
+  finishedAt: string | null; startedAt: string | null; summary: string | null };
+
+function lastCompletedOrganizerRunSql(columns: string): string {
+  return `SELECT ${columns} FROM article_organizer_runs WHERE status='completed'
+    AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'snapshot_backfill'
+    AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'rule_impact'
+    AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'roll_window_page'
+    AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'catch_up_page'
+    AND COALESCE((CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END),'') NOT IN ('targeted','repair')
+    ORDER BY finished_at DESC, started_at DESC, rowid DESC LIMIT 1`;
+}
+
+async function readLastCompletedOrganizerRun(db: Env['DB']): Promise<CompletedOrganizerRun | null> {
+  return db.prepare(lastCompletedOrganizerRunSql(`run_id AS runId,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,
+    finished_at AS finishedAt,started_at AS startedAt,change_summary_json AS summary`)).first<CompletedOrganizerRun>();
+}
+
+function trustedOrganizerDraw(source: string, year: number): boolean {
+  return source === 'https://macaumarksix.com/api/macaujc2.com'
+    || source === `https://history.macaumarksix.com/history/macaujc2/y/${year}`;
+}
+
+/** Catch-up uses persisted control and committed collection evidence only. It
+ * never asks the live resolver to move the control plane backwards. */
+async function readOrganizerCatchUpGuard(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>): Promise<OrganizerCatchUpGuard> {
+  const state = await env.DB.prepare(`SELECT issue_no AS issueNo,issue_epoch AS issueEpoch,open_time AS openTime,
+    latest_draw_issue AS latestDrawIssue,source,status FROM collection_issue_state WHERE lottery_id=?`)
+    .bind(LOTTERY_ID).first<Record<string, unknown>>();
+  const control = validOrganizerRunIdentity(state);
+  const authority = env.CURRENT_ISSUE_API_URL?.trim() || 'https://macaumarksix.com/api/macaujc2.com';
+  if (!control || !state || state.status !== 'confirmed' || state.source !== authority || control.issueEpoch < 2
+    || control.issueNo < 2 || Number(state.latestDrawIssue) !== control.issueNo - 1)
+    throw new Error('article_organizer_catchup_control_unverified');
+  const year = organizerBeijingYear(control.openTime), issueNo = control.issueNo - 1;
+  const draws = await prepareD1BoundStatement(env.DB, `SELECT id,issue_year AS issueYear,issue_no AS issueNo,
+    draw_date AS drawDate,draw_time AS drawTime,source_ref AS source,numbers_json AS numbers,updated_at AS updatedAt,
+    source_verified AS sourceVerified FROM draw_results WHERE lottery_id=? AND issue_year=? AND issue_no IN (?,?) AND source_verified IN (0,1)`,
+    [LOTTERY_ID, year, issueNo, issueNo - 1]).all<OrganizerCatchUpDraw>();
+  const targetDraw = draws.results?.find(row => row.issueNo === issueNo);
+  const precedingDraw = draws.results?.find(row => row.issueNo === issueNo - 1);
+  const cutoff = organizerZonedTime(targetDraw?.drawTime), precedingTime = organizerZonedTime(precedingDraw?.drawTime);
+  const validDraw = (row: OrganizerCatchUpDraw | undefined): row is OrganizerCatchUpDraw => {
+    if (!row || !trustedOrganizerDraw(row.source, year) || row.source !== authority) return false;
+    const time = organizerZonedTime(row.drawTime);
+    return time !== undefined && row.drawDate === new Date(time + 8 * 3600000).toISOString().slice(0, 10)
+      && row.drawDate.startsWith(`${year}-`);
+  };
+  if (!validDraw(targetDraw) || !validDraw(precedingDraw) || cutoff === undefined || precedingTime === undefined
+    || precedingTime >= cutoff || cutoff !== Date.parse(control.openTime))
+    throw new Error('article_organizer_catchup_draw_unverified');
+  const newer = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+    WHERE a.is_deleted=0 AND a.issue_no>? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)) LIMIT 1`,
+    [issueNo, LOTTERY_ID, LOTTERY_ID]).first();
+  if (newer) throw new Error('article_organizer_catchup_newer_articles');
+  const target = { issueNo, issueEpoch: control.issueEpoch - 1, openTime: new Date(precedingTime).toISOString() };
+  const binding = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+    WHERE a.is_deleted=0 AND a.issue_no=? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+      AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: target.openTime, source: authority })} LIMIT 1`,
+    [issueNo, LOTTERY_ID, LOTTERY_ID, control.issueEpoch - 1]).first();
+  if (!binding) throw new Error('article_organizer_catchup_binding_unverified');
+  const unbound = await prepareD1BoundStatement(env.DB, `SELECT 1 FROM articles a JOIN sources s ON s.id=a.source_id
+    WHERE a.is_deleted=0 AND a.issue_no=? AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
+    AND NOT ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?', { openTime: target.openTime, source: authority })} LIMIT 1`,
+    [issueNo,LOTTERY_ID,LOTTERY_ID,target.issueEpoch]).first();
+  if (unbound) throw new Error('article_organizer_catchup_binding_unverified');
+  const previous = await readLastCompletedOrganizerRun(env.DB);
+  if (previous) {
+    let recorded: OrganizerRunIssueIdentity | undefined;
+    try { recorded = validOrganizerRunIdentity(JSON.parse(previous.summary ?? '{}')._issueIdentity); } catch { /* legacy run */ }
+    // Never publish a historical window over a newer completed issue.
+    if (previous.currentIssue > issueNo || (recorded && !['same', 'forward'].includes(compareOrganizerRunIdentities(recorded, target))))
+      throw new Error('article_organizer_catchup_previous_identity_unverified');
+  }
+  return { control, controlOpenTime: String(state.openTime), source: authority, target, year, cutoff,
+    draws: [targetDraw, precedingDraw], previousRunId: previous?.runId ?? null,
+    previousSummary: previous?.summary ?? null, publishIdentity: target };
+}
+
+/** Read-only preview for the admin form; submission repeats every check. */
+export async function readOrganizerCatchUpTarget(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>, currentIssue: number | undefined): Promise<number | undefined> {
+  if (!Number.isSafeInteger(currentIssue) || Number(currentIssue) < 1) return undefined;
+  const guard = await readOrganizerCatchUpGuard(env);
+  return guard.control.issueNo === currentIssue ? guard.target.issueNo : undefined;
 }
 
 function organizerOpenTime(value: unknown): string | undefined {
@@ -3015,13 +3336,13 @@ async function readOrganizerRunIdentity(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   return { identity, trustedDraw: trustedSource && Number(state.latestDrawIssue) + 1 === identity.issueNo, windowPredecessor };
 }
 
-async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, runIdentity: OrganizerRunIssueIdentity, trustedDraw: boolean, windowPredecessor: WindowControlPredecessor | undefined, mode: OrganizerRunMode = 'manual', impactLimit = 1): Promise<OrganizerRunResult> {
+async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, runIdentity: OrganizerRunIssueIdentity, trustedDraw: boolean, windowPredecessor: WindowControlPredecessor | undefined, mode: OrganizerRunMode = 'manual', impactLimit = 1, catchUp?: OrganizerCatchUpGuard): Promise<OrganizerRunResult> {
   const currentIssue = runIdentity.issueNo;
   const runId = id(); const startedAt = nowIso();
   // `article_organizer_runs.mode` is constrained by the already-applied 0024
   // migration. Keep the new targeted execution path compatible with that
   // immutable schema; the resource event still records the requested mode.
-  const persistedMode = mode === 'targeted' || mode === 'repair' || mode === 'rule_impact' ? 'manual' : mode;
+  const persistedMode = mode === 'targeted' || mode === 'repair' || mode === 'rule_impact' || mode === 'catch_up' ? 'manual' : mode;
   // Only our atomic runs can be fenced by changing their status. Legacy
   // writers do not check that status before writing. Their age or a newer
   // completed run cannot prove that they stopped, so they block admission.
@@ -3044,6 +3365,68 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     const initialRuleGate = await readOrganizerRuleImpactGate(env.DB);
     const impactPage = mode === 'rule_impact' ? await readOrganizerRuleImpactPage(env.DB, impactLimit) : undefined;
     const ruleGate = impactPage?.state ?? initialRuleGate;
+    if (mode === 'catch_up') {
+      if (!catchUp) throw new Error('article_organizer_catchup_guard_missing');
+      const safeSummary = "CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END";
+      const cursorPage = await prepareD1BoundStatement(env.DB, `SELECT json_extract(${safeSummary},'$._catchUp.cursor') AS cursor
+        FROM article_organizer_runs WHERE status='completed' AND json_extract(${safeSummary},'$.operation')='catch_up_page'
+        AND json_extract(${safeSummary},'$._catchUp.fromRunId') IS ?
+        AND json_extract(${safeSummary},'$._catchUp.target.issueNo')=? AND json_extract(${safeSummary},'$._catchUp.target.issueEpoch')=?
+        AND json_extract(${safeSummary},'$._catchUp.target.openTime')=? AND json_extract(${safeSummary},'$._catchUp.control.openTime')=?
+        ORDER BY rowid DESC LIMIT 1`, [catchUp.previousRunId,currentIssue,runIdentity.issueEpoch,runIdentity.openTime,catchUp.control.openTime])
+        .first<{ cursor: number }>();
+      let completedCursor = 0;
+      if (!cursorPage && catchUp.previousSummary) {
+        try {
+          const summary = JSON.parse(catchUp.previousSummary);
+          if (summary.operation === 'catch_up' && compareOrganizerRunIdentities(summary._catchUp?.target, runIdentity) === 'same'
+            && compareOrganizerRunIdentities(summary._catchUp?.control, catchUp.control) === 'same'
+            && Number.isSafeInteger(summary._catchUp?.cursor) && summary._catchUp.cursor >= 0) completedCursor = summary._catchUp.cursor;
+        } catch { /* An invalid cursor cannot authorize skipping work. */ }
+      }
+      const cursor = cursorPage ? Number(cursorPage.cursor) : completedCursor;
+      if (!Number.isSafeInteger(cursor) || cursor < 0) throw new Error('article_organizer_catchup_cursor_invalid');
+      const ids = await prepareD1BoundStatement(env.DB, `SELECT a.id FROM articles a JOIN sources s ON s.id=a.source_id
+        LEFT JOIN article_organizer_inputs i ON i.article_id=a.id WHERE a.is_deleted=0 AND a.issue_no=?
+        AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?)) AND ${historicalOrganizerBindingSql('a', 'a.source_column_id', '?',
+          { openTime: catchUp.target.openTime, source: catchUp.source })}
+        AND (a.id>? OR i.article_id IS NULL OR i.content_hash IS NOT a.content_hash OR i.updated_checkpoint_at<a.updated_at)
+        ORDER BY a.id LIMIT 49`, [currentIssue,LOTTERY_ID,LOTTERY_ID,runIdentity.issueEpoch,cursor]).all<{ id: number }>();
+      const allIds = (ids.results ?? []).map(row => Number(row.id));
+      const rules = await readRules(env);
+      const catalog = await readOrganizerRuleCatalog(env);
+      for (let size = Math.min(48, allIds.length);;) {
+        const selected = allIds.slice(0, size);
+        const targetArticles = selected.length ? await readArticles(env, currentIssue, { articleIds: selected }, catchUp) : [];
+        const keys = [...new Set(targetArticles.filter(isEligibleOrganizerArticle).map(a => stableGroupKey(a, normalizeOrganizerTitle(a.title, rules))))];
+        const recent = keys.length ? await readArticles(env, currentIssue, { recentSeriesKeys: keys }, catchUp) : [];
+        const candidates = [...new Map([...recent, ...targetArticles].map(a => [a.id,a])).values()];
+        const articles = candidates.filter(isEligibleOrganizerArticle);
+        const knownSeriesKeys = await readKnownOrganizerKeys(env.DB, keys);
+        const draws = await readDraws(env, currentIssue);
+        const statuses = await readCollectionStatuses(env, currentIssue);
+        const results = organizeArticleRecords(articles, currentIssue, rules, draws, statuses, [], {
+          entries: catalog.entries, fixedCatalog: catalog.catalog, attributeYear: catalog.activeYear,
+          historicalCatchUp: true, knownSeriesKeys,
+        }).filter(result => keys.includes(organizerCheckpointKey(result.seriesKey)));
+        const more = size < allIds.length;
+        const nextCursor = Math.max(cursor, ...selected);
+        stage = 'persist_catchup';
+        try {
+          const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules,
+            { full: false, affectedSeriesKeys: [...keys,...knownSeriesKeys], affectedArticleIds: selected, ruleGate,
+              catchUp, catchUpPage: { cursor: nextCursor, fromCursor: cursor, articleIds: selected, more } }, runIdentity);
+          return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount,
+            completed: !more, ...(more ? { pending: true } : {}) };
+        } catch (error) {
+          if (size > 1 && error instanceof Error && /article_organizer_atomic_(?:payload|row|batch|guard_payload)_too_large/u.test(error.message)) {
+            size = Math.max(1, Math.floor(size / 2));
+            continue;
+          }
+          throw error;
+        }
+      }
+    }
     const finishImpactPage = async (): Promise<OrganizerRunResult> => {
       const statements = [prepareOrganizerRuleImpactFence(env.DB, ruleGate, runId)];
       if (impactPage && impactPage.kind !== 'idle') statements.push(...prepareOrganizerRuleImpactProgress(env.DB, impactPage, runId));
@@ -3057,12 +3440,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: true };
     };
     if (impactPage && (impactPage.kind !== 'series' || !impactPage.seriesKeys.length)) return finishImpactPage();
-    const previous = await env.DB.prepare(`SELECT run_id AS runId,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,finished_at AS finishedAt,started_at AS startedAt,change_summary_json AS summary FROM article_organizer_runs WHERE status='completed'
-      AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'snapshot_backfill'
-      AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'rule_impact'
-      AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'roll_window_page'
-      AND COALESCE((CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END),'') NOT IN ('targeted','repair')
-      ORDER BY finished_at DESC, started_at DESC, rowid DESC LIMIT 1`).first<{ runId: string; currentIssue: number; articleCount: number; seriesCount: number; finishedAt: string | null; startedAt: string | null; summary: string | null }>();
+    const previous = await readLastCompletedOrganizerRun(env.DB);
     let transition: 'same' | 'forward' | 'regressed' | 'unproven' = 'same';
     if (previous) {
       let recorded: OrganizerRunIssueIdentity | undefined;
@@ -3304,7 +3682,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   }
 }
 
-export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: OrganizerRunMode = 'manual'): Promise<OrganizerRunResult> {
+export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: Exclude<OrganizerRunMode, 'catch_up'> = 'manual', options: { catchUp?: boolean } = {}): Promise<OrganizerRunResult> {
   invalidateOrganizerReadCache(env.DB);
   const startedAt = nowIso();
   const tracker = createD1UsageTracker(env.DB);
@@ -3314,14 +3692,19 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
     if (mode === 'rule_impact' && !await readOrganizerRuleImpactGate(trackedEnv.DB)) {
       await prepareOrganizerRuleImpactGateInitialization(trackedEnv.DB).run();
     }
-    const { identity, trustedDraw, windowPredecessor } = await readOrganizerRunIdentity(trackedEnv);
-    let result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 10);
+    if (options.catchUp && mode !== 'manual') throw new Error('article_organizer_catchup_manual_only');
+    const catchUp = options.catchUp ? await readOrganizerCatchUpGuard(trackedEnv) : undefined;
+    const resolved = catchUp ? { identity: catchUp.target, trustedDraw: true, windowPredecessor: undefined }
+      : await readOrganizerRunIdentity(trackedEnv);
+    const { identity, trustedDraw, windowPredecessor } = resolved;
+    const executionMode = catchUp ? 'catch_up' : mode;
+    let result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, executionMode, 10, catchUp);
     // Bound work per request. Committed page cursors are durable; the next
     // invocation resumes without advancing the overall issue identity early.
     for (let page = 1; page < 4 && result.pending; page++) {
-      result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 10);
+      result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, executionMode, 10, catchUp);
     }
-    if (result.pending) result = { ...result, error: 'article_organizer_rollover_pending' };
+    if (result.pending) result = { ...result, error: catchUp ? 'article_organizer_catchup_pending' : 'article_organizer_rollover_pending' };
     if (mode === 'rule_impact' && !result.completed && /(?:selection|record|result)_limit/u.test(result.error ?? '')) {
       result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 1);
     }

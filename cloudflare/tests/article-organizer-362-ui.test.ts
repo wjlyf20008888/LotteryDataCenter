@@ -153,7 +153,8 @@ function localD1() {
     CREATE TABLE collection_tasks(id INTEGER PRIMARY KEY,source_id INTEGER,column_id INTEGER,issue_epoch INTEGER,payload_json TEXT);
     CREATE TABLE collector_ingest_ledger(source_id INTEGER,source_article_id TEXT,status TEXT,updated_at TEXT,content_hash TEXT,task_id INTEGER,column_id INTEGER);
     CREATE TABLE collection_comments(id INTEGER PRIMARY KEY,posted_at TEXT);
-    CREATE TABLE collection_issue_state(lottery_id TEXT PRIMARY KEY,issue_no INTEGER,status TEXT,issue_epoch INTEGER,open_time TEXT,source TEXT);
+    CREATE TABLE collection_issue_state(lottery_id TEXT PRIMARY KEY,issue_no INTEGER,status TEXT,issue_epoch INTEGER,open_time TEXT,source TEXT,
+      latest_draw_issue INTEGER,observed_at TEXT);
     CREATE TABLE issues(id INTEGER PRIMARY KEY,lottery_id TEXT,issue_no INTEGER,draw_date TEXT,
       draw_time TEXT,numbers_json TEXT,source_id INTEGER,status TEXT,created_at TEXT,updated_at TEXT);
   `);
@@ -164,10 +165,11 @@ function localD1() {
   sqlite.exec(`
     INSERT INTO sources VALUES(1,'来源','new_macau_mark_six');
     INSERT INTO source_columns VALUES(1,'栏目');
-    INSERT INTO collection_issue_state VALUES('new_macau_mark_six',362,'confirmed',13,'2026-12-27T13:32:32Z','https://macaumarksix.com/api/macaujc2.com');
-    INSERT INTO articles(id,source_id,source_column_id,issue_no,title,body_text,source_article_id,content_hash)
-      VALUES(101,1,1,362,'2026年第362期','','a','ha'),(102,1,1,362,'2026年第362期','','b','hb'),
-        (103,1,1,362,'2026年第362期','','c','hc');
+    INSERT INTO collection_issue_state VALUES('new_macau_mark_six',362,'confirmed',13,'2026-12-26T13:32:32Z','https://macaumarksix.com/api/macaujc2.com',361,'2026-12-27T12:00:00Z');
+    INSERT INTO articles(id,source_id,source_column_id,issue_no,title,body_text,source_article_id,content_hash,collected_at,updated_at)
+      VALUES(101,1,1,362,'2026年第362期','<script>甲</script>','a','ha','2026-12-27T10:00:00Z','2026-12-27T10:00:00Z'),
+        (102,1,1,362,'2026年第362期','','b','hb','2026-12-27T10:00:00Z','2026-12-27T10:00:00Z'),
+        (103,1,1,362,'2026年第362期','正选证据','c','hc','2026-12-27T10:00:00Z','2026-12-27T10:00:00Z');
     INSERT INTO collection_tasks VALUES(1,1,1,13,'{"currentIssue":362}');
     INSERT INTO collector_ingest_ledger VALUES(1,'a','committed','now','ha',1,1),(1,'c','committed','now','hc',1,1);
   `);
@@ -198,6 +200,35 @@ function localD1() {
   snapshot.run(70,'2026-362',362,102,'原文乙','已删除乙','排除','1尾','[1,11]','hash-b',1);
   snapshot.run(71,'2026-361',361,101,'旧期','旧证据','排除','旧期','[1]','hash-old',0);
   snapshot.run(80,'2026-362',362,103,'正选原文','正选证据','正选','1号','[1]','hash-c',0);
+  // Only series 7 and 8 have a proven ten-issue window. Each historical
+  // article is tied to its own committed task and annual issue identity.
+  for (let issue = 353; issue <= 361; issue++) {
+    const epoch = issue - 349;
+    const articleId = 1000 + issue;
+    const taskId = 1000 + issue;
+    const articleKey = `history-${issue}`;
+    const hash = `hash-${issue}`;
+    const date = `2026-12-${String(issue - 336).padStart(2, '0')}`;
+    sqlite.prepare(`INSERT INTO articles(id,source_id,source_column_id,issue_no,title,body_text,source_article_id,content_hash,collected_at,updated_at)
+      VALUES(?,1,1,?,?,?, ?,?,?,?)`).run(articleId,issue,`2026年第${issue}期`,'历史预测',articleKey,hash,`${date}T10:00:00Z`,`${date}T10:00:00Z`);
+    sqlite.prepare('INSERT INTO collection_tasks VALUES(?,1,1,?,?)').run(taskId,epoch,JSON.stringify({ currentIssue: issue }));
+    sqlite.prepare("INSERT INTO collector_ingest_ledger VALUES(1,?,'committed',?,?,?,1)").run(articleKey,`${date}T10:00:00Z`,hash,taskId);
+    if (issue === 361) {
+      sqlite.prepare('UPDATE article_organizer_records SET article_id=?,issue_epoch=? WHERE id=71').run(articleId,epoch);
+    } else {
+      sqlite.prepare(`INSERT INTO article_organizer_records
+        (id,series_id,issue_no,issue_key,article_id,mark,numbers_json,pick_text,updated_at,issue_year,issue_epoch)
+        VALUES(?,?,?,?,?,'observed','[1]','历史预测',?,2026,?)`)
+        .run(20000 + issue,7,issue,`2026-${issue}`,articleId,`${date}T10:00:00Z`,epoch);
+    }
+    sqlite.prepare(`INSERT INTO article_organizer_records
+      (id,series_id,issue_no,issue_key,article_id,mark,numbers_json,pick_text,updated_at,issue_year,issue_epoch)
+      VALUES(?,?,?,?,?,'observed','[1]','历史预测',?,2026,?)`)
+      .run(30000 + issue,8,issue,`2026-${issue}`,articleId,`${date}T10:00:00Z`,epoch);
+    sqlite.prepare(`INSERT INTO issues(lottery_id,issue_no,issue_year,draw_date,draw_time,numbers_json,source_ref,source_verified,status,created_at,updated_at)
+      VALUES('new_macau_mark_six',?,2026,?,?, '[1,2,3,4,5,6,7]','https://macaumarksix.com/api/macaujc2.com',1,'confirmed',?,?)`)
+      .run(issue,date,`${date}T13:32:32Z`,`${date}T14:00:00Z`,`${date}T14:00:00Z`);
+  }
   // Raw deletion must leave the snapshot readable, with no live article link.
   sqlite.exec('PRAGMA foreign_keys=ON; DELETE FROM articles WHERE id=102');
   const queries: string[] = [];
@@ -261,7 +292,8 @@ it('renders zero counts for a confirmed issue when local D1 has no qualified ser
   const { sqlite, DB } = localD1();
   vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
   try {
-    sqlite.exec('UPDATE article_organizer_series SET is_ready=0');
+    // Stored readiness can be stale; remove the current predictions themselves.
+    sqlite.exec("UPDATE article_organizer_records SET mark='missing' WHERE issue_no=362");
     const data = await getArticleOrganizerData({ DB }, new URLSearchParams('tab=frequency'));
     expect(data.currentIssue).toBe(362);
     expect(data.frequency).toHaveLength(0);

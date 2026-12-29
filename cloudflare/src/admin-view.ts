@@ -859,6 +859,7 @@ export function adminScript(): Response {
     const start = document.getElementById('organizer-manual-start');
     const stop = document.getElementById('organizer-manual-stop');
     const output = document.getElementById('organizer-manual-status');
+    const catchUp = document.getElementById('organizer-manual-catchup');
     let running = false, stopping = false;
     stop.addEventListener('click', () => {
       stopping = true; stop.disabled = true;
@@ -867,17 +868,20 @@ export function adminScript(): Response {
     manualForm.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (running) return;
+      const body = new URLSearchParams(new FormData(manualForm));
       running = true; stopping = false; start.disabled = true; stop.disabled = false;
+      if (catchUp) catchUp.disabled = true;
       const started = Date.now();
       let read = 0, written = 0, requests = 0;
       output.textContent = '正在开始整理。';
       try {
         while (!stopping && requests < 12) {
           const response = await fetch(manualForm.action, { method: 'POST', credentials: 'same-origin',
-            headers: { accept: 'application/json' }, body: new URLSearchParams(new FormData(manualForm)) });
+            headers: { accept: 'application/json' }, body: new URLSearchParams(body) });
           const result = await response.json();
           requests++;
-          const pending = result.pending === true && result.error === 'article_organizer_rollover_pending';
+          const pending = result.pending === true && result.error === (body.get('catchUp') === '1'
+            ? 'article_organizer_catchup_pending' : 'article_organizer_rollover_pending');
           if (!response.ok || (!result.completed && !pending) || (result.completed && result.pending)) {
             throw new Error(result.error || '文章整理失败，请检查状态后重试。');
           }
@@ -886,7 +890,7 @@ export function adminScript(): Response {
           } else if (pending) {
             output.textContent = '已执行 ' + requests + ' 次请求，资源用量未确认，续跑已暂停。'; return;
           }
-          output.textContent = '已执行 ' + requests + ' 次请求，当前第 ' + result.currentIssue + ' 期，已存系列 ' + result.seriesCount + ' 个，D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
+          output.textContent = '已执行 ' + requests + ' 次请求，' + (body.get('catchUp') === '1' ? '补整理' : '整理') + '第 ' + result.currentIssue + ' 期，已存系列 ' + result.seriesCount + ' 个，D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
           if (result.completed) { output.textContent += ' 已完成，请刷新页面查看最新结果。'; return; }
           if (stopping) break;
           if (read >= 100000 || written >= 20000 || Date.now() - started >= 120000) {
@@ -897,7 +901,7 @@ export function adminScript(): Response {
         output.textContent += stopping ? ' 已停止，可再次点击立即整理继续。' : ' 已达到本次请求上限，续跑已暂停，可再次点击立即整理。';
       } catch (error) {
         output.textContent = '整理已停止，最后请求状态可能未确认。请刷新页面检查后重试。' + (error.message ? ' ' + error.message : '');
-      } finally { running = false; start.disabled = false; stop.disabled = true; }
+      } finally { running = false; start.disabled = false; stop.disabled = true; if (catchUp) catchUp.disabled = false; }
     });
   }
   const impactForm = document.getElementById('organizer-impact-form');
@@ -1678,7 +1682,7 @@ function organizerBackfillContent(data: OrganizerData, csrf: string, search: URL
     ${progress}<div class="actions">${snapshotForm(8, '补充快照（8条批次）')}${snapshotForm(48, '继续补充快照（48条批次）')}</div></section>`;
 }
 
-export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null): string {
+export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null, catchUpTargetIssue?: number): string {
   if (!search.toString() && data.query) {
     search = new URLSearchParams(Object.entries(data.query).filter(([, value]) => value != null && value !== '')
       .map(([key, value]) => [key, String(value)]));
@@ -1711,7 +1715,10 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   const actions = `<section class="panel"><div class="actions">
     <form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="targeted"><button type="submit">整理待识别系列</button></form>
     <form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="repair"><button class="secondary" type="submit">局部合并重复系列</button></form>
-    <form id="organizer-manual-form" class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button id="organizer-manual-start" type="submit">立即整理</button>
+    <form id="organizer-manual-form" class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual">
+      <label><input id="organizer-manual-catchup" type="checkbox" name="catchUp" value="1"${search.get('run') === 'pending' && search.get('catchUp') === '1' ? ' checked' : ''}>补整理最近已采集期</label>
+      <span class="muted">当前期 ${data.currentIssue == null ? '未确认' : `第${escapeHtml(data.currentIssue)}期`}，最近已采集候选目标 ${catchUpTargetIssue == null ? '未确认' : `第${escapeHtml(catchUpTargetIssue)}期`}，执行时由服务端复核。</span>
+      <button id="organizer-manual-start" type="submit">立即整理</button>
       <button id="organizer-manual-stop" class="secondary" type="button" disabled>停止续跑</button><span id="organizer-manual-status" role="status" aria-live="polite"></span></form>
     <form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form>
     <form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="8"><button class="secondary" type="submit">补充历史快照（8条验证批次）</button></form>
