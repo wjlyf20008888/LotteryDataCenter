@@ -1087,6 +1087,28 @@ export function adminScript(): Response {
     const csrf = drawPanel.getAttribute('data-csrf') || '';
     const retry = document.getElementById('draw-multiline-retry');
     const retryStatus = document.getElementById('draw-multiline-status');
+    const resume = document.getElementById('draw-resume-pending');
+    const resumeStatus = document.getElementById('draw-resume-status');
+    resume?.addEventListener('click', async () => {
+      resume.disabled = true;
+      let processed = 0, checked = 0, read = 0, written = 0;
+      try {
+        for (let batch = 1; batch <= 16; batch++) {
+          const response = await fetch('/api/admin/issues/recheck', { method: 'POST', credentials: 'same-origin',
+            headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ mode: 'resume_pending' }) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
+          processed += data.processedRecords; checked += data.checkedIssues;
+          read += data.usage.rowsRead; written += data.usage.rowsWritten;
+          resumeStatus.textContent = '已处理 ' + processed + ' 条，完成 ' + checked + ' 期。D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
+          if (data.failed) { resumeStatus.textContent += ' 存在失败任务，已暂停。'; break; }
+          if (!data.pending) { resumeStatus.textContent += ' 已有续跑任务处理结束。'; break; }
+          if (!data.advanced) { resumeStatus.textContent += ' 当前无可推进任务，已暂停，保留进度。'; break; }
+          if (read >= 250000 || written >= 10000 || batch === 16) { resumeStatus.textContent += ' 已达到本次安全预算，可稍后继续。'; break; }
+        }
+      } catch (error) { resumeStatus.textContent += ' 已暂停：' + error.message + '。已完成进度保留。'; }
+      finally { resume.disabled = false; }
+    });
     retry?.addEventListener('click', async () => {
       retry.disabled = true;
       retryStatus.textContent = '正在处理已标记的多行证据…';
@@ -1816,6 +1838,8 @@ function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string
     <div class="actions"><button type="button" id="draw-recheck-start"${options ? '' : ' disabled'}>开始或继续核对</button>
       <button type="button" class="secondary" id="draw-recheck-reset">从头核对</button><button type="button" class="secondary" id="draw-recheck-stop" disabled>本页后暂停</button></div>
     <p id="draw-recheck-progress" role="status" aria-live="polite">选择期号后开始核对。</p>
+    <div class="actions"><button type="button" class="secondary" id="draw-resume-pending">继续已有核对任务</button></div>
+    <p id="draw-resume-status" role="status" aria-live="polite">按保存的游标分批继续，达到安全预算后暂停。</p>
     <div class="actions"><button type="button" class="secondary" id="draw-multiline-retry">处理多行证据待核对队列</button></div>
     <p id="draw-multiline-status" role="status" aria-live="polite">只处理已标记的多行证据，每批20条，最多十六批。</p></section>`;
 }
