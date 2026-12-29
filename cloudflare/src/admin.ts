@@ -709,12 +709,20 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       if (path === '/admin/article-organizer/rule-impact/run') {
         try {
           const result = await processOrganizerRuleImpactBatch(env);
+          if (request.headers.get('accept')?.includes('application/json')) {
+            return Response.json(result, { status: result.completed ? 200 : 503,
+              headers: { 'cache-control': 'private, no-store' } });
+          }
           const params = new URLSearchParams({ tab: 'rules', impactRun: result.completed ? 'completed' : 'failed',
             phase: result.phase, processedSeries: String(result.processedSeries), pending: result.pending ? '1' : '0' });
           if (result.error) params.set('error', result.error);
           return redirect(`/admin/article-organizer?${params}`);
         } catch (error) {
           console.error('organizer_rule_impact_run_failed', error);
+          if (request.headers.get('accept')?.includes('application/json')) {
+            return Response.json({ error: '规则处理失败，游标已保留。' }, { status: 503,
+              headers: { 'cache-control': 'private, no-store' } });
+          }
           return redirect('/admin/article-organizer?tab=rules&impactRun=failed&pending=1&error=' +
             encodeURIComponent('规则处理失败，游标已保留，请稍后重试。'));
         }

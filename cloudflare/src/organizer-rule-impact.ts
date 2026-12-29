@@ -256,7 +256,8 @@ export interface OrganizerRuleImpactPage {
 }
 
 /** One bounded page per call. No acknowledgement or writes occur here.
- * Scan at most 64 audit rows and at most limit+1 series by primary key.
+ * Scan at most 64 audit rows and 250 series identities by primary key.
+ * Rebuild at most limit matching series per batch.
  * Scope matching is deliberately conservative and ignores year/source bounds. */
 export async function readOrganizerRuleImpactPage(db: D1Database, limit = 25): Promise<OrganizerRuleImpactPage> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new RangeError('organizer_rule_impact_limit');
@@ -322,15 +323,20 @@ export async function readOrganizerRuleImpactPage(db: D1Database, limit = 25): P
     !s || !['catalog', 'value'].includes(s.scopeType ?? '') || !s.categoryKey
       || !known.has(canonicalGameplayName(s.categoryKey)));
   const categories = scopes.map(s => canonicalGameplayName(s?.categoryKey ?? ''));
+  const scanLimit = 250;
   const page = await prepareD1BoundStatement(db, `SELECT id,series_key AS seriesKey,gameplay
-    FROM article_organizer_series WHERE id>? ORDER BY id LIMIT ?`, [state.seriesCursor, limit + 1])
+    FROM article_organizer_series WHERE id>? ORDER BY id LIMIT ?`, [state.seriesCursor, scanLimit + 1])
     .all<{ id: number; seriesKey: string; gameplay: string }>();
   const series = page.results ?? [];
-  const consumed = series.slice(0, limit);
-  const affected = consumed.filter(s => broad || ['待识别', '其他'].includes(s.gameplay)
+  const consumed = series.slice(0, scanLimit);
+  const matches = consumed.filter(s => broad || ['待识别', '其他'].includes(s.gameplay)
     || categories.some(category => organizerGameplayDependsOnRule(s.gameplay, category)));
-  const more = series.length > limit;
-  const next = more ? { ...state, seriesCursor: consumed[consumed.length - 1].id }
+  const affected = matches.slice(0, limit);
+  // Never advance past an affected series that was not included in this batch.
+  const hasUnprocessedMatches = matches.length > limit;
+  const more = hasUnprocessedMatches || series.length > scanLimit;
+  const cursor = hasUnprocessedMatches ? affected[affected.length - 1].id : consumed[consumed.length - 1]?.id;
+  const next = more ? { ...state, seriesCursor: cursor! }
     : advance(event.id);
   return { kind: 'series', state, next, eventId: event.id,
     seriesKeys: [...new Set(affected.map(s => s.seriesKey))], seriesIds: affected.map(s => s.id) };

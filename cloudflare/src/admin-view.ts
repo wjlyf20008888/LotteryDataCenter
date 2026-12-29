@@ -853,6 +853,40 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
 
 export function adminScript(): Response {
   const script = `(() => {
+  const impactForm = document.getElementById('organizer-impact-form');
+  if (impactForm) {
+    const start = document.getElementById('organizer-impact-start');
+    const stop = document.getElementById('organizer-impact-stop');
+    const output = document.getElementById('organizer-impact-status');
+    let running = false, stopping = false;
+    stop.addEventListener('click', () => { stopping = true; stop.disabled = true; });
+    impactForm.addEventListener('submit', async (event) => {
+      if (event.submitter !== start) return;
+      event.preventDefault();
+      if (running) return;
+      running = true; stopping = false; start.disabled = true; stop.disabled = false;
+      let processed = 0, read = 0, written = 0;
+      try {
+        for (let batch = 1; batch <= 50 && !stopping; batch++) {
+          const response = await fetch(impactForm.action, { method: 'POST', credentials: 'same-origin',
+            headers: { accept: 'application/json' }, body: new URLSearchParams(new FormData(impactForm)) });
+          const result = await response.json();
+          if (!response.ok || !result.completed) throw new Error(result.error || '处理失败，请稍后继续。');
+          processed += Number(result.processedSeries || 0);
+          if (typeof result.rowsRead !== 'number' || typeof result.rowsWritten !== 'number') {
+            output.textContent = '已执行 ' + batch + ' 批，资源用量未确认，续跑已暂停。'; return;
+          }
+          read += result.rowsRead; written += result.rowsWritten;
+          output.textContent = '已执行 ' + batch + ' 批，处理 ' + processed + ' 个系列，D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
+          if (!result.pending) { output.textContent += ' 已完成，请刷新页面查看最新状态。'; return; }
+          if (read >= 100000 || written >= 20000) { output.textContent += ' 已达到本次资源预算，续跑已暂停。'; return; }
+          await new Promise(resolve => window.setTimeout(resolve, 500));
+        }
+        output.textContent += stopping ? ' 已停止，进度已保存。' : ' 已达到本次批次上限，可继续执行。';
+      } catch (error) { output.textContent = '已停止：' + (error.message || String(error)) + '；可从已保存进度继续。'; }
+      finally { running = false; start.disabled = false; stop.disabled = true; }
+    });
+  }
   const labels = { pending: '等待分发', dispatching: '正在分发', accepted: 'GitHub 已接收', queued: 'GitHub 排队中', starting: '正在启动', running: '正在采集', succeeded: '分发及采集成功', partial: '部分完成', failed: '分发失败', timeout: '分发超时', disabled: '分发未启用', cancelled: '已取消' };
   const escape = (value) => String(value ?? '').replace(/[&<>\"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',"'":'&#39;'}[c]));
   const rows = [...document.querySelectorAll('[data-task-id]')];
@@ -1409,13 +1443,16 @@ function organizerRuleImpactSection(csrf: string, gate: OrganizerRuleImpactGate 
     ${gate.legacyEventId ? `<dt>旧变更核查</dt><dd>变更 #${gate.legacyEventId}，审计游标 #${gate.legacyProbeId}</dd>` : ''}
   </dl>` : '';
   const action = gate === undefined ? '<p class="muted">请刷新页面读取进度。</p>'
-    : `<form class="inline-form" method="post" action="/admin/article-organizer/rule-impact/run">${csrfField(csrf)}
+    : `<form id="organizer-impact-form" class="inline-form" method="post" action="/admin/article-organizer/rule-impact/run">${csrfField(csrf)}
       <button class="secondary" type="submit"${gate && !pending ? ' disabled' : ''}>${gate === null ? '初始化并执行一批' : pending ? '执行下一批' : '暂无待处理批次'}</button>
+      <button id="organizer-impact-start" type="submit"${!pending ? ' disabled' : ''}>连续处理（最多50批）</button>
+      <button id="organizer-impact-stop" class="secondary" type="button" disabled>停止续跑</button>
+      <span id="organizer-impact-status" role="status" aria-live="polite"></span>
     </form>`;
   return `<section class="panel"><h2>规则变更增量处理</h2>
     <p>状态：<strong>${status}</strong></p>${progress}
     <p class="muted">每次只执行一个有界批次，检查变更并处理本批受影响系列，不启动全量整理。批次可能仅扫描审计记录，处理后请查看状态并按需继续。待处理期间命中统计可能暂不展示。游标为记录编号。</p>
-    ${action}</section>`;
+    ${action}</section><script src="/admin/app.js" defer></script>`;
 }
 
 /** The historical import is only a candidate. Activation needs an explicit

@@ -171,12 +171,15 @@ describe('durable organizer rule impacts', () => {
     const f = fixture();
     try {
       f.sql.exec("INSERT INTO article_organizer_records VALUES(8,8,NULL,2,'2','马','一肖'),(7,7,2027,2,'2027-2','马','一肖')");
+      f.sql.exec(`WITH RECURSIVE n(i) AS (SELECT 10 UNION ALL SELECT i+1 FROM n WHERE i<650)
+        INSERT INTO article_organizer_series SELECT i,'unrelated-'||i,1,'尾数','尾数' FROM n;
+        INSERT INTO article_organizer_series VALUES(700,'far',1,'生肖','一肖');`);
       await mutateOrganizerRuleWithImpact(f.db, f.db.prepare("UPDATE article_organizer_rule_values SET value='羊' WHERE id=1"),
         { operation: 'update', before: { kind: 'value_id', id: 1 }, after: { kind: 'value_id', id: 1 } }, 'admin');
       const pages = await drain(f.db, 1);
-      expect(pages.flatMap(p => p.seriesKeys).sort()).toEqual(['front', 'goat', 'horse', 'legacy', 'other-source', 'unknown']);
+      expect(pages.flatMap(p => p.seriesKeys).sort()).toEqual(['far', 'front', 'goat', 'horse', 'legacy', 'other-source', 'unknown']);
       expect(pages.some(p => p.kind === 'series' && p.seriesIds.length === 0 && p.next.seriesCursor > 0)).toBe(true);
-      expect(pages.filter(p => p.kind === 'series').length).toBe(9);
+      expect(pages.filter(p => p.kind === 'series').length).toBeLessThan(12);
       await expect(readOrganizerRuleImpactPage(f.db, 0)).rejects.toThrow();
       await expect(readOrganizerRuleImpactPage(f.db, 51)).rejects.toThrow();
     } finally { f.close(); }

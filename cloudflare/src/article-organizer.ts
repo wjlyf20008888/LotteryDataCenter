@@ -3226,6 +3226,8 @@ export interface OrganizerRuleImpactRunResult {
   pending: boolean;
   phase: 'idle' | 'scan' | 'series';
   processedSeries: number;
+  rowsRead: number | null;
+  rowsWritten: number | null;
   error?: string;
 }
 
@@ -3239,6 +3241,7 @@ export async function processOrganizerRuleImpactBatch(
   const processedSeries = result.changeSummary?.processedSeries ?? 0;
   return { completed: result.completed, pending: !gate || Boolean(gate.baselineRequired || gate.completed !== gate.latest || gate.seriesCursor),
     phase: processedSeries ? 'series' : result.changeSummary?.impactScan ? 'scan' : 'idle', processedSeries,
+    rowsRead: result.rowsRead ?? null, rowsWritten: result.rowsWritten ?? null,
     ...(result.error ? { error: result.error } : {}) };
 }
 
