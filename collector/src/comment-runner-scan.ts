@@ -278,7 +278,8 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       // A legacy checkpoint proves the prefix through that key only. With a
       // retention window, older retained records may still be missing. Continue
       // to the source end unless coverage of the whole window can be proved.
-      if (key === boundary && !(legacy && retentionTime !== undefined)) return finish('completed');
+      // Replies are flattened beneath older parents, so the saved key does not prove coverage when retention is enabled.
+      if (key === boundary && retentionTime === undefined) return finish('completed');
     }
     progress = true;
     if (!page.hasNext) {
