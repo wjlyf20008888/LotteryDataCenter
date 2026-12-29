@@ -29,6 +29,7 @@ import { persistDrawResult } from './draw-persistence';
 import { resolveDrawCorroboration, reverifyAffectedDraws } from './draw-reverification';
 import { recheckStoredDrawPage, recheckStoredDraws } from './draw-recheck';
 import { consumeDrawRecheckQueue } from './draw-recheck-queue';
+import { runDrawRecheckResumeBatch } from './draw-recheck-resume';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
   articleOrganizerContent, filterOrganizerSeriesStatistics, organizerStatisticFilters, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
@@ -1118,6 +1119,19 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
     const text = await smallBody(request, 'application/json');
     let body: { mode?: unknown; issueYear?: unknown; issueNo?: unknown; afterRecordId?: unknown } | null;
     try { body = text === null ? null : JSON.parse(text); } catch { return errorResponse('请求不是有效的 JSON。', 400); }
+    if (body?.mode === 'resume_pending') {
+      const tracker = createD1UsageTracker(env.DB), started = new Date().toISOString();
+      let status = 'failed';
+      try {
+        const { result, advanced } = await runDrawRecheckResumeBatch(tracker.db);
+        status = result.globalFailed ? 'failed' : result.globalPending ? 'partial' : 'completed';
+        return jsonResponse({ advanced, processedRecords: result.processedRecords, checkedIssues: result.checkedIssues,
+          pending: result.globalPending, failed: result.globalFailed,
+          usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 200, { 'cache-control': 'private, no-store' });
+      } catch {
+        return errorResponse('已有核对任务续跑失败，已保留进度，请稍后重试。', 409);
+      } finally { await recordResourceUsage(env, 'lottery.draw.recheck', tracker.results, started, status); }
+    }
     if (body?.mode === 'multiline_retry') {
       const tracker = createD1UsageTracker(env.DB), started = new Date().toISOString();
       let status = 'failed';
