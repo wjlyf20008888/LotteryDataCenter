@@ -68,8 +68,8 @@ describe('persisted structural conflict', () => {
     expect((await env.DB.prepare('SELECT * FROM article_organizer_evidence_snapshots ORDER BY id').all()).results).toEqual(snapshots.results);
     expect((await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'))).currentFrequency?.entries).toEqual([]);
     await env.DB.prepare("UPDATE article_organizer_records SET verification_status='verified_hit' WHERE series_id=?").bind(series!.id).run();
-    const overview = await getArticleOrganizerData(env, new URLSearchParams('tab=overview'));
-    expect(overview.currentPredictions).toEqual([]);
-    expect(overview.series[0]).toMatchObject({ id: series!.id, hitCount: 0, missCount: 0 });
+    const titles = await getArticleOrganizerData(env, new URLSearchParams('tab=titles'));
+    expect(titles.currentPredictions).toEqual([]);
+    expect(titles.series[0]).toMatchObject({ id: series!.id, hitCount: 0, missCount: 0 });
   });
 });

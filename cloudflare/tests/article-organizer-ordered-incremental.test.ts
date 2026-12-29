@@ -2,7 +2,7 @@ import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
-import { deleteOrganizerSeries, getArticleOrganizerData, organizeArticles } from '../src/article-organizer';
+import { deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles } from '../src/article-organizer';
 import { nowIso, type Env } from '../src/domain';
 
 describe('local ordered incremental organizer', () => {
@@ -111,8 +111,10 @@ describe('local ordered incremental organizer', () => {
     const post = JSON.stringify({ series: savedSeries, records: [], evidence: [], snapshots: [], frequency: [], checks: [] });
     await env.DB.prepare(`INSERT INTO article_organizer_closure_operations(operation_id,plan_hash,target_id,duplicate_id,state,backup_json,post_json,created_at)
       VALUES('fixture-closure','fixture-closure',?,?,'active','{}',?,?)`).bind(series!.id, duplicate!.id, post, nowIso()).run();
+    invalidateOrganizerReadCache(env.DB);
     const overview = await getArticleOrganizerData(env, new URLSearchParams('tab=overview'));
-    expect(overview.series.map((r) => r.id)).toEqual([series!.id]);
+    const titles = await getArticleOrganizerData(env, new URLSearchParams('tab=titles'));
+    expect(titles.series.map((r) => r.id)).toEqual([series!.id]);
     expect(overview.scopeStats.seriesCount).toBe(1);
     const hidden = await getArticleOrganizerData(env, new URLSearchParams(`tab=history&seriesId=${duplicate!.id}`));
     expect(hidden.records).toEqual([]);
@@ -125,8 +127,8 @@ describe('local ordered incremental organizer', () => {
     expect((await env.DB.prepare('SELECT series_key AS k FROM article_organizer_series WHERE id=?').bind(series!.id).first<{ k: string }>())?.k).toBe(targetKey);
     // A changed duplicate contains new data and must be exposed for review.
     await env.DB.prepare("UPDATE article_organizer_series SET raw_title=raw_title || '新资料' WHERE id=?").bind(duplicate!.id).run();
+    invalidateOrganizerReadCache(env.DB);
     const stale = await getArticleOrganizerData(env, new URLSearchParams('tab=overview'));
-    expect(stale.series).toHaveLength(2);
     expect(stale.scopeStats.seriesCount).toBe(2);
     await env.DB.prepare("DELETE FROM article_organizer_closure_operations WHERE operation_id='fixture-closure'").run();
     await env.DB.prepare('DELETE FROM article_organizer_series WHERE id=?').bind(duplicate!.id).run();

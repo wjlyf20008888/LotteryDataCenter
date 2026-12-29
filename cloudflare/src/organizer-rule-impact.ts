@@ -13,6 +13,7 @@ import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-clo
 export type OrganizerRuleImpactLocator =
   | { kind: 'catalog_id'; id: number }
   | { kind: 'catalog_key'; ruleKey: string }
+  | { kind: 'catalog_year'; ruleKey: string; year: number }
   | { kind: 'value_id'; id: number }
   | { kind: 'value_match'; ruleId: number; year?: number | null; number?: number | null;
       value: string; sourceKey?: string | null; issueFrom?: number | null; issueTo?: number | null;
@@ -37,6 +38,7 @@ function locatorQuery(locator: OrganizerRuleImpactLocator, sourceColumn = true):
   switch (locator.kind) {
     case 'catalog_id': return { sql: `${base} WHERE c.id=?`, params: [locator.id] };
     case 'catalog_key': return { sql: `${base} WHERE c.rule_key=?`, params: [locator.ruleKey] };
+    case 'catalog_year': return { sql: `${base} WHERE c.rule_key=? AND v.effective_year=?`, params: [locator.ruleKey, locator.year] };
     case 'value_id': return { sql: `${base} WHERE v.id=?`, params: [locator.id] };
     case 'value_match': return { sql: `${base} WHERE v.rule_id=? AND v.effective_year IS ? AND v.number IS ?
       AND v.value=? AND ${sourceColumn ? 'v.source_key' : 'NULL'} IS ? AND v.effective_issue_from IS ? AND v.effective_issue_to IS ?
@@ -86,6 +88,7 @@ function scopeArray(locator?: OrganizerRuleImpactLocator, sourceColumn = true): 
 export async function mutateOrganizerRuleWithImpact(
   db: D1Database, statement: D1PreparedStatement, impact: OrganizerRuleMutationImpact,
   actor: string, now = new Date().toISOString(), invalidateDraw = false,
+  afterMutation: readonly D1PreparedStatement[] = [],
 ): Promise<D1Result> {
   const token = crypto.randomUUID();
   const columns = await db.prepare('PRAGMA table_info(article_organizer_rule_values)').all<{ name: string }>();
@@ -157,7 +160,7 @@ export async function mutateOrganizerRuleWithImpact(
       corroboration_count=excluded.corroboration_count,corroboration_updated_at=NULL,checked_at=excluded.checked_at`,
     [...matchParams, 'organizer:' + token]));
   }
-  const result = await db.batch([capture, statement, finish, ...drawInvalidations]);
+  const result = await db.batch([capture, statement, finish, ...drawInvalidations, ...afterMutation]);
   if (result.some((item) => !item.success)) throw new Error('organizer_rule_impact_mutation_failed');
   return result[1];
 }

@@ -46,16 +46,16 @@ describe('source annual identity and scoped organization', () => {
 
   it('does not use another source or issue for a scoped rule', () => {
     const entries = Array.from({ length: 49 }, (_, i): RuleCatalogEntry => ({
-      ruleKey: 'segment', categoryKey: '号码段', name: i < 9 ? '第一段' : '第二段',
+      ruleKey: 'element', categoryKey: '五行', name: i < 9 ? '金' : '木',
       kind: 'source_custom', verificationStatus: 'verified', isEnabled: true, version: 'fixture',
       sourceReference: 'fixture', notes: '', effectiveYear: 2027, number: i + 1,
       sourceKey: 'source-a', effectiveIssueFrom: 1, effectiveIssueTo: 3,
     }));
-    const input = article('2027年第1期 号码段：【第一段】开 ??', { issueYear: 2027, title: '号码段资料' });
+    const input = article('2027年第1期 五行：【金】开 ??', { issueYear: 2027, title: '五行资料' });
     const run = (a: OrganizerArticle) => organizeArticleRecords([a], 1, [], new Map(), new Map(), [], { entries })[0];
     expect(run(input).records[0].numbers).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     expect(run({ ...input, sourceKey: 'source-b' }).records[0].numbers).toEqual([]);
-    const late = organizeArticleRecords([{ ...input, issueNo: 4, issueYear: 2027, bodyText: '2027年第4期 号码段：【第一段】开 ??' }],
+    const late = organizeArticleRecords([{ ...input, issueNo: 4, issueYear: 2027, bodyText: '2027年第4期 五行：【金】开 ??' }],
       4, [], new Map(), new Map(), [], { entries })[0];
     expect(late.records[0].numbers).toEqual([]);
   });

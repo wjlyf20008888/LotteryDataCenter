@@ -5,9 +5,12 @@ import { recognizeOrganizerRuleEvidence, recognizeOrganizerRuleShape, resolveOrg
 
 describe('article organizer unified rule library', () => {
   it('declares the complete rule catalog without treating pending mappings as active', () => {
-    expect(RULE_LIBRARY_CATEGORIES.length).toBe(18);
+    expect(RULE_LIBRARY_CATEGORIES.length).toBe(15);
     const defaults = buildDefaultRuleCatalog();
-    expect(defaults).toHaveLength(18);
+    expect(defaults).toHaveLength(15);
+    for (const retired of ['前后肖', '号码段', '生肖号码组合']) {
+      expect(defaults.some(row => row.categoryKey === retired)).toBe(false);
+    }
     expect(defaults.find((row) => row.categoryKey === '单双')).toMatchObject({ verificationStatus: 'verified', isEnabled: true });
     expect(defaults.find((row) => row.categoryKey === '生肖')).toMatchObject({ verificationStatus: 'pending_review', isEnabled: false });
   });
@@ -93,7 +96,7 @@ describe('article organizer unified rule library', () => {
   it('recognizes a range-valued number-segment prediction as pending, not unknown', () => {
     const result = classifyOrganizerPrediction('01至09段', '必杀特段', '361期必杀特段');
     expect(result).toMatchObject({ gameplay: '号码段', subPlay: '01至09段', direction: '排除', numbers: [] });
-    expect(result.reason).toContain('号码段映射');
+    expect(result.reason).toContain('号码转换待确认');
   });
 
   it('projects the reference zodiac cycle without confirming 2027', () => {
@@ -110,24 +113,26 @@ describe('article organizer unified rule library', () => {
   });
 
   it('keeps changing prediction values out of the stable rule key', () => {
-    const first = recognizeOrganizerRuleShape('前肖', '鼠', '某资料 第361期');
-    const second = recognizeOrganizerRuleShape('前肖', '羊', '某资料 第362期');
-    expect(first).toMatchObject({ gameplay: '前后肖', subPlay: '前肖', direction: '正选', status: 'pending_review' });
+    const first = recognizeOrganizerRuleShape('尾数', '3尾', '某资料 第361期');
+    const second = recognizeOrganizerRuleShape('尾数', '8尾', '某资料 第362期');
+    expect(first).toMatchObject({ gameplay: '尾数', subPlay: '尾数', direction: '正选', status: 'recognized' });
     expect(second.stableKey).toBe(first.stableKey);
-    expect(first.values).toEqual(['鼠']);
-    expect(second.values).toEqual(['羊']);
+    expect(first.values).toEqual(['3尾']);
+    expect(second.values).toEqual(['8尾']);
   });
 
-  it('recognizes exclusion, range, five-elements and zodiac-number shapes as pending', () => {
+  it('recognizes retired shapes without converting them and keeps unverified annual values pending', () => {
     const excludedTail = recognizeOrganizerRuleShape('杀一尾', '狗', '某资料');
     const segment = recognizeOrganizerRuleShape('必杀特段', '01至09段', '某资料');
     const fiveElements = recognizeOrganizerRuleShape('五行', '金、木', '某资料');
     const combination = recognizeOrganizerRuleShape('生肖号码组合', '鼠+07', '某资料');
     expect(excludedTail).toMatchObject({ gameplay: '尾数', subPlay: '一尾', direction: '排除', status: 'pending_review' });
     expect(resolveOrganizerRuleShape(excludedTail).status).toBe('pending_review');
-    expect(segment).toMatchObject({ gameplay: '号码段', subPlay: '号码段', direction: '排除', status: 'pending_review' });
+    expect(segment).toMatchObject({ gameplay: '号码段', subPlay: '号码段', direction: '排除', status: 'recognized' });
     expect(fiveElements).toMatchObject({ gameplay: '五行', subPlay: '五行', status: 'pending_review' });
-    expect(combination).toMatchObject({ gameplay: '生肖号码组合', subPlay: '生肖号码组合', status: 'pending_review' });
+    expect(combination).toMatchObject({ gameplay: '生肖号码组合', subPlay: '生肖号码组合', status: 'recognized' });
+    expect(resolveOrganizerRuleShape(segment)).toMatchObject({ numbers: [], status: 'pending_review' });
+    expect(resolveOrganizerRuleShape(combination)).toMatchObject({ numbers: [], status: 'pending_review' });
     expect(segment.stableKey).not.toContain('01');
     expect(combination.stableKey).not.toContain('鼠');
   });
@@ -234,11 +239,18 @@ describe('article organizer unified rule library', () => {
     expect(resolveOrganizerRuleShape(wave, rows).numbers).toEqual(rows.filter((row) => ['红单', '蓝双'].includes(row.values.半波)).map((row) => row.number));
     const missing = recognizeOrganizerRuleShape('波色', '红波、紫波', '资料');
     expect(resolveOrganizerRuleShape(missing, rows)).toMatchObject({ numbers: [], status: 'pending_review' });
-    const front = recognizeOrganizerRuleShape('前肖', '马、蛇', '资料');
-    expect(resolveOrganizerRuleShape(front, rows).status).toBe('pending_review');
-    const withGroups = rows.map((row) => ({ ...row, values: { ...row.values, 前后肖: row.number === 1 ? '前肖' : '后肖' }, statuses: { ...row.statuses, 前后肖: 'verified' as const } }));
-    expect(resolveOrganizerRuleShape(front, withGroups)).toEqual({ numbers: [1], status: 'resolved' });
-    expect(resolveOrganizerRuleShape(recognizeOrganizerRuleShape('生肖号码组合', '鼠+07', '资料'), rows).status).toBe('pending_review');
+  });
+
+  it('never converts retired categories even when supplied with verified-looking rows', () => {
+    const rows = lotteryManagerBaselineAttributes(2026).map(row => ({
+      ...row,
+      values: { ...row.values, 前后肖: '前肖', 号码段: '第一段', 生肖号码组合: '鼠+07' },
+      statuses: { ...row.statuses, 前后肖: 'verified' as const, 号码段: 'verified' as const, 生肖号码组合: 'verified' as const },
+    }));
+    for (const [label, pick] of [['前肖', '马、蛇'], ['必杀特段', '01至09段'], ['生肖号码组合', '鼠+07']]) {
+      const shape = recognizeOrganizerRuleShape(label, pick, '资料');
+      expect(resolveOrganizerRuleShape(shape, rows)).toMatchObject({ numbers: [], status: 'pending_review' });
+    }
   });
 
   it('ignores SEO title terms when determining the body gameplay and direction', () => {

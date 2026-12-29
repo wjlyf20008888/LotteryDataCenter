@@ -229,8 +229,15 @@ it('follows actual frequency links through local D1 to complete current records 
     expect(link).toBeDefined();
     const one = await getArticleOrganizerData({ DB }, link!.searchParams);
     expect(one.records.map((r) => Number(r.id))).toEqual([70]);
-    expect(one.records[0].evidence).toHaveLength(2);
-    const html = articleOrganizerContent(one, 'csrf', 'records');
+    expect(one.records[0].evidence).toBeUndefined();
+    const recordHtml = articleOrganizerContent(one, 'csrf', 'records');
+    expect(recordHtml).toContain('tab=evidence&amp;recordId=70');
+    const evidence = await getArticleOrganizerData({ DB }, new URLSearchParams('tab=evidence&recordId=70'));
+    expect(evidence.evidence).toHaveLength(2);
+    const details = await Promise.all(evidence.evidence!.map(row => getArticleOrganizerData({ DB },
+      new URLSearchParams('tab=evidence&recordId=70&snapshotId=' + row.id))));
+    const html = articleOrganizerContent(evidence, 'csrf', 'evidence')
+      + details.map(detail => articleOrganizerContent(detail, 'csrf', 'evidence')).join('');
     expect(html).toContain('href="/admin/articles/101"');
     expect(html).not.toContain('href="/admin/articles/102"');
     expect(html).toContain('原文已删除');
@@ -241,7 +248,7 @@ it('follows actual frequency links through local D1 to complete current records 
       'tab=records&number=1&issueNo=362&currentIssue=362&completeness=complete'));
     expect(all.records.map((r) => Number(r.id)).sort((a, b) => a - b)).toEqual([70, 80]);
     expect(all.records.every((r) => Number(r.issueNo) === 362 && r.mark === 'prediction')).toBe(true);
-    expect(queries.some((sql) => sql.includes('WHERE snap.record_id IN (SELECT value FROM json_each(?))'))).toBe(true);
+    expect(queries.some((sql) => sql.includes('e.body_fragment AS bodyFragment'))).toBe(true);
   } finally {
     vi.unstubAllGlobals();
     sqlite.close();
@@ -272,7 +279,11 @@ it.each(['soft', 'hard'] as const)('does not link a %s-deleted original before t
     sqlite.exec(deletion === 'soft' ? 'UPDATE articles SET is_deleted=1 WHERE id=101' : 'DELETE FROM articles WHERE id=101');
     const data = await getArticleOrganizerData({ DB }, new URLSearchParams(
       'tab=records&number=1&issueNo=362&currentIssue=362&completeness=complete&seriesId=7'));
-    const html = articleOrganizerContent(data, 'csrf', 'records');
+    expect(articleOrganizerContent(data, 'csrf', 'records')).toContain('查看历史证据');
+    const evidence = await getArticleOrganizerData({ DB }, new URLSearchParams('tab=evidence&recordId=70'));
+    const snapshot = evidence.evidence!.find(row => Number(row.articleId) === 101)!;
+    const detail = await getArticleOrganizerData({ DB }, new URLSearchParams('tab=evidence&recordId=70&snapshotId=' + snapshot.id));
+    const html = articleOrganizerContent(detail, 'csrf', 'evidence');
     expect(html).not.toContain('href="/admin/articles/101"');
     expect(html).toContain('原文已删除');
     expect(html).toContain('&lt;script&gt;甲&lt;/script&gt;');

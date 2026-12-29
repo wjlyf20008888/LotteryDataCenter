@@ -29,16 +29,13 @@ export const RULE_LIBRARY_CATEGORIES: readonly RuleCatalogCategory[] = [
   { key: '半半波', label: '半半波', description: '半半波细分属性' },
   { key: '波色大小', label: '波色大小', description: '波色与大小组合属性' },
   { key: '大小单双', label: '大小单双', description: '大小与单双组合属性' },
-  { key: '前后肖', label: '前肖后肖', description: '前肖、后肖及来源自定义边界' },
-  { key: '号码段', label: '号码段', description: '来源定义的号码分段' },
   { key: '五行', label: '年度五行', description: '按年份生效的五行映射' },
-  { key: '生肖号码组合', label: '生肖与号码组合', description: '生肖和号码组合玩法' },
-  { key: '其他', label: '其他已识别玩法', description: '无法归入基础类别的已识别玩法' },
+  { key: '其他', label: '其他已识别玩法', description: '保留前后肖、号码段、生肖与号码组合等细分标签，不自动转换号码' },
 ] as const;
 
 export const NUMBER_ATTRIBUTE_COLUMNS = [
   '生肖', '波色', '单双', '大小', '家禽野兽', '头数', '尾数', '合数', '合数单双',
-  '半波', '半半波', '波色大小', '大小单双', '前后肖', '号码段', '五行',
+  '半波', '半半波', '波色大小', '大小单双', '五行',
 ] as const;
 
 export interface RuleCatalogEntry {

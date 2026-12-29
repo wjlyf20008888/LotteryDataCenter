@@ -359,13 +359,13 @@ describe('article organizer rules', () => {
     expect(rulesHtml).toContain('生肖及年份映射');
     expect(rulesHtml).toContain('暂无已核验启用规则');
     expect(rulesHtml).toContain('核验状态');
-    const overviewHtml = articleOrganizerContent(data, 'csrf-fixture', 'overview');
+    const overviewHtml = articleOrganizerContent(data, 'csrf-fixture', 'titles');
     expect(overviewHtml).toContain('命中率下限');
     expect(overviewHtml).toContain('完整度');
     expect(overviewHtml).toContain('命中');
     expect(overviewHtml).toContain('66.7%');
 
-    const noSampleHtml = articleOrganizerContent({ ...data, series: [{ ...data.series[0], hitCount: 0, missCount: 0, hitRate: null }] }, 'csrf-fixture', 'overview');
+    const noSampleHtml = articleOrganizerContent({ ...data, series: [{ ...data.series[0], hitCount: 0, missCount: 0, hitRate: null }] }, 'csrf-fixture', 'titles');
     expect(noSampleHtml).toContain('待核验');
     expect(noSampleHtml).not.toContain('0.0%');
   });

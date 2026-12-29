@@ -12,6 +12,7 @@ import {
   type RuleCatalogEntry,
   type RuleValidityScope,
 } from './article-organizer-rule-library';
+import { isOtherIdentifiedGameplay, organizerRuleCategory } from './organizer-rule-category';
 
 export type RuleRecognitionDirection = '正选' | '排除' | '不中' | '待核';
 export type RuleRecognitionStatus = 'recognized' | 'pending_review' | 'unknown';
@@ -210,6 +211,7 @@ function predictionValuesMatchGameplay(gameplay: string, pickText: string): bool
 
 function statusForGameplay(gameplay: string, verifiedCategories: ReadonlySet<string>): { status: RuleRecognitionStatus; reason?: string } {
   if (gameplay === '待识别') return { status: 'unknown', reason: '未识别为受支持的玩法' };
+  if (isOtherIdentifiedGameplay(gameplay)) return { status: 'recognized', reason: '其他已识别玩法，号码转换待确认' };
   if (FIXED_CATEGORIES.has(gameplay) || verifiedCategories.has(gameplay)) return { status: 'recognized' };
   return { status: 'pending_review', reason: PENDING_MAPPING_REASONS[gameplay] ?? '规则映射尚未核验' };
 }
@@ -443,6 +445,9 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
     return { numbers: [], status: shape.evidenceUncertain ? 'pending_review' : 'invalid', reason: shape.reason ?? '预测证据尚未确认' };
   }
   if (shape.status === 'unknown') return { numbers: [], status: 'invalid', reason: shape.reason ?? '玩法未知' };
+  if (isOtherIdentifiedGameplay(shape.gameplay) || shape.gameplay === '其他') {
+    return { numbers: [], status: 'pending_review', reason: '其他已识别玩法缺少独立核验的号码转换依据' };
+  }
   if (shape.gameplay === '号码') {
     const numbers = parseNumberValues(shape.values);
     return numbers.length ? { numbers, status: 'resolved' } : { numbers: [], status: 'invalid', reason: '号码为空、越界或格式不正确' };
@@ -490,11 +495,11 @@ export function resolveOrganizerRuleShape(shape: OrganizerRuleShape, rows: reado
 
 /** Return only series keys whose gameplay is affected by a rule change. */
 export function summarizeRuleImpact(rule: Pick<RuleCatalogEntry, 'ruleKey' | 'categoryKey'>, shapes: readonly OrganizerRuleShape[]): RuleImpactSummary {
-  const categoryKey = canonicalGameplayName(rule.categoryKey);
+  const categoryKey = organizerRuleCategory(canonicalGameplayName(rule.categoryKey));
   const affected = new Set<string>();
   const pending = new Set<string>();
   for (const shape of shapes) {
-    if (shape.gameplay !== categoryKey) continue;
+    if (organizerRuleCategory(shape.gameplay) !== categoryKey) continue;
     if (shape.status === 'pending_review') pending.add(shape.stableKey);
     else if (shape.status === 'recognized') affected.add(shape.stableKey);
   }

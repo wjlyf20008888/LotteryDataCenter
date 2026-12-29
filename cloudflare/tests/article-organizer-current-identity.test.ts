@@ -4,7 +4,7 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
-import { getArticleOrganizerData } from '../src/article-organizer';
+import { getArticleOrganizerData, invalidateOrganizerReadCache } from '../src/article-organizer';
 import { nowIso, type Env } from '../src/domain';
 
 describe('organizer current annual identity', () => {
@@ -68,8 +68,8 @@ describe('organizer current annual identity', () => {
     expect(frequency.frequencyIssue).toBe(1);
     expect(frequency.frequency.map((r) => r.seriesId).sort()).toEqual([seriesIds[0], seriesIds[3]].sort());
     expect(frequency.currentPredictions.map((r) => r.seriesId).sort()).toEqual([seriesIds[0], seriesIds[3]].sort());
-    const overview = await getArticleOrganizerData(env, new URLSearchParams('tab=overview'));
-    expect(overview.currentPredictions.map((r) => r.seriesId).sort()).toEqual([seriesIds[0], seriesIds[3]].sort());
+    const titles = await getArticleOrganizerData(env, new URLSearchParams('tab=titles'));
+    expect(titles.currentPredictions.map((r) => r.seriesId).sort()).toEqual([seriesIds[0], seriesIds[3]].sort());
   });
 
   it('returns pending when records claim conflicting years for the same epoch', async () => {
@@ -77,6 +77,7 @@ describe('organizer current annual identity', () => {
     await db.prepare("UPDATE article_organizer_records SET issue_year=2026,issue_key='2026-1',issue_epoch=13 WHERE series_id=?").bind(seriesIds[5]).run();
     await db.prepare("UPDATE article_organizer_evidence_snapshots SET issue_year=2026,issue_key='2026-1',issue_epoch=13 WHERE record_id IN (SELECT id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
     await db.prepare("UPDATE articles SET title='2026年第1期' WHERE id=(SELECT article_id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
+    invalidateOrganizerReadCache(db);
     try {
       const result = await getArticleOrganizerData(env, new URLSearchParams('tab=frequency'));
       expect(result.frequencyIssue).toBeUndefined();
@@ -86,6 +87,7 @@ describe('organizer current annual identity', () => {
       await db.prepare("UPDATE article_organizer_records SET issue_year=2027,issue_key='2027-1',issue_epoch=12 WHERE series_id=?").bind(seriesIds[5]).run();
       await db.prepare("UPDATE article_organizer_evidence_snapshots SET issue_year=2027,issue_key='2027-1',issue_epoch=12 WHERE record_id IN (SELECT id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
       await db.prepare("UPDATE articles SET title='2027年第1期' WHERE id=(SELECT article_id FROM article_organizer_records WHERE series_id=?)").bind(seriesIds[5]).run();
+      invalidateOrganizerReadCache(db);
     }
   });
 });

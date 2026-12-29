@@ -99,7 +99,7 @@ describe('organizer admin view', () => {
   });
 
   it('exposes separate pending-rule and truly-unrecognized series filters', () => {
-    const html = articleOrganizerContent(fixture(), 'csrf', 'overview');
+    const html = articleOrganizerContent(fixture(), 'csrf', 'titles');
     expect(html).toContain('name="recognitionStatus"');
     expect(html).toContain('value="pending_rule"');
     expect(html).toContain('待规则核验');

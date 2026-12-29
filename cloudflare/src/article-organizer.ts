@@ -5,6 +5,11 @@ import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './r
 import { parseDrawNumbersJson } from './lottery-verification';
 import type { CurrentNumberFrequency } from './current-number-frequency';
 import { readOrganizerProvenFrequency } from './organizer-frequency-proven';
+import { isOtherIdentifiedGameplay, organizerRuleCategory } from './organizer-rule-category';
+export { importHistoricalFiveElementsCandidates, historicalFiveElementsConfirmation, readHistoricalFiveElementsValues,
+  type HistoricalFiveElementsImportInput, type HistoricalFiveElementsImportResult, type HistoricalFiveElementsYear,
+  type HistoricalFiveElementsValue } from './historical-five-elements-import';
+import { adminSeriesVisibility, invalidateAdminVisibility, organizerPage, readAdminEvidencePage, readAdminRecordPage, readAdminSeriesPage, readAdminSeriesMetadata, readAdminScope, readAdminVisibility, type OrganizerPage } from './organizer-admin-queries';
 import { durableOrganizerClosureSql, hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 import { planOrganizerIssueWindow, type WindowControlPredecessor, type VerifiedWindowDraw } from './organizer-issue-window';
 import {
@@ -198,6 +203,9 @@ export interface OrganizerData {
   availableColumns?: Array<{ id: number; name: string }>;
   automaticEnabled: boolean;
   scopeStats: OrganizerScopeStats;
+  pagination?: OrganizerPage;
+  evidence?: Array<Record<string, unknown>>;
+  readCache?: { stale: boolean; updatedAt: string };
   message?: string;
 }
 
@@ -649,6 +657,11 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   const scopedCategories = ['五行', '前后肖', '号码段', '生肖号码组合'];
   const scopedGameplay = scopedCategories.includes(labelShape.gameplay) ? labelShape.gameplay
     : scopedCategories.includes(legacyClassification.gameplay) ? legacyClassification.gameplay : undefined;
+  if (scopedGameplay && isOtherIdentifiedGameplay(scopedGameplay)) {
+    return { ...legacyClassification, gameplay: scopedGameplay,
+      subPlay: legacyClassification.gameplay === scopedGameplay ? legacyClassification.subPlay : labelShape.subPlay,
+      numbers: [], reason: '其他已识别玩法，号码转换待确认' };
+  }
   if (scopedGameplay) {
     const group = rawValue.match(/^(前肖|后肖)/u)?.[1] ?? label.match(/前肖|后肖/u)?.[0];
     const value = scopedGameplay === '前后肖' && group
@@ -852,7 +865,7 @@ export interface OrganizerRuleContext {
 }
 
 function completeOrganizerAttributes(rows: readonly NumberAttributeRow[]): NumberAttributeRow[] {
-  const categories = ['生肖', '家禽野兽', '波色', '大小', '半波', '半半波', '波色大小', '大小单双', '五行', '前后肖', '号码段'];
+  const categories = ['生肖', '家禽野兽', '波色', '大小', '半波', '半半波', '波色大小', '大小单双', '五行'];
   const incomplete = categories.filter((category) => !hasCompleteVerifiedAttribute(rows, category));
   return rows.map((row) => ({ ...row, values: { ...row.values },
     statuses: { ...row.statuses, ...Object.fromEntries(incomplete.map((category) => [category, 'pending_review' as const])) } }));
@@ -1038,7 +1051,7 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       : currentClassification.reason || (records.some((record) => record.mark === 'conflict') ? '同一期文章内容冲突' : undefined);
     const hasCurrentPrediction = records.some((record) => record.issueNo === currentIssue && record.mark === 'prediction');
     const confirmedWindow = !hasExplicitEpoch || window.every((item) => item.issueYear === current.issueYear && item.issueEpoch === current.issueEpoch);
-    output.push({ sourceId: current.article.sourceId, columnId: current.article.columnId, columnName: current.article.columnName, seriesKey, rawTitle: current.article.title, normalizedTitle: normalizeOrganizerTitle(current.article.title, rules), gameplay: currentClassification.gameplay, subPlay: currentClassification.subPlay, direction: currentClassification.direction, recognitionStatus: records.some((record) => record.mark === 'conflict') ? 'conflict' : reason || currentClassification.direction === '待核' ? 'pending_review' : 'recognized', reason, currentArticleId: currentCandidate.article.id, windowSpan: window.length, realCount, gapCount, ready: confirmedWindow && window.length === 10 && realCount === 10 && hasCurrentPrediction && !reason && records.every((record) => record.numbers.length > 0) && currentClassification.numbers.length > 0, frequency, records });
+    output.push({ sourceId: current.article.sourceId, columnId: current.article.columnId, columnName: current.article.columnName, seriesKey, rawTitle: current.article.title, normalizedTitle: normalizeOrganizerTitle(current.article.title, rules), gameplay: currentClassification.gameplay, subPlay: currentClassification.subPlay, direction: currentClassification.direction, recognitionStatus: records.some((record) => record.mark === 'conflict') ? 'conflict' : currentClassification.direction === '待核' || (reason && !(isOtherIdentifiedGameplay(currentClassification.gameplay) && reason === '其他已识别玩法，号码转换待确认')) ? 'pending_review' : 'recognized', reason, currentArticleId: currentCandidate.article.id, windowSpan: window.length, realCount, gapCount, ready: confirmedWindow && window.length === 10 && realCount === 10 && hasCurrentPrediction && !reason && records.every((record) => record.numbers.length > 0) && currentClassification.numbers.length > 0, frequency, records });
   }
   return output.sort((a, b) => a.columnId - b.columnId || a.normalizedTitle.localeCompare(b.normalizedTitle, 'zh-Hans') || a.gameplay.localeCompare(b.gameplay, 'zh-Hans'));
 }
@@ -1125,7 +1138,7 @@ function organizeArticleRecordsLegacy(articles: ReadonlyArray<OrganizerArticle>,
     const frequency = NUMBERS.map((number) => ({ number, count: records.filter((record) => record.mark !== 'missing' && record.mark !== 'prediction' && record.numbers.includes(number)).length }))
       .sort((a, b) => b.count - a.count || a.number - b.number);
     const reason = classification.reason || (records.some((record) => record.mark === 'conflict') ? '同一期文章内容冲突' : undefined);
-    output.push({ sourceId: current.sourceId, columnId: current.columnId, columnName: current.columnName, seriesKey, rawTitle: current.title, normalizedTitle, gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, recognitionStatus: reason || classification.direction === '待核' ? 'pending_review' : 'recognized', reason, currentArticleId: current.id, windowSpan, realCount, gapCount, ready: windowSpan === 10 && !reason && classification.numbers.length > 0, frequency, records });
+    output.push({ sourceId: current.sourceId, columnId: current.columnId, columnName: current.columnName, seriesKey, rawTitle: current.title, normalizedTitle, gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, recognitionStatus: classification.direction === '待核' || (reason && !(isOtherIdentifiedGameplay(classification.gameplay) && reason === '其他已识别玩法，号码转换待确认')) ? 'pending_review' : 'recognized', reason, currentArticleId: current.id, windowSpan, realCount, gapCount, ready: windowSpan === 10 && !reason && classification.numbers.length > 0, frequency, records });
   }
   return output.sort((a, b) => a.columnId - b.columnId || a.normalizedTitle.localeCompare(b.normalizedTitle, 'zh-Hans'));
 }
@@ -3096,6 +3109,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
 }
 
 export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, mode: OrganizerRunMode = 'manual'): Promise<OrganizerRunResult> {
+  invalidateOrganizerReadCache(env.DB);
   const startedAt = nowIso();
   const tracker = createD1UsageTracker(env.DB);
   const trackedEnv = { ...env, DB: tracker.db };
@@ -3119,11 +3133,13 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
     status = 'failed';
     throw error;
   } finally {
+    invalidateOrganizerReadCache(env.DB);
     await recordResourceUsage(env, 'article-organizer.run', tracker.results, startedAt, status, { mode, queryCalls: tracker.calls });
   }
 }
 
 export async function clearOrganizerData(env: Pick<Env, 'DB'>, actor: string): Promise<void> {
+  invalidateOrganizerReadCache(env.DB);
   const now = nowIso();
   const historyAvailable = await hasOrganizerHistorySchema(env.DB);
   const drawCheckpointsAvailable = await hasDrawRecheckCheckpoints(env.DB);
@@ -3139,9 +3155,11 @@ export async function clearOrganizerData(env: Pick<Env, 'DB'>, actor: string): P
     env.DB.prepare('DELETE FROM article_organizer_scope'),
     env.DB.prepare(`INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at) VALUES('article_organizer_clear',?,'article_organizer','all','{}',?)`).bind(actor, now),
   ]);
+  invalidateOrganizerReadCache(env.DB);
 }
 
 export async function deleteOrganizerSeries(env: Pick<Env, 'DB'>, ids: number[], actor: string): Promise<number> {
+  invalidateOrganizerReadCache(env.DB);
   const uniqueIds = [...new Set(ids.filter((value) => Number.isSafeInteger(value) && value > 0))];
   if (!uniqueIds.length) throw new Error('请选择要删除的整理系列。');
   const historyAvailable = await hasOrganizerHistorySchema(env.DB);
@@ -3159,6 +3177,7 @@ export async function deleteOrganizerSeries(env: Pick<Env, 'DB'>, ids: number[],
     statements.push(prepareD1BoundStatement(env.DB, `DELETE FROM article_organizer_series WHERE id IN (${placeholders})`, chunk));
   }
   const results = await env.DB.batch(statements);
+  invalidateOrganizerReadCache(env.DB);
   const deleted = deleteIndexes.reduce((sum, index) => sum + Number(results[index].meta.changes ?? 0), 0);
   await env.DB.prepare(`INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at) VALUES('article_organizer_delete',?,'article_organizer','batch',?,?)`).bind(actor, JSON.stringify({ ids: uniqueIds, deleted }), nowIso()).run();
   return deleted;
@@ -3182,7 +3201,7 @@ export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: Organizer
   if (!input.pattern.trim() || input.pattern.length > 200 || input.replacement.length > 200) throw new Error('整理规则内容无效。');
   if (input.verificationStatus && !['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
   if (input.ruleType === 'gameplay_alias' && input.gameplay) {
-    const category = canonicalGameplayName(input.gameplay);
+    const category = organizerRuleCategory(canonicalGameplayName(input.gameplay));
     if (RULE_LIBRARY_CATEGORIES.some(item => item.key === category)) input = { ...input, ruleScope: category };
   }
   const now = nowIso();
@@ -3211,6 +3230,9 @@ export async function setOrganizerRuleEnabled(env: Pick<Env, 'DB'>, id: number, 
 
 export async function upsertOrganizerRuleCatalog(env: Pick<Env, 'DB'>, input: RuleCatalogEntry, actor = 'admin'): Promise<void> {
   if (!input.ruleKey.trim() || !input.categoryKey.trim() || !input.name.trim()) throw new Error('规则库字段不完整。');
+  if (!RULE_LIBRARY_CATEGORIES.some(category => category.key === input.categoryKey.trim())) {
+    throw new Error('该规则类别已停用，请使用现有基础类别或其他已识别玩法。');
+  }
   if (!['fixed', 'annual', 'source_custom'].includes(input.kind)) throw new Error('规则类型无效。');
   if (!['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
   const now = nowIso();
@@ -3236,6 +3258,11 @@ export async function upsertOrganizerRuleCatalog(env: Pick<Env, 'DB'>, input: Ru
 
 export async function setOrganizerRuleCatalogEnabled(env: Pick<Env, 'DB'>, id: number, enabled: boolean, actor = 'admin'): Promise<void> {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('规则库编号无效。');
+  if (enabled) {
+    const row = await env.DB.prepare('SELECT category_key AS categoryKey FROM article_organizer_rule_catalog WHERE id=?')
+      .bind(id).first<{ categoryKey: string }>();
+    if (!row || isOtherIdentifiedGameplay(row.categoryKey)) throw new Error('该规则类别已归入其他已识别玩法，不能重新启用。');
+  }
   const now = nowIso();
   const status = enabled ? 'verified' : 'disabled';
   await mutateOrganizerCatalogRule(env.DB, env.DB.prepare('UPDATE article_organizer_rule_catalog SET is_enabled=?,verification_status=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, status, now, id),
@@ -3268,6 +3295,7 @@ export async function upsertOrganizerRuleValue(env: Pick<Env, 'DB'>, input: {
   const catalog = await env.DB.prepare('SELECT rule_kind AS kind,category_key AS categoryKey FROM article_organizer_rule_catalog WHERE id=?')
     .bind(input.ruleId).first<{ kind: string; categoryKey: string }>();
   if (!catalog) throw new Error('规则目录不存在。');
+  if (isOtherIdentifiedGameplay(catalog.categoryKey)) throw new Error('该历史类别已停用，不能新增号码映射。');
   if (input.verificationStatus === 'verified' && !sourceKey
     && (catalog.kind === 'source_custom' || ['前后肖', '号码段'].includes(catalog.categoryKey))) {
     throw new Error('来源自定义规则必须填写来源标识。');
@@ -3386,9 +3414,10 @@ interface OrganizerCurrentFrequencyRead {
 // Both displays require a source issue header and a committed ledger tied to
 // the current control epoch and exact article content. Legacy records may have
 // no annual key or epoch; the ledger establishes their current identity.
-async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssue: number | undefined, readyOnly = false): Promise<Array<Record<string, unknown>>> {
+async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssue: number | undefined, readyOnly = false, seriesIds?: number[], hiddenIds?: number[]): Promise<Array<Record<string, unknown>>> {
   if (!Number.isSafeInteger(currentIssue) || Number(currentIssue) <= 0) return [];
-  const visibility = visibleOrganizerSeries('s', await hasOrganizerClosureView(env.DB));
+  if (seriesIds && !seriesIds.length) return [];
+  const visibility = adminSeriesVisibility(hiddenIds ?? await hasOrganizerClosureView(env.DB));
   const rows = await env.DB.prepare(`SELECT r.series_id AS seriesId,r.issue_no AS issueNo,r.issue_year AS issueYear,r.pick_text AS pickText,
       r.numbers_json AS numbersJson,s.gameplay,s.sub_play AS subPlay,s.direction,
       substr(a.title,1,512) AS sourceTitle,substr(a.body_text,1,2048) AS sourceBody
@@ -3396,6 +3425,7 @@ async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssu
     JOIN collection_issue_state st ON st.lottery_id=? AND st.status='confirmed' AND st.issue_no=r.issue_no
     JOIN articles a ON a.id=r.article_id AND a.source_id=s.source_id AND a.issue_no=r.issue_no AND a.is_deleted=0
     WHERE ${visibility} AND r.mark='prediction' AND r.issue_no=? AND st.issue_epoch>0 AND length(trim(st.source))>0
+      ${seriesIds ? 'AND s.id IN (SELECT value FROM json_each(?))' : ''}
       AND length(trim(st.open_time))>0
       AND (r.issue_key=CAST(r.issue_no AS TEXT) OR (typeof(r.issue_year)='integer' AND r.issue_year BETWEEN 1900 AND 2200
         AND r.issue_key=printf('%04d-%d',r.issue_year,r.issue_no)))
@@ -3407,7 +3437,7 @@ async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssu
           AND l.status='committed' AND l.column_id=s.column_id AND t.issue_epoch=st.issue_epoch
           AND json_extract(CASE WHEN json_valid(t.payload_json) THEN t.payload_json ELSE '{}' END,'$.currentIssue')=r.issue_no
       ) ${readyOnly ? 'AND s.window_span=10 AND s.real_count=10 AND s.is_ready=1' : ''}
-    ORDER BY s.gameplay,s.sub_play,s.direction,r.series_id`).bind(LOTTERY_ID, currentIssue).all<Record<string, unknown>>();
+    ORDER BY s.gameplay,s.sub_play,s.direction,r.series_id`).bind(LOTTERY_ID, currentIssue, ...(seriesIds ? [JSON.stringify(seriesIds)] : [])).all<Record<string, unknown>>();
   // Check only bounded source text. A source issue header establishes the
   // number, and the committed task establishes the epoch without guessing a year.
   const proven: Array<Record<string, unknown>> = [];
@@ -3428,141 +3458,143 @@ async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssu
   return proven.filter((row) => counts.get(row.seriesId) === 1);
 }
 
-async function readOrganizerCurrentFrequency(env: Pick<Env, 'DB'>, currentIssue: number | undefined, requestedIssue?: number): Promise<OrganizerCurrentFrequencyRead> {
-  return readOrganizerProvenFrequency(env, currentIssue, requestedIssue);
+async function readOrganizerCurrentFrequency(env: Pick<Env, 'DB'>, currentIssue: number | undefined, requestedIssue?: number, hiddenIds?: number[]): Promise<OrganizerCurrentFrequencyRead> {
+  return readOrganizerProvenFrequency(env, currentIssue, requestedIssue, hiddenIds);
 }
 
-export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, search: URLSearchParams): Promise<OrganizerData> {
-  const currentIssue = await readEffectiveCurrentIssue(env);
-  const visibility = visibleOrganizerSeries('s', await hasOrganizerClosureView(env.DB));
+type OrganizerReadEnv = Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>;
+type ReadEntry = { at: number; data: OrganizerData };
+type ReadCache = { entries: Map<string, ReadEntry>; pending: Map<string, Promise<OrganizerData>>; busyUntil: number };
+const organizerReadCaches = new WeakMap<object, ReadCache>();
+
+export class OrganizerReadBusyError extends Error {
+  constructor() { super('article_organizer_read_busy'); }
+}
+
+export function invalidateOrganizerReadCache(db: Env['DB']): void {
+  organizerReadCaches.delete(db);
+  invalidateAdminVisibility(db);
+}
+
+function isOrganizerReadBusy(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /D1 DB is overloaded|too many resources consumed|SQLITE_BUSY|database is locked|D1_ERROR:.*(?:overload|busy)/iu.test(message);
+}
+
+async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchParams): Promise<OrganizerData> {
   const tab = search.get('tab') ?? 'overview';
-  const query = {
-    q: search.get('q') ?? '', sourceId: search.get('sourceId') ?? '', columnId: search.get('columnId') ?? '',
-    completeness: search.get('completeness') ?? '', hits: search.get('hits') ?? '', misses: search.get('misses') ?? '', gaps: search.get('gaps') ?? '',
-    hitRateMin: search.get('hitRateMin') ?? '', hitRateMax: search.get('hitRateMax') ?? '', currentIssue: search.get('currentIssue') ?? '',
-    number: search.get('number') ?? '', seriesId: search.get('seriesId') ?? '',
-    issueNo: search.get('issueNo') ?? '', issueKey: search.get('issueKey') ?? '',
-    ruleId: search.get('ruleId') ?? '', ruleScope: search.get('ruleScope') ?? '', ruleType: search.get('ruleType') ?? '',
-    pattern: search.get('pattern') ?? '', replacement: search.get('replacement') ?? '', gameplay: search.get('gameplay') ?? '',
-    recognitionStatus: search.get('recognitionStatus') ?? '',
-    verificationStatus: search.get('verificationStatus') ?? '', ruleYear: search.get('ruleYear') ?? '',
-    ruleSource: (search.get('ruleSource') ?? '').trim().slice(0, 80), catalogId: search.get('catalogId') ?? '',
+  // A GET must not resolve the external issue API or persist control state.
+  const state = await env.DB.prepare(`SELECT issue_no AS issueNo FROM collection_issue_state
+    WHERE lottery_id=? AND status='confirmed'`).bind(LOTTERY_ID).first<{ issueNo: number }>();
+  const currentIssue = Number.isSafeInteger(state?.issueNo) && Number(state?.issueNo) > 0 ? Number(state?.issueNo) : undefined;
+  const query = Object.fromEntries([
+    'q','sourceId','columnId','completeness','hits','misses','gaps','hitRateMin','hitRateMax','currentIssue',
+    'number','seriesId','issueNo','issueKey','ruleId','ruleScope','ruleType','pattern','replacement','gameplay',
+    'recognitionStatus','verificationStatus','ruleYear','ruleSource','catalogId',
+  ].map(key => [key, search.get(key) ?? ''])) as NonNullable<OrganizerData['query']>;
+  const data: OrganizerData = {
+    currentIssue, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
+    automaticEnabled: false, scopeStats: buildOrganizerScopeStats([], []), query,
   };
-  const seriesWhere: string[] = [visibility];
-  const seriesBinds: unknown[] = [];
-  if (query.q) { seriesWhere.push('(s.gameplay LIKE ? OR s.normalized_title LIKE ?)'); seriesBinds.push(`%${query.q}%`, `%${query.q}%`); }
-  if (query.sourceId) { seriesWhere.push('s.source_id=?'); seriesBinds.push(query.sourceId); }
-  if (query.columnId) { seriesWhere.push('s.column_id=?'); seriesBinds.push(query.columnId); }
-  if (query.seriesId) { seriesWhere.push('s.id=?'); seriesBinds.push(query.seriesId); }
-  if (query.completeness === 'complete') seriesWhere.push('s.real_count=10 AND s.window_span=10');
-  if (query.completeness === 'window') seriesWhere.push('s.window_span=10');
-  if (query.completeness === 'incomplete') seriesWhere.push('s.real_count<10');
-  if (query.completeness === 'gaps') seriesWhere.push('COALESCE(rs.gapCount,0)>0');
-  if (query.hits !== '') { seriesWhere.push('COALESCE(rs.hitCount,0)=?'); seriesBinds.push(query.hits); }
-  if (query.misses !== '') { seriesWhere.push('COALESCE(rs.missCount,0)=?'); seriesBinds.push(query.misses); }
-  if (query.gaps !== '') { seriesWhere.push('COALESCE(rs.gapCount,0)=?'); seriesBinds.push(query.gaps); }
-  if (query.hitRateMin !== '') { seriesWhere.push('CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN NULL ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END>=?'); seriesBinds.push(query.hitRateMin); }
-  if (query.hitRateMax !== '') { seriesWhere.push('CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN NULL ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END<=?'); seriesBinds.push(query.hitRateMax); }
-  if (query.currentIssue) { seriesWhere.push("EXISTS (SELECT 1 FROM article_organizer_records cr WHERE cr.series_id=s.id AND cr.issue_no=? AND cr.mark='prediction')"); seriesBinds.push(query.currentIssue); }
-  if (query.recognitionStatus === 'recognized') seriesWhere.push("s.recognition_status='recognized'");
-  if (query.recognitionStatus === 'pending') seriesWhere.push("s.recognition_status='pending_review'");
-  if (query.recognitionStatus === 'pending_rule') seriesWhere.push("s.recognition_status='pending_review' AND s.reason LIKE '%规则%'");
-  if (query.recognitionStatus === 'unknown') seriesWhere.push("s.gameplay='待识别'");
-  if (query.recognitionStatus === 'conflict') seriesWhere.push("s.recognition_status='conflict'");
-  // The organizer page used to read every record, snapshot and frequency row
-  // for every tab.  Keep the overview's precomputed series stats, but only
-  // load the expensive detail datasets on the tab that renders them.
-  const needsSeriesStats = tab === 'overview' || tab === 'titles' || query.hits !== '' || query.misses !== '' || query.gaps !== '' || query.hitRateMin !== '' || query.hitRateMax !== '' || query.completeness === 'gaps';
-  const seriesStatsFields = needsSeriesStats
-    ? 'COALESCE(rs.hitCount,0) AS hitCount,COALESCE(rs.missCount,0) AS missCount,COALESCE(rs.gapCount,0) AS historyGapCount,CASE WHEN COALESCE(rs.hitCount,0)+COALESCE(rs.missCount,0)=0 THEN NULL ELSE 100.0*rs.hitCount/(rs.hitCount+rs.missCount) END AS hitRate'
-    : '0 AS hitCount,0 AS missCount,0 AS historyGapCount,0 AS hitRate';
-  const seriesStatsJoin = needsSeriesStats
-    ? `LEFT JOIN (SELECT series_id,SUM(CASE WHEN verification_status='verified_hit' THEN 1 ELSE 0 END) AS hitCount,SUM(CASE WHEN verification_status='verified_miss' THEN 1 ELSE 0 END) AS missCount,SUM(CASE WHEN mark='missing' THEN 1 ELSE 0 END) AS gapCount FROM article_organizer_records GROUP BY series_id) rs ON rs.series_id=s.id AND s.recognition_status<>'conflict'`
-    : '';
-  const seriesSql = `SELECT s.id,s.source_id AS sourceId,s.column_id AS columnId,src.name AS sourceName,c.name AS columnName,s.current_article_id AS currentArticleId,s.raw_article_deleted AS rawArticleDeleted,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,s.recognition_status AS recognitionStatus,s.reason,s.window_span AS windowSpan,s.real_count AS realCount,s.gap_count AS gapCount,s.is_ready AS isReady,s.frequency_json AS frequencyJson,${seriesStatsFields}
-    FROM article_organizer_series s
-    JOIN sources src ON src.id=s.source_id
-    JOIN source_columns c ON c.id=s.column_id
-    ${seriesStatsJoin}
-    ${seriesWhere.length ? `WHERE ${seriesWhere.join(' AND ')}` : ''}
-    ORDER BY s.is_ready DESC,s.updated_at DESC`;
-  const shouldReadRecords = tab === 'records' || tab === 'history';
-  const shouldReadCurrentPredictions = tab === 'overview' || tab === 'titles' || tab === 'frequency';
-  // A target without a proven annual identity remains pending.
-  const requestedFrequencyIssue = query.issueNo ? Number(query.issueNo) : undefined;
-  const frequencyRead = tab === 'frequency' ? await readOrganizerCurrentFrequency(env, currentIssue, requestedFrequencyIssue) : { rows: [] as Array<Record<string, unknown>> };
-  const predictionsIssue = tab === 'frequency' ? frequencyRead.issueNo : currentIssue;
+  const page = organizerPage(search);
+  const needsVisibility = ['overview','titles','records','history','backfill','evidence','frequency'].includes(tab);
+  const hasClosure = needsVisibility && await hasOrganizerClosureView(env.DB);
+  const hiddenIds = needsVisibility ? await readAdminVisibility(env, hasClosure) : [];
+  if (tab === 'titles') {
+    data.series = await readAdminSeriesPage(env, search, hiddenIds, page);
+    data.pagination = page;
+    data.currentPredictions = await readOrganizerCurrentPredictions(env, currentIssue, false, data.series.map(row => Number(row.id)), hiddenIds);
+  } else if (tab === 'overview') {
+    data.scopeStats = await readAdminScope(env, hiddenIds) as unknown as OrganizerScopeStats;
+  } else if (tab === 'records' || tab === 'history' || tab === 'backfill') {
+    data.records = await readAdminRecordPage(env, search, hiddenIds, page, tab);
+    data.pagination = page;
+  } else if (tab === 'evidence') {
+    data.evidence = await readAdminEvidencePage(env, search, hiddenIds, page);
+    data.pagination = page;
+  } else if (tab === 'frequency') {
+    const requested = query.issueNo ? Number(query.issueNo) : undefined;
+    const result = await readOrganizerCurrentFrequency(env, currentIssue, requested, hiddenIds);
+    data.frequencyIssue = result.issueNo;
+    data.currentFrequency = result.currentFrequency;
+    data.frequency = result.rows;
+    data.series = await readAdminSeriesMetadata(env, (result.currentFrequency?.series ?? []).map(row => row.seriesId));
+    data.currentPredictions = (result.currentFrequency?.series ?? []).map(row => ({
+      seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
+      gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction,
+    }));
+  } else if (tab === 'rules') {
+    data.ruleYearControl = await readOrganizerRuleYearControl(env);
+    const year = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear) ? Number(query.ruleYear) : data.ruleYearControl.currentYear;
+    query.ruleSource = (query.ruleSource ?? '').trim().slice(0, 80);
+    const catalog = await readOrganizerRuleCatalog(env, year, query.ruleSource || undefined, true);
+    data.ruleCatalog = catalog.catalog;
+    data.numberAttributes = catalog.numberAttributes;
+    data.numberAttributeProvenance = catalog.provenance;
+    data.ruleSources = (await env.DB.prepare('SELECT source_key AS sourceKey,name FROM sources ORDER BY name,source_key').all<{ sourceKey: string; name: string }>()).results
+      .map(row => ({ key: row.sourceKey, name: row.name }));
+    const rules = await env.DB.prepare(`SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,
+      pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt
+      FROM article_organizer_rules ORDER BY rule_scope,rule_type,sort_order,id`).all<Record<string, unknown>>();
+    data.rules = rules.results ?? [];
+  } else if (tab === 'settings') {
+    data.automaticEnabled = await getOrganizerAutomaticSetting(env);
+  }
+  if (tab === 'overview' || tab === 'settings') {
+    data.lastRun = await env.DB.prepare(`SELECT run_id AS runId,mode,status,current_issue AS currentIssue,article_count AS articleCount,
+      series_count AS seriesCount,error,started_at AS startedAt,finished_at AS finishedAt,change_summary_json AS changeSummary,
+      rows_read AS rowsRead,rows_written AS rowsWritten,query_count AS queryCount,duration_ms AS durationMs
+      FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1`).first<Record<string, unknown>>();
+  }
+  if (['titles','records','history','backfill'].includes(tab)) {
+    // Column names are configuration, not a DISTINCT join over all series.
+    const columns = await env.DB.prepare('SELECT id,name FROM source_columns ORDER BY name,id').all<Record<string, unknown>>();
+    data.availableColumns = (columns.results ?? []).map(row => ({ id: Number(row.id), name: String(row.name ?? '') }));
+  }
+  return data;
+}
 
-  const [lastRun, series, records, rules, automaticEnabled, currentPredictions, availableColumns] = await Promise.all([
-    env.DB.prepare('SELECT run_id AS runId,mode,status,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,error,started_at AS startedAt,finished_at AS finishedAt,change_summary_json AS changeSummary,rows_read AS rowsRead,rows_written AS rowsWritten,query_count AS queryCount,duration_ms AS durationMs FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1').first<Record<string, unknown>>(),
-    env.DB.prepare(seriesSql).bind(...seriesBinds).all<Record<string, unknown>>(),
-    shouldReadRecords ? (async () => {
-      const base = `SELECT r.id,r.series_id AS seriesId,r.issue_no AS issueNo,r.issue_key AS issueKey,r.issue_epoch AS issueEpoch,r.issue_year AS issueYear,r.mark,r.missing_kind AS missingKind,r.pick_text AS pickText,r.numbers_json AS numbersJson,r.source_label AS sourceLabel,r.verification_status AS verificationStatus,r.verified_hit_count AS verifiedHitCount,s.normalized_title AS title,s.gameplay,s.sub_play AS subPlay,s.direction,c.name AS columnName,src.name AS sourceName`;
-      const joins = ` FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id JOIN sources src ON src.id=s.source_id JOIN source_columns c ON c.id=s.column_id`;
-      const recordWhere: string[] = [visibility];
-      const recordBinds: unknown[] = [];
-      if (query.seriesId) { recordWhere.push('s.id=?'); recordBinds.push(query.seriesId); }
-      if (query.number) { recordWhere.push('EXISTS (SELECT 1 FROM json_each(r.numbers_json) n WHERE CAST(n.value AS INTEGER)=?)'); recordBinds.push(query.number); }
-      if (query.issueNo) {
-        recordWhere.push('r.issue_no=?'); recordBinds.push(query.issueNo);
-        if (query.number) recordWhere.push("r.mark='prediction'");
+export async function getArticleOrganizerData(env: OrganizerReadEnv, search: URLSearchParams, readEnv: OrganizerReadEnv = env): Promise<OrganizerData> {
+  let cache = organizerReadCaches.get(env.DB);
+  if (!cache) {
+    cache = { entries: new Map(), pending: new Map(), busyUntil: 0 };
+    organizerReadCaches.set(env.DB, cache);
+  }
+  const key = search.toString();
+  const now = Date.now();
+  const previous = cache.entries.get(key);
+  if (previous && now - previous.at < 2_000) return { ...previous.data, readCache: { stale: false, updatedAt: new Date(previous.at).toISOString() } };
+  const stale = () => previous && Date.now() - previous.at < 60_000
+    ? { ...previous.data, readCache: { stale: true, updatedAt: new Date(previous.at).toISOString() } } : undefined;
+  if (now < cache.busyUntil) {
+    const fallback = stale();
+    if (fallback) return fallback;
+    throw new OrganizerReadBusyError();
+  }
+  const pending = cache.pending.get(key);
+  if (pending) return pending;
+  const work = (async () => {
+    try {
+      let data: OrganizerData;
+      try { data = await loadOrganizerAdminPage(readEnv, search); }
+      catch (error) {
+        if (!isOrganizerReadBusy(error)) throw error;
+        // One bounded retry. Subsequent requests share a short cooldown.
+        await new Promise(resolve => setTimeout(resolve, 300 + Math.floor(Math.random() * 200)));
+        data = await loadOrganizerAdminPage(readEnv, search);
       }
-      if (query.issueKey) { recordWhere.push('r.issue_key=?'); recordBinds.push(query.issueKey); }
-      if (query.completeness === 'complete') recordWhere.push('s.real_count=10 AND s.window_span=10 AND s.is_ready=1 AND s.gap_count=0');
-      const where = `${recordWhere.length ? ` WHERE ${recordWhere.join(' AND ')}` : ''} ORDER BY r.issue_key DESC,r.id DESC`;
-      if (await hasOrganizerHistorySchema(env.DB)) {
-        const result = await env.DB.prepare(`${base},snap.body_fragment AS snapshotBodyFragment,
-          CASE WHEN snap.id IS NOT NULL AND (snap.raw_article_deleted=1 OR snap_raw.id IS NULL OR snap_raw.is_deleted=1) THEN 1 ELSE 0 END AS snapshotRawArticleDeleted,
-          chk.check_status AS drawCheckStatus,chk.hit_count AS drawCheckHitCount,chk.expected_hit_count AS drawCheckExpectedHitCount,
-          chk.collection_timing AS drawCheckTiming,chk.source_unverified AS drawCheckSourceUnverified${joins}
-          LEFT JOIN article_organizer_evidence_snapshots snap ON snap.record_id=r.id AND snap.id=(SELECT latest.id FROM article_organizer_evidence_snapshots latest WHERE latest.record_id=r.id ORDER BY latest.captured_at DESC,latest.id DESC LIMIT 1)
-          LEFT JOIN articles snap_raw ON snap_raw.id=snap.article_id
-          LEFT JOIN article_organizer_draw_check_current chk ON chk.record_id=r.id${where}`).bind(...recordBinds).all<Record<string, unknown>>();
-        if ((query.seriesId || (query.number && query.issueNo)) && result.results?.length) {
-          const ids = JSON.stringify(result.results.map((row) => Number(row.id)));
-          const evidence = await env.DB.prepare(`SELECT snap.record_id AS recordId,snap.article_id AS articleId,snap.evidence_hash AS evidenceHash,
-            snap.body_fragment AS bodyFragment,CASE WHEN snap.raw_article_deleted=1 OR a.id IS NULL OR a.is_deleted=1 THEN 1 ELSE 0 END AS rawArticleDeleted
-            FROM article_organizer_evidence_snapshots snap LEFT JOIN articles a ON a.id=snap.article_id
-            WHERE snap.record_id IN (SELECT value FROM json_each(?)) ORDER BY snap.captured_at DESC,snap.id DESC`).bind(ids).all<Record<string, unknown>>();
-          const byRecord = new Map<number, Record<string, unknown>[]>();
-          for (const item of evidence.results ?? []) {
-            const id = Number(item.recordId);
-            byRecord.set(id, [...(byRecord.get(id) ?? []), item]);
-          }
-          return { ...result, results: result.results.map((row) => ({ ...row, evidence: byRecord.get(Number(row.id)) ?? [] })) };
-        }
-        return result;
-      }
-      return await env.DB.prepare(`${base}${joins}${where}`).bind(...recordBinds).all<Record<string, unknown>>();
-    })() : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
-    (async () => {
-      try { return await env.DB.prepare('SELECT id,rule_type AS ruleType,rule_scope AS ruleScope,verification_status AS verificationStatus,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_scope,rule_type,sort_order,id').all<Record<string, unknown>>(); }
-      catch { return await env.DB.prepare('SELECT id,rule_type AS ruleType,pattern,replacement,gameplay,is_enabled AS isEnabled,sort_order AS sortOrder,updated_at AS updatedAt FROM article_organizer_rules ORDER BY rule_type,sort_order,id').all<Record<string, unknown>>(); }
-    })(),
-    getOrganizerAutomaticSetting(env),
-    tab === 'frequency' && frequencyRead.currentFrequency
-      ? Promise.resolve({ results: frequencyRead.currentFrequency.series.map(row => ({
-        seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
-        gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction,
-      })) })
-      : shouldReadCurrentPredictions
-      ? readOrganizerCurrentPredictions(env, predictionsIssue, tab === 'frequency').then((results) => ({ results }))
-
-      : Promise.resolve({ results: [] as Array<Record<string, unknown>> }),
-    env.DB.prepare(`SELECT DISTINCT c.id,c.name FROM source_columns c JOIN article_organizer_series s ON s.column_id=c.id WHERE ${visibility} ORDER BY c.name,c.id`).all<Record<string, unknown>>(),
-  ]);
-  const ruleYearControl = tab === 'rules' ? await readOrganizerRuleYearControl(env) : undefined;
-  const selectedRuleYear = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear)
-    ? Number(query.ruleYear)
-    : ruleYearControl?.currentYear;
-  const ruleCatalogRead = tab === 'rules'
-    ? await readOrganizerRuleCatalog(env, selectedRuleYear, query.ruleSource || undefined, true)
-    : { catalog: [], entries: [], numberAttributes: [], activeYear: LOTTERY_MANAGER_2026_REFERENCE.year };
-  const ruleSources = tab === 'rules'
-    ? (await env.DB.prepare('SELECT source_key AS sourceKey,name FROM sources ORDER BY name,source_key').all<{ sourceKey: string; name: string }>()).results
-      .map(row => ({ key: row.sourceKey, name: row.name }))
-    : [];
-  const seriesRows = series.results ?? [];
-  const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue || query.recognitionStatus);
-  return { currentIssue, frequencyIssue: frequencyRead.issueNo, currentFrequency: frequencyRead.currentFrequency, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequencyRead.rows, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, numberAttributeProvenance: 'provenance' in ruleCatalogRead ? ruleCatalogRead.provenance : undefined, ruleSources, ruleYearControl, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
+      const at = Date.now();
+      if (cache!.entries.size >= 64) cache!.entries.delete(cache!.entries.keys().next().value!);
+      cache!.entries.set(key, { at, data });
+      return data;
+    } catch (error) {
+      if (!isOrganizerReadBusy(error)) throw error;
+      cache!.busyUntil = Date.now() + 10_000;
+      const fallback = stale();
+      if (fallback) return fallback;
+      throw new OrganizerReadBusyError();
+    } finally { cache!.pending.delete(key); }
+  })();
+  cache.pending.set(key, work);
+  return work;
 }

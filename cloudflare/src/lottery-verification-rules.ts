@@ -1,6 +1,7 @@
 import { canonicalGameplayName, LOTTERY_MANAGER_2026_REFERENCE, type NumberAttributeRow, type RuleCatalogEntry, type RuleEffectiveContext } from './article-organizer-rule-library';
 import type { CollectionTiming, DrawScope, PredictionRecord, VerificationPlayRule, VerificationTimingEvidence } from './lottery-verification-model';
 import { ORGANIZER_PLAY_DEFINITIONS, ORGANIZER_COMBINATION_THRESHOLDS, organizerExplicitDrawScopes } from './organizer-play-policy';
+import { isOtherIdentifiedGameplay } from './organizer-rule-category';
 
 /** Bump when scope, timing, or verification policy changes. */
 export const VERIFICATION_POLICY_VERSION = 'verification-policy-v2';
@@ -18,6 +19,7 @@ const SIMPLE_PLAYS = new Set(ORGANIZER_PLAY_DEFINITIONS
 /** Resolve only explicitly stated scopes. Selection count alone cannot establish a draw scope. */
 export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
   if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
+  if (isOtherIdentifiedGameplay(canonicalGameplayName(input.gameplay)) || input.gameplay === '其他') return undefined;
   const text = [input.sourceLabel, input.subPlay, input.gameplay].map(value => value.trim()).filter(Boolean).join(' / ');
   if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
   const scopes: DrawScope[] = organizerExplicitDrawScopes(text);

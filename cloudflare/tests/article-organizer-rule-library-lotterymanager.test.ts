@@ -35,11 +35,11 @@ describe('LotteryManager 2026 rule-library contract', () => {
     expect(buildNumberAttributeRows([disabled], 2026)[0].statuses.波色).toBe('pending_review');
   });
 
-  it('does not let an unscoped source-defined category bypass the source gate', () => {
+  it('does not expose retired source-defined categories as number attributes', () => {
     const entry = value({ categoryKey: '号码段', name: '01至09段' });
     const rows = buildNumberAttributeRows([entry], 2026);
-    expect(rows[0].values.号码段).toBe('待核验');
-    expect(rows[0].statuses.号码段).toBe('pending_review');
+    expect(rows[0].values.号码段).toBeUndefined();
+    expect(rows[0].statuses.号码段).toBeUndefined();
   });
 
   it('canonicalizes NumberAttributes 合单/合双 without changing the internal fixed-rule API', () => {

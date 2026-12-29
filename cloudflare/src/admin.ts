@@ -16,11 +16,13 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, organizeArticles, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
 import { executeOrganizerClosureMerge, planOrganizerClosureMerge, reviewOrganizerClosureCandidates, rollbackOrganizerClosureMerge } from './organizer-closure-merge';
 import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
+import { trackOrganizerPageUsage } from './organizer-page-usage';
+import { importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValues, type HistoricalFiveElementsYear, type HistoricalFiveElementsValue } from './historical-five-elements-import';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
@@ -32,7 +34,7 @@ import { consumeDrawRecheckQueue } from './draw-recheck-queue';
 import { runDrawRecheckResumeBatch } from './draw-recheck-resume';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, filterOrganizerSeriesStatistics, organizerStatisticFilters, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
+  articleOrganizerContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -517,6 +519,7 @@ async function collectionPageMutation(request: Request, env: Env, path: string, 
 }
 
 export async function handleAdminPage(request: Request, env: Env, url: URL): Promise<Response> {
+  let organizerPageUsage: ReturnType<typeof trackOrganizerPageUsage>['usage'] | undefined;
   const path = url.pathname.replace(/\/$/, '');
   const origin = trustedAdminOrigin(request, env);
   if (!origin) return errorResponse('后台访问地址无效。', 403);
@@ -693,7 +696,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
@@ -753,6 +756,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         }
         return redirect('/admin/article-organizer?tab=rules&ruleCatalog=saved');
       }
+      if (path === '/admin/article-organizer/five-elements-import') {
+        const year = Number(form.get('year'));
+        if (year !== 2026 && year !== 2027) return errorResponse('不支持的历史五行年度。', 400);
+        await importHistoricalFiveElementsCandidates(env, { year, confirmation: form.get('confirmation') ?? '', actor: session.username });
+        return redirect(`/admin/article-organizer?tab=rules&ruleYear=${year}&fiveImported=1`);
+      }
       if (path === '/admin/article-organizer/rule-value') {
         const status = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
         const numeric = (name: string): number | undefined => { const value = Number(form.get(name) ?? ''); return Number.isSafeInteger(value) && value > 0 ? value : undefined; };
@@ -762,7 +771,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
           sourceKey: form.get('sourceKey') ?? undefined,
           verificationStatus: status, sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
         });
-        return redirect('/admin/article-organizer?tab=rules&ruleValue=saved');
+        const year = numeric('year');
+        return redirect('/admin/article-organizer?tab=rules&ruleValue=saved' + (year ? `&ruleYear=${year}` : ''));
       }
       if (path === '/admin/article-organizer/rule-year') {
         const action = form.get('action') ?? 'switch';
@@ -1016,32 +1026,37 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     }
     case '/admin/article-organizer': {
       let data: OrganizerData;
+      let fiveValues: HistoricalFiveElementsValue[] = [];
       try {
         const tab = url.searchParams.get('tab') ?? 'overview';
         const readParams = new URLSearchParams(url.searchParams);
-        if (tab === 'backfill') readParams.set('tab', 'history');
-        if (tab === 'overview' || tab === 'titles') {
-          for (const key of organizerStatisticFilters) readParams.delete(key);
+        const tracker = trackOrganizerPageUsage(env.DB);
+        organizerPageUsage = tracker.usage;
+        const readEnv = { ...env, DB: tracker.db };
+        data = await getArticleOrganizerData(env, readParams, readEnv);
+        const fiveYear = Number(data.query?.ruleYear || data.ruleYearControl?.currentYear);
+        if (tab === 'rules' && (fiveYear === 2026 || fiveYear === 2027)) {
+          fiveValues = await readHistoricalFiveElementsValues(readEnv, fiveYear as HistoricalFiveElementsYear);
         }
-        data = await getArticleOrganizerData(env, readParams);
-        if (tab === 'history' || tab === 'records') data.records = await attachAdminDrawEvidence(env, data.records);
-        if ((tab === 'overview' || tab === 'titles') && data.query) {
-          data.series = filterOrganizerSeriesStatistics(data.series, url.searchParams);
-          for (const key of organizerStatisticFilters) data.query[key] = url.searchParams.get(key) ?? '';
-        }
+        if ((tab === 'history' || tab === 'records') && !data.readCache) data.records = await attachAdminDrawEvidence(readEnv, data.records);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         console.error('article_organizer_page_failed', error);
+        if (message === 'article_organizer_read_busy') {
+          return errorResponse('数据库繁忙，文章整理资料暂时无法读取。请稍后重试，现有资料未被修改。', 503);
+        }
         return errorResponse(`文章整理读取失败：${message}`, 503);
       }
-      const notice = url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
+      const notice = url.searchParams.get('fiveImported') === '1' ? '历史五行候选已导入为待核验，未启用。'
+        : url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
         : url.searchParams.has('deleted') ? `已物理删除 ${Number(url.searchParams.get('deleted') ?? 0)} 个整理系列，原始文章没有修改。`
         : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'
         : url.searchParams.get('rule') === 'saved' ? '整理规则已保存，下次整理时生效。'
         : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
         : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}`
         : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：累计尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
-      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams);
+      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams, fiveValues);
+      if (organizerPageUsage) content += `<section class="panel"><h2>本次页面 D1 消耗</h2><p>读取 ${organizerPageUsage.rowsRead} 行，写入 ${organizerPageUsage.rowsWritten} 行，SQL ${organizerPageUsage.statements} 次。仅统计文章整理页面查询，不含登录验证。${organizerPageUsage.incomplete ? '部分查询缺少用量元数据。' : ''}</p></section>`;
       break;
     }
     case '/admin/articles': {
@@ -1092,7 +1107,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       break;
     }
   }
-  return adminPage(page, session, env.SCHEDULED_JOBS_ENABLED === 'true', date, content, csrf);
+  const response = adminPage(page, session, env.SCHEDULED_JOBS_ENABLED === 'true', date, content, csrf);
+  if (!organizerPageUsage) return response;
+  const { rowsRead, rowsWritten, statements, incomplete } = organizerPageUsage;
+  const headers = new Headers(response.headers);
+  headers.append('Server-Timing', `organizer-d1;desc="rows_read=${rowsRead} rows_written=${rowsWritten} sql=${statements} complete=${!incomplete}"`);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 
 export async function handleAdminApi(request: Request, env: Env, path: string): Promise<Response> {
@@ -1197,6 +1217,7 @@ export async function handleAdminApi(request: Request, env: Env, path: string): 
           result = await executeOrganizerClosureMerge(tracker.db, { ...pair, planHash: body.planHash });
         }
       }
+      if (body.action === 'execute' || body.action === 'rollback') invalidateOrganizerReadCache(env.DB);
       status = 'completed';
       return jsonResponse({ result, usage: { ...summarizeD1Usage(tracker.results), calls: tracker.calls } }, 200, { 'cache-control': 'private, no-store' });
     } catch (error) {

@@ -1,5 +1,7 @@
 import { LOTTERY_ID, type Env } from './domain';
 import { visibleOrganizerSeries } from './organizer-closure-visibility';
+import { adminSeriesVisibility } from './organizer-admin-queries';
+import { OTHER_IDENTIFIED_GAMEPLAYS } from './organizer-rule-category';
 import {
   buildCurrentNumberFrequency,
   type CurrentFrequencyEvidence,
@@ -25,6 +27,7 @@ interface ControlState {
 type SqlRow = Record<string, unknown>;
 const positive = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+const supportedGameplay = `s.gameplay NOT IN (${OTHER_IDENTIFIED_GAMEPLAYS.map(value => `'${value}'`).join(',')},'其他')`;
 
 // Collection and archive dates cannot establish the year of a source issue.
 function headerYears(title: string, body: string, issue: number): { found: boolean; years: Set<number> } {
@@ -106,7 +109,7 @@ function evidenceFrom(row: SqlRow): CurrentFrequencyEvidence | undefined {
  * and an earlier proven task epoch. Epochs are never inferred by subtraction.
  */
 export async function readOrganizerProvenFrequency(
-  env: Pick<Env, 'DB'>, currentIssue: number | undefined, requestedIssue?: number,
+  env: Pick<Env, 'DB'>, currentIssue: number | undefined, requestedIssue?: number, hiddenIds?: number[],
 ): Promise<OrganizerProvenFrequencyRead> {
   if (!positive(currentIssue)) return emptyRead();
   const first = Math.max(1, currentIssue - 9);
@@ -122,7 +125,7 @@ export async function readOrganizerProvenFrequency(
   const controlEpoch = state.issueEpoch;
   const controlIssue = currentIssue;
   const confirmedYear = year;
-  const visibility = visibleOrganizerSeries('s', Number(state.hasClosure) === 1);
+  const visibility = hiddenIds ? adminSeriesVisibility(hiddenIds) : visibleOrganizerSeries('s', Number(state.hasClosure) === 1);
 
   async function readIssue(issueNo: number): Promise<OrganizerProvenFrequencyRead | undefined> {
   const result = await env.DB.prepare(`SELECT DISTINCT
@@ -150,7 +153,7 @@ export async function readOrganizerProvenFrequency(
       AND e.raw_article_deleted=0 AND (e.issue_year IS NULL OR e.issue_year=r.issue_year OR r.issue_year IS NULL)
       AND (e.issue_epoch IS NULL OR e.issue_epoch=t.issue_epoch)
     WHERE ${visibility} AND r.issue_no=? AND r.mark IN ('prediction','conflict')
-      AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized'
+      AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized' AND ${supportedGameplay}
       AND t.issue_epoch BETWEEN 1 AND ? AND (r.issue_epoch IS NULL OR r.issue_epoch=t.issue_epoch)
     ORDER BY r.issue_no DESC,s.id,r.id,e.id`)
     .bind(issueNo, controlEpoch).all<SqlRow>();
@@ -216,7 +219,7 @@ export async function readOrganizerProvenFrequency(
     FROM article_organizer_records r INDEXED BY idx_article_organizer_records_no_year
     JOIN article_organizer_series s ON s.id=r.series_id
     WHERE ${visibility} AND r.issue_no BETWEEN ? AND ? AND r.mark IN ('prediction','conflict')
-      AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized'
+      AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized' AND ${supportedGameplay}
     ORDER BY r.issue_no DESC LIMIT 9`).bind(first, currentIssue - 1).all<{ issueNo: number }>();
   for (const candidate of candidates.results ?? []) {
     if (!positive(candidate.issueNo) || candidate.issueNo < first || candidate.issueNo >= currentIssue) continue;
