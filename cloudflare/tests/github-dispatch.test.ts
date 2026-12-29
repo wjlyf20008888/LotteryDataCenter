@@ -35,7 +35,7 @@ describe('GitHub Actions dispatch boundary', () => {
       DYNAMIC_SCHEDULER_ENABLED: 'true',
       GITHUB_ACTIONS_DISPATCH_ENABLED: 'true',
       GITHUB_API_BASE_URL: 'https://api.github.test',
-      GITHUB_OWNER: 'liming12345688',
+      GITHUB_OWNER: 'wjlyf20008888',
       GITHUB_REPO: 'LotteryDataCenter',
       GITHUB_WORKFLOW_ID: 'collector.yml',
       GITHUB_WORKFLOW_REF: 'main',
@@ -63,7 +63,7 @@ describe('GitHub Actions dispatch boundary', () => {
         expect(body.repositories).toEqual(['LotteryDataCenter']);
         return installationTokenResponse();
       }
-      expect(url).toContain('/repos/liming12345688/LotteryDataCenter/actions/workflows/collector.yml/dispatches');
+      expect(url).toContain('/repos/wjlyf20008888/LotteryDataCenter/actions/workflows/collector.yml/dispatches');
       expect(new Headers(init?.headers).get('authorization')).toBe('Bearer local-installation-token');
       const body = JSON.parse(String(init?.body)) as { ref: string; inputs: { dispatchKey: string; maxTasks: string } };
       expect(body.ref).toBe('main');

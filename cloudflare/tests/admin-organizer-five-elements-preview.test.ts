@@ -25,8 +25,8 @@ describe('historical five elements preview', () => {
     const html = articleOrganizerContent(fixture(String(year)), 'csrf', 'rules');
     const section = preview(html);
     const reference = getHistoricalNaYinCandidate(year);
-    expect(section).toContain(`${year} 年历史候选，待核验`);
-    expect(section).toContain('不参与正式核对和号码派生');
+    expect(section).toContain(`${year} 年历史候选仅供参考`);
+    expect(section).toContain('启用年度可在五行规则中选择');
     expect(section).toContain('action="/admin/article-organizer/five-elements-import"');
     expect(section).toContain(`value="IMPORT_HISTORICAL_FIVE_ELEMENTS_${year}" required`);
     expect(section).toContain('name="csrf"');
