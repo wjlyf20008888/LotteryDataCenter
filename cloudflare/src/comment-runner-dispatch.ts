@@ -29,7 +29,7 @@ export async function dispatchCommentRunner(env: Env, sourceId: number, columnId
   let response: Response;
   try {
     response = await fetchImpl(`${config.apiUrl}/repos/${config.owner}/${config.repo}/actions/workflows/${workflow}/dispatches`, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+      method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(15000),
       headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'x-github-api-version': '2022-11-28', 'user-agent': 'LotteryDataCenter-Preview' },
       body: JSON.stringify({ ref: config.ref, inputs: { sourceId: String(sourceId), columnId: String(columnId), requestId } }),
     });
@@ -46,7 +46,7 @@ export async function getCommentRunnerStatus(env: Env, requestId: string, fetchI
   if (!config || config.owner !== 'wjlyf20008888' || config.repo !== 'LotteryDataCenter' || config.ref !== 'main') throw new Error('comment_runner_github_configuration');
   const token = await getGitHubInstallationToken(appEnv, fetchImpl);
   const response = await fetchImpl(`${config.apiUrl}/repos/${config.owner}/${config.repo}/actions/workflows/${workflow}/runs?event=workflow_dispatch&branch=main&per_page=30`, {
-    redirect: 'error', signal: AbortSignal.timeout(15000),
+    redirect: 'manual', signal: AbortSignal.timeout(15000),
     headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'LotteryDataCenter-Preview' },
   });
   if (!response.ok) throw new Error(`comment_runner_status_http_${response.status}`);

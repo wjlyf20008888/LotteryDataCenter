@@ -4,6 +4,7 @@ import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, 
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
 import { commentRunnerScheduleStatus } from './comment-runner-schedule';
+import { commentRunnerAdminScript } from './comment-runner-admin-script';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
@@ -360,48 +361,7 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
   const plan = commentRunnerScheduleStatus(new Date());
   const autoText = commentControl.effective ? '评论自动调度已开启；手动采集通过 GitHub Actions。' : '评论自动调度已关闭；管理员仍可通过 GitHub Actions 手动采集。';
   const commentControlPanel = `<section class="panel"><h2>评论自动调度</h2><p class="muted">自动执行方式：${data.runnerActive ? 'GitHub Actions Runner' : 'Worker（Runner 待真实验收及启用）'}。计划间隔：${plan.intervalMinutes}分钟；下次计划：${escapeHtml(formatBeijingDateTime(plan.nextPlannedUtc))}（北京时间）。实际启动可能受 GitHub 排队影响。</p><p class="muted">这是评论唯一的自动调度开关。文章/图片总调度、GitHub 分发和 Collector 授权不会控制评论；手动采集也不受此开关影响。${commentControl.lastError ? `当前结果：${escapeHtml(commentControl.lastResult)}；${escapeHtml(commentControl.lastError)}` : ''}</p><form class="inline-form" method="post" action="/admin/schedule/comment-control"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="enabled" value="${commentControl.enabled ? '0' : '1'}"><button type="submit">${commentControl.enabled ? '关闭评论自动调度' : '开启评论自动调度'}</button><span class="muted">当前：${commentControl.effective ? '已生效' : commentControl.enabled ? '受环境门禁阻断' : '已关闭'}</span></form></section>`;
-  const syncScript = `<script>
-(() => {
-  const form = document.getElementById('comment-sync-form');
-  const button = form && form.querySelector('button[type="submit"]');
-  const progress = document.getElementById('comment-sync-progress');
-  if (!form || !button || !progress) return;
-  form.addEventListener('submit', async (event) => {
-    event.preventDefault();
-    button.disabled = true;
-    const csrf = form.querySelector('input[name="csrf"]').value;
-    const commentColumn = form.querySelector('select[name="commentColumn"]').value;
-    try {
-      progress.textContent = '正在提交 GitHub Actions…';
-      const response = await fetch('/api/admin/comment-sync', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ commentColumn }) });
-      const result = await response.json();
-      if (!response.ok || result.status !== 'queued') throw new Error(result.error || response.statusText || '提交失败');
-      progress.textContent = '已提交，等待 Runner 启动。';
-      const link = document.createElement('a');
-      link.href = result.workflowUrl; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = ' 查看运行记录';
-      progress.appendChild(link);
-      const started = Date.now();
-      const poll = async () => {
-        if (Date.now() - started > 15 * 60 * 1000) { button.disabled = false; return; }
-        try {
-          const statusResponse = await fetch('/api/admin/comment-runner/status?requestId=' + encodeURIComponent(result.requestId));
-          if (!statusResponse.ok) throw new Error('运行状态暂不可用');
-          const run = await statusResponse.json();
-          if (run.url) { link.href = run.url; link.textContent = ' 查看本次运行'; }
-          progress.firstChild.textContent = 'Runner：' + String(run.status) + (run.conclusion ? ' / ' + String(run.conclusion) : '') + '。';
-          if (run.status === 'completed') { button.disabled = false; return; }
-        } catch { progress.firstChild.textContent = '运行状态暂不可用，请查看运行记录。'; button.disabled = false; return; }
-        window.setTimeout(poll, 10000);
-      };
-      window.setTimeout(poll, 3000);
-    } catch (error) {
-      progress.textContent = '提交失败：' + String(error && error.message ? error.message : error);
-      button.disabled = false;
-    }
-  });
-  if (document.querySelector('[data-comment-running="true"]')) window.setTimeout(() => window.location.reload(), 10000);
-})();
-</script>`;
+  const syncScript = '<script src="/admin/app.js" defer></script>';
   return `${syncNotice}${cursorResetNotice}${commentControlPanel}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 通过 GitHub Actions 标准 Runner 执行；中断后再次点击将从已保存游标续采。提交成功后查看运行记录。</p><form id="comment-sync-form" class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集 / 继续续采</button><p id="comment-sync-progress" class="muted" role="status"></p></form><form class="config-form" method="post" action="/admin/comments/sync/reset-cursor" onsubmit="return confirm('仅重置所选评论栏目的同步游标，不删除评论；下一次手动采集将从源站第一批开始扫描。确认继续？')"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>测试回采栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><button class="secondary" type="submit"${data.columns.length ? '' : ' disabled'}>重置游标（测试回采）</button><p class="muted">此操作不会自动采集，也不会开启自动调度。重置后请再点击“立即采集”。</p></form></section>${statusCards}${commentCleanupPanel(csrf, data.retention, data.cleanup)}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>${syncScript}`;
 }
 
@@ -1364,7 +1324,7 @@ export function adminScript(): Response {
   refreshQueueSummary();
   if (queueSummary) window.setInterval(refreshQueueSummary, 10000);
 })();`;
-  return new Response(script, { headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'private, no-store' } });
+  return new Response(script + '\n' + commentRunnerAdminScript, { headers: { 'content-type': 'application/javascript; charset=utf-8', 'cache-control': 'private, no-store' } });
 }
 
 export function calendarContent(rows: CalendarRow[]): string {
