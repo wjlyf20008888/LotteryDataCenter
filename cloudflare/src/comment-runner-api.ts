@@ -1,0 +1,578 @@
+import { storeImageFromResponse } from './collector';
+import { recordResourceUsage } from './resource-monitor';
+import { COMMENT_RUNNER_CRONS, planCommentRunner } from './comment-runner-schedule';
+import { JINNIU_BASE_URL } from '../../collector/src/parsing/jinniu-rules';
+import { isCommentSchedulerEffective } from './collection-control';
+import { classifyCommentCategory, filterComment, nextCommentBackoffSeconds, type CommentDraft } from './jinniu-comment-sync';
+import { jsonResponse, LOTTERY_ID, type Env } from './domain';
+
+type RunnerEnv = Env & { COMMENT_RUNNER_ACTIVE?: string };
+type Trigger = 'manual' | 'scheduled';
+type Status = 'completed' | 'partial';
+export interface CommentRunnerScan {
+  page: number; lastId?: string; lastTop?: number; offset: number;
+  anchorKey?: string; newestKey?: string; newestPostedAt?: string; legacy?: true;
+}
+export interface CommentRunnerCursor {
+  schemaVersion: 1; runnerVersion?: 1; pageUrl: string; lastCommentKey?: string;
+  newestPostedAt?: string; updatedAt?: string; scan?: CommentRunnerScan;
+}
+interface Target { sourceId: number; columnId: number }
+interface ContextRow extends Target {
+  listUrl: string; baseUrl: string; cursorJson: string | null;
+  rulesJson: string | null; rulesVersion: number | null; lastRunId: string | null; lastRunStatus: string | null;
+}
+interface Issue { issueNo: number; epoch: number }
+interface RunRow {
+  runId: string; sourceId: number; columnId: number; status: string; startedAt: string;
+  discovered: number; inserted: number; updated: number;
+}
+interface Lease {
+  runId: string; sourceId: number; columnId: number; slotKey: string; startedAt: string;
+  issueNo: number; epoch: number; rulesVersion: number; listUrl: string;
+}
+const LEASE_MS = 600_000;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+const MAX_COMMENTS = 50;
+const MAX_IMAGES = 10;
+const PATH = '/api/collector/comments/';
+
+class ApiError extends Error {
+  constructor(readonly status: number, readonly code: string) { super(code); }
+}
+function fail(status: number, code: string): never { throw new ApiError(status, code); }
+function reply(value: unknown, status = 200): Response {
+  return jsonResponse(value, status, { 'cache-control': 'no-store' });
+}
+export function isCommentRunnerActive(env: RunnerEnv): boolean {
+  return env.WORKER_ENVIRONMENT === 'preview' && env.COMMENT_RUNNER_ACTIVE === 'true';
+}
+export async function isCommentRunnerScheduledEnabled(env: RunnerEnv): Promise<boolean> {
+  return isCommentRunnerActive(env) && await isCommentSchedulerEffective(env);
+}
+function record(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) fail(400, 'invalid_object');
+  return value as Record<string, unknown>;
+}
+function positive(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) fail(400, 'invalid_id');
+  return value;
+}
+function stringValue(value: unknown, max: number, code: string, required = true): string {
+  if (typeof value !== 'string' || value.length > max || (required && !value.trim())) fail(400, code);
+  return value;
+}
+function optionalString(value: unknown, max: number, code: string): string | undefined {
+  return value == null ? undefined : stringValue(value, max, code);
+}
+function nonnegative(value: unknown, max: number, code: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || value > max) fail(400, code);
+  return value;
+}
+function dateString(value: unknown): string {
+  const text = stringValue(value, 64, 'invalid_date');
+  if (!Number.isFinite(Date.parse(text))) fail(400, 'invalid_date');
+  return text;
+}
+async function readBody(request: Request): Promise<Record<string, unknown>> {
+  if (!request.headers.get('content-type')?.toLowerCase().startsWith('application/json')) fail(415, 'json_required');
+  const length = request.headers.get('content-length');
+  if (length && (!/^\d+$/.test(length) || Number(length) > MAX_BODY_BYTES)) fail(413, 'body_too_large');
+  const reader = request.body?.getReader();
+  if (!reader) fail(400, 'invalid_json');
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    size += chunk.value.byteLength;
+    if (size > MAX_BODY_BYTES) { await reader.cancel(); fail(413, 'body_too_large'); }
+    chunks.push(chunk.value);
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+  try { return record(JSON.parse(new TextDecoder().decode(bytes))); }
+  catch (error) { if (error instanceof ApiError) throw error; return fail(400, 'invalid_json'); }
+}
+async function hash(text: string): Promise<string> {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return [...new Uint8Array(bytes)].map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+function b64(bytes: Uint8Array): string {
+  let s = '';
+  for (const byte of bytes) s += String.fromCharCode(byte);
+  return btoa(s).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
+}
+function unb64(value: string): Uint8Array<ArrayBuffer> {
+  if (!/^[A-Za-z0-9_-]+$/.test(value)) fail(401, 'invalid_lease');
+  try {
+    const binary = atob(value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - value.length % 4) % 4));
+    return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  } catch { return fail(401, 'invalid_lease'); }
+}
+async function signingKey(secret: string): Promise<CryptoKey> {
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+async function signLease(secret: string, lease: Lease): Promise<string> {
+  const payload = b64(new TextEncoder().encode(JSON.stringify(lease)));
+  const signature = await crypto.subtle.sign('HMAC', await signingKey(secret), new TextEncoder().encode('comment-runner-v1.' + payload));
+  return payload + '.' + b64(new Uint8Array(signature));
+}
+async function verifyLease(secret: string, token: unknown): Promise<Lease> {
+  const parts = stringValue(token, 4096, 'invalid_lease').split('.');
+  if (parts.length !== 2) fail(401, 'invalid_lease');
+  const valid = await crypto.subtle.verify('HMAC', await signingKey(secret), unb64(parts[1]), new TextEncoder().encode('comment-runner-v1.' + parts[0]));
+  if (!valid) fail(401, 'invalid_lease');
+  try { return JSON.parse(new TextDecoder().decode(unb64(parts[0]))) as Lease; }
+  catch { return fail(401, 'invalid_lease'); }
+}
+function slot(value: unknown, trigger?: Trigger): string {
+  const s = stringValue(value, 120, 'invalid_slot');
+  const manual = /^comments:manual:(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/.test(s);
+  const scheduled = /^comments:slot:\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z$/.test(s) &&
+    Number.isFinite(Date.parse(s.slice('comments:slot:'.length)));
+  if ((!manual && !scheduled) || (trigger === 'manual' && !manual) || (trigger === 'scheduled' && !scheduled)) fail(400, 'invalid_slot');
+  return s;
+}
+function requireCurrentScheduledSlot(slotKey: string): void {
+  const now = new Date();
+  const recognized = COMMENT_RUNNER_CRONS.some((schedule) => {
+    const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', now });
+    return plan.run && plan.key === slotKey;
+  });
+  if (!recognized) fail(409, 'slot_expired');
+}
+async function runKey(slotKey: string, target: Target): Promise<string> {
+  return 'cr:' + await hash(slotKey) + ':' + target.sourceId + ':' + target.columnId;
+}
+function sourcePage(base: string, list: string): boolean {
+  try {
+    const a = new URL(base), b = new URL(list);
+    return a.protocol === 'https:' && b.protocol === 'https:' && !a.username && !a.password &&
+      !b.username && !b.password && !b.hash && a.origin === b.origin &&
+      b.origin === new URL(JINNIU_BASE_URL).origin && b.pathname === '/pinglun.html';
+  } catch { return false; }
+}
+function parseObject(text: string | null): Record<string, unknown> {
+  if (!text) return {};
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+  } catch { return {}; }
+}
+async function issueState(env: Env): Promise<Issue | null> {
+  const row = await env.DB.prepare("SELECT issue_no AS issueNo,issue_epoch AS epoch FROM collection_issue_state WHERE lottery_id=? AND status='confirmed'")
+    .bind(LOTTERY_ID).first<Issue>();
+  return row && Number.isSafeInteger(row.issueNo) && row.issueNo > 0 && Number.isSafeInteger(row.epoch) ? row : null;
+}
+async function getContext(env: Env, target: Target): Promise<ContextRow | null> {
+  return await env.DB.prepare("SELECT c.source_id AS sourceId,c.id AS columnId,c.list_url AS listUrl,s.base_url AS baseUrl,st.cursor_json AS cursorJson,r.rules_json AS rulesJson,r.rules_version AS rulesVersion,lr.run_id AS lastRunId,lr.status AS lastRunStatus FROM source_columns c JOIN sources s ON s.id=c.source_id LEFT JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id LEFT JOIN comment_filter_rules r ON r.source_id=c.source_id AND r.column_id=c.id LEFT JOIN comment_sync_runs lr ON lr.run_id=(SELECT x.run_id FROM comment_sync_runs x WHERE x.source_id=c.source_id AND x.column_id=c.id ORDER BY x.started_at DESC,x.rowid DESC LIMIT 1) WHERE c.source_id=? AND c.id=? AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved'")
+    .bind(target.sourceId, target.columnId).first<ContextRow>();
+}
+function getCursor(row: ContextRow): CommentRunnerCursor | null {
+  const cursor = parseObject(row.cursorJson);
+  if (cursor.schemaVersion === 1 && cursor.pageUrl === row.listUrl && cursor.runnerVersion === 1)
+    return cursor as unknown as CommentRunnerCursor;
+  // Legacy cursors cannot prove complete coverage. Scan from the head and
+  // look up existing keys without rewriting their historical content.
+  if ((cursor.schemaVersion === 1 && cursor.pageUrl === row.listUrl) || (row.lastRunId && !row.lastRunId.startsWith('cr:')))
+    return { schemaVersion: 1, runnerVersion: 1, pageUrl: row.listUrl, scan: { page: 1, offset: 0, legacy: true } };
+  return null;
+}
+function imageHosts(env: Env): string[] {
+  return [...new Set((env.IMAGE_ALLOWED_HOSTS ?? '').split(',').map((s) => s.trim().toLowerCase()).filter((s) => s && !/[*:/]/.test(s)))];
+}
+function targetFrom(body: Record<string, unknown>): Target {
+  return { sourceId: positive(body.sourceId), columnId: positive(body.columnId) };
+}
+
+async function preflight(env: Env, body: Record<string, unknown>, trigger: Trigger, slotKey: string, enabled: boolean): Promise<Response> {
+  if (!enabled) return reply({ ok: true, enabled: false, hasWork: false, targets: [] });
+  const target = body.sourceId != null || body.columnId != null ? targetFrom(body) : null;
+  if (trigger === 'manual' && !target) fail(400, 'manual_target_required');
+  if (!await issueState(env)) fail(409, 'current_issue_unconfirmed');
+  const key = 'cr:' + await hash(slotKey) + ':';
+  const now = new Date().toISOString(), stale = new Date(Date.now() - LEASE_MS).toISOString();
+  const rows = await env.DB.prepare("SELECT c.source_id AS sourceId,c.id AS columnId,c.list_url AS listUrl,s.base_url AS baseUrl FROM source_columns c JOIN sources s ON s.id=c.source_id LEFT JOIN comment_sync_state st ON st.source_id=c.source_id AND st.column_id=c.id WHERE c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved' AND (st.status IS NULL OR (st.status!='paused' AND (st.status!='running' OR st.updated_at<?) AND (?='manual' OR st.next_run_at IS NULL OR st.next_run_at<=?))) AND (? IS NULL OR (c.source_id=? AND c.id=?)) AND NOT EXISTS (SELECT 1 FROM comment_sync_runs r WHERE r.run_id=? || c.source_id || ':' || c.id) ORDER BY c.source_id,c.id LIMIT 101")
+    .bind(stale, trigger, now, target?.sourceId ?? null, target?.sourceId ?? null, target?.columnId ?? null, key)
+    .all<Target & { listUrl: string; baseUrl: string }>();
+  if ((rows.results ?? []).some((r) => !sourcePage(r.baseUrl, r.listUrl))) fail(422, 'unsupported_comment_source');
+  const targets = (rows.results ?? []).slice(0, 100)
+    .map(({ sourceId, columnId }) => ({ sourceId, columnId }));
+  return reply({ ok: true, enabled: true, hasWork: targets.length > 0, targets });
+}
+async function claim(env: Env, secret: string, body: Record<string, unknown>, trigger: Trigger, slotKey: string): Promise<Response> {
+  const target = targetFrom(body);
+  const context = await getContext(env, target);
+  if (!context) fail(404, 'comment_target_unavailable');
+  if (!sourcePage(context.baseUrl, context.listUrl)) fail(422, 'unsupported_comment_source');
+  const issue = await issueState(env);
+  if (!issue) fail(409, 'current_issue_unconfirmed');
+  const cursor = getCursor(context);
+  const runId = await runKey(slotKey, target);
+  const now = new Date().toISOString(), stale = new Date(Date.now() - LEASE_MS).toISOString();
+  const { sourceId, columnId } = target;
+  const results = await env.DB.batch([
+    env.DB.prepare("INSERT INTO comment_sync_state(source_id,column_id,updated_at) VALUES(?,?,?) ON CONFLICT(source_id,column_id) DO NOTHING").bind(sourceId, columnId, now),
+    env.DB.prepare("UPDATE comment_sync_runs SET status='failed',last_error='stale_run_recovered',finished_at=? WHERE source_id=? AND column_id=? AND status='running' AND EXISTS(SELECT 1 FROM comment_sync_state WHERE source_id=? AND column_id=? AND status='running' AND updated_at<?)")
+      .bind(now, sourceId, columnId, sourceId, columnId, stale),
+    env.DB.prepare("UPDATE comment_sync_state SET status='idle',last_error='stale_run_recovered',next_run_at=NULL,backoff_seconds=0,updated_at=? WHERE source_id=? AND column_id=? AND status='running' AND updated_at<?")
+      .bind(now, sourceId, columnId, stale),
+    env.DB.prepare("INSERT INTO comment_sync_runs(run_id,source_id,column_id,status,started_at) SELECT ?,?,?,'running',? FROM comment_sync_state st JOIN source_columns c ON c.id=st.column_id AND c.source_id=st.source_id JOIN sources s ON s.id=c.source_id WHERE st.source_id=? AND st.column_id=? AND st.status NOT IN ('running','paused') AND (?='manual' OR st.next_run_at IS NULL OR st.next_run_at<=?) AND c.column_key='多说评论' AND c.is_enabled=1 AND s.is_enabled=1 AND s.license_status='approved' AND c.list_url=? AND st.cursor_json=COALESCE(?,'{}') ON CONFLICT(run_id) DO NOTHING")
+      .bind(runId, sourceId, columnId, now, sourceId, columnId, trigger, now, context.listUrl, context.cursorJson),
+    env.DB.prepare("UPDATE comment_sync_state SET status='running',updated_at=?,last_error=NULL,cursor_json=? WHERE source_id=? AND column_id=? AND changes()=1 AND EXISTS(SELECT 1 FROM comment_sync_runs WHERE run_id=? AND status='running' AND started_at=?)")
+      .bind(now, JSON.stringify(cursor ?? {}), sourceId, columnId, runId, now),
+  ]);
+  if (results[3].meta.changes !== 1 || results[4].meta.changes !== 1) return reply({ ok: true, enabled: true, claims: [] });
+  await recordResourceUsage(env, 'comments.runner.claim', results, now, 'completed', { runId, sourceId, columnId });
+  const lease: Lease = { ...target, runId, slotKey, startedAt: now, issueNo: issue.issueNo, epoch: issue.epoch,
+    rulesVersion: context.rulesVersion ?? 0, listUrl: context.listUrl };
+  return reply({ ok: true, enabled: true, claims: [{ ...target, runId, leaseToken: await signLease(secret, lease),
+    leaseExpiresAt: new Date(Date.parse(now) + LEASE_MS).toISOString(), listUrl: context.listUrl,
+    rules: parseObject(context.rulesJson), rulesVersion: lease.rulesVersion, currentIssue: issue.issueNo,
+    cursor, maxPages: 3, maxComments: MAX_COMMENTS, timeBudgetSeconds: 25, imageAllowedHosts: imageHosts(env) }] });
+}
+async function getRun(env: Env, lease: Lease): Promise<RunRow | null> {
+  return await env.DB.prepare("SELECT run_id AS runId,source_id AS sourceId,column_id AS columnId,status,started_at AS startedAt,discovered_count AS discovered,inserted_count AS inserted,updated_count AS updated FROM comment_sync_runs WHERE run_id=? AND source_id=? AND column_id=?")
+    .bind(lease.runId, lease.sourceId, lease.columnId).first<RunRow>();
+}
+async function checkedLease(env: Env, secret: string, body: Record<string, unknown>): Promise<{ lease: Lease; run: RunRow }> {
+  const lease = await verifyLease(secret, body.leaseToken);
+  const target = targetFrom(body), slotKey = slot(body.slotKey);
+  if (body.runId !== lease.runId || target.sourceId !== lease.sourceId || target.columnId !== lease.columnId ||
+      slotKey !== lease.slotKey || await runKey(slotKey, target) !== lease.runId) fail(403, 'lease_scope_mismatch');
+  const run = await getRun(env, lease);
+  if (!run || run.startedAt !== lease.startedAt) fail(409, 'lease_lost');
+  return { lease, run };
+}
+async function lookup(env: Env, secret: string, body: Record<string, unknown>): Promise<Response> {
+  const { lease, run } = await checkedLease(env, secret, body);
+  if (run.status !== 'running' || Date.now() >= Date.parse(lease.startedAt) + LEASE_MS) fail(409, 'lease_lost');
+  if (!Array.isArray(body.keys) || body.keys.length > MAX_COMMENTS) fail(400, 'invalid_keys');
+  const keys = [...new Set(body.keys.map((k) => stringValue(k, 512, 'invalid_key')))];
+  const state = await env.DB.prepare("SELECT 1 AS ok FROM comment_sync_state WHERE source_id=? AND column_id=? AND status='running' AND updated_at=?")
+    .bind(lease.sourceId, lease.columnId, lease.startedAt).first();
+  if (!state) fail(409, 'lease_lost');
+  if (!keys.length) return reply({ ok: true, existingKeys: [], existingComments: [] });
+  const placeholders = keys.map(() => '?').join(',');
+  const rows = await env.DB.prepare("SELECT comment_key AS commentKey,content_hash AS contentHash,like_count AS likeCount FROM collection_comments WHERE source_id=? AND column_id=? AND comment_key IN (" + placeholders + ")")
+    .bind(lease.sourceId, lease.columnId, ...keys).all<{ commentKey: string; contentHash: string; likeCount: number | null }>();
+  const found = rows.results ?? [];
+  const images = found.length ? await env.DB.prepare("SELECT c.comment_key AS commentKey,i.source_url AS sourceUrl FROM collection_comments c JOIN comment_images ci ON ci.comment_id=c.id JOIN images i ON i.id=ci.image_id AND i.is_deleted=0 WHERE c.source_id=? AND c.column_id=? AND c.comment_key IN (" + placeholders + ") ORDER BY ci.sort_order,i.id")
+    .bind(lease.sourceId, lease.columnId, ...keys).all<{ commentKey: string; sourceUrl: string }>() : null;
+  const links = new Map<string, string[]>();
+  for (const image of images?.results ?? []) links.set(image.commentKey, [...(links.get(image.commentKey) ?? []), image.sourceUrl]);
+  return reply({ ok: true, existingKeys: found.map((r) => r.commentKey),
+    existingComments: found.map((r) => ({ ...r, imageUrls: links.get(r.commentKey) ?? [] })) });
+}
+function parseCursor(value: unknown, lease: Lease, status: Status, now: string): CommentRunnerCursor {
+  const c = record(value);
+  if (c.schemaVersion !== 1 || c.pageUrl !== lease.listUrl) fail(400, 'invalid_cursor');
+  const cursor: CommentRunnerCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: lease.listUrl, updatedAt: now,
+    lastCommentKey: optionalString(c.lastCommentKey, 512, 'invalid_cursor'),
+    newestPostedAt: c.newestPostedAt == null ? undefined : dateString(c.newestPostedAt) };
+  if (c.scan != null) {
+    if (status !== 'partial') fail(400, 'completed_cursor_has_scan');
+    const s = record(c.scan), page = positive(s.page);
+    if (page > 10000) fail(400, 'invalid_scan_page');
+    cursor.scan = { page, offset: nonnegative(s.offset, 10000, 'invalid_scan_offset'),
+      ...(s.legacy === true ? { legacy: true as const } : {}),
+      lastId: optionalString(s.lastId, 256, 'invalid_scan'),
+      lastTop: s.lastTop == null ? undefined : nonnegative(s.lastTop, Number.MAX_SAFE_INTEGER, 'invalid_scan'),
+      anchorKey: optionalString(s.anchorKey, 512, 'invalid_scan'),
+      newestKey: optionalString(s.newestKey, 512, 'invalid_scan'),
+      newestPostedAt: s.newestPostedAt == null ? undefined : dateString(s.newestPostedAt) };
+  }
+  if (status === 'partial' && !cursor.scan) fail(400, 'partial_scan_required');
+  return cursor;
+}
+function allowedAttachment(raw: string, env: Env): boolean {
+  let url: URL;
+  try { url = new URL(raw); } catch { return false; }
+  return url.protocol === 'https:' && !url.username && !url.password && !url.hash && !url.port &&
+    imageHosts(env).includes(url.hostname.toLowerCase()) &&
+    !/(?:avatar|head|face|emoji|emotion|smile|icon|logo|qrcode|qr-code|banner|advert|ad\b)/i.test(url.pathname + ' ' + url.search);
+}
+interface PreparedComment {
+  draft: CommentDraft; key: string; contentHash: string; decision: ReturnType<typeof filterComment>;
+}
+async function prepareComments(value: unknown, lease: Lease, rules: Record<string, unknown>, env: Env): Promise<PreparedComment[]> {
+  if (!Array.isArray(value) || value.length > MAX_COMMENTS) fail(400, 'invalid_comments');
+  const prepared: PreparedComment[] = [];
+  const seen = new Set<string>(), images = new Set<string>();
+  for (const raw of value) {
+    const c = record(raw);
+    const sourceCommentId = optionalString(c.sourceCommentId, 256, 'invalid_comment_id');
+    const replyToSourceCommentId = optionalString(c.replyToSourceCommentId, 256, 'invalid_reply_id');
+    if (c.identityKind !== (sourceCommentId ? 'native-id' : 'fingerprint')) fail(400, 'invalid_identity');
+    const author = stringValue(c.author, 256, 'invalid_author');
+    const postedAt = dateString(c.postedAt);
+    const bodyText = stringValue(c.bodyText, 16000, 'invalid_comment_body', false);
+    const bodyHtml = c.bodyHtml == null ? undefined : stringValue(c.bodyHtml, 32000, 'invalid_comment_html', false);
+    if (c.sourceUrl !== lease.listUrl) fail(400, 'comment_source_mismatch');
+    if (!Array.isArray(c.imageUrls) || c.imageUrls.length > MAX_IMAGES) fail(400, 'invalid_image_urls');
+    const imageUrls = [...new Set(c.imageUrls.map((u) => stringValue(u, 2048, 'invalid_image_url')))];
+    for (const url of imageUrls) {
+      if (!allowedAttachment(url, env)) fail(400, 'image_url_not_allowed');
+      images.add(url);
+    }
+    if (images.size > MAX_IMAGES) fail(400, 'too_many_images');
+    if (!bodyText.trim() && !imageUrls.length) fail(400, 'empty_comment');
+    const issueMatch = /(?:第\s*)?(\d{1,4})\s*期/u.exec(bodyText);
+    const issueNo = issueMatch ? Number(issueMatch[1]) : undefined;
+    const category = classifyCommentCategory(bodyText, issueNo, lease.issueNo);
+    const likeCount = c.likeCount == null ? undefined : nonnegative(c.likeCount, Number.MAX_SAFE_INTEGER, 'invalid_like_count');
+    const draft: CommentDraft = { sourceCommentId, replyToSourceCommentId, identityKind: sourceCommentId ? 'native-id' : 'fingerprint',
+      author, postedAt, bodyText, bodyHtml, issueNo, category, imageUrls, likeCount, sourceUrl: lease.listUrl };
+    const contentHash = await hash(author + '\0' + postedAt + '\0' + bodyText);
+    const key = sourceCommentId ? 'native:' + sourceCommentId : 'fingerprint:' + contentHash;
+    if (seen.has(key)) fail(400, 'duplicate_comment_key');
+    seen.add(key);
+    prepared.push({ draft, key, contentHash, decision: filterComment(draft, rules) });
+  }
+  return prepared;
+}
+
+interface UploadedImage { url: string; sha256: string; contentType: string; bytes: Uint8Array }
+function imageSignature(type: string, bytes: Uint8Array): boolean {
+  const starts = (...prefix: number[]) => prefix.every((n, i) => bytes[i] === n);
+  if (type === 'image/jpeg') return starts(0xff, 0xd8, 0xff);
+  if (type === 'image/png') return starts(0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a);
+  if (type === 'image/gif') return starts(0x47, 0x49, 0x46, 0x38) && (bytes[4] === 0x37 || bytes[4] === 0x39) && bytes[5] === 0x61;
+  return type === 'image/webp' && starts(0x52, 0x49, 0x46, 0x46) &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
+}
+async function uploadedImages(value: unknown, comments: PreparedComment[], env: Env): Promise<Map<string, UploadedImage>> {
+  if (value == null) return new Map();
+  if (!Array.isArray(value) || value.length > MAX_IMAGES) fail(400, 'invalid_image_uploads');
+  const referenced = new Set(comments.flatMap((c) => c.draft.imageUrls));
+  const result = new Map<string, UploadedImage>();
+  let total = 0;
+  for (const raw of value) {
+    const image = record(raw);
+    const url = stringValue(image.url, 2048, 'invalid_image_url');
+    if (!referenced.has(url) || !allowedAttachment(url, env) || result.has(url)) fail(400, 'invalid_image_reference');
+    const sha256 = stringValue(image.sha256, 64, 'invalid_image_hash').toLowerCase();
+    if (!/^[a-f0-9]{64}$/.test(sha256)) fail(400, 'invalid_image_hash');
+    const contentType = stringValue(image.contentType, 32, 'invalid_image_type').toLowerCase();
+    const encoded = stringValue(image.base64, Math.ceil(MAX_IMAGE_BYTES / 3) * 4, 'invalid_image_data');
+    if (encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) fail(400, 'invalid_image_data');
+    let binary: string;
+    try { binary = atob(encoded); } catch { return fail(400, 'invalid_image_data'); }
+    total += binary.length;
+    if (!binary.length || total > MAX_IMAGE_BYTES) fail(413, 'image_batch_too_large');
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    if (!imageSignature(contentType, bytes)) fail(400, 'image_signature_mismatch');
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    const actual = [...new Uint8Array(digest)].map((v) => v.toString(16).padStart(2, '0')).join('');
+    if (actual !== sha256) fail(400, 'image_hash_mismatch');
+    result.set(url, { url, sha256, contentType, bytes });
+  }
+  return result;
+}
+function receipt(run: RunRow): Response {
+  return reply({ ok: true, status: run.status, inserted: run.inserted, updated: run.updated,
+    deduplicated: Math.max(0, run.discovered - run.inserted - run.updated) });
+}
+// The shared assertion table is empty outside transactions. A failed CHECK
+// rolls back the entire D1 batch, including comment and cursor changes.
+function leaseAssertion(env: Env, lease: Lease, now: string): D1PreparedStatement {
+  const stale = new Date(Date.parse(now) - LEASE_MS).toISOString();
+  return env.DB.prepare("INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,CASE WHEN EXISTS(SELECT 1 FROM comment_sync_runs r JOIN comment_sync_state st ON st.source_id=r.source_id AND st.column_id=r.column_id JOIN source_columns c ON c.id=r.column_id AND c.source_id=r.source_id JOIN sources s ON s.id=r.source_id WHERE r.run_id=? AND r.source_id=? AND r.column_id=? AND r.status='running' AND r.started_at=? AND st.status='running' AND st.updated_at=? AND st.updated_at>? AND c.is_enabled=1 AND c.column_key='多说评论' AND c.list_url=? AND s.is_enabled=1 AND s.license_status='approved' AND COALESCE((SELECT rules_version FROM comment_filter_rules WHERE source_id=r.source_id AND column_id=r.column_id),0)=? AND EXISTS(SELECT 1 FROM collection_issue_state WHERE lottery_id=? AND status='confirmed' AND issue_no=? AND issue_epoch=?)) THEN 1 ELSE 0 END)")
+    .bind(lease.runId, lease.sourceId, lease.columnId, lease.startedAt, lease.startedAt, stale, lease.listUrl,
+      lease.rulesVersion, LOTTERY_ID, lease.issueNo, lease.epoch);
+}
+
+async function commit(env: Env, secret: string, body: Record<string, unknown>): Promise<Response> {
+  const { lease, run } = await checkedLease(env, secret, body);
+  const status = body.status;
+  if (status !== 'completed' && status !== 'partial') fail(400, 'invalid_status');
+  if (run.status === status) return receipt(run);
+  if (run.status !== 'running') fail(409, 'lease_lost');
+  if (Date.now() >= Date.parse(lease.startedAt) + LEASE_MS) fail(409, 'lease_expired');
+  if (body.currentIssue !== lease.issueNo) fail(409, 'issue_changed');
+  const context = await getContext(env, lease), issue = await issueState(env);
+  if (!context || context.listUrl !== lease.listUrl || (context.rulesVersion ?? 0) !== lease.rulesVersion ||
+      !issue || issue.issueNo !== lease.issueNo || issue.epoch !== lease.epoch) fail(409, 'context_changed');
+  const now = new Date().toISOString();
+  const cursor = parseCursor(body.cursor, lease, status, now), stats = record(body.statistics);
+  if (status === 'partial' && getCursor(context)?.scan?.legacy && !cursor.scan?.legacy) fail(400, 'legacy_scan_marker_required');
+  const pages = nonnegative(stats.pagesScanned, 10000, 'invalid_statistics');
+  const comments = await prepareComments(body.comments, lease, parseObject(context.rulesJson), env);
+  const discovered = nonnegative(stats.discovered, 10000, 'invalid_statistics');
+  const skipped = nonnegative(stats.deduplicated, 10000, 'invalid_statistics');
+  if (discovered !== comments.length + skipped) fail(400, 'invalid_statistics');
+  const uploads = await uploadedImages(body.images, comments, env);
+  const live = await env.DB.prepare("SELECT 1 AS ok FROM comment_sync_state WHERE source_id=? AND column_id=? AND status='running' AND updated_at=?")
+    .bind(lease.sourceId, lease.columnId, lease.startedAt).first();
+  if (!live) fail(409, 'lease_lost');
+  const prior = await env.DB.prepare("SELECT id,comment_key AS commentKey,content_hash AS contentHash,body_html AS bodyHtml,issue_no AS issueNo,category,filter_state AS filterState,filter_reason AS filterReason,like_count AS likeCount,source_url AS sourceUrl FROM collection_comments WHERE source_id=? AND column_id=?" +
+      (comments.length ? " AND comment_key IN (" + comments.map(() => '?').join(',') + ')' : ' AND 0'))
+    .bind(lease.sourceId, lease.columnId, ...comments.map((c) => c.key))
+    .all<{ id: number; commentKey: string; contentHash: string; bodyHtml: string | null; issueNo: number | null;
+      category: string; filterState: string; filterReason: string | null; likeCount: number | null; sourceUrl: string }>();
+  const priorMap = new Map((prior.results ?? []).map((r) => [r.commentKey, r]));
+  let inserted = 0, updated = 0;
+  const changed: PreparedComment[] = [];
+  for (const item of comments) {
+    const old = priorMap.get(item.key), d = item.draft;
+    if (!old) { inserted++; changed.push(item); }
+    else if (old.contentHash !== item.contentHash || old.bodyHtml !== (d.bodyHtml ?? null) ||
+      old.issueNo !== (d.issueNo ?? null) || old.category !== d.category || old.filterState !== item.decision.state ||
+      old.filterReason !== (item.decision.reason ?? null) || old.likeCount !== (d.likeCount ?? null) || old.sourceUrl !== d.sourceUrl) {
+      updated++; changed.push(item);
+    }
+  }
+  // Validate all required uploads before any R2 writes. Existing links with the
+  // same SHA-256 need no upload or storage operation.
+  const imageRefs = comments.flatMap((c) => c.draft.imageUrls.map((url, order) => ({ key: c.key, url, order, blocked: c.decision.state === 'blocked' })));
+  const keys = [...new Set(imageRefs.map((r) => r.key))];
+  const urls = [...new Set(imageRefs.map((r) => r.url))];
+  const hashes = [...new Set([...uploads.values()].map((i) => i.sha256))];
+  const linked = new Set<string>();
+  if (keys.length && urls.length) {
+    const rows = await env.DB.prepare("SELECT c.comment_key AS commentKey,i.sha256,i.source_url AS sourceUrl FROM collection_comments c JOIN comment_images ci ON ci.comment_id=c.id JOIN images i ON i.id=ci.image_id WHERE c.source_id=? AND c.column_id=? AND i.is_deleted=0 AND c.comment_key IN (" +
+      keys.map(() => '?').join(',') + ") AND (i.source_url IN (" + urls.map(() => '?').join(',') + ")" +
+      (hashes.length ? " OR i.sha256 IN (" + hashes.map(() => '?').join(',') + ")" : '') + ")")
+      .bind(lease.sourceId, lease.columnId, ...keys, ...urls, ...hashes)
+      .all<{ commentKey: string; sha256: string; sourceUrl: string }>();
+    for (const row of rows.results ?? []) {
+      linked.add(row.commentKey + '\0sha:' + row.sha256);
+      linked.add(row.commentKey + '\0url:' + row.sourceUrl);
+    }
+  }
+  const needed: Array<{ key: string; url: string; order: number; image: UploadedImage }> = [];
+  for (const item of comments) {
+    if (item.decision.state === 'blocked') continue;
+    for (const [order, url] of item.draft.imageUrls.entries()) {
+      const upload = uploads.get(url);
+      if (linked.has(item.key + '\0' + (upload ? 'sha:' + upload.sha256 : 'url:' + url))) continue;
+      if (!upload) fail(400, 'image_upload_required');
+      needed.push({ key: item.key, url, order, image: upload });
+    }
+  }
+  const links: Array<{ key: string; imageId: number; order: number }> = [];
+  const stored = new Map<string, number>();
+  for (const item of needed) {
+    let imageId = stored.get(item.url);
+    if (imageId == null) {
+      try {
+        const response = new Response(item.image.bytes.buffer as ArrayBuffer, {
+          headers: { 'content-type': item.image.contentType, 'content-length': String(item.image.bytes.length) },
+        });
+        imageId = (await storeImageFromResponse(env, item.url, response)).imageId;
+        stored.set(item.url, imageId);
+      } catch { return fail(502, 'comment_image_store_failed'); }
+    }
+    links.push({ key: item.key, imageId, order: item.order });
+  }
+  const statements: D1PreparedStatement[] = [leaseAssertion(env, lease, new Date().toISOString())];
+  // D1 permits 100 bound parameters per statement. Group five 18-column
+  // rows at a time and avoid even an attempted insert for unchanged comments.
+  for (let i = 0; i < changed.length; i += 5) {
+    const group = changed.slice(i, i + 5);
+    const values = group.flatMap(({ draft: d, key, contentHash, decision }) => [
+      lease.sourceId, lease.columnId, d.sourceCommentId ?? null, d.identityKind, key, d.author, d.postedAt, d.bodyText,
+      d.bodyHtml ?? null, d.issueNo ?? null, d.category, decision.state, decision.reason ?? null, d.likeCount ?? null,
+      d.sourceUrl, contentHash, now, now,
+    ]);
+    statements.push(env.DB.prepare("INSERT INTO collection_comments(source_id,column_id,source_comment_id,identity_kind,comment_key,author,posted_at,body_text,body_html,issue_no,category,filter_state,filter_reason,like_count,source_url,content_hash,created_at,updated_at) VALUES " +
+      group.map(() => "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)").join(",") +
+      " ON CONFLICT(source_id,column_id,comment_key) DO UPDATE SET author=excluded.author,posted_at=excluded.posted_at,body_text=excluded.body_text,body_html=excluded.body_html,issue_no=excluded.issue_no,category=excluded.category,filter_state=excluded.filter_state,filter_reason=excluded.filter_reason,like_count=excluded.like_count,source_url=excluded.source_url,content_hash=excluded.content_hash,updated_at=excluded.updated_at WHERE collection_comments.content_hash<>excluded.content_hash OR collection_comments.body_html IS NOT excluded.body_html OR collection_comments.issue_no IS NOT excluded.issue_no OR collection_comments.category<>excluded.category OR collection_comments.filter_state<>excluded.filter_state OR collection_comments.filter_reason IS NOT excluded.filter_reason OR collection_comments.like_count IS NOT excluded.like_count OR collection_comments.source_url<>excluded.source_url")
+      .bind(...values));
+  }
+  // Link after all upserts so parents may occur later in the same batch.
+  const replies = comments.filter((c) => c.draft.replyToSourceCommentId);
+  for (let i = 0; i < replies.length; i += 40) {
+    const group = replies.slice(i, i + 40);
+    statements.push(env.DB.prepare("WITH refs(k,p) AS (VALUES " + group.map(() => '(?,?)').join(',') +
+      ") UPDATE collection_comments AS child SET reply_to_id=(SELECT parent.id FROM refs JOIN collection_comments parent ON parent.source_comment_id=refs.p WHERE refs.k=child.comment_key AND parent.source_id=child.source_id AND parent.column_id=child.column_id AND parent.id<>child.id) WHERE child.source_id=? AND child.column_id=? AND EXISTS(SELECT 1 FROM refs JOIN collection_comments parent ON parent.source_comment_id=refs.p WHERE refs.k=child.comment_key AND parent.source_id=child.source_id AND parent.column_id=child.column_id AND parent.id<>child.id AND parent.id IS NOT child.reply_to_id)")
+      .bind(...group.flatMap((c) => [c.key, c.draft.replyToSourceCommentId!]), lease.sourceId, lease.columnId));
+  }
+  for (let i = 0; i < links.length; i += 32) {
+    const group = links.slice(i, i + 32);
+    statements.push(env.DB.prepare("WITH refs(k,i,o) AS (VALUES " + group.map(() => '(?,?,?)').join(',') +
+      ") INSERT OR IGNORE INTO comment_images(comment_id,image_id,sort_order) SELECT c.id,refs.i,refs.o FROM refs JOIN collection_comments c ON c.comment_key=refs.k WHERE c.source_id=? AND c.column_id=?")
+      .bind(...group.flatMap((link) => [link.key, link.imageId, link.order]), lease.sourceId, lease.columnId));
+  }
+  const next = status === 'partial' ? new Date(Date.parse(now) + 60_000).toISOString() : null;
+  statements.push(env.DB.prepare("UPDATE comment_sync_state SET cursor_json=?,status=?,last_success_at=CASE WHEN ?='completed' THEN ? ELSE last_success_at END,next_run_at=?,backoff_seconds=0,last_error=NULL,updated_at=? WHERE source_id=? AND column_id=?")
+    .bind(JSON.stringify(cursor), status === 'completed' ? 'idle' : 'backoff', status, now, next, now, lease.sourceId, lease.columnId));
+  statements.push(env.DB.prepare("UPDATE comment_sync_runs SET status=?,pages_scanned=?,discovered_count=?,inserted_count=?,updated_count=?,image_discovered_count=?,image_uploaded_count=?,image_failed_count=0,last_error=NULL,finished_at=? WHERE run_id=? AND status='running'")
+    .bind(status, pages, discovered, inserted, updated, links.length, stored.size, now, lease.runId));
+  statements.push(env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'));
+  let results: D1Result[];
+  try { results = await env.DB.batch(statements); }
+  catch {
+    const latest = await getRun(env, lease);
+    if (latest?.status === status) return receipt(latest);
+    return fail(409, 'commit_lease_lost');
+  }
+  await recordResourceUsage(env, 'comments.runner.commit', results, now, 'completed',
+    { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId, inserted, updated,
+      deduplicated: discovered - inserted - updated, images: stored.size });
+  return reply({ ok: true, status, inserted, updated, deduplicated: discovered - inserted - updated });
+}
+async function failRun(env: Env, secret: string, body: Record<string, unknown>): Promise<Response> {
+  const { lease, run } = await checkedLease(env, secret, body);
+  if (run.status === 'failed') return reply({ ok: true, status: 'failed' });
+  if (run.status !== 'running' || Date.now() >= Date.parse(lease.startedAt) + LEASE_MS) fail(409, 'lease_lost');
+  const error = stringValue(body.error, 500, 'invalid_error');
+  const safeError = /^[a-zA-Z0-9_.:-]{1,100}$/.test(error) ? error : 'comment_runner_failed';
+  const now = new Date().toISOString();
+  const state = await env.DB.prepare('SELECT backoff_seconds AS seconds FROM comment_sync_state WHERE source_id=? AND column_id=?')
+    .bind(lease.sourceId, lease.columnId).first<{ seconds: number }>();
+  const seconds = nextCommentBackoffSeconds(state?.seconds ?? 0);
+  const guard = "EXISTS(SELECT 1 FROM comment_sync_runs r JOIN comment_sync_state st ON st.source_id=r.source_id AND st.column_id=r.column_id WHERE r.run_id=? AND r.status='running' AND r.started_at=? AND st.status='running' AND st.updated_at=?)";
+  let results: D1Result[];
+  try {
+    results = await env.DB.batch([
+      env.DB.prepare("INSERT INTO collection_write_assertions(assertion_id,ok) VALUES(1,CASE WHEN " + guard + " THEN 1 ELSE 0 END)")
+        .bind(lease.runId, lease.startedAt, lease.startedAt),
+      env.DB.prepare("UPDATE comment_sync_state SET status='backoff',last_error=?,backoff_seconds=?,next_run_at=?,updated_at=? WHERE source_id=? AND column_id=?")
+        .bind(safeError, seconds, new Date(Date.parse(now) + seconds * 1000).toISOString(), now, lease.sourceId, lease.columnId),
+      env.DB.prepare("UPDATE comment_sync_runs SET status='failed',last_error=?,finished_at=? WHERE run_id=? AND status='running'").bind(safeError, now, lease.runId),
+      env.DB.prepare('DELETE FROM collection_write_assertions WHERE assertion_id=1'),
+    ]);
+  } catch {
+    const latest = await getRun(env, lease);
+    if (latest?.status === 'failed') return reply({ ok: true, status: 'failed' });
+    return fail(409, 'lease_lost');
+  }
+  await recordResourceUsage(env, 'comments.runner.fail', results, now, 'failed',
+    { runId: lease.runId, sourceId: lease.sourceId, columnId: lease.columnId, deduplicated: 0 });
+  return reply({ ok: true, status: 'failed' });
+}
+/** Mount before the general collector handler. All routes are Preview-only. */
+export async function handleCommentRunnerApi(request: Request, env: RunnerEnv, url: URL): Promise<Response> {
+  try {
+    if (env.WORKER_ENVIRONMENT !== 'preview') fail(404, 'not_found');
+    if (![PATH + 'claim', PATH + 'commit', PATH + 'fail'].includes(url.pathname)) fail(404, 'not_found');
+    if (request.method !== 'POST') fail(405, 'method_not_allowed');
+    const secret = env.COLLECTOR_API_TOKEN ?? env.COLLECTOR_INGEST_TOKEN;
+    if (!secret) fail(503, 'collector_auth_not_configured');
+    if (request.headers.get('authorization') !== 'Bearer ' + secret) fail(401, 'collector_authorization_required');
+    const body = await readBody(request);
+    if (url.pathname === PATH + 'claim') {
+      if (body.mode === 'lookup') return await lookup(env, secret, body);
+      const trigger = body.trigger;
+      if (trigger !== 'manual' && trigger !== 'scheduled') fail(400, 'invalid_trigger');
+      stringValue(body.workerId, 128, 'invalid_worker_id');
+      stringValue(body.runId, 128, 'invalid_client_run_id');
+      const slotKey = slot(body.slotKey, trigger);
+      const enabled = trigger === 'manual' || await isCommentRunnerScheduledEnabled(env);
+      if (enabled && trigger === 'scheduled') requireCurrentScheduledSlot(slotKey);
+      if (body.mode === 'preflight') return await preflight(env, body, trigger, slotKey, enabled);
+      if (body.mode !== 'claim') fail(400, 'invalid_mode');
+      if (!enabled) return reply({ ok: true, enabled: false, claims: [] });
+      return await claim(env, secret, body, trigger, slotKey);
+    }
+    return url.pathname === PATH + 'commit' ? await commit(env, secret, body) : await failRun(env, secret, body);
+  } catch (error) {
+    if (error instanceof ApiError) return reply({ ok: false, error: error.code }, error.status);
+    return reply({ ok: false, error: 'comment_runner_internal_error' }, 500);
+  }
+}

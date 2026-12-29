@@ -92,7 +92,7 @@
 - 删除来源必须在现有安全删除门禁下同步处理所属栏目、规则、游标、评论、任务和运行记录；不能只隐藏导航。
 - 后台采集导航必须从当前 D1 的来源/栏目关系动态生成，禁止把历史七栏目或金牛版 13 个栏目硬编码为业务入口。
 - 前端、Worker、Collector 和 D1 对 `articleLimitMode`、`imageLimitMode`、Auto 安全上限、`partial/resume`、当前期和 `issue_epoch` 使用同一契约；Auto 达到安全上限只能进入 `partial`，不能伪装成 `completed` 或 `no_update`。
-- 评论高频同步属于来源下的独立栏目，必须使用 Worker 内部调度、增量游标、幂等键和退避；禁止通过高频创建 GitHub Actions 任务轮询。
+- 评论同步属于来源下的独立栏目，使用独立调度、增量游标、幂等键和退避。经真实 Preview 验收后由独立的 GitHub Actions 标准 Runner 执行采集；切换期间不得与 Worker 定时采集同一栏目。禁止补发过期任务、使用付费 Runner 或允许外部 PR 取得采集凭据。
 - 评论优先使用来源接口提供的原生评论 ID；没有原生 ID 才使用指纹。只有 D1 写入成功后才推进游标，编辑正文、作者和点赞数应更新原记录。
 - `SOURCE_ALLOWED_HTTPS_PORTS` 只能与精确的 `SOURCE_ALLOWED_HTTPS_HOSTS` 配对使用；不得因为允许一个端口而放开所有公网主机。
 

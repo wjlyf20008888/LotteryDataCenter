@@ -3,6 +3,7 @@ import type { GitHubDiagnosticCode, GitHubDiagnosticStage } from './github-app';
 import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery, CollectionDateOption } from './article-admin';
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
+import { commentRunnerScheduleStatus } from './comment-runner-schedule';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
@@ -327,7 +328,7 @@ function elapsedSince(value: string | null): number | null {
   return Number.isFinite(timestamp) ? Math.max(0, Date.now() - timestamp) : null;
 }
 
-export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; commentScheduler: CommentSchedulerControlSetting; retention: CommentRetentionSettings; cleanup?: CommentCleanupResult }): string {
+export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; commentScheduler: CommentSchedulerControlSetting; retention: CommentRetentionSettings; cleanup?: CommentCleanupResult; runnerActive?: boolean }): string {
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/comments?offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
   const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/comments?offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
   const cards = result.items.length ? result.items.map((item) => `<article class="comment-card"><header><strong>${escapeHtml(item.author)}</strong><span class="muted">${escapeHtml(formatBeijingDateTime(String(item.postedAt ?? '')))}</span><span class="dispatch-badge">${escapeHtml(adminLabel(commentCategoryLabels, item.category))}</span></header><p>${escapeHtml(item.bodyText)}</p><footer><span class="muted">${escapeHtml(String(item.sourceName ?? ''))} / ${escapeHtml(String(item.columnName ?? ''))} · ${item.issueNo ?? '期号未知'} · ${escapeHtml(adminLabel(commentFilterStateLabels, item.filterState))}</span><a href="${escapeHtml(String(item.sourceUrl ?? '#'))}" rel="noreferrer noopener">原文</a></footer></article>`).join('') : '<p class="muted">暂无评论记录；请先创建绑定多说评论入口的来源栏目。</p>';
@@ -340,7 +341,7 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
     return `<option value="${escapeHtml(value)}"${value === selectedValue ? ' selected' : ''}>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}（${column.commentCount}条）</option>`;
   }).join('');
   const stateLabels: Record<string, string> = { idle: '空闲', running: '采集中', backoff: '退避等待续采', paused: '已暂停', error: '错误' };
-  const runLabels: Record<string, string> = { completed: '已完成', partial: '部分完成', failed: '失败', running: '执行中' };
+  const runLabels: Record<string, string> = { queued: '已提交 GitHub Actions，等待 Runner', completed: '已完成', partial: '部分完成', failed: '失败', running: '执行中' };
   const syncNotice = query.syncStatus ? `<section class="panel"><strong>本次手动采集：${escapeHtml(runLabels[query.syncStatus] ?? query.syncStatus)}</strong><p class="muted">Run：${escapeHtml(query.syncRunId ?? '未生成')}${query.syncInserted === undefined ? '' : `；新增 ${query.syncInserted} 条`}${query.syncUpdated === undefined ? '' : `；更新 ${query.syncUpdated} 条`}${query.syncDeduplicated === undefined ? '' : `；去重 ${query.syncDeduplicated} 条`}${query.syncContinuations === undefined ? '' : `；已续采 ${query.syncContinuations} 批`}${query.syncError ? `；错误：${escapeHtml(query.syncError)}` : ''}</p></section>` : '';
   const cursorResetNotice = query.cursorReset ? `<section class="panel"><strong>评论同步游标已重置</strong><p class="muted">栏目：${escapeHtml(query.cursorResetColumn ?? '已选栏目')}。现在请点击“立即采集”，系统才会从源站第一批开始重新扫描；重置本身不会自动采集。</p></section>` : '';
   const statusCards = data.columns.length ? data.columns.map((column) => {
@@ -353,51 +354,55 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
       : column.lastRunStatus === 'partial' ? '已保存游标，等待下一批' : column.lastRunStatus === 'completed' ? '本轮扫描完成' : column.lastRunStatus === 'failed' ? '本轮失败，等待处理' : '尚未运行';
     const runId = column.lastRunId ?? '未生成';
     const action = stalled ? `<form class="inline-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="commentColumn" value="${escapeHtml(`${column.sourceId}:${column.columnId}`)}"><button type="submit">恢复卡住任务并继续</button></form>` : '';
-    return `<article class="panel" data-comment-status-card="${escapeHtml(`${column.sourceId}:${column.columnId}`)}" data-comment-running="${column.status === 'running' ? 'true' : 'false'}"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>当前阶段：</strong>${escapeHtml(phase)}；<strong>Run：</strong><code>${escapeHtml(runId)}</code></p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>运行时长：</strong>${escapeHtml(durationText(runAge))}；<strong>最后心跳：</strong>${escapeHtml(formatBeijingDateTime(column.stateUpdatedAt))}（${escapeHtml(durationText(heartbeatAge))}前）</p><p class="muted"><strong>本批：</strong>扫描 ${column.lastRunPagesScanned} 页、发现 ${column.lastRunDiscovered} 条、新增 ${column.lastRunInserted} 条、更新 ${column.lastRunUpdated} 条；<strong>游标：</strong>${escapeHtml(column.cursorKey ?? '—')}；<strong>下次续采：</strong>${escapeHtml(formatBeijingDateTime(column.nextRunAt))}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}${action}</article>`;
+    return `<article class="panel" data-comment-status-card="${escapeHtml(`${column.sourceId}:${column.columnId}`)}" data-comment-running="${column.status === 'running' ? 'true' : 'false'}"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>当前阶段：</strong>${escapeHtml(phase)}；<strong>Run：</strong><code>${escapeHtml(runId)}</code></p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>运行时长：</strong>${escapeHtml(durationText(runAge))}；<strong>最后心跳：</strong>${escapeHtml(formatBeijingDateTime(column.stateUpdatedAt))}（${escapeHtml(durationText(heartbeatAge))}前）</p><p class="muted"><strong>本批：</strong>扫描 ${column.lastRunPagesScanned} 页、发现 ${column.lastRunDiscovered} 条、新增 ${column.lastRunInserted} 条、更新 ${column.lastRunUpdated} 条、去重 ${Math.max(0, column.lastRunDiscovered - column.lastRunInserted - column.lastRunUpdated)} 条；<strong>游标：</strong>${escapeHtml(column.cursorKey ?? '—')}；<strong>下次续采：</strong>${escapeHtml(formatBeijingDateTime(column.nextRunAt))}</p><p class=\"muted\"><strong>本批 D1：</strong>${column.lastRunUsage ? `读取 ${column.lastRunUsage.rowsRead} 行、写入 ${column.lastRunUsage.rowsWritten} 行、SQL ${column.lastRunUsage.queries} 次` : '未记录'}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}${action}</article>`;
   }).join('') : '<section class="panel"><p class="muted">没有启用且已批准的“多说评论”来源栏目。</p></section>';
   const commentControl = data.commentScheduler;
-  const autoText = commentControl.effective ? '评论自动调度已开启；手动采集仍使用独立入口。' : '评论自动调度已关闭；管理员仍可执行手动增量采集。';
-  const commentControlPanel = `<section class="panel"><h2>评论自动调度</h2><p class="muted">这是评论唯一的自动调度开关。文章/图片总调度、GitHub 分发和 Collector 授权不会控制评论；手动采集也不受此开关影响。${commentControl.lastError ? `当前结果：${escapeHtml(commentControl.lastResult)}；${escapeHtml(commentControl.lastError)}` : ''}</p><form class="inline-form" method="post" action="/admin/schedule/comment-control"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="enabled" value="${commentControl.enabled ? '0' : '1'}"><button type="submit">${commentControl.enabled ? '关闭评论自动调度' : '开启评论自动调度'}</button><span class="muted">当前：${commentControl.effective ? '已生效' : commentControl.enabled ? '受环境门禁阻断' : '已关闭'}</span></form></section>`;
+  const plan = commentRunnerScheduleStatus(new Date());
+  const autoText = commentControl.effective ? '评论自动调度已开启；手动采集通过 GitHub Actions。' : '评论自动调度已关闭；管理员仍可通过 GitHub Actions 手动采集。';
+  const commentControlPanel = `<section class="panel"><h2>评论自动调度</h2><p class="muted">自动执行方式：${data.runnerActive ? 'GitHub Actions Runner' : 'Worker（Runner 待真实验收及启用）'}。计划间隔：${plan.intervalMinutes}分钟；下次计划：${escapeHtml(formatBeijingDateTime(plan.nextPlannedUtc))}（北京时间）。实际启动可能受 GitHub 排队影响。</p><p class="muted">这是评论唯一的自动调度开关。文章/图片总调度、GitHub 分发和 Collector 授权不会控制评论；手动采集也不受此开关影响。${commentControl.lastError ? `当前结果：${escapeHtml(commentControl.lastResult)}；${escapeHtml(commentControl.lastError)}` : ''}</p><form class="inline-form" method="post" action="/admin/schedule/comment-control"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="enabled" value="${commentControl.enabled ? '0' : '1'}"><button type="submit">${commentControl.enabled ? '关闭评论自动调度' : '开启评论自动调度'}</button><span class="muted">当前：${commentControl.effective ? '已生效' : commentControl.enabled ? '受环境门禁阻断' : '已关闭'}</span></form></section>`;
   const syncScript = `<script>
 (() => {
   const form = document.getElementById('comment-sync-form');
   const button = form && form.querySelector('button[type="submit"]');
   const progress = document.getElementById('comment-sync-progress');
   if (!form || !button || !progress) return;
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     button.disabled = true;
     const csrf = form.querySelector('input[name="csrf"]').value;
     const commentColumn = form.querySelector('select[name="commentColumn"]').value;
-    const currentIssue = form.querySelector('input[name="currentIssue"]').value;
-    const totals = { inserted: 0, updated: 0, deduplicated: 0 };
-    const deadline = Date.now() + 30 * 60 * 1000;
-    let batch = 0;
     try {
-      while (Date.now() < deadline) {
-        batch += 1;
-        progress.textContent = '正在执行第 ' + batch + ' 批，等待真实 Run 返回…';
-        const response = await fetch('/api/admin/comment-sync', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ commentColumn, currentIssue: currentIssue ? Number(currentIssue) : undefined }) });
-        const result = await response.json();
-        totals.inserted += Number(result.inserted || 0); totals.updated += Number(result.updated || 0); totals.deduplicated += Number(result.deduplicated || 0);
-        progress.textContent = '第 ' + batch + ' 批：' + String(result.status || 'unknown') + '；新增 ' + totals.inserted + '；更新 ' + totals.updated + '；去重 ' + totals.deduplicated + '；Run ' + String(result.runId || '未生成');
-        if (result.status === 'completed') { progress.textContent += '；已完成全部可用增量。'; break; }
-        if (result.status === 'failed' || result.status === 'busy' || result.status === 'disabled' || !response.ok) { progress.textContent += '；错误：' + String(result.error || response.statusText || result.status); break; }
-        await sleep(800);
-      }
-      if (Date.now() >= deadline) progress.textContent += '；达到本次页面续采时间，游标已保存，可再次点击继续。';
+      progress.textContent = '正在提交 GitHub Actions…';
+      const response = await fetch('/api/admin/comment-sync', { method: 'POST', headers: { 'content-type': 'application/json', 'x-csrf-token': csrf }, body: JSON.stringify({ commentColumn }) });
+      const result = await response.json();
+      if (!response.ok || result.status !== 'queued') throw new Error(result.error || response.statusText || '提交失败');
+      progress.textContent = '已提交，等待 Runner 启动。';
+      const link = document.createElement('a');
+      link.href = result.workflowUrl; link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = ' 查看运行记录';
+      progress.appendChild(link);
+      const started = Date.now();
+      const poll = async () => {
+        if (Date.now() - started > 15 * 60 * 1000) { button.disabled = false; return; }
+        try {
+          const statusResponse = await fetch('/api/admin/comment-runner/status?requestId=' + encodeURIComponent(result.requestId));
+          if (!statusResponse.ok) throw new Error('运行状态暂不可用');
+          const run = await statusResponse.json();
+          if (run.url) { link.href = run.url; link.textContent = ' 查看本次运行'; }
+          progress.firstChild.textContent = 'Runner：' + String(run.status) + (run.conclusion ? ' / ' + String(run.conclusion) : '') + '。';
+          if (run.status === 'completed') { button.disabled = false; return; }
+        } catch { progress.firstChild.textContent = '运行状态暂不可用，请查看运行记录。'; button.disabled = false; return; }
+        window.setTimeout(poll, 10000);
+      };
+      window.setTimeout(poll, 3000);
     } catch (error) {
-      progress.textContent = '请求异常，游标已保存：' + String(error && error.message ? error.message : error);
-    } finally {
+      progress.textContent = '提交失败：' + String(error && error.message ? error.message : error);
       button.disabled = false;
-      window.setTimeout(() => window.location.reload(), 1200);
     }
   });
   if (document.querySelector('[data-comment-running="true"]')) window.setTimeout(() => window.location.reload(), 10000);
 })();
 </script>`;
-  return `${syncNotice}${cursorResetNotice}${commentControlPanel}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 不创建 GitHub Actions 任务；每批独立请求并实时显示 Run、阶段、游标和累计数量，直到完成或出现真实错误。</p><form id="comment-sync-form" class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>当前期（可选）<input name="currentIssue" type="number" min="1"></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集</button><p id="comment-sync-progress" class="muted" role="status"></p></form><form class="config-form" method="post" action="/admin/comments/sync/reset-cursor" onsubmit="return confirm('仅重置所选评论栏目的同步游标，不删除评论；下一次手动采集将从源站第一批开始扫描。确认继续？')"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>测试回采栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><button class="secondary" type="submit"${data.columns.length ? '' : ' disabled'}>重置游标（测试回采）</button><p class="muted">此操作不会自动采集，也不会开启自动调度。重置后请再点击“立即采集”。</p></form></section>${statusCards}${commentCleanupPanel(csrf, data.retention, data.cleanup)}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>${syncScript}`;
+  return `${syncNotice}${cursorResetNotice}${commentControlPanel}<section class="panel"><form class="config-form" method="get" action="/admin/comments"><div class="form-grid"><label>昵称/正文<input name="q" value="${escapeHtml(query.q)}" placeholder="关键词"></label><label>精确昵称<input name="nickname" value="${escapeHtml(query.nickname)}"></label><label>期号<input name="issueNo" type="number" min="1" value="${query.issueNo ?? ''}"></label><label>分类<select name="category"><option value="">全部</option>${categoryOptions}</select></label><label>筛选状态<select name="filterState"><option value="">全部</option>${filterStateOptions}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="/admin/comments">清除</a></div></form></section><section class="comment-list"><div class="list-summary">共 ${result.total} 条评论</div>${cards}</section><div class="actions pagination">${previous}${next}</div><section class="panel"><h2>手动同步</h2><p class="muted">${autoText} 通过 GitHub Actions 标准 Runner 执行；中断后再次点击将从已保存游标续采。提交成功后查看运行记录。</p><form id="comment-sync-form" class="config-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>立即采集 / 继续续采</button><p id="comment-sync-progress" class="muted" role="status"></p></form><form class="config-form" method="post" action="/admin/comments/sync/reset-cursor" onsubmit="return confirm('仅重置所选评论栏目的同步游标，不删除评论；下一次手动采集将从源站第一批开始扫描。确认继续？')"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>测试回采栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><button class="secondary" type="submit"${data.columns.length ? '' : ' disabled'}>重置游标（测试回采）</button><p class="muted">此操作不会自动采集，也不会开启自动调度。重置后请再点击“立即采集”。</p></form></section>${statusCards}${commentCleanupPanel(csrf, data.retention, data.cleanup)}<section class="panel"><h2>筛选规则</h2><p class="muted">每行一个关键词或正则；规则仅作用于选中的“多说评论”栏目。</p><form class="config-form" method="post" action="/admin/comments/filters"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><div class="form-grid"><label>评论来源栏目<select name="commentColumn" required>${columnOptions || '<option value="">暂无可用栏目</option>'}</select></label><label>包含关键词<textarea name="includeKeywords"></textarea></label><label>排除关键词<textarea name="excludeKeywords"></textarea></label><label>包含正则<textarea name="includeRegex"></textarea></label><label>排除正则<textarea name="excludeRegex"></textarea></label><label>关注昵称<textarea name="watchlist"></textarea></label><label>屏蔽昵称<textarea name="blocklist"></textarea></label></div><button type="submit"${data.columns.length ? '' : ' disabled'}>保存筛选规则</button></form></section>${syncScript}`;
 }
 
 function adminDate(value: string | null | undefined): string {
@@ -804,7 +809,7 @@ export function collectionControlContent(settings: CollectionControlSetting[], c
     <p class="muted">这里的“文章/图片自动调度”只控制普通图文采集及其任务分发链路。设置持久化到 Preview D1；部署环境变量是安全上限，开启意图被环境阻断时不会伪造已生效。</p>
     <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></section>
     <section class="panel"><h2>评论自动调度（独立开关）</h2>
-      <p class="muted">此处只有一个评论自动调度开关，仅控制“多说评论”的定时同步。管理员手动点击“立即采集”不受此开关影响，也不创建 GitHub Actions 任务。栏目本身仍需保持启用，部署环境变量 COMMENT_SYNC_ENABLED 仍是安全上限。</p>
+      <p class="muted">此处只有一个评论自动调度开关，仅控制“多说评论”的定时同步。管理员手动点击“立即采集”通过 GitHub Actions 执行，不受此开关影响。栏目本身仍需保持启用，部署环境变量 COMMENT_SYNC_ENABLED 仍是安全上限。</p>
       <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody><tr>
         <td>评论自动调度</td>
         <td><span class="dispatch-badge dispatch-${commentScheduler.effective ? 'succeeded' : commentScheduler.enabled ? 'disabled' : 'disabled'}">${commentScheduler.effective ? '已生效' : commentScheduler.enabled ? '受环境门禁阻断' : '已关闭'}</span></td>

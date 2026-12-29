@@ -1,0 +1,127 @@
+import { createHash } from 'node:crypto';
+import { load } from 'cheerio';
+import { resolveIssue } from './current-issue.js';
+import type { CommentCategory } from './comments/jinniu-comments.js';
+
+export interface RunnerComment {
+  sourceCommentId?: string;
+  replyToSourceCommentId?: string;
+  identityKind: 'native-id' | 'fingerprint';
+  author: string;
+  postedAt: string;
+  bodyText: string;
+  issueNo?: number;
+  category: CommentCategory;
+  imageUrls: string[];
+  likeCount?: number;
+  sourceUrl: string;
+}
+
+export function runnerCommentKey(comment: RunnerComment): string {
+  return comment.sourceCommentId ? 'native:' + comment.sourceCommentId
+    : 'fingerprint:' + runnerCommentHash(comment);
+}
+
+export function runnerCommentHash(comment: RunnerComment): string {
+  return createHash('sha256').update([comment.author, comment.postedAt, comment.bodyText].join('\0')).digest('hex');
+}
+
+export function allowedCommentAttachmentUrl(raw: string, base: string, allowedHosts: readonly string[]): string | undefined {
+  try {
+    const url = new URL(raw, base);
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash || (url.port && url.port !== '443')
+      || url.toString().length > 2048 || !allowedHosts.includes(url.hostname.toLowerCase())
+      || /avatar|head|face|emoji|emotion|smile|icon|logo|qrcode|qr-code|banner|advert|ad\b/i.test(url.pathname + ' ' + url.search)) return undefined;
+    return url.toString();
+  } catch { return undefined; }
+}
+
+function category(body: string, issue: number | undefined, currentIssue: number): CommentCategory {
+  if (/https?:\/\/|投注|返水|代理|开户链接|下载|扫码|联系我|点击.*(网址|链接)|推广|广告|备用网址/i.test(body)) return 'advertisement';
+  if (issue === currentIssue) return 'current-lottery';
+  if (issue !== undefined && issue < currentIssue) return 'historical';
+  if (issue !== undefined) return 'unknown';
+  return /号码|生肖|开奖|特码|图库|资料/.test(body) ? 'conversation' : 'unknown';
+}
+
+export interface RunnerCommentPage {
+  comments: RunnerComment[];
+  page: number;
+  hasNext: boolean;
+  nextLastId?: string;
+  nextLastTop?: number;
+}
+
+/** Parse the same record.html JSONP shape used by the Worker, including replies. */
+export function parseRunnerCommentPage(payload: string, listUrl: string, currentIssue: number,
+  allowedHosts: readonly string[], expectedPage: number): RunnerCommentPage {
+  const match = /^\s*codexCommentResponse\s*\(([\s\S]*)\)\s*;?\s*$/.exec(payload);
+  if (!match) throw new Error('invalid_comment_jsonp');
+  let value: Record<string, unknown>;
+  try { value = JSON.parse(match[1]) as Record<string, unknown>; } catch { throw new Error('invalid_comment_json'); }
+  if (!value || !Array.isArray(value.data)) throw new Error('invalid_comment_data');
+  const page = Number(value.page ?? 1);
+  if (value.page_total == null) throw new Error('invalid_comment_pagination');
+  const total = Number(value.page_total);
+  if (!Number.isSafeInteger(page) || page !== expectedPage || !Number.isSafeInteger(total)
+    || total < 0 || total > 10000 || (total < page && !(page === 1 && total === 0 && value.data.length === 0))) {
+    throw new Error('invalid_comment_pagination');
+  }
+  const comments: RunnerComment[] = [];
+  const hosts = allowedHosts.map((host) => host.toLowerCase());
+  const parseItem = (raw: unknown, parentId?: string): void => {
+    if (!raw || typeof raw !== 'object') throw new Error('invalid_comment_data');
+    const item = raw as Record<string, unknown>;
+    const id = item.id == null ? undefined : String(item.id).trim() || undefined;
+    const author = typeof item.username === 'string' ? item.username.replace(/\s+/g, ' ').trim() : '';
+    const seconds = typeof item.time === 'number' || (typeof item.time === 'string' && /^\d+$/.test(item.time))
+      ? Number(item.time) : NaN;
+    const time = new Date(seconds * 1000);
+    const postedAt = Number.isFinite(time.getTime()) ? time.toISOString() : '';
+    const html = typeof item.content === 'string' ? item.content : '';
+    const $ = load(html, null, false);
+    const images: string[] = [];
+    const addImage = (rawUrl: string): void => {
+      const url = allowedCommentAttachmentUrl(rawUrl, listUrl, hosts);
+      if (url && !images.includes(url)) images.push(url);
+    };
+    $('img,source').each((_, element) => {
+      const node = $(element);
+      const src = node.attr('data-original') ?? node.attr('data-src') ?? node.attr('src');
+      if (src) addImage(src);
+    });
+    if (typeof item.images === 'string') {
+      try {
+        const metadata: unknown = JSON.parse(item.images);
+        if (Array.isArray(metadata)) for (const image of metadata) if (typeof image === 'string') addImage(image);
+      } catch { /* Optional source metadata can be malformed. */ }
+    } else if (Array.isArray(item.images)) {
+      for (const image of item.images) if (typeof image === 'string') addImage(image);
+    }
+    $('br').replaceWith('\n');
+    const bodyText = $.root().text().replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    if (!bodyText && !images.length) return;
+    if (!author || !postedAt) throw new Error('invalid_comment_data');
+    if (bodyText.length > 16000 || author.length > 200 || (id && id.length > 200)) throw new Error('comment_field_too_large');
+    const issueNo = resolveIssue(bodyText);
+    const likeCount = typeof item.top === 'number' && Number.isSafeInteger(item.top) && item.top >= 0 ? item.top : undefined;
+    comments.push({
+      ...(id ? { sourceCommentId: id } : {}), ...(parentId ? { replyToSourceCommentId: parentId } : {}),
+      identityKind: id ? 'native-id' : 'fingerprint', author, postedAt, bodyText, issueNo,
+      category: category(bodyText, issueNo, currentIssue), imageUrls: images, likeCount, sourceUrl: listUrl,
+    });
+  };
+  for (const item of value.data) {
+    if (!item || typeof item !== 'object') throw new Error('invalid_comment_data');
+    const parent = item as Record<string, unknown>;
+    parseItem(parent);
+    if (Array.isArray(parent.reference_data)) {
+      for (const reply of parent.reference_data) parseItem(reply, parent.id == null ? undefined : String(parent.id));
+    }
+  }
+  const tail = value.data.at(-1) as Record<string, unknown> | undefined;
+  const nextLastId = tail?.id == null ? undefined : String(tail.id);
+  const nextLastTop = typeof tail?.top === 'number' && Number.isSafeInteger(tail.top) && tail.top >= 0 ? tail.top : undefined;
+  if (page < total && (!tail || !nextLastId)) throw new Error('missing_comment_page_anchor');
+  return { comments, page, hasNext: page < total, nextLastId, nextLastTop };
+}

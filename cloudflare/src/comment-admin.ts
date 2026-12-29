@@ -271,6 +271,7 @@ export interface CommentAdminColumn {
   lastRunUpdated: number;
   lastRunPagesScanned: number;
   lastRunDiscovered: number;
+  lastRunUsage: { rowsRead: number; rowsWritten: number; queries: number } | null;
   stateUpdatedAt: string | null;
   cursorKey: string | null;
   commentCount: number;
@@ -292,6 +293,9 @@ export async function listCommentAdminColumns(env: Env): Promise<CommentAdminCol
       lr.run_id AS lastRunId,lr.status AS lastRunStatus,lr.started_at AS lastRunStartedAt,lr.finished_at AS lastRunFinishedAt,
       COALESCE(lr.inserted_count,0) AS lastRunInserted,COALESCE(lr.updated_count,0) AS lastRunUpdated,
       COALESCE(lr.pages_scanned,0) AS lastRunPagesScanned,COALESCE(lr.discovered_count,0) AS lastRunDiscovered,
+      (SELECT CASE WHEN COUNT(*)=0 THEN NULL ELSE json_object('rowsRead',SUM(u.rows_read),'rowsWritten',SUM(u.rows_written),'queries',SUM(u.query_count)) END
+       FROM resource_usage_events u WHERE u.started_at>=lr.started_at AND u.started_at<=lr.finished_at
+       AND u.operation IN ('comments.runner.claim','comments.runner.commit','comments.runner.fail') AND json_extract(u.detail_json,'$.runId')=lr.run_id) AS lastRunUsage,
       COALESCE(cc.commentCount,0) AS commentCount
     FROM source_columns c
     JOIN sources s ON s.id=c.source_id
@@ -309,6 +313,7 @@ export async function listCommentAdminColumns(env: Env): Promise<CommentAdminCol
     lastRunStartedAt: row.lastRunStartedAt == null ? null : String(row.lastRunStartedAt), lastRunFinishedAt: row.lastRunFinishedAt == null ? null : String(row.lastRunFinishedAt),
     lastRunInserted: Number(row.lastRunInserted ?? 0), lastRunUpdated: Number(row.lastRunUpdated ?? 0),
     lastRunPagesScanned: Number(row.lastRunPagesScanned ?? 0), lastRunDiscovered: Number(row.lastRunDiscovered ?? 0),
+    lastRunUsage: (() => { try { const value = JSON.parse(String(row.lastRunUsage ?? 'null')) as CommentAdminColumn['lastRunUsage']; return value; } catch { return null; } })(),
     stateUpdatedAt: row.stateUpdatedAt == null ? null : String(row.stateUpdatedAt),
     cursorKey: (() => { try { const value = JSON.parse(String(row.cursorJson ?? '{}')) as { lastCommentKey?: unknown }; return typeof value.lastCommentKey === 'string' ? value.lastCommentKey : null; } catch { return null; } })(),
     commentCount: Number(row.commentCount ?? 0),

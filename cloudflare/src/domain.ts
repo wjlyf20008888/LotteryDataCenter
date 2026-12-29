@@ -12,6 +12,8 @@ export interface Env {
   /** Comma-separated exact hostnames allowed to use non-default HTTPS ports. */
   SOURCE_ALLOWED_HTTPS_HOSTS?: string;
   COMMENT_SYNC_ENABLED?: string;
+  /** Explicit rollout gate. Legacy Worker scheduling remains active until Runner acceptance. */
+  COMMENT_RUNNER_ACTIVE?: string;
   COMMENT_SYNC_MAX_PAGES?: string;
   SCHEDULED_JOBS_ENABLED?: string;
   ADMIN_TOKEN?: string;
