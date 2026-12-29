@@ -79,6 +79,9 @@ const diagnosticCodes = new Set([
   'comment_attachment_limit_exceeded', 'comment_payload_limit_exceeded', 'comment_image_budget_exceeded',
   'missing_comment_page_anchor', 'comment_field_too_large', 'comment_image_url_rejected',
   'comment_legacy_boundary_unverified', 'comment_legacy_retention_unverified',
+  'comment_legacy_key_invalid', 'comment_legacy_scope_missing', 'comment_legacy_search_limit',
+  'comment_legacy_key_not_stored', 'comment_legacy_source_boundary_missing', 'comment_legacy_collection_limit',
+  'comment_flat_page_limit_exceeded', 'comment_response_limit_exceeded',
   'comment_image_download_failed', 'comment_image_invalid',
 ]);
 
