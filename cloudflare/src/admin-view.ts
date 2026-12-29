@@ -1,4 +1,5 @@
 import type { AdminSession } from './admin-auth';
+import type { GitHubDiagnosticCode, GitHubDiagnosticStage } from './github-app';
 import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery, CollectionDateOption } from './article-admin';
 import type { SourceOverview } from './collection-config';
 import { formatBeijingDateTime, type CalendarRow } from './domain';
@@ -2003,12 +2004,30 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   return `<div class="organizer-content">${notice ? `<p class="notice${impactFailed ? '' : ' success'}" role="${impactFailed ? 'alert' : 'status'}">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${legacyReviewAction}${impactSection}${body}${historicalFiveElements}${fiveActivation}${pageControls}${playPolicySection}${closurePanel}</div>`;
 }
 
-export function settingsContent(session: AdminSession): string {
+export type SafeGitHubPreflight = {
+  ok: boolean;
+  stage: GitHubDiagnosticStage | null;
+  httpStatus: number | null;
+  code: GitHubDiagnosticCode | null;
+  repository: 'passed' | 'failed' | 'unknown';
+  workflow: 'passed' | 'failed' | 'unknown';
+};
+
+export function settingsContent(session: AdminSession, csrf = '', preflight?: SafeGitHubPreflight): string {
   const expiry = new Intl.DateTimeFormat('zh-CN', {
     timeZone: 'Asia/Shanghai', dateStyle: 'medium', timeStyle: 'short',
   }).format(new Date(session.expiresAt * 1_000));
+  const checkLabel = (value: SafeGitHubPreflight['repository']) => value === 'passed' ? '通过' : value === 'failed' ? '未通过' : '未确认';
+  const result = preflight ? `<div role="status"><p>${preflight.ok ? '预检通过' : '预检未通过'}</p><dl>
+    <dt>阶段</dt><dd>${escapeHtml(preflight.stage ?? '未确认')}</dd>
+    <dt>HTTP 状态</dt><dd>${escapeHtml(preflight.httpStatus ?? '未提供')}</dd>
+    <dt>诊断代码</dt><dd>${escapeHtml(preflight.code ?? '未提供')}</dd>
+    <dt>仓库检查</dt><dd>${checkLabel(preflight.repository)}</dd>
+    <dt>工作流检查</dt><dd>${checkLabel(preflight.workflow)}</dd></dl></div>` : '';
   return `<section class="panel"><dl><dt>当前管理员</dt><dd>${escapeHtml(session.username)}</dd>
-    <dt>会话到期（北京时间）</dt><dd>${escapeHtml(expiry)}</dd></dl></section>`;
+    <dt>会话到期（北京时间）</dt><dd>${escapeHtml(expiry)}</dd></dl></section>
+    <section class="panel"><h2>GitHub 认证预检</h2><p class="muted">检查 GitHub App 认证、仓库和工作流访问。预检会申请短期安装令牌，不会触发工作流。</p>
+    <form class="inline-form" method="post" action="/admin/settings/github-preflight">${csrfField(csrf)}<button type="submit">执行 GitHub 认证预检</button></form>${result}</section>`;
 }
 
 export function drawRecheckPanel(csrf: string, search: URLSearchParams, rows: Array<Record<string, unknown>>): string {

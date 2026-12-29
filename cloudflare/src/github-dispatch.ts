@@ -67,6 +67,7 @@ function safeFailureMessage(error: unknown): string {
   if (error instanceof GitHubApiError) {
     const diagnostic = error.diagnostic();
     const parts = [`GitHub API ${error.category}`];
+    if (diagnostic?.stage) parts.push(`stage=${diagnostic.stage}`);
     if (diagnostic?.code) parts.push(`code=${diagnostic.code}`);
     if (diagnostic?.httpStatus) parts.push(`status=${diagnostic.httpStatus}`);
     if (diagnostic?.githubRequestId) parts.push(`request_id=${diagnostic.githubRequestId}`);

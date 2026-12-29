@@ -11,7 +11,7 @@ import { createColumn, createColumns, createSource, listSourceOverviews, updateC
 import { getAdminArticle, getAdminArticleImage, listAdminArticles, listArticleCollectionDates, listArticleFilterOptions, parseArticleListQuery } from './article-admin';
 import { listAdminImages, listImageCollectionDates, parseImageListQuery } from './image-admin';
 import { getCollectionControls, getCommentSchedulerControl, setCollectionControl, setCommentSchedulerControl } from './collection-control';
-import { runGitHubPreflight } from './github-app';
+import { runGitHubPreflight, type GitHubPreflightResult, type GitHubDiagnosticCode, type GitHubDiagnosticStage } from './github-app';
 import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSettings, listAdminComments, listCommentAdminColumns, parseCommentListQuery, previewCommentCleanup, resetCommentSyncCursor, runManualCommentSync, setCommentRetentionSettings, triggerCommentSync, updateCommentRules } from './comment-admin';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
@@ -37,10 +37,43 @@ import { consumeDrawRecheckQueue } from './draw-recheck-queue';
 import { runDrawRecheckResumeBatch } from './draw-recheck-resume';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent,
+  articleOrganizerContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent, type SafeGitHubPreflight,
 } from './admin-view';
 
 const bodyLimit = 4096;
+
+// Only these fixed codes can cross the admin response boundary. GitHub error
+// messages, identifiers, URLs, and token metadata are deliberately excluded.
+const githubStages = new Set<GitHubDiagnosticStage>(['jwt_signing', 'installation_token', 'repository_access', 'workflow_access', 'workflow_dispatch']);
+const githubCodes = new Set<GitHubDiagnosticCode>([
+  'invalid_app_id', 'invalid_installation_id', 'invalid_private_key', 'jwt_invalid',
+  'installation_token_forbidden', 'repository_access_forbidden', 'workflow_access_forbidden',
+  'actions_permission_denied', 'workflow_dispatch_forbidden', 'github_rate_limited',
+  'github_network_error', 'github_timeout', 'unknown_github_error',
+]);
+
+function safeGitHubPreflight(result: GitHubPreflightResult): SafeGitHubPreflight {
+  const diagnostic = result.diagnostic;
+  const stage = diagnostic && githubStages.has(diagnostic.stage) ? diagnostic.stage : null;
+  const code = diagnostic && githubCodes.has(diagnostic.code) ? diagnostic.code : null;
+  const status = diagnostic?.httpStatus;
+  return {
+    ok: result.ok === true,
+    stage: result.ok ? 'workflow_access' : stage,
+    httpStatus: typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null,
+    code,
+    repository: result.ok || stage === 'workflow_access' ? 'passed' : stage === 'repository_access' ? 'failed' : 'unknown',
+    workflow: result.ok ? 'passed' : stage === 'workflow_access' ? 'failed' : 'unknown',
+  };
+}
+
+async function adminGitHubPreflight(env: Env): Promise<SafeGitHubPreflight> {
+  try {
+    return safeGitHubPreflight(await runGitHubPreflight(env));
+  } catch {
+    return { ok: false, stage: null, httpStatus: null, code: 'unknown_github_error', repository: 'unknown', workflow: 'unknown' };
+  }
+}
 const moduleStatus = {
   '/admin/articles': ['SELECT 1 FROM articles WHERE is_deleted = 0 LIMIT 1', '暂无图文资料。'],
   '/admin/issues': ['SELECT 1 FROM issues LIMIT 1', '暂无开奖资料。'],
@@ -551,6 +584,16 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     return redirect('/admin/login', clearAdminCookie(request, env));
   }
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
+  if (path === '/admin/settings/github-preflight') {
+    if (request.method !== 'POST') return methodNotAllowed('POST');
+    if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
+    const body = await smallBody(request, 'application/x-www-form-urlencoded');
+    const csrf = new URLSearchParams(body ?? '').get('csrf') ?? '';
+    if (!await verifySessionCsrf(env, origin, session.tokenHash, csrf)) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
+    const result = await adminGitHubPreflight(env);
+    const page = adminModules.find((entry) => entry.path === '/admin/settings')!;
+    return adminPage(page, session, env.SCHEDULED_JOBS_ENABLED === 'true', beijingDate(), settingsContent(session, csrf, result), csrf);
+  }
   const collectionMutation = await collectionPageMutation(request, env, path, origin, session);
   if (collectionMutation) return collectionMutation;
   if (path === '/admin/issues/diagnostics') {
@@ -1161,7 +1204,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       content = resourceMonitorContent(await getResourceUsageSnapshot(env));
       break;
     }
-    case '/admin/settings': content = settingsContent(session); break;
+    case '/admin/settings': content = settingsContent(session, csrf); break;
     default: {
       content = moduleStatusContent(false, '后台页面不可用。');
       break;

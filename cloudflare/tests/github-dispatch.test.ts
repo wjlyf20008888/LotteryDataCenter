@@ -212,6 +212,7 @@ describe('GitHub Actions dispatch boundary', () => {
     const failed = await dispatchDueCollectorBatch(env, clock, fetchImpl);
     expect(failed).toMatchObject({ status: 'failed', error: 'github_server' });
     expect(await env.DB.prepare('SELECT status,next_attempt_at AS nextAttemptAt FROM collector_dispatches').first()).toMatchObject({ status: 'failed', nextAttemptAt: '2026-12-05T00:01:00.000Z' });
+    expect(await env.DB.prepare('SELECT last_error AS lastError FROM collector_dispatches').first()).toMatchObject({ lastError: expect.stringContaining('stage=workflow_dispatch') });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     const retryEarly = await dispatchDueCollectorBatch(env, new Date(clock.getTime() + 30_000), fetchImpl);
     expect(retryEarly).toMatchObject({ status: 'failed', error: 'retry_backoff' });
