@@ -11,6 +11,10 @@ export interface CommentScan {
   newestKey?: string;
   newestPostedAt?: string;
   legacy?: true;
+  retentionCutoff?: string;
+  searchingBoundary?: true;
+  boundaryPage?: number;
+  boundarySeen?: true;
 }
 
 export interface CommentCursor {
@@ -30,9 +34,31 @@ export interface ScanOptions {
   maxComments: number;
   deadline: number;
   now?: () => number;
+  /** UTC start of the retained Beijing calendar day, supplied only when retention is enabled.
+   * Applies to migration and normal scans despite the historical field name. */
+  legacyRetentionCutoff?: string;
   prepareComment?: (comment: RunnerComment) => Promise<boolean>;
   lookupKnown?: (keys: string[]) => Promise<Map<string, KnownComment>>;
   readPage: (page: number, lastId?: string, lastTop?: number) => Promise<RunnerCommentPage>;
+}
+
+// A migration must never turn a missing watermark into an unbounded history import.
+// The page limit applies across invocations because the page is persisted in the cursor.
+const LEGACY_MAX_PAGES = 10;
+const LEGACY_MAX_PAGE_COMMENTS = 100;
+const BOUNDARY_SEARCH_MAX_PAGES = 100;
+
+function validBoundary(key: string | undefined): key is string {
+  return typeof key === 'string' && (/^native:[A-Za-z0-9_.:-]{1,200}$/.test(key) || /^fingerprint:[a-f0-9]{64}$/.test(key));
+}
+
+function cutoffTime(value: string | undefined, now: number): number | undefined {
+  if (value === undefined) return undefined;
+  const time = Date.parse(value);
+  if (!Number.isFinite(time) || new Date(time).toISOString() !== value || time > now) {
+    throw new Error('comment_legacy_retention_unverified');
+  }
+  return time;
 }
 
 export interface ScanResult {
@@ -49,7 +75,10 @@ function validateCursor(cursor: CommentCursor | null, listUrl: string): void {
   if (scan && (!Number.isSafeInteger(scan.page) || scan.page < 1 || scan.page > 10000
     || !Number.isSafeInteger(scan.offset) || scan.offset < 0 || scan.offset > 10000
     || (scan.offset > 0 && !scan.anchorKey) || (scan.legacy !== undefined && scan.legacy !== true)
-    || (scan.lastTop !== undefined && !Number.isSafeInteger(scan.lastTop)))) throw new Error('invalid_comment_scan');
+    || (scan.lastTop !== undefined && !Number.isSafeInteger(scan.lastTop))
+    || (scan.searchingBoundary !== undefined && scan.searchingBoundary !== true)
+    || (scan.boundarySeen !== undefined && scan.boundarySeen !== true)
+    || (scan.boundaryPage !== undefined && (!Number.isSafeInteger(scan.boundaryPage) || scan.boundaryPage < 1 || scan.boundaryPage > 10000)))) throw new Error('invalid_comment_scan');
 }
 
 /** The old high-water mark stays fixed until the whole scan reaches it or the source end. */
@@ -61,14 +90,53 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     throw new Error('invalid_comment_limits');
   }
   validateCursor(cursor, listUrl);
-  // Legacy lastCommentKey was the last processed item, even after a
-  // premature "completed". Its coverage cannot be inferred from the cursor.
-  const legacy = !cursor || cursor.runnerVersion !== 1 || cursor.scan?.legacy === true;
-  let scan: CommentScan = legacy && !cursor?.scan?.legacy
+  // The old cursor records the last processed item of a head-first scan.
+  // Verify that identity in storage before using it as the migration boundary.
+  const legacy = !cursor || cursor.runnerVersion !== 1 || cursor.scan?.legacy === true || !cursor.lastCommentKey;
+  const resumingLegacy = cursor?.runnerVersion === 1 && cursor.scan?.legacy === true;
+  const legacyBoundary = legacy ? cursor?.lastCommentKey : undefined;
+  if (legacyBoundary !== undefined && !validBoundary(legacyBoundary)) throw new Error('comment_legacy_boundary_unverified');
+  let scan: CommentScan = legacy && !resumingLegacy
     ? { page: 1, offset: 0, legacy: true }
     : { ...(cursor?.scan ?? { page: 1, offset: 0 }) };
-  const boundary = legacy ? undefined : cursor?.lastCommentKey;
+  const boundary = cursor?.lastCommentKey;
   if (legacy && !options.lookupKnown) throw new Error('comment_legacy_lookup_required');
+  {
+    const progressed = scan.page !== 1 || scan.offset !== 0 || scan.newestKey !== undefined;
+    // Pin the cutoff for every continuation. A moving cutoff can omit comments
+    // that were in scope when the migration began.
+    if (resumingLegacy && progressed && !scan.retentionCutoff && options.legacyRetentionCutoff !== undefined) {
+      throw new Error('comment_legacy_retention_unverified');
+    }
+    const cutoff = scan.retentionCutoff ?? options.legacyRetentionCutoff;
+    cutoffTime(cutoff, now());
+    const currentCutoff = cutoffTime(options.legacyRetentionCutoff, now());
+    if (scan.retentionCutoff && currentCutoff !== undefined && currentCutoff < Date.parse(scan.retentionCutoff)) {
+      throw new Error('comment_legacy_retention_unverified');
+    }
+    if (cutoff !== undefined) scan.retentionCutoff = cutoff;
+    if (legacy && !legacyBoundary && !cutoff) throw new Error('comment_legacy_boundary_unverified');
+  }
+  // A later claim may have a newer cutoff. Never reinsert comments that have
+  // expired since the checkpoint, even while preserving its original scope.
+  const retentionTimes = [cutoffTime(scan.retentionCutoff, now()), cutoffTime(options.legacyRetentionCutoff, now())]
+    .filter((value): value is number => value !== undefined);
+  const retentionTime = retentionTimes.length ? Math.max(...retentionTimes) : undefined;
+  if (legacy && legacyBoundary && !scan.boundaryPage && !scan.searchingBoundary) {
+    // Locate the saved key before writing. A deleted source key must not
+    // cause a historical import while the runner searches for it.
+    scan = { page: 1, offset: 0, legacy: true, searchingBoundary: true, retentionCutoff: scan.retentionCutoff };
+  }
+  if (scan.searchingBoundary) {
+    if (scan.page > BOUNDARY_SEARCH_MAX_PAGES) throw new Error('comment_legacy_boundary_unverified');
+    if (!legacyBoundary || !await options.lookupKnown!([legacyBoundary]).then((found) => found.has(legacyBoundary))) {
+      throw new Error('comment_legacy_boundary_unverified');
+    }
+  }
+  const pageLimit = scan.boundaryPage ? Math.min(10000, scan.boundaryPage + LEGACY_MAX_PAGES) : LEGACY_MAX_PAGES;
+  if (!scan.searchingBoundary && scan.page > pageLimit) {
+    throw new Error(legacy ? 'comment_legacy_boundary_unverified' : 'comment_resume_anchor_missing');
+  }
   const comments: RunnerComment[] = [];
   const keys = new Set<string>();
   const imageUrls = new Set<string>();
@@ -81,7 +149,7 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     status, comments, statistics,
     cursor: {
       schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl,
-      lastCommentKey: status === 'completed' ? scan.newestKey ?? boundary : boundary,
+      lastCommentKey: status === 'completed' ? scan.newestKey ?? (legacy ? undefined : boundary) : boundary,
       newestPostedAt: status === 'completed' ? scan.newestPostedAt ?? cursor?.newestPostedAt : cursor?.newestPostedAt,
       ...(status === 'partial' ? { scan } : {}),
       updatedAt: new Date(now()).toISOString(),
@@ -100,6 +168,18 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     }
     statistics.pagesScanned += 1;
     if (page.page !== scan.page) throw new Error('unexpected_comment_page');
+    if (page.comments.length > LEGACY_MAX_PAGE_COMMENTS) throw new Error(legacy ? 'comment_legacy_boundary_unverified' : 'comment_resume_anchor_missing');
+    if (scan.searchingBoundary) {
+      if (page.comments.some((comment) => runnerCommentKey(comment) === legacyBoundary)) {
+        scan = { page: 1, offset: 0, legacy: true, boundaryPage: page.page, retentionCutoff: scan.retentionCutoff };
+        return finish('partial');
+      }
+      if (!page.hasNext || !page.nextLastId || scan.page >= BOUNDARY_SEARCH_MAX_PAGES) throw new Error('comment_legacy_boundary_unverified');
+      scan = { page: scan.page + 1, lastId: page.nextLastId, lastTop: page.nextLastTop, offset: 0,
+        legacy: true, searchingBoundary: true, retentionCutoff: scan.retentionCutoff };
+      progress = true;
+      continue;
+    }
     let index = scan.offset;
     if (index > 0) {
       // Pages can shift between slots. Locate the last committed identity before
@@ -113,7 +193,8 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       if (index === 0) {
         if (restarted) throw new Error('comment_resume_anchor_missing');
         restarted = true;
-        scan = { page: 1, offset: 0, ...(legacy ? { legacy: true as const } : {}) };
+        scan = { page: 1, offset: 0, ...(legacy ? { legacy: true as const } : {}),
+          boundaryPage: scan.boundaryPage, retentionCutoff: scan.retentionCutoff };
         continue;
       }
       scan.offset = index;
@@ -132,13 +213,20 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       const comment = page.comments[index];
       const key = runnerCommentKey(comment);
       const previous = known.get(key);
+      const atLegacyBoundary = legacy && key === legacyBoundary;
+      if (atLegacyBoundary && !previous && retentionTime === undefined) throw new Error('comment_legacy_boundary_unverified');
+      if (atLegacyBoundary) scan.boundarySeen = true;
+      const expired = retentionTime !== undefined && Date.parse(comment.postedAt) < retentionTime;
+      if (retentionTime !== undefined && !Number.isFinite(Date.parse(comment.postedAt))) {
+        throw new Error('comment_legacy_retention_unverified');
+      }
       const unchanged = previous && previous.contentHash === runnerCommentHash(comment)
         && previous.likeCount === (comment.likeCount ?? null)
         && previous.imageUrls.length === comment.imageUrls.length
         && previous.imageUrls.every((url, i) => url === comment.imageUrls[i]);
-      const duplicate = keys.has(key) || (Boolean(unchanged) && key !== boundary);
+      const duplicate = expired || keys.has(key) || (Boolean(unchanged) && (legacy || key !== boundary));
       const additions = duplicate ? [] : comment.imageUrls.filter((url) => !imageUrls.has(url));
-      if (comment.imageUrls.length > 10) throw new Error('comment_attachment_limit_exceeded');
+      if (!expired && comment.imageUrls.length > 10) throw new Error('comment_attachment_limit_exceeded');
       const bytes = duplicate ? 0 : Buffer.byteLength(JSON.stringify(comment), 'utf8');
       if (examined >= options.maxComments || imageUrls.size + additions.length > 10
         || serializedBytes + bytes > 750000) {
@@ -149,13 +237,14 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
         if (!comments.length) throw new Error('comment_image_budget_exceeded');
         return finish('partial');
       }
-      if (!scan.newestKey) {
+      if (!expired && !scan.newestKey) {
         scan.newestKey = key;
         scan.newestPostedAt = comment.postedAt;
       }
-      statistics.discovered += 1;
       examined += 1;
-      if (duplicate) { keys.add(key); statistics.deduplicated += 1; }
+      if (!expired) statistics.discovered += 1;
+      if (expired) { keys.add(key); }
+      else if (duplicate) { keys.add(key); statistics.deduplicated += 1; }
       else {
         keys.add(key);
         comments.push(comment);
@@ -165,16 +254,23 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       scan.offset = index + 1;
       scan.anchorKey = key;
       progress = true;
-      // Include the boundary record so edits and like counts can be refreshed.
-      if (key === boundary) return finish('completed');
+      // A legacy checkpoint proves the prefix through that key only. With a
+      // retention window, older retained records may still be missing. Continue
+      // to the source end unless coverage of the whole window can be proved.
+      if (key === boundary && !(legacy && retentionTime !== undefined)) return finish('completed');
     }
     progress = true;
-    if (!page.hasNext) return finish('completed');
+    if (!page.hasNext) {
+      if (legacy && (retentionTime === undefined || (legacyBoundary && !scan.boundarySeen))) throw new Error('comment_legacy_boundary_unverified');
+      return finish('completed');
+    }
+    if (scan.page >= pageLimit) throw new Error(legacy ? 'comment_legacy_boundary_unverified' : 'comment_resume_anchor_missing');
     if (!page.nextLastId || scan.page >= 10000) throw new Error('missing_comment_page_anchor');
     scan = {
       page: scan.page + 1, lastId: page.nextLastId, lastTop: page.nextLastTop, offset: 0,
       newestKey: scan.newestKey, newestPostedAt: scan.newestPostedAt,
-      ...(legacy ? { legacy: true as const } : {}),
+      ...(legacy ? { legacy: true as const } : {}), retentionCutoff: scan.retentionCutoff,
+      boundaryPage: scan.boundaryPage, boundarySeen: scan.boundarySeen,
     };
     if (examined >= options.maxComments || imageUrls.size >= 10) return finish('partial');
   }

@@ -12,8 +12,17 @@ export function readCommentRunnerConfig(env = process.env) {
   const trigger = env.COMMENT_RUNNER_TRIGGER?.trim();
   if (trigger !== 'scheduled' && trigger !== 'manual') throw new Error('invalid_trigger');
   const slotKey = env.COMMENT_RUNNER_SLOT_KEY?.trim();
-  if (!slotKey || slotKey.length > 160 || !/^comments:(?:slot|manual):[A-Za-z0-9_.:-]+$/.test(slotKey)
-    || (trigger === 'scheduled') !== slotKey.startsWith('comments:slot:')) throw new Error('invalid_slot_key');
+  const manualKey = /^comments:manual:(?:[1-9]\d*|[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/;
+  const scheduledKey = /^comments:slot:(\d{4}-\d\d-\d\dT\d\d:\d\d:00\.000Z)$/;
+  const slotTime = scheduledKey.exec(slotKey ?? '')?.[1];
+  const date = slotTime ? new Date(slotTime) : null;
+  const beijingMinute = date ? (date.getUTCHours() * 60 + date.getUTCMinutes() + 480) % 1440 : NaN;
+  const interval = beijingMinute < 480 ? 20 : beijingMinute < 1080 ? 10 : 5;
+  const validScheduled = !!date && Number.isFinite(date.getTime()) && date.toISOString() === slotTime
+    && date.getTime() % (interval * 60_000) === 0;
+  if (!slotKey || slotKey.length > 160 || (trigger === 'manual' ? !manualKey.test(slotKey) : !validScheduled)) {
+    throw new Error('invalid_slot_key');
+  }
   const parseId = (value) => {
     if (!value?.trim()) return undefined;
     if (!/^[1-9]\d*$/.test(value.trim()) || !Number.isSafeInteger(Number(value))) throw new Error('invalid_target');
@@ -63,7 +72,10 @@ export async function commentPreflight(config, fetchImpl = fetch) {
     || payload.targets.length > 100 || payload.targets.some((target) => !target || !Number.isSafeInteger(target.sourceId)
       || target.sourceId < 1 || !Number.isSafeInteger(target.columnId) || target.columnId < 1
       || (config.sourceId !== undefined && (target.sourceId !== config.sourceId || target.columnId !== config.columnId)))
-    || (payload.hasWork && (!payload.enabled || !payload.targets.length))) throw new Error('invalid_preflight_response');
+    || payload.hasWork !== (payload.targets.length > 0) || (!payload.enabled && payload.hasWork)
+    || new Set(payload.targets.map((target) => target.sourceId + ':' + target.columnId)).size !== payload.targets.length) {
+    throw new Error('invalid_preflight_response');
+  }
   return { enabled: payload.enabled, hasWork: payload.hasWork, targets: payload.targets };
 }
 

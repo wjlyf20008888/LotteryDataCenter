@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { executeCommentRunner, type CommentClaim } from '../src/comment-runner.js';
+import { executeCommentRunner, parseCommentClaim, type CommentClaim } from '../src/comment-runner.js';
 import { JINNIU_BASE_URL } from '../src/parsing/jinniu-rules.js';
 import type { CommentRunnerConfig } from '../src/comment-runner-preflight.mjs';
 
@@ -13,6 +13,7 @@ const target = { sourceId: 1, columnId: 2 };
 const claim: CommentClaim = {
   ...target, runId: 'run', leaseToken: 'private-lease', leaseExpiresAt: new Date(Date.now() + 600000).toISOString(),
   listUrl: JINNIU_BASE_URL + 'pinglun.html', currentIssue: 349, rules: {}, rulesVersion: 1, cursor: null,
+  legacyRetentionCutoff: '2020-01-01T00:00:00.000Z',
   maxPages: 3, maxComments: 50, timeBudgetSeconds: 25, imageAllowedHosts: [],
 };
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status });
@@ -37,6 +38,14 @@ function harness(handle: (endpoint: string, body: Record<string, unknown>) => Re
 
 const sourceFactory = () => ({
   readPage: async () => ({ page: 1, comments: [], hasNext: false }), close: async () => undefined,
+});
+
+test('claim accepts only a canonical past retention cutoff', () => {
+  const cutoff = '2020-01-01T00:00:00.000Z';
+  assert.equal(parseCommentClaim({ ...claim, legacyRetentionCutoff: cutoff }, target).legacyRetentionCutoff, cutoff);
+  for (const invalid of ['2020-01-01', 'not-a-date', '9999-01-01T00:00:00.000Z', 123]) {
+    assert.throws(() => parseCommentClaim({ ...claim, legacyRetentionCutoff: invalid }, target));
+  }
 });
 
 test('claim failures retain a safe stage and HTTP code without accessing the source', async () => {
