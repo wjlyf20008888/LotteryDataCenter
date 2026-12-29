@@ -1,8 +1,9 @@
 import { canonicalGameplayName, LOTTERY_MANAGER_2026_REFERENCE, type NumberAttributeRow, type RuleCatalogEntry, type RuleEffectiveContext } from './article-organizer-rule-library';
 import type { CollectionTiming, DrawScope, PredictionRecord, VerificationPlayRule, VerificationTimingEvidence } from './lottery-verification-model';
+import { ORGANIZER_PLAY_DEFINITIONS, ORGANIZER_COMBINATION_THRESHOLDS, organizerExplicitDrawScopes } from './organizer-play-policy';
 
 /** Bump when scope, timing, or verification policy changes. */
-export const VERIFICATION_POLICY_VERSION = 'verification-policy-v1';
+export const VERIFICATION_POLICY_VERSION = 'verification-policy-v2';
 
 export interface VerificationPlayInput {
   gameplay: string;
@@ -11,26 +12,20 @@ export interface VerificationPlayInput {
   direction: string;
 }
 
-const SIMPLE_PLAYS = new Set(['号码', '号码直列', '平码直列', '杀码', '不中', '生肖', '波色', '单双', '大小',
-  '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小', '大小单双', '前后肖', '号码段', '五行']);
-const COMBINATIONS: Readonly<Record<string, readonly [number, number]>> = {
-  '一中一': [1, 1], '二中一': [2, 1], '二中二': [2, 2], '三中二': [3, 2], '三中三': [3, 3],
-};
+const SIMPLE_PLAYS = new Set(ORGANIZER_PLAY_DEFINITIONS
+  .filter(rule => rule.scopePolicy === 'explicit').flatMap(rule => [rule.name, rule.canonical]));
 
 /** Resolve only explicitly stated scopes. Selection count alone cannot establish a draw scope. */
 export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
   if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
   const text = [input.sourceLabel, input.subPlay, input.gameplay].map(value => value.trim()).filter(Boolean).join(' / ');
   if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
-  const scopes: DrawScope[] = [];
-  if (/特码/u.test(text)) scopes.push('seventh');
-  if (/平码/u.test(text)) scopes.push('front_six');
-  if (/全七位|全部七位|全7位|全部7位|七位开奖号码|七个开奖号码|all_7/u.test(text)) scopes.push('all_7');
+  const scopes: DrawScope[] = organizerExplicitDrawScopes(text);
   if (scopes.length !== 1) return undefined;
   const groups = [...text.matchAll(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/gu)].map(match => match[0]);
   const distinctGroups = [...new Set(groups)];
   if (distinctGroups.length) {
-    const rule = distinctGroups.length === 1 ? COMBINATIONS[distinctGroups[0]] : undefined;
+    const rule = distinctGroups.length === 1 ? ORGANIZER_COMBINATION_THRESHOLDS[distinctGroups[0]] : undefined;
     if (!rule || scopes[0] !== 'front_six' || input.direction !== '正选') return undefined;
     return { scope: 'front_six', selectionCount: rule[0], requiredHitCount: rule[1] };
   }

@@ -84,6 +84,31 @@ export const LOTTERY_MANAGER_2026_REFERENCE = {
   annualBoundary: 'unverified',
 } as const;
 
+/** Exact provenance used by migration 0030. It is intentionally strict so a
+ * generic URL or an unscoped source_custom row cannot become trusted merely
+ * because it has the same category name. */
+export const LOTTERY_MANAGER_2026_SOURCE_REFERENCE =
+  `LotteryManager V6.1 read-only reference: NumberAttributes.cs + attributes_2026.csv (SHA-256 ${LOTTERY_MANAGER_2026_REFERENCE.engineSha256} / ${LOTTERY_MANAGER_2026_REFERENCE.fixtureSha256})`;
+
+export interface RuleLibraryExportV1 {
+  schema: 'lottery-data-center.rule-library.v1';
+  activeYear: number;
+  /** Annual selection is intentionally caller/admin supplied; no date rollover is inferred here. */
+  yearSelection: 'manual';
+  sourceKey: string | null;
+  categories: readonly RuleCatalogCategory[];
+  attributes: NumberAttributeRow[];
+  attributeProvenance: NumberAttributeSnapshot['provenance'];
+  provenance: {
+    project: string;
+    enginePath: string;
+    engineSha256: string;
+    fixturePath: string;
+    fixtureSha256: string;
+    annualBoundary: 'unverified';
+  };
+}
+
 export const MANUAL_RULE_YEAR_CHANGE_REASON = '手动切换规则年度';
 export const MANUAL_RULE_YEAR_RESTORE_REASON = '恢复年度规则配置';
 
@@ -188,6 +213,10 @@ export function resolveOrganizerAnnualIdentity(input: OrganizerAnnualIdentityInp
 export function normalizeAttributeValue(category: string, value: string): string {
   const normalized = normalizeRuleText(value);
   if (category === '波色' && /^[红蓝绿]$/u.test(normalized)) return `${normalized}波`;
+  if (category === '合数单双') {
+    const match = normalized.match(/^合(?:数)?([单双])$/u);
+    if (match) return match[1];
+  }
   if (['半波', '半半波', '波色大小'].includes(category) && /^[红蓝绿]波/u.test(normalized)) {
     return normalized.replace('波', '');
   }
@@ -238,6 +267,24 @@ export function lotteryManagerBaselineAttributes(year: number): NumberAttributeR
     const statuses = Object.fromEntries(Object.keys(values).map(key => [key, zodiac.confirmed ? 'verified' : 'pending_review'])) as Record<string, RuleCatalogStatus>;
     return { number, values, statuses };
   });
+}
+
+/** Stable read/UI export. The caller must pass the manually selected year. */
+export function buildRuleLibraryExport(
+  entries: readonly RuleCatalogEntry[], activeYear: number, context: RuleAttributeContext = {},
+): RuleLibraryExportV1 {
+  if (!isOrganizerRuleYear(activeYear)) throw new RangeError('规则年度无效。');
+  const snapshot = buildNumberAttributeSnapshot(entries, activeYear, context);
+  return {
+    schema: 'lottery-data-center.rule-library.v1',
+    activeYear,
+    yearSelection: 'manual',
+    sourceKey: context.sourceKey?.trim() || null,
+    categories: RULE_LIBRARY_CATEGORIES,
+    attributes: snapshot.rows,
+    attributeProvenance: snapshot.provenance,
+    provenance: { ...LOTTERY_MANAGER_2026_REFERENCE },
+  };
 }
 
 /**
@@ -359,7 +406,7 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
   for (const entry of entries) {
     if (!isVerifiedRule(entry) || !isOrganizerRuleYear(entry.effectiveYear) ||
         !Number.isSafeInteger(entry.number) || Number(entry.number) < 1 || Number(entry.number) > 49 ||
-        !entry.sourceReference.trim() || !entry.name.trim() || entry.name.trim() === '待核验') continue;
+        !entry.sourceReference.trim() || !entry.version?.trim() || !entry.name.trim() || entry.name.trim() === '待核验') continue;
     const key = `${entry.categoryKey}|${entry.effectiveYear}|${entry.number}`;
     const applicability = evaluateOrganizerRuleValidity(entry, entry.effectiveYear, context);
     if (applicability === 'no') continue;
@@ -381,11 +428,30 @@ export interface RuleAttributeContext extends RuleEvaluationContext {
 
 const FIXED_ATTRIBUTE_CATEGORIES = new Set(['单双', '头数', '尾数', '合数', '合数单双']);
 
-function fixedCatalogStatus(
+/** The component order matches LotteryManager's NumberAttributeEngine. */
+export const ATTRIBUTE_COMPOSITION_RULES: Readonly<Record<string, readonly string[]>> = {
+  半波: ['波色', '单双'],
+  波色大小: ['波色', '大小'],
+  半半波: ['波色', '大小', '单双'],
+  大小单双: ['大小', '单双'],
+};
+
+function composeAttribute(category: string, values: Record<string, string>, statuses: Record<string, RuleCatalogStatus>): string | undefined {
+  const components = ATTRIBUTE_COMPOSITION_RULES[category];
+  if (!components || components.some(key => statuses[key] !== 'verified')) return undefined;
+  const wave = values['波色']?.match(/^([红蓝绿])(?:波)?$/u)?.[1];
+  const size = /^[大小]$/u.test(values['大小'] ?? '') ? values['大小'] : undefined;
+  const parity = /^[单双]$/u.test(values['单双'] ?? '') ? values['单双'] : undefined;
+  if (components.includes('波色') && !wave || components.includes('大小') && !size || components.includes('单双') && !parity) return undefined;
+  return components.map(key => key === '波色' ? wave : key === '大小' ? size : parity).join('');
+}
+
+function attributeCatalogStatus(
   category: string, entries: readonly RuleCatalogEntry[], year: number | undefined, context: RuleAttributeContext,
+  composition = false,
 ): RuleCatalogStatus {
   const definitions = (context.fixedCatalog ?? entries).filter((entry) =>
-    entry.kind === 'fixed' && entry.number == null && entry.categoryKey === category);
+    (composition || entry.kind === 'fixed') && entry.number == null && entry.categoryKey === category);
   if (!definitions.length) return context.fixedCatalog === undefined ? 'verified' : 'pending_review';
   let enabled = false, disabled = false, uncertain = false;
   for (const entry of definitions) {
@@ -406,55 +472,186 @@ function fixedCatalogStatus(
   return disabled ? 'disabled' : 'pending_review';
 }
 
-/** Build the 01–49 table without inventing annual or source-specific values. */
-export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleAttributeContext = {}): NumberAttributeRow[] {
+export interface AttributeRuleReference {
+  ruleKey: string;
+  kind: RuleCatalogKind;
+  verificationStatus: RuleCatalogStatus;
+  isEnabled: boolean;
+  version: string;
+  sourceReference: string;
+  sourceKey?: string;
+  effectiveYear?: number;
+  effectiveIssueFrom?: number;
+  effectiveIssueTo?: number;
+  effectiveDateFrom?: string;
+  effectiveDateTo?: string;
+}
+
+export interface AttributeProvenance {
+  status: RuleCatalogStatus;
+  method: 'arithmetic' | 'catalog' | 'composition' | 'unresolved';
+  reason: string;
+  dependencies: readonly string[];
+  rules: AttributeRuleReference[];
+}
+
+export interface NumberAttributeSnapshot {
+  year?: number;
+  rows: NumberAttributeRow[];
+  provenance: Array<{ number: number; attributes: Record<string, AttributeProvenance> }>;
+}
+
+function ruleReferences(entries: readonly RuleCatalogEntry[]): AttributeRuleReference[] {
+  const refs = entries.map(({ ruleKey, kind, verificationStatus, isEnabled, version, sourceReference, sourceKey, effectiveYear, effectiveIssueFrom,
+    effectiveIssueTo, effectiveDateFrom, effectiveDateTo }) => ({ ruleKey, kind, verificationStatus, isEnabled, version, sourceReference, sourceKey,
+    effectiveYear, effectiveIssueFrom, effectiveIssueTo, effectiveDateFrom, effectiveDateTo }));
+  return [...new Map(refs.map(ref => [JSON.stringify(ref), ref])).entries()]
+    .sort(([a], [b]) => a.localeCompare(b)).map(([, ref]) => ref);
+}
+
+function indexAttributeRules(entries: readonly RuleCatalogEntry[], year: number | undefined, context: RuleAttributeContext): Map<string, RuleCatalogEntry[]> {
+  const index = new Map<string, RuleCatalogEntry[]>();
+  for (const entry of entries) {
+    if (evaluateOrganizerRuleValidity(entry, year, context) === 'no') continue;
+    const key = `${entry.categoryKey}|${entry.number ?? 'definition'}`;
+    const group = index.get(key) ?? [];
+    group.push(entry);
+    index.set(key, group);
+  }
+  return index;
+}
+
+function buildAttributeData(entries: readonly RuleCatalogEntry[], year: number | undefined, context: RuleAttributeContext,
+  collectProvenance: boolean): NumberAttributeSnapshot {
   const date = context.effectiveDate ?? context.date;
   const validContext = date == null || (validDate(date) && Number(date.slice(0, 4)) === year);
   const lookup = valueLookup(validContext && isOrganizerRuleYear(year) ? entries : [], context);
   const fixedStatuses = new Map([...FIXED_ATTRIBUTE_CATEGORIES].map((category) =>
-    [category, fixedCatalogStatus(category, entries, year, context)] as const));
-  return Array.from({ length: 49 }, (_, index) => {
+    [category, attributeCatalogStatus(category, entries, year, context)] as const));
+  const compositionStatuses = new Map(Object.keys(ATTRIBUTE_COMPOSITION_RULES).map(category =>
+    [category, attributeCatalogStatus(category, entries, year, context, true)] as const));
+  const compositionDefinitions = new Set((context.fixedCatalog ?? entries)
+    .filter(entry => entry.number == null).map(entry => entry.categoryKey));
+  const ruleIndex = indexAttributeRules(entries, year, context);
+  const definitionIndex = context.fixedCatalog ? indexAttributeRules(context.fixedCatalog, year, context) : ruleIndex;
+  const provenance: NumberAttributeSnapshot['provenance'] = [];
+  const rows = Array.from({ length: 49 }, (_, index) => {
     const number = index + 1;
     const values: Record<string, string> = {};
     const statuses: Record<string, RuleCatalogStatus> = {};
+    const attributes: Record<string, AttributeProvenance> = {};
     for (const column of NUMBER_ATTRIBUTE_COLUMNS) {
       const fixed = resolveFixedAttribute(column, number);
       if (fixed !== undefined) {
         const status = fixedStatuses.get(column) ?? 'pending_review';
         values[column] = status === 'verified' ? fixed : '待核验';
         statuses[column] = status;
+        if (collectProvenance) {
+          const rules = (definitionIndex.get(`${column}|definition`) ?? []).filter(entry => entry.kind === 'fixed');
+          attributes[column] = { status, method: status === 'verified' ? 'arithmetic' : 'unresolved',
+            reason: status === 'verified' ? '号码算术公式' : '固定规则未启用或适用范围未确认',
+            dependencies: [], rules: ruleReferences(rules) };
+        }
         continue;
       }
       const value = isOrganizerRuleYear(year) ? lookup.get(`${column}|${year}|${number}`) : undefined;
       values[column] = value ?? '待核验';
       statuses[column] = value != null ? 'verified' : 'pending_review';
+      const dependencies = ATTRIBUTE_COMPOSITION_RULES[column];
+      const composed = validContext && dependencies && compositionStatuses.get(column) === 'verified'
+        ? composeAttribute(column, values, statuses) : undefined;
+      let method: AttributeProvenance['method'] = value != null ? 'catalog' : 'unresolved';
+      let reason = value != null ? '已核验号码属性' : '缺少适用且已核验的号码属性';
+      if (dependencies) {
+        const directRules = ruleIndex.get(`${column}|${number}`) ?? [];
+        // An explicit but unresolved value must not be replaced by a derived value.
+        const hasDirect = directRules.length > 0;
+        const catalogStatus = compositionStatuses.get(column);
+        const dependenciesReady = dependencies.every(key => statuses[key] === 'verified');
+        if (!dependenciesReady) {
+          // 0030 contains direct combination values, but they are only valid
+          // while every NumberAttributes dependency remains enabled and
+          // non-conflicting. Never let a stale direct value bypass a disabled
+          // or pending base attribute.
+          values[column] = '待核验'; statuses[column] = 'pending_review';
+          method = 'unresolved'; reason = '组合依赖属性未启用或存在冲突';
+        } else if (validContext && compositionStatuses.get(column) === 'verified' && composed == null) {
+          values[column] = '待核验'; statuses[column] = 'pending_review';
+          method = 'unresolved'; reason = '组合依赖属性格式不正确';
+        } else if (compositionDefinitions.has(column) && catalogStatus !== 'verified') {
+          values[column] = '待核验'; statuses[column] = catalogStatus === 'disabled' ? 'disabled' : 'pending_review';
+          method = 'unresolved'; reason = '组合规则未启用或适用范围未确认';
+        } else if (composed != null && value != null && normalizeAttributeValue(column, value) !== composed) {
+          values[column] = '待核验'; statuses[column] = 'pending_review';
+          method = 'unresolved'; reason = '直接映射与基础属性派生结果冲突';
+        } else if (composed != null && value == null && !hasDirect) {
+          values[column] = composed; statuses[column] = 'verified';
+          method = 'composition'; reason = '由已核验基础属性组合派生';
+        } else if (value == null && compositionStatuses.get(column) === 'disabled') {
+          statuses[column] = 'disabled'; reason = '组合规则已停用';
+        } else if (value == null && hasDirect) reason = '直接映射未核验或存在冲突';
+      }
+      if (collectProvenance) {
+        const direct = ruleIndex.get(`${column}|${number}`) ?? [];
+        const definitions = definitionIndex.get(`${column}|definition`) ?? [];
+        attributes[column] = { status: statuses[column], method, reason, dependencies: dependencies ?? [],
+          rules: ruleReferences([...direct, ...definitions]) };
+      }
     }
+    if (collectProvenance) provenance.push({ number, attributes });
     return { number, values, statuses, ...(isOrganizerRuleYear(year) ? { ruleYear: year } : {}) };
   });
+  return { ...(isOrganizerRuleYear(year) ? { year } : {}), rows, provenance };
 }
 
-/**
- * Build a verification snapshot from caller-selected, source-applicable rules.
- * A year on its own does not prove an annual mapping's effective boundary.
- * In particular, the 2026 reference cannot establish a 2027 transition.
- */
-export function buildVerificationAttributeRows(entries: readonly RuleCatalogEntry[], year?: number, context: RuleAttributeContext = {}): NumberAttributeRow[] {
+/** Build the 01–49 table without inventing annual or source-specific values. */
+export function buildNumberAttributeRows(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleAttributeContext = {}): NumberAttributeRow[] {
+  return buildAttributeData(entries, year, context, false).rows;
+}
+
+/** Read-only explanation of the same decisions used by the number table. */
+export function buildNumberAttributeSnapshot(entries: readonly RuleCatalogEntry[] = [], year?: number, context: RuleAttributeContext = {}): NumberAttributeSnapshot {
+  return buildAttributeData(entries, year, context, true);
+}
+
+function verificationEntries(entries: readonly RuleCatalogEntry[], year: number | undefined, context: RuleAttributeContext): readonly RuleCatalogEntry[] {
+  const issue = context.issueNo ?? context.issue;
+  const date = context.effectiveDate ?? context.date;
   const validIdentity = Number.isSafeInteger(year) && year! >= 2000 && year! <= 2100
-    && (context.issue == null || (Number.isSafeInteger(context.issue) && context.issue >= 1 && context.issue <= 9999))
-    && (context.date == null || (validDate(context.date) && Number(context.date.slice(0, 4)) === year));
-  const scoped = entries.filter(entry => (entry.kind === 'fixed' && entry.number == null)
-    || validIdentity && entry.version?.trim() && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null));
-  const rows = buildNumberAttributeRows(scoped, year, context);
+    && (issue == null || (Number.isSafeInteger(issue) && issue >= 1 && issue <= 9999))
+    && (date == null || (validDate(date) && Number(date.slice(0, 4)) === year));
+  return entries.map(entry => entry.number == null
+    || validIdentity && entry.version?.trim() && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null)
+    ? entry : { ...entry, verificationStatus: 'pending_review' as const });
+}
+
+function requireCompleteAttributes(snapshot: NumberAttributeSnapshot): NumberAttributeSnapshot {
+  const { rows } = snapshot;
   // A partial table cannot establish the complete set of numbers for a value.
   for (const category of NUMBER_ATTRIBUTE_COLUMNS) {
     if (rows.every(row => row.statuses[category] === 'verified')) continue;
     if (rows.every(row => row.statuses[category] === 'disabled')) continue;
-    for (const row of rows) {
+    for (const [index, row] of rows.entries()) {
       row.values[category] = '待核验';
       row.statuses[category] = 'pending_review';
+      const trace = snapshot.provenance[index]?.attributes[category];
+      if (trace) {
+        trace.status = 'pending_review'; trace.method = 'unresolved';
+        trace.reason = '号码属性映射未完整核验';
+      }
     }
   }
-  return rows;
+  return snapshot;
+}
+
+/** A year alone cannot establish an annual mapping's effective boundary. */
+export function buildVerificationAttributeRows(entries: readonly RuleCatalogEntry[], year?: number, context: RuleAttributeContext = {}): NumberAttributeRow[] {
+  return requireCompleteAttributes(buildAttributeData(verificationEntries(entries, year, context), year, context, false)).rows;
+}
+
+/** The verification table with the same completeness checks and per-value evidence. */
+export function buildVerificationAttributeSnapshot(entries: readonly RuleCatalogEntry[], year?: number, context: RuleAttributeContext = {}): NumberAttributeSnapshot {
+  return requireCompleteAttributes(buildAttributeData(verificationEntries(entries, year, context), year, context, true));
 }
 
 export function buildDefaultRuleCatalog(): RuleCatalogEntry[] {

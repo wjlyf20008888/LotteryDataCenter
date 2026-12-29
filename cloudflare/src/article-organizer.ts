@@ -21,6 +21,7 @@ import {
   MANUAL_RULE_YEAR_RESTORE_REASON,
   LOTTERY_MANAGER_2026_REFERENCE,
   buildNumberAttributeRows,
+  buildNumberAttributeSnapshot,
   buildManualRuleYearSnapshot,
   canonicalGameplayName,
   hasCompleteVerifiedAttribute,
@@ -33,6 +34,7 @@ import {
   parseManualRuleYearSnapshot,
   validateManualRuleYearSelection,
   type NumberAttributeRow,
+  type NumberAttributeSnapshot,
   type RuleCatalogEntry,
   type RuleEvaluationContext,
 } from './article-organizer-rule-library';
@@ -162,6 +164,8 @@ export interface OrganizerData {
   rules: Array<Record<string, unknown>>;
   ruleCatalog?: RuleCatalogEntry[];
   numberAttributes?: NumberAttributeRow[];
+  numberAttributeProvenance?: NumberAttributeSnapshot['provenance'];
+  ruleSources?: Array<{ key: string; name: string }>;
   ruleYearControl?: OrganizerRuleYearControl;
   currentPredictions: Array<Record<string, unknown>>;
   query?: {
@@ -188,6 +192,7 @@ export interface OrganizerData {
     recognitionStatus?: string;
     verificationStatus?: string;
     ruleYear?: string;
+    ruleSource?: string;
     catalogId?: string;
   };
   availableColumns?: Array<{ id: number; name: string }>;
@@ -1143,7 +1148,7 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
   }));
 }
 
-type OrganizerRuleCatalogRead = { catalog: RuleCatalogEntry[]; entries: RuleCatalogEntry[]; numberAttributes: NumberAttributeRow[]; activeYear: number };
+type OrganizerRuleCatalogRead = { catalog: RuleCatalogEntry[]; entries: RuleCatalogEntry[]; numberAttributes: NumberAttributeRow[]; activeYear: number; provenance?: NumberAttributeSnapshot['provenance'] };
 
 const MANUAL_RULE_YEAR_REASONS = [MANUAL_RULE_YEAR_CHANGE_REASON, MANUAL_RULE_YEAR_RESTORE_REASON] as const;
 
@@ -1237,13 +1242,13 @@ export async function restoreOrganizerManualRuleYear(env: Pick<Env, 'DB'>, histo
   return readOrganizerRuleYearControl(env);
 }
 
-export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number): Promise<OrganizerRuleCatalogRead> {
+export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number, sourceKey?: string, includeProvenance = false): Promise<OrganizerRuleCatalogRead> {
   try {
     const activeYear = year ?? (await readOrganizerRuleYearControl(env)).currentYear;
     const catalogRows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_key AS ruleKey,category_key AS categoryKey,display_name AS name,rule_kind AS kind,verification_status AS verificationStatus,is_enabled AS isEnabled,version,source_reference AS sourceReference,notes,updated_at AS updatedAt FROM article_organizer_rule_catalog ORDER BY category_key,rule_key`).all<Record<string, unknown>>());
     const valueColumns = await withD1Retry(() => env.DB.prepare('PRAGMA table_info(article_organizer_rule_values)').all<{ name: string }>());
     const sourceColumn = (valueColumns.results ?? []).some((column) => column.name === 'source_key') ? 'v.source_key' : 'NULL';
-    const valueRows = await withD1Retry(() => env.DB.prepare(`SELECT v.rule_id AS ruleId,c.category_key AS categoryKey,c.rule_kind AS kind,c.verification_status AS catalogVerificationStatus,c.is_enabled AS catalogEnabled,v.effective_year AS effectiveYear,v.effective_issue_from AS effectiveIssueFrom,v.effective_issue_to AS effectiveIssueTo,v.effective_date_from AS effectiveDateFrom,v.effective_date_to AS effectiveDateTo,v.number,v.value AS name,v.verification_status AS verificationStatus,v.source_reference AS sourceReference,v.notes,${sourceColumn} AS sourceKey
+    const valueRows = await withD1Retry(() => env.DB.prepare(`SELECT v.rule_id AS ruleId,c.rule_key AS catalogRuleKey,c.version AS catalogVersion,c.source_reference AS catalogReference,c.category_key AS categoryKey,c.rule_kind AS kind,c.verification_status AS catalogVerificationStatus,c.is_enabled AS catalogEnabled,v.effective_year AS effectiveYear,v.effective_issue_from AS effectiveIssueFrom,v.effective_issue_to AS effectiveIssueTo,v.effective_date_from AS effectiveDateFrom,v.effective_date_to AS effectiveDateTo,v.number,v.value AS name,v.verification_status AS verificationStatus,v.source_reference AS sourceReference,v.notes,${sourceColumn} AS sourceKey
       FROM article_organizer_rule_values v JOIN article_organizer_rule_catalog c ON c.id=v.rule_id ORDER BY c.category_key,v.effective_year,v.number`).all<Record<string, unknown>>());
     const catalog = (catalogRows.results ?? []).map((row) => ({
       id: Number(row.id), ruleKey: String(row.ruleKey ?? ''), categoryKey: String(row.categoryKey ?? ''), name: String(row.name ?? ''),
@@ -1253,12 +1258,15 @@ export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: numb
       sourceReference: String(row.sourceReference ?? ''), notes: String(row.notes ?? ''),
     }));
     const values = (valueRows.results ?? []).map((row) => ({
-      ruleKey: `value.${Number(row.ruleId)}`, categoryKey: String(row.categoryKey ?? ''), name: String(row.name ?? ''),
+      ruleKey: `${String(row.catalogRuleKey ?? `value.${Number(row.ruleId)}`)}#${String(row.number ?? '')}`, categoryKey: String(row.categoryKey ?? ''), name: String(row.name ?? ''),
       kind: String(row.kind ?? 'source_custom') as RuleCatalogEntry['kind'],
       verificationStatus: String(row.catalogVerificationStatus ?? '') === 'verified' && Number(row.catalogEnabled ?? 0) === 1
-        && (!(String(row.kind) === 'source_custom' || ['前后肖', '号码段'].includes(String(row.categoryKey))) || !!String(row.sourceKey ?? '').trim())
+        && (!(String(row.kind) === 'source_custom' || ['前后肖', '号码段'].includes(String(row.categoryKey))) || !!String(row.sourceKey ?? '').trim()
+          || (['builtin.波色', 'builtin.大小', 'builtin.半波', 'builtin.半半波', 'builtin.波色大小', 'builtin.大小单双'].includes(String(row.catalogRuleKey))
+            && row.catalogVersion === 'lotterymanager-2026-v1' && String(row.catalogReference ?? '').startsWith('LotteryManager V6.1 read-only reference:')
+            && row.sourceReference === row.catalogReference))
         ? String(row.verificationStatus ?? 'pending_review') as RuleCatalogEntry['verificationStatus'] : 'pending_review',
-      isEnabled: Number(row.catalogEnabled ?? 0) === 1, version: 'value', sourceReference: String(row.sourceReference ?? ''), notes: String(row.notes ?? ''),
+      isEnabled: Number(row.catalogEnabled ?? 0) === 1, version: String(row.catalogVersion ?? ''), sourceReference: String(row.sourceReference ?? ''), notes: String(row.notes ?? ''),
       effectiveYear: row.effectiveYear == null ? undefined : Number(row.effectiveYear),
       effectiveIssueFrom: row.effectiveIssueFrom == null ? undefined : Number(row.effectiveIssueFrom),
       effectiveIssueTo: row.effectiveIssueTo == null ? undefined : Number(row.effectiveIssueTo),
@@ -1267,7 +1275,10 @@ export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: numb
       sourceKey: row.sourceKey == null ? undefined : String(row.sourceKey),
       number: row.number == null ? undefined : Number(row.number),
     }));
-    return { catalog, entries: values, numberAttributes: buildNumberAttributeRows(values, activeYear, { fixedCatalog: catalog }), activeYear };
+    const context = { fixedCatalog: catalog, sourceKey };
+    const snapshot = includeProvenance ? buildNumberAttributeSnapshot(values, activeYear, context) : undefined;
+    return { catalog, entries: values, numberAttributes: snapshot?.rows ?? buildNumberAttributeRows(values, activeYear, context),
+      activeYear, provenance: snapshot?.provenance };
   } catch (error) {
     // The read model remains compatible with a local database frozen before
     // 0029, while clearly showing all non-arithmetic attributes as pending.
@@ -3170,6 +3181,10 @@ async function mutateOrganizerCatalogRule(
 export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: OrganizerRule): Promise<void> {
   if (!input.pattern.trim() || input.pattern.length > 200 || input.replacement.length > 200) throw new Error('整理规则内容无效。');
   if (input.verificationStatus && !['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
+  if (input.ruleType === 'gameplay_alias' && input.gameplay) {
+    const category = canonicalGameplayName(input.gameplay);
+    if (RULE_LIBRARY_CATEGORIES.some(item => item.key === category)) input = { ...input, ruleScope: category };
+  }
   const now = nowIso();
   try {
     if (input.id) {
@@ -3430,7 +3445,8 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     ruleId: search.get('ruleId') ?? '', ruleScope: search.get('ruleScope') ?? '', ruleType: search.get('ruleType') ?? '',
     pattern: search.get('pattern') ?? '', replacement: search.get('replacement') ?? '', gameplay: search.get('gameplay') ?? '',
     recognitionStatus: search.get('recognitionStatus') ?? '',
-    verificationStatus: search.get('verificationStatus') ?? '', ruleYear: search.get('ruleYear') ?? '', catalogId: search.get('catalogId') ?? '',
+    verificationStatus: search.get('verificationStatus') ?? '', ruleYear: search.get('ruleYear') ?? '',
+    ruleSource: (search.get('ruleSource') ?? '').trim().slice(0, 80), catalogId: search.get('catalogId') ?? '',
   };
   const seriesWhere: string[] = [visibility];
   const seriesBinds: unknown[] = [];
@@ -3540,9 +3556,13 @@ export async function getArticleOrganizerData(env: Pick<Env, 'DB' | 'CURRENT_ISS
     ? Number(query.ruleYear)
     : ruleYearControl?.currentYear;
   const ruleCatalogRead = tab === 'rules'
-    ? await readOrganizerRuleCatalog(env, selectedRuleYear)
+    ? await readOrganizerRuleCatalog(env, selectedRuleYear, query.ruleSource || undefined, true)
     : { catalog: [], entries: [], numberAttributes: [], activeYear: LOTTERY_MANAGER_2026_REFERENCE.year };
+  const ruleSources = tab === 'rules'
+    ? (await env.DB.prepare('SELECT source_key AS sourceKey,name FROM sources ORDER BY name,source_key').all<{ sourceKey: string; name: string }>()).results
+      .map(row => ({ key: row.sourceKey, name: row.name }))
+    : [];
   const seriesRows = series.results ?? [];
   const filterActive = Boolean(query.q || query.sourceId || query.columnId || query.seriesId || query.completeness || query.hits || query.misses || query.gaps || query.hitRateMin || query.hitRateMax || query.currentIssue || query.recognitionStatus);
-  return { currentIssue, frequencyIssue: frequencyRead.issueNo, currentFrequency: frequencyRead.currentFrequency, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequencyRead.rows, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, ruleYearControl, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
+  return { currentIssue, frequencyIssue: frequencyRead.issueNo, currentFrequency: frequencyRead.currentFrequency, lastRun, series: seriesRows, records: records.results ?? [], frequency: frequencyRead.rows, rules: rules.results ?? [], ruleCatalog: ruleCatalogRead.catalog, numberAttributes: ruleCatalogRead.numberAttributes, numberAttributeProvenance: 'provenance' in ruleCatalogRead ? ruleCatalogRead.provenance : undefined, ruleSources, ruleYearControl, currentPredictions: currentPredictions.results ?? [], automaticEnabled, availableColumns: (availableColumns.results ?? []).map((row) => ({ id: Number(row.id), name: String(row.name ?? '') })), scopeStats: await readOrganizerScope(env, seriesRows), query };
 }

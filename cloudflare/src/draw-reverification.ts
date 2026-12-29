@@ -5,6 +5,7 @@ import { resolveAnchoredSequence, type SequenceState } from './draw-sequence-evi
 import { parseDrawNumbersJson, toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { DrawScope, PredictionRecord, VerificationResult } from './lottery-verification-model';
 import { canonicalGameplayName } from './article-organizer-rule-library';
+import { resolveVerificationPlay } from './lottery-verification-rules';
 import { durableOrganizerClosureSql, hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 
 
@@ -117,15 +118,7 @@ interface PlayInput {
 
 interface PlayRule { scope: DrawScope; requiredHitCount: number; selectionCount?: number }
 
-const SIMPLE_PLAYS = new Set([
-  '号码', '号码直列', '平码直列', '杀码', '不中', '生肖', '波色', '单双', '大小',
-  '家禽野兽', '头数', '尾数', '合数', '合数单双', '半波', '半半波', '波色大小',
-  '大小单双', '前后肖', '号码段', '五行',
-]);
 const FIXED_GAMEPLAYS = new Set(['号码','单双','头数','尾数','合数','合数单双']);
-const COMBINATIONS: Record<string, [number, number]> = {
-  '一中一': [1, 1], '二中一': [2, 1], '二中二': [2, 2], '三中二': [3, 2], '三中三': [3, 3],
-};
 
 /** Resolve only established organizer semantics; ambiguous composite rules stay pending. */
 export function resolveReverificationPlay(input: PlayInput): PlayRule | undefined {
@@ -141,29 +134,9 @@ export function resolveReverificationPlay(input: PlayInput): PlayRule | undefine
   if (!FIXED_GAMEPLAYS.has(canonicalGameplayName(input.gameplay))
     || /波色|红波|蓝波|绿波|半波|半半波|大小/u.test(text)) return undefined;
   if (/待识别|生肖号码组合|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
-  const explicitScopes: DrawScope[] = [];
-  if (/特码/u.test(text)) explicitScopes.push('seventh');
-  if (/平码/u.test(text)) explicitScopes.push('front_six');
-  if (/全七位|全部七位|全7位|全部7位|七位开奖号码|七个开奖号码|all_7/u.test(text)) explicitScopes.push('all_7');
-  if (explicitScopes.length > 1) return undefined;
-  const group = text.match(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/u)?.[0];
-  if (group) {
-    const rule = COMBINATIONS[group];
-    // The organizer identifies these as 平码组合; do not assume an unknown combination's scope.
-    if (!rule || !(/平码/u.test(text) || input.gameplay === '平码组合')) return undefined;
-    if (input.direction !== '正选') return undefined;
-    return { scope: 'front_six', requiredHitCount: rule[1], selectionCount: rule[0] };
-  }
-  if (/组合/u.test(input.gameplay) || /组合/u.test(input.subPlay)) return undefined;
-  if (/中[一二三四五六七八九十\d]+/u.test(text) && input.direction !== '不中') return undefined;
-  if (explicitScopes[0] === 'seventh' || explicitScopes[0] === 'front_six') return { scope: explicitScopes[0], requiredHitCount: 1 };
-  if (!SIMPLE_PLAYS.has(input.gameplay) && !SIMPLE_PLAYS.has(canonicalGameplayName(input.gameplay))) return undefined;
-  // A play name or selection count does not establish the draw scope. In
-  // particular, “七码” can mean seven selections rather than seven draws.
-  if (explicitScopes[0] === 'all_7') {
-    return { scope: 'all_7', requiredHitCount: 1 };
-  }
-  return undefined;
+  // The shared policy owns scope and combination semantics. The guards above
+  // additionally require immutable historical mapping evidence for this path.
+  return resolveVerificationPlay(input);
 }
 
 interface StoredRow {

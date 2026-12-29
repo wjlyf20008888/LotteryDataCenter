@@ -48,6 +48,10 @@ export interface RuleImpactSummary {
 }
 
 const FIXED_CATEGORIES = new Set(['号码', '单双', '头数', '尾数', '合数', '合数单双']);
+const RECOGNIZED_GAMEPLAYS = new Set([
+  '号码', '单双', '大小', '头数', '尾数', '合数', '合数单双', '生肖', '波色', '半波', '半半波',
+  '波色大小', '大小单双', '家禽野兽', '前后肖', '号码段', '五行', '生肖号码组合',
+]);
 const PENDING_MAPPING_REASONS: Record<string, string> = {
   '前后肖': '前肖/后肖边界未核验',
   '号码段': '号码段映射规则未核验',
@@ -77,7 +81,7 @@ const NUMBER_WORDS = '一二三四五六七八九十百两';
 
 function directionForText(text: string): RuleRecognitionDirection {
   if (/不中/u.test(text)) return '不中';
-  if (/杀|绝杀|杀号|不出|禁|剔除|排除|干掉|砍/u.test(text)) return '排除';
+  if (/杀|绝杀|杀号|不出|不取|不选|不入|不要|避开|禁|剔除|排除|干掉|砍/u.test(text)) return '排除';
   return '正选';
 }
 
@@ -112,11 +116,17 @@ function stableSubPlay(gameplay: string, label: string, text: string): string {
 }
 
 function detectGameplay(text: string, pickText = ''): string {
+  text = normalizeRuleText(text);
+  const canonical = canonicalGameplayName(text);
+  if (canonical !== text && RECOGNIZED_GAMEPLAYS.has(canonical)) return canonical;
   if (/大小单双|半单双/u.test(text)) return '大小单双';
   if (/半半波/u.test(text)) return '半半波';
   if (/半波/u.test(text)) return '半波';
   if (/波色大小|波大|波小/u.test(text)) return '波色大小';
   if (/前肖|后肖|前后肖/u.test(text)) return '前后肖';
+  // These names require source-defined groupings and must not be treated as
+  // individual zodiac animals merely because they contain 肖.
+  if (/天肖|地肖|四季肖|春肖|夏肖|秋肖|冬肖/u.test(text)) return '待识别';
   if (/(?:生肖|肖)(?:号码|号|码|组合)|(?:号码|号码?)(?:生肖|肖)|肖码/u.test(text)) return '生肖号码组合';
   if (/号码段|特号段|特段|号段|分段|\d+(?:至|[-~—])\d+段|\d+段/u.test(text)) return '号码段';
   if (/五行|[金木水火土]行|行中特|金木水火土/u.test(text)) return '五行';
@@ -127,9 +137,9 @@ function detectGameplay(text: string, pickText = ''): string {
   if (/尾数单双|尾数|特尾|[一二三四五六七八九十0-9]+尾/u.test(text)) return '尾数';
   if (/波色|红波|蓝波|绿波|[红蓝绿]波/u.test(text)) return '波色';
   if (/单双|单数|双数/u.test(text)) return '单双';
-  if (/大小/u.test(text)) return '大小';
+  if (/大小|[大小]数/u.test(text)) return '大小';
   if (/肖|生肖/u.test(text) || new RegExp(`^[${ZODIAC}]+$`, 'u').test(pickText)) return '生肖';
-  if (/号码|平码|特码|特中码|中码|\d+码|中[一二三四五六七八九十0-9]/u.test(text) || /^\d/u.test(pickText)) return '号码';
+  if (/号码|平码|特码|特中码|中码|\d+码|[一二三四五六七八九十两0-9]+中[一二三四五六七八九十两0-9]+|[一二三四五六七八九十两0-9]+不中|中[一二三四五六七八九十0-9]/u.test(text) || /^\d/u.test(pickText)) return '号码';
   return '待识别';
 }
 
@@ -145,6 +155,12 @@ function detectPickGameplay(text: string): string {
 
 function extractValues(pickText: string, gameplay: string): string[] {
   const text = pickText.normalize('NFKC').replace(/\s*\(\s*\?+\s*\)\s*$/u, '');
+  if (gameplay === '波色') {
+    const compact = normalizeRuleText(text).replace(/[，,、；;/+／|｜]/gu, '');
+    if (/^(?:[红蓝绿]波?)+$/u.test(compact)) return [...compact.replace(/波/gu, '')].map(wave => wave + '波');
+    const labelled = [...compact.matchAll(/(?:主|防|看好|推荐)[:：]([红蓝绿])波?[。.]?/gu)];
+    if (labelled.length && labelled.map(match => match[0]).join('') === compact) return labelled.map(match => match[1] + '波');
+  }
   // A combination or a range is a single piece of evidence until its semantics
   // are explicitly defined by the source.
   const separator = gameplay === '生肖号码组合' ? /[，,、；;|｜\s]+/u : /[，,、；;/+／|｜\s]+/u;
@@ -157,6 +173,39 @@ function extractValues(pickText: string, gameplay: string): string[] {
     if (gameplay === '号码' && /^\d{1,2}(?:[.·]\d{1,2})+$/u.test(token)) return token.split(/[.·]/u);
     return [token];
   });
+}
+
+/**
+ * A label is authoritative when the prediction text is a value of that
+ * gameplay.  Numeric predictions are otherwise detected as 号码, which used
+ * to turn “尾数: 3、8” and “合数: 3、7” into conflicts.  This check keeps the
+ * gameplay shape stable while retaining the actual values as evidence.
+ */
+function predictionValuesMatchGameplay(gameplay: string, pickText: string): boolean {
+  const values = extractValues(pickText, gameplay);
+  if (!values.length) return false;
+  switch (gameplay) {
+    case '大小': return values.every((value) => /^[大小]$/u.test(value));
+    case '单双': return values.every((value) => /^[单双]$/u.test(value));
+    case '大小单双': return values.every((value) => /^[大小][单双]$/u.test(value));
+    case '合数': return values.every((value) => {
+      const match = value.match(/^(?:合)?(\d{1,2})(?:合)?$/u);
+      return !!match && Number(match[1]) >= 1 && Number(match[1]) <= 13;
+    });
+    case '合数单双': return values.every((value) => /^(?:合(?:数)?)?[单双]$/u.test(value));
+    case '头数': return values.every((value) => /^(?:[0-4](?:头)?(?:[单双])?)$/u.test(value));
+    case '尾数': return values.every((value) => /^(?:[0-9](?:尾)?(?:[单双])?)$/u.test(value));
+    case '号码': return parseNumberValues(values).length === values.length;
+    case '波色': return values.every((value) => /^[红蓝绿]波?$/u.test(value));
+    case '半波': return values.every((value) => /^[红蓝绿]波?[单双]$/u.test(value));
+    case '波色大小': return values.every((value) => /^[红蓝绿]波?[大小]$/u.test(value));
+    case '半半波': return values.every((value) => /^[红蓝绿]波?[大小][单双]$/u.test(value));
+    case '生肖': return values.every((value) => new RegExp(`^[${ZODIAC}]+$`, 'u').test(value));
+    case '五行': return values.every((value) => /^[金木水火土]+$/u.test(value));
+    case '家禽野兽': return values.every((value) => /^(?:家禽|野兽)$/u.test(value));
+    case '前后肖': return values.every((value) => new RegExp(`^[${ZODIAC}]+$`, 'u').test(value));
+    default: return false;
+  }
 }
 
 function statusForGameplay(gameplay: string, verifiedCategories: ReadonlySet<string>): { status: RuleRecognitionStatus; reason?: string } {
@@ -194,14 +243,27 @@ export function recognizeOrganizerRuleShape(
   const specificPick = ['合数单双', '半半波', '半波', '波色大小', '前后肖', '生肖号码组合', '号码段', '大小单双'].includes(pickGameplay);
   const mixedLabels = /[\/／|｜；;]/u.test(label) && !/^家禽\s*[/／]\s*野兽$/u.test(label);
   const seoLabel = isSeoLabel(label);
-  const labelGameplay = mixedLabels || seoLabel ? '待识别' : detectGameplay(normalizedLabel);
-  const detected = specificPick ? pickGameplay : labelGameplay !== '待识别' ? labelGameplay : pickGameplay;
+  const pickIsZodiac = new RegExp(`^[${ZODIAC}]+$`, 'u').test(normalizedPick);
+  const detectedLabelGameplay = mixedLabels || seoLabel ? '待识别' : detectGameplay(normalizedLabel);
+  // “五不中/六不中” can carry either numeric or zodiac evidence.  Let the
+  // actual body value disambiguate it instead of hard-coding it as 号码.
+  const labelGameplay = detectedLabelGameplay === '号码' && /不中/u.test(normalizedLabel) && pickIsZodiac
+    ? '生肖' : detectedLabelGameplay;
+  const labelGameplayCanonical = canonicalGameplayName(labelGameplay);
+  const labelOwnsPrediction = labelGameplayCanonical !== '待识别'
+    && predictionValuesMatchGameplay(labelGameplayCanonical, normalizedPick);
+  // Explicit composite syntax in the value is more specific than a broad
+  // label (例如 “大小” + “大单、小双”), while plain numeric/attribute values
+  // remain owned by the label (例如 “尾数” + “3、8”).
+  const detected = specificPick
+    ? pickGameplay
+    : labelOwnsPrediction || labelGameplay !== '待识别' ? labelGameplayCanonical : pickGameplay;
   const gameplay = canonicalGameplayName(detected);
   const direction = mixedLabels || seoLabel ? '待核' : directionForText(normalizedLabel);
   const subPlay = stableSubPlay(gameplay, labelGameplay === '待识别' ? '' : normalizedLabel, normalizedPick);
   const values = extractValues(pickText, gameplay);
   const shapeStatus = statusForGameplay(gameplay, verifiedCategories);
-  const compatible = labelGameplay === pickGameplay || pickGameplay === '待识别'
+  const compatible = labelOwnsPrediction || labelGameplay === pickGameplay || pickGameplay === '待识别'
     || (labelGameplay === '前后肖' && pickGameplay === '生肖')
     || (labelGameplay === '合数' && pickGameplay === '合数单双')
     || (labelGameplay === '波色' && ['半波', '波色大小', '半半波'].includes(pickGameplay))
@@ -237,9 +299,11 @@ export function recognizeOrganizerRuleEvidence(
   // value to have the syntax of its own label, including any declared count.
   const validPair = (part: string, pick: string): boolean => {
     const value = normalizeRuleText(pick).replace(/\s*\(\?+\)$/u, '');
+    const tokens = value.split(/[，,、/／|｜]+/u).filter(Boolean);
     if (/[?？]/u.test(value)) return false;
     const detected = detectGameplay(normalizeRuleText(part));
-    const gameplay = detected === '待识别' && /不中/u.test(part) && new RegExp(`^[${ZODIAC}]+$`, 'u').test(value)
+    const compactZodiac = value.replace(/[，,、.·—–-]/gu, '');
+    const gameplay = /不中/u.test(part) && new RegExp(`^[${ZODIAC}]+$`, 'u').test(compactZodiac)
       ? '生肖' : detected;
     const count = normalizeRuleText(part).match(/([一二三四五六七八九十两\d]+)(肖|码)/u);
     const countValue = count ? (/^\d+$/u.test(count[1]) ? Number(count[1])
@@ -257,9 +321,26 @@ export function recognizeOrganizerRuleEvidence(
     }
     if (gameplay === '尾数' || gameplay === '头数') {
       const unit = gameplay === '尾数' ? '尾' : '头';
-      return new RegExp(`^\\d${unit}$`, 'u').test(value);
+      const limit = gameplay === '尾数' ? 9 : 4;
+      return value.split(/[，,、/／|｜]+/u).filter(Boolean).every((token) => {
+        const match = token.match(new RegExp(`^(\\d)(?:${unit})?(?:[单双])?$`, 'u'));
+        return !!match && Number(match[1]) <= limit;
+      });
     }
-    const tokens = value.split(/[，,、/／|｜]+/u).filter(Boolean);
+    if (gameplay === '合数') {
+      return value.split(/[，,、/／|｜]+/u).filter(Boolean).every((token) => {
+        const match = token.match(/^(?:合)?(\d{1,2})(?:合)?$/u);
+        return !!match && Number(match[1]) >= 1 && Number(match[1]) <= 13;
+      });
+    }
+    if (gameplay === '合数单双') return tokens.every((token) => /^(?:合(?:数)?)?[单双]$/u.test(token));
+    if (gameplay === '半波') return tokens.every((token) => /^[红蓝绿]波?[单双]$/u.test(token));
+    if (gameplay === '波色大小') return tokens.every((token) => /^[红蓝绿]波?[大小]$/u.test(token));
+    if (gameplay === '半半波') return tokens.every((token) => /^[红蓝绿]波?[大小][单双]$/u.test(token));
+    if (gameplay === '家禽野兽') return tokens.every((token) => /^(?:家禽|野兽)$/u.test(token));
+    if (gameplay === '前后肖') {
+      return tokens.every((token) => /^(?:前肖|后肖)?[鼠牛虎兔龙蛇马羊猴鸡狗猪]+$/u.test(token));
+    }
     if (!tokens.length) return false;
     if (gameplay === '大小单双') return tokens.every((token) => /^[大小][单双]$/u.test(token));
     if (gameplay === '单双') return tokens.every((token) => /^[单双]$/u.test(token));
