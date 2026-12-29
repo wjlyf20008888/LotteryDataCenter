@@ -2833,7 +2833,8 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
       result.records.length ? Math.max(...result.records.map((r) => r.issueNo)) : null,result.windowSpan,result.realCount,result.gapCount,
       result.ready ? 1 : 0,frequencyJson,0,now];
 
-    (existing ? updatedSeries : newSeries).push(seriesRow);
+    if (existing) updatedSeries.push([...seriesRow, Number(existing.id)]);
+    else newSeries.push(seriesRow);
     for (const row of evicted) evictedRecords.push([row.id,runId]);
     for (const record of result.records) {
       const issueKey = record.issueKey ?? String(record.issueNo);
@@ -2915,7 +2916,10 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   const setSeries = seriesColumns.map((column, index) => index < 3 ? '' : column === 'frequency_json'
     ? column + '=COALESCE(' + jsonField(index) + ',s.frequency_json)' : column + '=' + jsonField(index)).filter(Boolean).join(',');
 
-  plan.rows(updatedSeries, 'UPDATE article_organizer_series AS s SET ' + setSeries + ' FROM json_each(?) j WHERE s.id=' + plannedSeriesId());
+  // Existing rows already have a stable ID. Avoid resolving the natural key
+  // again for every row while the transaction executes.
+  plan.rows(updatedSeries, 'UPDATE article_organizer_series AS s SET ' + setSeries
+    + ' FROM json_each(?) j WHERE s.id=CAST(' + jsonField(20) + ' AS INTEGER)');
   // Preserve the series ID, all records, frequency rows and snapshots. The
   // readiness/status gates exclude this series until its structure is reviewed.
   plan.rows(structuralQuarantines, "UPDATE article_organizer_series AS s SET recognition_status='conflict',is_ready=0,reason='"
