@@ -12,12 +12,12 @@ import {
 
 export interface OrganizerProvenFrequencyRead {
   status: CurrentNumberFrequency['status'];
-  /** The issue actually read, when a proven result was selected. */
+  /** The selected issue, including an empty read for a valid selection. */
   issueNo?: number;
   issueYear?: number;
   issueEpoch?: number;
   rows: Array<Record<string, unknown>>;
-  currentFrequency: CurrentNumberFrequency & { issueYear?: number; issueEpoch?: number };
+  currentFrequency: CurrentNumberFrequency & { issueYear?: number; issueEpoch?: number; ruleGatePending?: boolean };
 }
 
 interface ControlState {
@@ -79,9 +79,10 @@ function taskResolutionYear(value: unknown, issue: number, epoch: number): numbe
   return year;
 }
 
-function emptyRead(issue?: number): OrganizerProvenFrequencyRead {
+function emptyRead(issue?: number, ruleGatePending = false): OrganizerProvenFrequencyRead {
   const currentFrequency = buildCurrentNumberFrequency([], issue ?? 0);
-  return { status: currentFrequency.status, rows: [], currentFrequency };
+  return { status: currentFrequency.status, ...(positive(issue) ? { issueNo: issue } : {}), rows: [],
+    currentFrequency: { ...currentFrequency, ruleGatePending } };
 }
 
 function materialize(row: SqlRow): CurrentFrequencyRecord {
@@ -243,18 +244,19 @@ export async function readOrganizerProvenFrequency(
   env: Pick<Env, 'DB'>, currentIssue: number | undefined, requestedIssue?: number, hiddenIds?: number[],
 ): Promise<OrganizerProvenFrequencyRead> {
   if (!positive(currentIssue)) return emptyRead();
-  const ruleReady = organizerRuleImpactReadySql();
-  const readiness = await env.DB.prepare(`SELECT ${ruleReady} AS ready`).first<{ ready: number }>();
-  if (readiness?.ready !== 1) return emptyRead(currentIssue);
   const first = Math.max(1, currentIssue - 9);
   if (requestedIssue !== undefined && (!positive(requestedIssue) || requestedIssue < first || requestedIssue > currentIssue)) return emptyRead();
+  const selectedIssue = requestedIssue ?? currentIssue;
+  const ruleReady = organizerRuleImpactReadySql();
+  const readiness = await env.DB.prepare(`SELECT ${ruleReady} AS ready`).first<{ ready: number }>();
+  if (readiness?.ready !== 1) return emptyRead(selectedIssue, true);
   const state = await env.DB.prepare(`SELECT issue_no AS issueNo,issue_epoch AS issueEpoch,open_time AS openTime,
     latest_draw_issue AS latestDrawIssue,observed_at AS observedAt,source,
     EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='article_organizer_closure_hidden_series') AS hasClosure
     FROM collection_issue_state WHERE lottery_id=? AND status='confirmed' AND length(trim(source))>0`)
     .bind(LOTTERY_ID).first<ControlState>();
   const year = state && state.issueNo === currentIssue ? controlYear(state) : undefined;
-  if (!state || year === undefined || !trustedSource(state.source, year)) return emptyRead(currentIssue);
+  if (!state || year === undefined || !trustedSource(state.source, year)) return emptyRead(selectedIssue);
   const confirmedYear = year;
   const controlIssue = currentIssue;
   const controlEpoch = state.issueEpoch;
@@ -352,7 +354,7 @@ export async function readOrganizerProvenFrequency(
       const evidence = hasEvidence ? evidenceFrom(row) : undefined;
       if (evidence && !record.evidence.some(item => item.id === evidence.id)) (record.evidence as CurrentFrequencyEvidence[]).push(evidence);
     }
-    if (conflictingYear) return { status: 'ambiguous_issue', rows: [], currentFrequency: { ...buildCurrentNumberFrequency([], high), status: 'ambiguous_issue' } };
+    if (conflictingYear) return { status: 'ambiguous_issue', rows: [], currentFrequency: { ...buildCurrentNumberFrequency([], high), status: 'ambiguous_issue', ruleGatePending: false } };
     if (!candidates.size) return undefined;
 
     // Read all candidate series windows in one bounded index scan. No
@@ -389,7 +391,7 @@ export async function readOrganizerProvenFrequency(
       if (frequency.status === 'ok') {
         const issueEpoch = [...candidate.epochs][0];
         return { status: frequency.status, issueNo: issue, issueYear: confirmedYear, issueEpoch,
-          currentFrequency: { ...frequency, issueYear: confirmedYear, issueEpoch }, rows: frequency.entries.map(entry => ({ ...entry })) };
+          currentFrequency: { ...frequency, issueYear: confirmedYear, issueEpoch, ruleGatePending: false }, rows: frequency.entries.map(entry => ({ ...entry })) };
       }
     }
     return undefined;

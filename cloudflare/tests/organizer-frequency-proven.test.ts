@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readOrganizerProvenFrequency } from '../src/organizer-frequency-proven';
+import { articleOrganizerContent } from '../src/admin-view';
+import type { OrganizerData } from '../src/article-organizer';
 import { ORGANIZER_RULE_GATE_ID } from '../src/organizer-rule-impact';
 import type { Env } from '../src/domain';
 
@@ -69,6 +71,41 @@ function fixture() {
 }
 
 describe('proven organizer frequency', () => {
+  it('keeps the selected issue while distinguishing a pending rule gate from no qualified series', async () => {
+    const { db, env, queries } = fixture();
+    db.exec(`UPDATE collection_issue_state SET issue_no=364,issue_epoch=44;
+      UPDATE audit_logs SET detail_json=json_set(detail_json,'$.latest',1) WHERE id=${ORGANIZER_RULE_GATE_ID}`);
+    const render = (read: Awaited<ReturnType<typeof readOrganizerProvenFrequency>>, pending: boolean) => {
+      const data: OrganizerData = {
+        currentIssue: 364, frequencyIssue: read.issueNo, currentFrequency: read.currentFrequency,
+        ruleStatisticsPending: pending, query: { q: '', sourceId: '', issueNo: '363' },
+        lastRun: null, automaticEnabled: false, series: [], records: [], frequency: [], currentPredictions: [], rules: [],
+        scopeStats: { rawMaterials: 0, validTextMaterials: 0, excludedImageMaterials: 0, excludedCommentMaterials: 0,
+          recognizedGameplayCount: 0, seriesCount: 0, readySeriesCount: 0, insufficientSeriesCount: 0, pendingRecognitionSeriesCount: 0 },
+      };
+      return articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&issueNo=363'));
+    };
+    const pending = await readOrganizerProvenFrequency(env, 364, 363);
+    expect(pending).toMatchObject({ status: 'no_data', issueNo: 363, currentFrequency: { issueNo: 363, ruleGatePending: true } });
+    expect(queries).toHaveLength(1);
+    const pendingHtml = render(pending, true);
+    expect(pendingHtml).toContain('号码次数（第363期）');
+    expect(pendingHtml).toContain('规则待更新');
+    expect(pendingHtml).not.toContain('号码次数（第364期）');
+    expect(pendingHtml).not.toContain('暂无合格系列');
+    expect(pendingHtml).not.toContain('01–49完整次数表');
+    expect((await readOrganizerProvenFrequency(env, 364, 100)).status).toBe('invalid_issue');
+
+    db.exec(`UPDATE audit_logs SET detail_json=json_set(detail_json,'$.latest',0) WHERE id=${ORGANIZER_RULE_GATE_ID}`);
+    const empty = await readOrganizerProvenFrequency(env, 364, 363);
+    expect(empty).toMatchObject({ status: 'no_data', issueNo: 363, currentFrequency: { issueNo: 363, ruleGatePending: false } });
+    const emptyHtml = render(empty, false);
+    expect(emptyHtml).toContain('号码次数（第363期）');
+    expect(emptyHtml).toContain('暂无合格系列');
+    expect(emptyHtml).toContain('01–49完整次数表');
+    expect(emptyHtml).not.toContain('规则待更新');
+  });
+
   function makeLegacyWindow(db: DatabaseSync) {
     db.exec(`DELETE FROM collector_ingest_ledger WHERE task_id BETWEEN 1354 AND 1362;
       DELETE FROM collection_tasks WHERE id BETWEEN 1354 AND 1362;

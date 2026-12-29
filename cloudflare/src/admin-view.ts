@@ -15,7 +15,7 @@ import { getHistoricalNaYinCandidate } from './historical-nayin-candidates';
 import { historicalFiveElementsConfirmation, type HistoricalFiveElementsValue } from './historical-five-elements-import';
 import type { OrganizerRuleImpactGate } from './organizer-rule-impact';
 import { ORGANIZER_PLAY_DEFINITIONS } from './organizer-play-policy';
-import type { CurrentNumberFrequency } from './current-number-frequency';
+import type { OrganizerProvenFrequencyRead } from './organizer-frequency-proven';
 import type { ResourceUsageSnapshot } from './resource-monitor';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
 
@@ -1847,7 +1847,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       <tbody>${rows || '<tr><td colspan="6">暂无符合条件的证据。</td></tr>'}</tbody></table>
       ${organizerPagination(data, search, 'evidence')}</section>`;
   } else if (tab === 'frequency') {
-    const checkedFrequency = (data as OrganizerData & { currentFrequency?: CurrentNumberFrequency }).currentFrequency;
+    const checkedFrequency = data.currentFrequency as OrganizerProvenFrequencyRead['currentFrequency'] | undefined;
+    const ruleGatePending = checkedFrequency?.ruleGatePending ?? data.ruleStatisticsPending ?? false;
     const frequencyIssue = Number(checkedFrequency?.issueNo ?? data.frequencyIssue
       ?? (!checkedFrequency && data.frequency.length === 0 ? data.currentIssue : 0) ?? 0);
     const currentIssue = Number(data.currentIssue ?? 0);
@@ -1857,7 +1858,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       <label>查看已整理期号 <input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(requestedFrequencyIssue)}" required></label>
       <button type="submit">查看该期</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">当前期 / 最近整理期</a>
     </form>`;
-    const frequencyIssueNotice = !requestedFrequencyIssue && frequencyIssue > 0 && currentIssue > 0 && frequencyIssue !== currentIssue
+    const frequencyIssueNotice = !ruleGatePending && !requestedFrequencyIssue && frequencyIssue > 0 && currentIssue > 0 && frequencyIssue !== currentIssue
       ? `<p class="notice" role="status">当前有效期为第${currentIssue}期，但该期尚未完成文章整理；以下显示最近已完成整理的第${frequencyIssue}期号码次数，不将上一期冒充当前期。</p>`
       : '';
     const checkedSeries = new Map((checkedFrequency?.status === 'ok' ? checkedFrequency.series : []).map((row) => [row.seriesId, row]));
@@ -1966,7 +1967,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       const count = allCurrentSeries.get(number)?.size ?? 0;
       return `<span class="number-count">${count ? numberLink(number) : number.toString().padStart(2, '0')}：${count}</span>`;
     }).join('　');
-    const frequencyWarning = !frequencyIssue ? '<p class="notice" role="status">期号待确认，暂不统计号码次数。</p>'
+    const frequencyWarning = ruleGatePending ? '<p class="notice" role="status">规则待更新，暂不统计号码次数。请完成规则影响处理后查看。</p>'
+      : !frequencyIssue ? '<p class="notice" role="status">期号待确认，暂不统计号码次数。</p>'
       : frequencyIssue > 0 && entries.length === 0
       && (!checkedFrequency || checkedFrequency.status === 'no_data' || checkedFrequency.status === 'ok')
       ? '<p class="notice" role="status">暂无合格系列，以下号码均为0次。</p>'
@@ -1975,9 +1977,10 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       : checkedFrequency && checkedFrequency.status !== 'ok'
       ? '<p class="notice" role="status">当期期号未确认或存在冲突，暂不统计号码次数。</p>'
       : checkedFrequency?.rejected.length ? `<p class="notice" role="status">有 ${checkedFrequency.rejected.length} 个系列的当期证据不匹配或不完整，已排除。</p>` : '';
-    const grid = frequencyIssue > 0 && (!checkedFrequency || checkedFrequency.status === 'ok' || checkedFrequency.status === 'no_data')
+    const grid = !ruleGatePending && frequencyIssue > 0 && (!checkedFrequency || checkedFrequency.status === 'ok' || checkedFrequency.status === 'no_data')
       ? `<h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p>` : '';
-    body = `${frequencyIssueNotice}${frequencyWarning}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>所选期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的该期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>所选期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同系列数量；展开号码可查看系列和整理记录。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的该期十期资料。</td></tr>'}</tbody></table>${grid}</section>`;
+    body = ruleGatePending ? `${frequencyWarning}<section class="panel"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2></section>`
+      : `${frequencyIssueNotice}${frequencyWarning}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>所选期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的该期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>所选期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同系列数量；展开号码可查看系列和整理记录。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的该期十期资料。</td></tr>'}</tbody></table>${grid}</section>`;
     body = frequencyControls + body;
   } else {
     const query = data.query?.q ?? '';
