@@ -25,7 +25,7 @@ import { executeOrganizerClosureMerge, planOrganizerClosureMerge, reviewOrganize
 import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { trackOrganizerPageUsage } from './organizer-page-usage';
 import { importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValues, type HistoricalFiveElementsYear, type HistoricalFiveElementsValue } from './historical-five-elements-import';
-import { activateOrganizerFiveElements } from './organizer-five-elements-activation';
+import { enableOrganizerFiveElementsForYear, readOrganizerFiveElementsYear } from './organizer-five-elements-activation';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
@@ -804,19 +804,15 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         const tracker = createD1UsageTracker(env.DB), started = new Date().toISOString();
         let status = 'failed';
         try {
-          await activateOrganizerFiveElements({ ...env, DB: tracker.db }, {
-            year: Number(form.get('year') ?? 0), sourceKey: form.get('sourceKey') ?? '',
-            issueFrom: Number(form.get('issueFrom') ?? 0),
-            issueTo: form.get('issueTo') ? Number(form.get('issueTo')) : undefined,
-            sourceReference: form.get('sourceReference') ?? '', confirmation: form.get('confirmation') ?? '',
-            actor: session.username,
+          await enableOrganizerFiveElementsForYear({ ...env, DB: tracker.db }, {
+            year: Number(form.get('year') ?? 0), actor: session.username,
           });
           status = 'completed';
           invalidateOrganizerReadCache(env.DB);
         } finally {
           await recordResourceUsage(env, 'article.organizer.five_elements_activation', tracker.results, started, status);
         }
-        return redirect('/admin/article-organizer?tab=rules&ruleYear=2026&fiveEnabled=1');
+        return redirect(`/admin/article-organizer?tab=rules&ruleYear=${Number(form.get('year'))}&fiveEnabled=1`);
       }
       if (path === '/admin/article-organizer/rule-value') {
         const status = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
@@ -1092,7 +1088,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         const readEnv = { ...env, DB: tracker.db };
         data = await getArticleOrganizerData(env, readParams, readEnv);
         if (tab === 'rules') impactGate = await readOrganizerRuleImpactGate(readEnv.DB);
-        const fiveYear = Number(data.query?.ruleYear || data.ruleYearControl?.currentYear);
+        if (tab === 'rules') data.fiveElementsYear = await readOrganizerFiveElementsYear(readEnv);
+        const fiveYear = Number(data.query?.ruleYear || data.fiveElementsYear || data.ruleYearControl?.currentYear);
         if (tab === 'rules' && (fiveYear === 2026 || fiveYear === 2027)) {
           fiveValues = await readHistoricalFiveElementsValues(readEnv, fiveYear as HistoricalFiveElementsYear);
         }
@@ -1108,7 +1105,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       const notice = url.searchParams.has('impactRun') ? (url.searchParams.get('impactRun') === 'failed'
         ? `规则更新失败，游标已保留：${url.searchParams.get('error') ?? '未知错误'}`
         : `规则更新本批${url.searchParams.get('phase') === 'series' ? '重算' : '检查'} ${Number(url.searchParams.get('processedSeries') ?? 0)} 个系列，${url.searchParams.get('pending') === '1' ? '仍有待处理' : '已完成'}。`)
-        : url.searchParams.get('fiveEnabled') === '1' ? '2026年五行映射已按人工确认的来源和期号范围启用。受影响的历史结果等待增量更新。'
+        : url.searchParams.get('fiveEnabled') === '1' ? '所选五行年度已启用。受影响的整理结果等待增量更新。'
         : url.searchParams.get('legacyReviewed') === '1' ? `其他玩法局部核查：检查 ${Number(url.searchParams.get('scanned') ?? 0)} 个，修正 ${Number(url.searchParams.get('updated') ?? 0)} 个，跳过 ${Number(url.searchParams.get('skipped') ?? 0)} 个。`
         : url.searchParams.get('fiveImported') === '1' ? '历史五行候选已导入为待核验，未启用。'
         : url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'

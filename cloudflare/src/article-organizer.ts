@@ -175,6 +175,7 @@ export interface OrganizerData {
   numberAttributeProvenance?: NumberAttributeSnapshot['provenance'];
   ruleSources?: Array<{ key: string; name: string }>;
   ruleYearControl?: OrganizerRuleYearControl;
+  fiveElementsYear?: number;
   currentPredictions: Array<Record<string, unknown>>;
   query?: {
     q: string;

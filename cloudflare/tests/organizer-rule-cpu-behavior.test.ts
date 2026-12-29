@@ -10,7 +10,7 @@ import {
 import { buildVerificationAttributeRows, numbersForVerifiedAttribute, type RuleCatalogEntry } from '../src/article-organizer-rule-library';
 import { historicalFiveElementsConfirmation, importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValues } from '../src/historical-five-elements-import';
 import { getHistoricalNaYinCandidate } from '../src/historical-nayin-candidates';
-import { activateOrganizerFiveElements } from '../src/organizer-five-elements-activation';
+import { activateOrganizerFiveElements, enableOrganizerFiveElementsForYear, readOrganizerFiveElementsYear } from '../src/organizer-five-elements-activation';
 import { ORGANIZER_RULE_GATE_ID, organizerRuleImpactReadySql, prepareOrganizerRuleImpactGateInitialization } from '../src/organizer-rule-impact';
 
 // Runs the real migrations and production entry points against an isolated
@@ -264,6 +264,42 @@ describe('rule mutation failure protection', () => {
 });
 
 describe('manual five-element activation', () => {
+  it('enables a selected year without source or issue input and preserves earlier years', async () => {
+    const f = fixture(250);
+    try {
+      await importFive(f);
+      f.audit();
+      await enableOrganizerFiveElementsForYear(f.env, { year: 2026, actor: 'admin-test' });
+      expect(await readOrganizerFiveElementsYear(f.env)).toBe(2026);
+      const first = await readHistoricalFiveElementsValues(f.env, 2026);
+      expect(first).toHaveLength(49);
+      expect(first.every(row => row.verificationStatus === 'verified' && row.sourceKey === null && row.issueFrom === null)).toBe(true);
+      const catalog = await readOrganizerRuleCatalog(f.env, 2026);
+      expect(buildVerificationAttributeRows(catalog.entries, 2026).map(row => row.values.五行))
+        .toEqual(getHistoricalNaYinCandidate(2026).rows.map(row => row.element));
+      await enableOrganizerFiveElementsForYear(f.env, { year: 2027, actor: 'admin-test' });
+      expect(await readOrganizerFiveElementsYear(f.env)).toBe(2027);
+      expect(await readHistoricalFiveElementsValues(f.env, 2026)).toEqual(first);
+      const next = await readOrganizerRuleCatalog(f.env, 2027);
+      expect(buildVerificationAttributeRows(next.entries, 2027).map(row => row.values.五行))
+        .toEqual(getHistoricalNaYinCandidate(2027).rows.map(row => row.element));
+      await enableOrganizerFiveElementsForYear(f.env, { year: 2027, actor: 'admin-test' });
+      expect(await readHistoricalFiveElementsValues(f.env, 2027)).toHaveLength(49);
+      f.stop();
+      expect(f.scans).toEqual([]);
+    } finally { f.close(); }
+  });
+
+  it('rejects unsupported years and rolls back a failed activation', async () => {
+    const f = fixture();
+    try {
+      await expect(enableOrganizerFiveElementsForYear(f.env, { year: 2028, actor: 'admin-test' })).rejects.toThrow();
+      f.raw.exec("CREATE TRIGGER reject_simple_five BEFORE INSERT ON article_organizer_rule_versions BEGIN SELECT RAISE(ABORT,'version failure'); END");
+      await expect(enableOrganizerFiveElementsForYear(f.env, { year: 2027, actor: 'admin-test' })).rejects.toThrow();
+      expect(await readHistoricalFiveElementsValues(f.env, 2027)).toHaveLength(0);
+      expect(await readOrganizerFiveElementsYear(f.env)).toBe(2026);
+    } finally { f.close(); }
+  });
   it('uses the complete confirmed mapping only for the declared source and issue range', async () => {
     const f = fixture(250);
     try {

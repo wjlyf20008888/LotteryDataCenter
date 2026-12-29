@@ -618,6 +618,10 @@ function verificationEntries(entries: readonly RuleCatalogEntry[], year: number 
     && (issue == null || (Number.isSafeInteger(issue) && issue >= 1 && issue <= 9999))
     && (date == null || (validDate(date) && Number(date.slice(0, 4)) === year));
   return entries.map(entry => entry.number == null
+    || validIdentity && entry.categoryKey === '五行' && entry.effectiveYear === year
+      && entry.sourceKey == null && entry.effectiveIssueFrom == null && entry.effectiveIssueTo == null
+      && entry.effectiveDateFrom == null && entry.effectiveDateTo == null
+      && entry.version?.startsWith('manual-') && entry.sourceReference.startsWith('管理员选择 ')
     || validIdentity && entry.version?.trim() && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null)
     ? entry : { ...entry, verificationStatus: 'pending_review' as const });
 }

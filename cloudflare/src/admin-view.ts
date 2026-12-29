@@ -1455,63 +1455,27 @@ function organizerRuleImpactSection(csrf: string, gate: OrganizerRuleImpactGate 
     ${action}</section><script src="/admin/app.js" defer></script>`;
 }
 
-/** The historical import is only a candidate. Activation needs an explicit
- * source and issue range for the complete 2026 mapping. */
+/** Year selection is explicit; historical mappings remain available. */
 function fiveElementsActivationSection(data: OrganizerData, csrf: string, values: HistoricalFiveElementsValue[]): string {
-  const year = Number(data.query?.ruleYear || data.ruleYearControl?.currentYear);
-  if (year !== 2026) {
-    return `<section class="panel"><h2>2026年五行人工启用</h2><p class="muted">请选择2026年查看配置及启用状态。</p><a class="secondary button-link" href="/admin/article-organizer?tab=rules&amp;ruleYear=2026">查看2026年五行</a></section>`;
-  }
-  const catalog = (data.ruleCatalog ?? []).find(row =>
-    row.ruleKey === 'builtin.五行' && row.categoryKey === '五行' && row.kind === 'annual');
-  const rows = values.filter(value => value.year === 2026 && value.ruleId === catalog?.id);
+  const activeYear = data.fiveElementsYear === 2027 ? 2027 : 2026;
+  const selectedYear = Number(data.query?.ruleYear || activeYear) === 2027 ? 2027 : 2026;
+  const catalog = (data.ruleCatalog ?? []).find(row => row.ruleKey === 'builtin.五行' && row.kind === 'annual');
+  const rows = values.filter(row => row.year === selectedYear && row.ruleId === catalog?.id);
   const complete = rows.length === 49 && new Set(rows.map(row => row.number)).size === 49
-    && rows.every(row => Number.isSafeInteger(row.number) && Number(row.number) >= 1 && Number(row.number) <= 49
-      && /^[金木水火土]$/u.test(row.value));
-  const first = rows[0];
-  const sharedScope = complete && first && rows.every(row => row.sourceKey === first.sourceKey
-    && row.issueFrom === first.issueFrom && row.issueTo === first.issueTo
-    && row.dateFrom === first.dateFrom && row.dateTo === first.dateTo
-    && row.sourceReference === first.sourceReference);
-  const sources = data.ruleSources ?? [];
-  const sourceName = first?.sourceKey ? sources.find(source => source.key === first.sourceKey)?.name : undefined;
-  const configured = !!(catalog?.isEnabled && catalog.verificationStatus === 'verified' && sharedScope
-    && sourceName && Number.isSafeInteger(first.issueFrom) && Number(first.issueFrom) > 0 && Number(first.issueFrom) <= 9999
-    && (first.issueTo == null || Number.isSafeInteger(first.issueTo) && first.issueTo >= Number(first.issueFrom) && first.issueTo <= 9999)
-    && (first.sourceReference?.trim().length ?? 0) >= 4 && first.dateFrom == null && first.dateTo == null
-    && rows.every(row => row.verificationStatus === 'verified'));
-  const status = configured ? '已启用（已核验配置）'
-    : catalog?.isEnabled ? '目录已启用，2026年适用范围待确认'
-    : '待人工启用';
-  const scope = sharedScope && first.sourceKey && first.issueFrom != null
-    ? `来源 ${escapeHtml(sourceName ?? first.sourceKey)}（${escapeHtml(first.sourceKey)}），2026年第${first.issueFrom}期至${first.issueTo == null ? '本年度结束' : `第${first.issueTo}期`}${first.dateFrom || first.dateTo
-      ? `，另有日期限制 ${escapeHtml(first.dateFrom ?? '未指定起日')} 至 ${escapeHtml(first.dateTo ?? '未指定止日')}` : ''}`
-    : '尚无一致的来源和期号范围';
-  const form = !configured && catalog && complete && sources.length && !data.readCache?.stale
-    ? `<form class="config-form" method="post" action="/admin/article-organizer/five-elements-enable">${csrfField(csrf)}
-      <input type="hidden" name="year" value="2026">
-      <div class="form-grid">
-        <label>适用来源<select name="sourceKey" required><option value="">请选择已核验的来源</option>${sources.map(source =>
-          `<option value="${escapeHtml(source.key)}">${escapeHtml(source.name)}（${escapeHtml(source.key)}）</option>`).join('')}</select></label>
-        <label>生效起始期号<input name="issueFrom" type="number" min="1" max="9999" step="1" required></label>
-        <label>生效截止期号<input name="issueTo" type="number" min="1" max="9999" step="1"><small>留空表示从起始期至2026年结束。</small></label>
-        <label>人工核验依据<input name="sourceReference" required minlength="4" maxlength="1000" placeholder="填写可追溯的来源及核验依据"></label>
-      </div>
-      <label><input type="checkbox" name="confirmation" value="CONFIRM_FIVE_ELEMENTS_2026" required>
-        我已核对2026年01–49五行映射，并确认上述来源和生效期号范围。</label>
-      <button type="submit">确认启用2026年五行</button>
-    </form>`
-    : !configured ? `<p class="muted">${!catalog || !complete ? '请先保存完整且有效的2026年01–49五行候选。' : data.readCache?.stale ? '当前显示缓存，请刷新后确认。' : '暂无可选择的采集来源。'}</p>` : '';
-  return `<section class="panel"><h2>2026年五行人工启用</h2>
-    <p>配置状态：<strong>${status}</strong>。有效号码配置 ${complete ? 49 : new Set(rows.filter(row =>
-      Number.isSafeInteger(row.number) && Number(row.number) >= 1 && Number(row.number) <= 49 && /^[金木水火土]$/u.test(row.value)).map(row => row.number)).size}/49。</p>
-    <p class="muted">已保存范围：${scope}。</p>
-    ${configured ? `<p>核验依据：${escapeHtml(first.sourceReference)}</p>` : ''}
-    <p class="muted">启用仅适用于所选来源及2026年指定期号。规则变更会标记受影响系列，等待增量整理处理。历史记录保留原状。</p>
-    ${form}</section>`;
+    && rows.every(row => Number.isSafeInteger(row.number) && Number(row.number) >= 1 && Number(row.number) <= 49 && /^[金木水火土]$/u.test(row.value));
+  const enabled = complete && catalog?.isEnabled && catalog.verificationStatus === 'verified'
+    && rows.every(row => row.verificationStatus === 'verified');
+  return `<section class="panel"><h2>五行规则</h2>
+    <p>当前选择年度：<strong>${activeYear}年</strong>。所选年度规则${enabled ? '已启用' : '待启用'}。</p>
+    <form class="config-form" method="post" action="/admin/article-organizer/five-elements-enable">${csrfField(csrf)}
+      <div class="actions"><label>规则年度 <select name="year">
+        ${[2026, 2027].map(year => `<option value="${year}"${year === selectedYear ? ' selected' : ''}>${year}年</option>`).join('')}
+      </select></label><button type="submit"${!catalog || data.readCache?.stale ? ' disabled' : ''}>启用所选年度</button></div>
+    </form>
+    <p class="muted">手动选择年度后生效。其他年度的历史映射保留，系统不会自动切换。</p>
+  </section>`;
 }
 
-/** Historical reference only. It is never used as an active number attribute. */
 function historicalFiveElementsSection(yearText: string, csrf: string, values: HistoricalFiveElementsValue[], search: URLSearchParams): string {
   const year = /^\d{4}$/u.test(yearText) ? Number(yearText) : 0;
   const reference = year === 2026 || year === 2027 ? getHistoricalNaYinCandidate(year) : undefined;
@@ -1550,7 +1514,7 @@ function historicalFiveElementsSection(yearText: string, csrf: string, values: H
       <label><input type="checkbox" name="confirmation" value="${historicalFiveElementsConfirmation(reference.year)}" required> 确认将本年度历史验收表导入为待核验候选</label>
       <button type="submit">导入本年度待核候选</button><p class="muted">仅在目录禁用且无冲突时导入，不启用规则，不推断生效范围。</p></form>`;
   return `<section class="panel table-wrap"><h2>历史五行候选预览</h2>
-    <p class="muted">${reference.year} 年历史候选，待核验。来源尚未绑定采集栏目、生效期号或日期。此表仅供查看，不参与正式核对和号码派生。</p>
+    <p class="muted">${reference.year} 年历史候选仅供参考。下方显示已保存的映射及状态，启用年度可在五行规则中选择。</p>
     <p>历史依据：${escapeHtml(source.project)} / ${escapeHtml(source.backup)} / ${escapeHtml(source.algorithmPath)}</p>
     <p class="muted">${escapeHtml(coverage)}。算法 SHA-256 ${escapeHtml(source.algorithmSha256)}</p>
     <table><thead><tr><th>五行</th><th>候选号码</th></tr></thead><tbody>${rows}</tbody></table>${imported}</section>`;
@@ -2008,7 +1972,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   }
   const yearControl = data.ruleYearControl;
   const historicalFiveElements = tab === 'rules'
-    ? historicalFiveElementsSection(data.query?.ruleYear || String(yearControl?.currentYear ?? ''), csrf, fiveValues, search) : '';
+    ? `<details><summary>五行高级配置</summary>${historicalFiveElementsSection(data.query?.ruleYear || String(data.fiveElementsYear ?? yearControl?.currentYear ?? ''), csrf, fiveValues, search)}</details>` : '';
   const fiveActivation = tab === 'rules' ? fiveElementsActivationSection(data, csrf, fiveValues) : '';
   const impactSection = tab === 'rules' ? organizerRuleImpactSection(csrf, impactGate) : '';
   const yearOptions = (yearControl?.candidates ?? []).map((year) => `<option value="${year}"${year === yearControl?.currentYear ? ' selected' : ''}>${year}年</option>`).join('');
