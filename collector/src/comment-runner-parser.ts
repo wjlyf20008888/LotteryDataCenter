@@ -66,11 +66,19 @@ export function parseRunnerCommentPage(payload: string, listUrl: string, current
   try { value = JSON.parse(match[1]) as Record<string, unknown>; } catch { throw new Error('invalid_comment_json'); }
   if (!value || !Array.isArray(value.data)) throw new Error('invalid_comment_data');
   const page = Number(value.page ?? 1);
-  if (value.page_total == null) throw new Error('invalid_comment_pagination');
+  if (value.page_total == null) throw new Error('invalid_comment_pagination_total_missing');
   const total = Number(value.page_total);
-  if (!Number.isSafeInteger(page) || page !== expectedPage || !Number.isSafeInteger(total)
-    || total < 0 || total > 10000 || (total < page && !(page === 1 && total === 0 && value.data.length === 0))) {
-    throw new Error('invalid_comment_pagination');
+  // Keep the existing acceptance rules while distinguishing protocol failures.
+  // Codes never contain source values or response content.
+  if (!Number.isSafeInteger(page)) throw new Error('invalid_comment_pagination_page_invalid');
+  if (page !== expectedPage) {
+    if (value.page == null) throw new Error('invalid_comment_pagination_page_missing');
+    throw new Error(page < expectedPage ? 'invalid_comment_pagination_page_behind' : 'invalid_comment_pagination_page_ahead');
+  }
+  if (!Number.isSafeInteger(total)) throw new Error('invalid_comment_pagination_total_invalid');
+  if (total < 0 || total > 10000) throw new Error('invalid_comment_pagination_total_range');
+  if (total < page && !(page === 1 && total === 0 && value.data.length === 0)) {
+    throw new Error('invalid_comment_pagination_total_before_page');
   }
   // Bound raw entries before invoking the HTML parser for every reply.
   let flatCount = value.data.length;
