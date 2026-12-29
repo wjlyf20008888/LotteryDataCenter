@@ -80,7 +80,9 @@ export async function probeCommentPagination(readText: ReadText, depth = 1) {
     const chain: NonNullable<typeof result.chain> = [];
     let previous = cursor;
     for (let expected = 3; expected <= depth + 1 && previous.tailId && previous.total > 1; expected += 1) {
-      const next = inspectPage(await readText(commentRecordUrl(server, expected, previous.tailId, previous.tailTop), PAGE_LIMIT));
+      // Keep the source's cursor request at page 2. Advancing both the page
+      // offset and lastid can skip records.
+      const next = inspectPage(await readText(commentRecordUrl(server, 2, previous.tailId, previous.tailTop), PAGE_LIMIT));
       const item = { ...summary(next, expected), ...compare(next, first),
         previousTailPresent: previous.tailId !== undefined && next.hashes.includes(digest(previous.tailId)) };
       const control = inspectPage(await readText(commentRecordUrl(server, expected), PAGE_LIMIT));

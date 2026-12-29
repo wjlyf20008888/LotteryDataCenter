@@ -74,6 +74,8 @@ test('bounded cursor chain compares logical pages to unanchored controls without
   assert.equal(f.calls.length, 8);
   assert.deepEqual(result.chain?.map(p => [p.expectedPage, p.actualPage, p.tailMatchesControl]), [[3, 2, true], [4, 3, true]]);
   assert.equal(f.calls[4].searchParams.get('lastid'), 'd');
+  assert.equal(f.calls[4].searchParams.get('page'), '2');
   assert.equal(f.calls[6].searchParams.get('lastid'), 'f');
+  assert.equal(f.calls[6].searchParams.get('page'), '2');
   await assert.rejects(probeCommentPagination(f.read, 4), /probe_invalid_depth/);
 });
