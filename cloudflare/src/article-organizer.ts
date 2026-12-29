@@ -13,8 +13,10 @@ import { adminSeriesVisibility, invalidateAdminVisibility, organizerPage, readAd
 import { durableOrganizerClosureSql, hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
 import { planOrganizerIssueWindow, type WindowControlPredecessor, type VerifiedWindowDraw } from './organizer-issue-window';
 import {
-  captureLegacyOrganizerRuleImpacts, mutateOrganizerRuleWithImpact, prepareOrganizerRuleImpactAcknowledgement, readPendingOrganizerRuleImpact,
-  type OrganizerRuleMutationImpact, type PendingOrganizerRuleImpact,
+  mutateOrganizerRuleWithImpact, prepareOrganizerRuleImpactGateInitialization, readOrganizerRuleImpactGate,
+  readOrganizerRuleImpactPage, prepareOrganizerRuleImpactFence, prepareOrganizerRuleImpactProgress,
+  organizerRuleImpactReadySql, mutateOrganizerScopedRuleWithImpact, type OrganizerRuleOutboxScope,
+  type OrganizerRuleMutationImpact, type OrganizerRuleImpactGate, type OrganizerRuleImpactPage,
 } from './organizer-rule-impact';
 import { D1_SAFE_BATCH_SIZE, prepareD1BoundStatement, safeParameterChunks } from './d1-safe-batch';
 import {
@@ -158,6 +160,7 @@ export type OrganizerCollectionStatus = 'queued' | 'running' | 'partial' | 'fail
 
 export interface OrganizerData {
   currentIssue: number | undefined;
+  ruleStatisticsPending?: boolean;
   /** The issue represented by the materialized frequency read model. It may
    * lag behind currentIssue when a new issue has not been organized yet. */
   frequencyIssue?: number;
@@ -1230,8 +1233,10 @@ export async function setOrganizerManualRuleYear(env: Pick<Env, 'DB'>, input: { 
   const snapshot = buildManualRuleYearSnapshot({ year: input.year, effectiveIssue: input.effectiveIssue, selectedAt: now,
     selectedBy: input.actor || 'admin', version: manualRuleYearVersion(), source: 'manual' });
   const ruleId = await ruleYearCatalogId(env.DB);
-  await env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
-    VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_CHANGE_REASON).run();
+  await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+    VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_CHANGE_REASON),
+  [{ scopeType: 'value', ruleKind: 'annual', categoryKey: '生肖', value: '', effectiveYear: input.year, effectiveIssueFrom: input.effectiveIssue }],
+  snapshot.selectedBy, now);
   return readOrganizerRuleYearControl(env);
 }
 
@@ -1250,8 +1255,10 @@ export async function restoreOrganizerManualRuleYear(env: Pick<Env, 'DB'>, histo
   const snapshot = buildManualRuleYearSnapshot({ year: source.year, effectiveIssue: source.effectiveIssue, selectedAt: now,
     selectedBy: actor || 'admin', version: manualRuleYearVersion(), source: 'restored' });
   const ruleId = await ruleYearCatalogId(env.DB);
-  await env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
-    VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_RESTORE_REASON).run();
+  await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+    VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_RESTORE_REASON),
+  [{ scopeType: 'value', ruleKind: 'annual', categoryKey: '生肖', value: '', effectiveYear: source.year, effectiveIssueFrom: source.effectiveIssue }],
+  snapshot.selectedBy, now);
   return readOrganizerRuleYearControl(env);
 }
 
@@ -1302,7 +1309,7 @@ export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: numb
   }
 }
 
-type OrganizerArticleSelection = { articleIds?: readonly number[]; seriesKeys?: readonly string[]; recentSeriesKeys?: readonly string[]; issueOnly?: number; minIssue?: number };
+type OrganizerArticleSelection = { articleIds?: readonly number[]; seriesKeys?: readonly string[]; recentSeriesKeys?: readonly string[]; issueOnly?: number; minIssue?: number; maxRows?: number };
 
 async function readPendingOrganizerSeriesKeys(env: Pick<Env, 'DB'>): Promise<string[]> {
   const closure = await hasOrganizerClosureView(env.DB);
@@ -1318,6 +1325,11 @@ async function readPendingOrganizerSeriesKeys(env: Pick<Env, 'DB'>): Promise<str
 }
 
 async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selection: OrganizerArticleSelection = {}): Promise<OrganizerArticle[]> {
+  const rowLimit = selection.maxRows;
+  if (rowLimit !== undefined && (!Number.isSafeInteger(rowLimit) || rowLimit < 1 || rowLimit > 1000)) {
+    throw new RangeError('article_organizer_selection_limit');
+  }
+  const limitSql = rowLimit === undefined ? '' : ` LIMIT ${rowLimit + 1}`;
   // Most rows have source_column_id populated by the ingest ledger migration.
   // Keep that path independent from the legacy fallback: a correlated ledger
   // lookup in the main query causes D1 to rescan the ledger for every article
@@ -1396,7 +1408,8 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
         AND a.issue_no > 0
         ${selectionSql}
-        ORDER BY a.collected_at,a.issue_no,a.id`, [LOTTERY_ID, LOTTERY_ID, ...selected.params]).all<Record<string, unknown>>());
+        ORDER BY a.collected_at,a.issue_no,a.id${limitSql}`, [LOTTERY_ID, LOTTERY_ID, ...selected.params]).all<Record<string, unknown>>());
+    if (rowLimit !== undefined && (rows.results?.length ?? 0) > rowLimit) throw new Error('article_organizer_selection_limit');
     for (const row of rows.results ?? []) boundRows.set(Number(row.id), row);
   }
 
@@ -1435,7 +1448,8 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
       WHERE a.source_column_id IS NULL AND a.is_deleted=0 AND a.issue_no > 0
         AND (a.lottery_id=? OR (a.lottery_id IS NULL AND s.lottery_id=?))
         ${selectionSql}
-      ORDER BY a.collected_at,a.issue_no,a.id`, [LOTTERY_ID, LOTTERY_ID, ...selected.params]).all<Record<string, unknown>>());
+      ORDER BY a.collected_at,a.issue_no,a.id${limitSql}`, [LOTTERY_ID, LOTTERY_ID, ...selected.params]).all<Record<string, unknown>>());
+      if (rowLimit !== undefined && (rows.results?.length ?? 0) > rowLimit) throw new Error('article_organizer_selection_limit');
       for (const row of rows.results ?? []) legacyRows.set(Number(row.id), row);
     }
   }
@@ -1446,6 +1460,7 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
     return (aTime < bTime ? -1 : aTime > bTime ? 1 : 0) || Number(a.issueNo) - Number(b.issueNo) || Number(a.id) - Number(b.id);
   };
   const rows = [...[...boundRows.values()].sort(byArticleOrder), ...[...legacyRows.values()].sort(byArticleOrder)];
+  if (rowLimit !== undefined && rows.length > rowLimit) throw new Error('article_organizer_selection_limit');
   const currentIds = rows.filter((row) => Number(row.issueNo) === currentIssue).map((row) => Number(row.id));
   const currentBindings = new Set<string>();
   for (let offset = 0; offset < currentIds.length; offset += 1000) {
@@ -1783,8 +1798,8 @@ type OrganizerPersistMode = {
   expectedScopeVersion?: string | null;
   versionSeriesKeys?: readonly string[];
   versionGuards?: readonly OrganizerVersionGuard[];
-  ruleImpactEventIds?: readonly number[];
-  unresolvedRuleImpactIds?: readonly number[];
+  ruleGate?: OrganizerRuleImpactGate | null;
+  ruleImpactPage?: OrganizerRuleImpactPage;
 };
 
 
@@ -1994,8 +2009,14 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   }, results, closure);
   const drawCheckpointsAvailable = await hasDrawRecheckCheckpoints(env.DB);
   const drawPendingAvailable = await hasDrawRecheckPendingRecords(env.DB);
+  if (mode.ruleImpactPage) {
+    const proofSchema = await env.DB.prepare(`SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table'
+      AND name IN ('article_organizer_draw_pre_evidence','article_organizer_draw_checks')`).first<{ n: number }>();
+    if (!drawPendingAvailable || !drawCheckpointsAvailable || proofSchema?.n !== 2) throw new Error('organizer_rule_impact_draw_schema_missing');
+  }
   const now = nowIso();
   const plan = new OrganizerAtomicPlan(env.DB);
+  plan.statements.push(prepareOrganizerRuleImpactFence(env.DB, mode.ruleGate ?? null, runId, now));
   // The invalid status deliberately violates the existing CHECK if this run
   // has been fenced or removed. The guard and all writes share the transaction.
   plan.add("INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE NOT EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id=? AND status='running') OR EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id<>? AND status='running')", [runId, currentIssue, now, runId, runId]);
@@ -2361,6 +2382,8 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   const frequencyDeletes: unknown[][] = [];
   const frequencyRows: unknown[][] = [];
   const recheckSeries: unknown[][] = [];
+  const impactRefs: unknown[] = [...(mode.ruleImpactPage?.seriesIds ?? [])];
+  const impactRebuiltIds = new Set<number>();
   const structuralQuarantines: unknown[][] = [];
   const evidenceRows: unknown[][] = [];
   const snapshotRows: unknown[][] = [];
@@ -2373,6 +2396,10 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     const evidenceCount = evidenceRows.length;
     const existing = seriesByKey.get(resultIdentity(proposed));
     const id = Number(existing?.id ?? 0);
+    if (mode.ruleImpactPage) {
+      impactRefs.push(existing ? id : [proposed.sourceId,proposed.columnId,proposed.seriesKey]);
+      if (existing) impactRebuiltIds.add(id);
+    }
     const oldRecords = recordsBySeries.get(id) ?? new Map<string, Record<string, unknown>>();
     const oldStructure = existing ? structuralPlay(String(existing.gameplay ?? ''), String(existing.sub_play ?? '')) : undefined;
     const newStructure = structuralPlay(proposed.gameplay, proposed.subPlay);
@@ -2588,6 +2615,17 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     + " AND COALESCE(a.content_hash,'')=" + jsonField(5) + " AND COALESCE(a.title,'')=" + jsonField(6)
     + " AND COALESCE(a.body_text,'')=" + jsonField(7) + " AND COALESCE(a.source_article_id,'')=" + jsonField(8)
     + " AND COALESCE(a.source_url,'')=" + jsonField(9) + '))', true);
+  if (mode.ruleImpactPage) {
+    // Capture original statuses before any series or record writes in this
+    // transaction. A rebuilt record may otherwise already have been demoted.
+    const refs = [...new Map(impactRefs.map(ref => [JSON.stringify(ref), ref])).values()];
+    plan.rows(refs.map(ref => [ref,runId,now]), `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
+      SELECT 'article_organizer_rule_previous_draw','organizer','article_organizer_record',CAST(r.id AS TEXT),
+        json_object('runId',${jsonField(1)},'status',r.verification_status,'hitCount',r.verified_hit_count,
+          'updatedAt',r.updated_at),${jsonField(2)} FROM json_each(?) j
+      JOIN article_organizer_records r ON r.series_id=${compactSeriesId()}
+      WHERE r.verification_status IN ('verified_hit','verified_miss')`);
+  }
   plan.rows(newSeries, 'INSERT INTO article_organizer_series(' + seriesColumns.join(',') + ') SELECT ' + jsonFields(0,20) + ' FROM json_each(?) j');
   const setSeries = seriesColumns.map((column, index) => index < 3 ? '' : column === 'frequency_json'
     ? column + '=COALESCE(' + jsonField(index) + ',s.frequency_json)' : column + '=' + jsonField(index)).filter(Boolean).join(',');
@@ -2649,6 +2687,29 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
       + ' WHERE 1 ON CONFLICT(record_id,evidence_hash) DO NOTHING');
     plan.rows(changeRows, 'INSERT INTO article_organizer_run_changes(series_id,change_type,before_record_count,after_record_count,added_issue_count,updated_issue_count,evicted_issue_count,detail_json,created_at,run_id) SELECT '
       + compactSeriesId() + ',' + jsonFields(1,10) + ' FROM json_each(?) j');
+  }
+
+  if (mode.ruleImpactPage) {
+    // Every selected series is fenced even when its calculated values did not
+    // change. Old draw workers must not be able to restore a pre-rule proof.
+    const refs = [...new Map(impactRefs.map(ref => [JSON.stringify(ref), ref])).values()];
+    const unrebuilt = mode.ruleImpactPage.seriesIds.filter(id => !impactRebuiltIds.has(id));
+    const emptyFrequency = JSON.stringify(NUMBERS.map(number => ({ number, count: 0 })));
+    plan.rows(unrebuilt.map(id => [id,emptyFrequency]), `UPDATE article_organizer_series AS s
+      SET recognition_status='pending_review',is_ready=0,reason='规则变更后原系列待重新归类',
+        frequency_json=${jsonField(1)} FROM json_each(?) j WHERE s.id=${jsonField(0)}`);
+    plan.rows(unrebuilt.map(id => [id]), `DELETE FROM article_organizer_frequency WHERE series_id IN
+      (SELECT ${jsonField(0)} FROM json_each(?) j)`);
+    plan.rows(refs.map(ref => [ref,now]), `UPDATE article_organizer_series AS s SET updated_at=
+      CASE WHEN s.updated_at=${jsonField(1)} THEN strftime('%Y-%m-%dT%H:%M:%fZ',${jsonField(1)},'+0.001 seconds')
+        ELSE ${jsonField(1)} END FROM json_each(?) j WHERE s.id=${compactSeriesId()}`);
+    const records = `SELECT r.id FROM json_each(?) j JOIN article_organizer_records r ON r.series_id=${compactSeriesId()}`;
+    plan.rows(refs.map(ref => [ref,now]), `UPDATE article_organizer_records AS r SET verification_status='unverified',
+      verified_hit_count=NULL,updated_at=${jsonField(1)} FROM json_each(?) j WHERE r.series_id=${compactSeriesId()}
+      AND r.verification_status IN ('verified_hit','verified_miss')`);
+    plan.rows(refs.map(ref => [ref]), `UPDATE article_organizer_draw_pre_evidence SET valid=0 WHERE record_id IN (${records})`);
+    plan.rows(refs.map(ref => [ref]), `UPDATE article_organizer_draw_checks SET evidence_valid=0 WHERE record_id IN (${records})`);
+    for (const ref of refs) recheckSeries.push([ref]);
   }
 
   if (drawCheckpointsAvailable) {
@@ -2721,7 +2782,7 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   // A full reprocess already materializes both the ordered window and current
   // frequency. Do not restart the frequency migration on the next manual run.
   const scopeVersion = mode.full ? ORGANIZER_FREQUENCY_VERSION : mode.scopeVersion;
-  plan.add('INSERT INTO article_organizer_scope(id,raw_materials,valid_text_materials,excluded_image_materials,excluded_comment_materials,recognized_gameplay_count,series_count,ready_series_count,insufficient_series_count,pending_recognition_series_count,updated_at,updated_by) '
+  if (!mode.ruleImpactPage) plan.add('INSERT INTO article_organizer_scope(id,raw_materials,valid_text_materials,excluded_image_materials,excluded_comment_materials,recognized_gameplay_count,series_count,ready_series_count,insufficient_series_count,pending_recognition_series_count,updated_at,updated_by) '
     + 'SELECT 1,COALESCE(m.rawMaterials,0),COALESCE(m.validTextMaterials,0),COALESCE(m.excludedImageMaterials,0),COALESCE(m.excludedCommentMaterials,0),COALESCE(s.recognizedGameplayCount,0),s.seriesCount,COALESCE(s.readySeriesCount,0),COALESCE(s.insufficientSeriesCount,0),COALESCE(s.pendingRecognitionSeriesCount,0),?,'
     + (scopeVersion !== undefined ? '?' : 'COALESCE((SELECT updated_by FROM article_organizer_scope WHERE id=1),?)') + ' FROM ('
     + ORGANIZER_MATERIAL_SCOPE_SQL + ') m CROSS JOIN (' + organizerSeriesScopeSql(closure) + ') s WHERE 1 '
@@ -2729,14 +2790,13 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     + 'WHERE article_organizer_scope.raw_materials IS NOT excluded.raw_materials OR article_organizer_scope.valid_text_materials IS NOT excluded.valid_text_materials OR article_organizer_scope.excluded_image_materials IS NOT excluded.excluded_image_materials OR article_organizer_scope.excluded_comment_materials IS NOT excluded.excluded_comment_materials OR article_organizer_scope.recognized_gameplay_count IS NOT excluded.recognized_gameplay_count OR article_organizer_scope.series_count IS NOT excluded.series_count OR article_organizer_scope.ready_series_count IS NOT excluded.ready_series_count OR article_organizer_scope.insufficient_series_count IS NOT excluded.insufficient_series_count OR article_organizer_scope.pending_recognition_series_count IS NOT excluded.pending_recognition_series_count OR article_organizer_scope.updated_by IS NOT excluded.updated_by',
     [now, scopeVersion ?? 'organizer-partial']);
   const scopeIndex = plan.statements.length;
-  plan.add(ORGANIZER_PERSISTED_SCOPE_SQL);
-  if (mode.ruleImpactEventIds?.length) {
-    plan.statements.push(prepareOrganizerRuleImpactAcknowledgement(env.DB, mode.ruleImpactEventIds, runId, now));
-  }
+  plan.add(mode.ruleImpactPage ? `SELECT COALESCE((SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),0) AS validTextMaterials,
+    COALESCE((SELECT series_count FROM article_organizer_scope WHERE id=1),0) AS seriesCount` : ORGANIZER_PERSISTED_SCOPE_SQL);
+  if (mode.ruleImpactPage) plan.statements.push(...prepareOrganizerRuleImpactProgress(env.DB, mode.ruleImpactPage, runId, now));
 
   plan.add("UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=(SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),series_count=(SELECT series_count FROM article_organizer_scope WHERE id=1),finished_at=?,error=NULL,change_summary_json=? WHERE run_id=? AND status='running'",
-    [currentIssue,now,JSON.stringify({ ...summary, _issueIdentity: runIdentity,
-      unresolvedRuleImpactCount: mode.unresolvedRuleImpactIds?.length ?? 0 }),runId]);
+    [currentIssue,now,JSON.stringify({ ...summary, ...(mode.ruleImpactPage ? { operation: 'rule_impact',
+      processedSeries: mode.ruleImpactPage.seriesIds.length, impactScan: 0 } : {}), _issueIdentity: runIdentity }),runId]);
   plan.checkSize();
 
   try {
@@ -2813,7 +2873,7 @@ function snapshotSourceSlices(article: OrganizerArticle, issueNo: number): Array
 
 type OrganizerChangeSummary = Record<string, number>;
 
-type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted' | 'repair';
+type OrganizerRunMode = 'manual' | 'reprocess' | 'automatic' | 'targeted' | 'repair' | 'rule_impact';
 
 export interface OrganizerRunIssueIdentity {
   issueNo: number;
@@ -2881,13 +2941,13 @@ async function readOrganizerRunIdentity(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   return { identity, trustedDraw: trustedSource && Number(state.latestDrawIssue) + 1 === identity.issueNo, windowPredecessor };
 }
 
-async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, runIdentity: OrganizerRunIssueIdentity, trustedDraw: boolean, windowPredecessor: WindowControlPredecessor | undefined, mode: OrganizerRunMode = 'manual'): Promise<OrganizerRunResult> {
+async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>, runIdentity: OrganizerRunIssueIdentity, trustedDraw: boolean, windowPredecessor: WindowControlPredecessor | undefined, mode: OrganizerRunMode = 'manual', impactLimit = 1): Promise<OrganizerRunResult> {
   const currentIssue = runIdentity.issueNo;
   const runId = id(); const startedAt = nowIso();
   // `article_organizer_runs.mode` is constrained by the already-applied 0024
   // migration. Keep the new targeted execution path compatible with that
   // immutable schema; the resource event still records the requested mode.
-  const persistedMode = mode === 'targeted' || mode === 'repair' ? 'manual' : mode;
+  const persistedMode = mode === 'targeted' || mode === 'repair' || mode === 'rule_impact' ? 'manual' : mode;
   // Only our atomic runs can be fenced by changing their status. Legacy
   // writers do not check that status before writing. Their age or a newer
   // completed run cannot prove that they stopped, so they block admission.
@@ -2905,8 +2965,27 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
   }
   let stage = 'read';
   try {
+    // Read before loading rules. Every result commit checks this generation.
+    // Ordinary organization does not consume or wait for the outbox.
+    const initialRuleGate = await readOrganizerRuleImpactGate(env.DB);
+    const impactPage = mode === 'rule_impact' ? await readOrganizerRuleImpactPage(env.DB, impactLimit) : undefined;
+    const ruleGate = impactPage?.state ?? initialRuleGate;
+    const finishImpactPage = async (): Promise<OrganizerRunResult> => {
+      const statements = [prepareOrganizerRuleImpactFence(env.DB, ruleGate, runId)];
+      if (impactPage && impactPage.kind !== 'idle') statements.push(...prepareOrganizerRuleImpactProgress(env.DB, impactPage, runId));
+      statements.push(env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,
+        article_count=COALESCE((SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),0),
+        series_count=COALESCE((SELECT series_count FROM article_organizer_scope WHERE id=1),0),finished_at=?,error=NULL,
+        change_summary_json=? WHERE run_id=? AND status='running'`).bind(currentIssue,nowIso(),
+        JSON.stringify({ operation: 'rule_impact', processedSeries: 0, impactScan: impactPage?.kind === 'idle' ? 0 : 1 }),runId));
+      const result = await env.DB.batch(statements);
+      if (result.some(r => !r.success) || !Number(result.at(-1)?.meta.changes ?? 0)) throw new Error('organizer_rule_impact_commit_failed');
+      return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: true };
+    };
+    if (impactPage && (impactPage.kind !== 'series' || !impactPage.seriesKeys.length)) return finishImpactPage();
     const previous = await env.DB.prepare(`SELECT current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,finished_at AS finishedAt,started_at AS startedAt,change_summary_json AS summary FROM article_organizer_runs WHERE status='completed'
       AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'snapshot_backfill'
+      AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'rule_impact'
       ORDER BY finished_at DESC, started_at DESC, rowid DESC LIMIT 1`).first<{ currentIssue: number; articleCount: number; seriesCount: number; finishedAt: string | null; startedAt: string | null; summary: string | null }>();
     let transition: 'same' | 'forward' | 'regressed' | 'unproven' = 'same';
     if (previous) {
@@ -2945,30 +3024,12 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       if (transition === 'regressed') throw new Error('article_organizer_issue_regressed');
       if (transition === 'unproven') throw new Error('article_organizer_issue_transition_unverified');
     }
-    // Read the outbox before the rule catalog. Mutations committed after this
-    // point remain pending for the next run, even if this run sees their data.
-    const ruleImpact: PendingOrganizerRuleImpact = { eventIds: [], unresolvedEventIds: [], lastEventId: 0, seriesKeys: [] };
-    if (mode !== 'targeted' && mode !== 'repair') {
-      if (previous?.startedAt) await captureLegacyOrganizerRuleImpacts(env.DB, previous.startedAt);
-      let cursor = 0;
-      for (;;) {
-        const page = await readPendingOrganizerRuleImpact(env.DB, 16, cursor);
-        ruleImpact.eventIds.push(...page.eventIds);
-        ruleImpact.unresolvedEventIds.push(...page.unresolvedEventIds);
-        ruleImpact.seriesKeys.push(...page.seriesKeys);
-        if (page.lastEventId === cursor) break;
-        cursor = page.lastEventId;
-      }
-      ruleImpact.seriesKeys = [...new Set(ruleImpact.seriesKeys)];
-      if (ruleImpact.unresolvedEventIds.length) console.warn('organizer_rule_impact_unresolved', ruleImpact.unresolvedEventIds);
-    }
     let changeState: OrganizerChangeState | undefined;
     let versionBatch: OrganizerVersionBatch | undefined;
-    if (mode !== 'reprocess' && mode !== 'targeted' && mode !== 'repair' && previous) {
+    if (mode !== 'reprocess' && mode !== 'targeted' && mode !== 'repair' && mode !== 'rule_impact' && previous) {
       changeState = await readOrganizerChangeState(env, currentIssue, previous.startedAt ?? previous.finishedAt, transition === 'forward');
       if (transition === 'same' && changeState.known) versionBatch = await readOrganizerVersionBatch(env, currentIssue, runIdentity.issueEpoch);
-      if (transition === 'same' && changeState.known && changeState.changed === 0 && !versionBatch
-          && !ruleImpact.eventIds.length && !ruleImpact.seriesKeys.length) {
+      if (transition === 'same' && changeState.known && changeState.changed === 0 && !versionBatch) {
         const finishedAt = nowIso();
         const closure = await hasOrganizerClosureView(env.DB);
         const liveCount = closure ? await env.DB.prepare(`SELECT seriesCount FROM (${organizerSeriesScopeSql(true)})`)
@@ -2977,7 +3038,6 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
         const noChangeSummary = JSON.stringify({
           newSeries: 0, updatedSeries: 0, newHistoricalRecords: 0, newCurrentRecords: 0, _issueIdentity: runIdentity,
           becameComplete: 0, stillIncomplete: 0, evictedRecords: 0, skippedSeries: seriesCount, failedSeries: 0,
-          unresolvedRuleImpactCount: ruleImpact.unresolvedEventIds.length,
         });
         const completion = env.DB.prepare(`UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=?,series_count=?,finished_at=?,error=NULL,change_summary_json=? WHERE run_id=? AND status='running'`).bind(currentIssue,Number(previous.articleCount ?? 0),seriesCount,finishedAt,noChangeSummary,runId);
         const completed = await withD1Retry(async () => completion.run());
@@ -2988,6 +3048,24 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     const rules = await readRules(env);
     const ruleCatalogRead = await readOrganizerRuleCatalog(env);
     const organizerContext: OrganizerRuleContext = { entries: ruleCatalogRead.entries, fixedCatalog: ruleCatalogRead.catalog, attributeYear: ruleCatalogRead.activeYear, windowPredecessor };
+    if (impactPage) {
+      const count = await prepareD1BoundStatement(env.DB, `SELECT count(*) AS n FROM (
+        SELECT id FROM article_organizer_records WHERE series_id IN (SELECT value FROM json_each(?)) LIMIT 501)`,
+        [JSON.stringify(impactPage.seriesIds)]).first<{ n: number }>();
+      if (Number(count?.n ?? 0) > 500) throw new Error('organizer_rule_impact_record_limit');
+      const candidates = await readArticles(env, currentIssue, { seriesKeys: impactPage.seriesKeys, maxRows: 200 });
+      const articles = candidates.filter(isEligibleOrganizerArticle);
+      const draws = await readDraws(env, currentIssue);
+      const collectionStatuses = await readCollectionStatuses(env, currentIssue);
+      stage = 'organize_rule_impact';
+      const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext)
+        .filter(result => impactPage.seriesKeys.some(key => result.seriesKey === key || result.seriesKey.startsWith(key + '|')));
+      if (results.length > 20) throw new Error('organizer_rule_impact_result_limit');
+      stage = 'persist_rule_impact';
+      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules,
+        { full: false, affectedSeriesKeys: impactPage.seriesKeys, ruleGate, ruleImpactPage: impactPage }, runIdentity);
+      return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
+    }
     const runTargeted = async (affectedSeriesKeys: string[], targetStage: string): Promise<OrganizerRunResult> => {
       const candidates = affectedSeriesKeys.length
         ? await readArticles(env, currentIssue, { seriesKeys: affectedSeriesKeys })
@@ -3000,7 +3078,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
         ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext)
         : [];
       stage = `persist_${targetStage}`;
-      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys }, runIdentity);
+      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys, ruleGate }, runIdentity);
       return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
     };
     if (mode === 'targeted') {
@@ -3020,11 +3098,10 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     if (canRollWindow && changeState) {
       const existingKeys = changeState.rolloverSeriesKeys ?? [];
       const recentCandidates = await readArticles(env, currentIssue, { articleIds: changeState.articleIds,
-        seriesKeys: ruleImpact.seriesKeys,
         recentSeriesKeys: [...existingKeys, ...changeState.seriesKeys].map(stableSeriesBaseKey) });
       const currentArticleIds = recentCandidates.filter((article) => article.issueNo === currentIssue).map((article) => article.id);
       const derivedKeys = recentCandidates.filter(isEligibleOrganizerArticle).map((article) => stableGroupKey(article, normalizeOrganizerTitle(article.title, rules)));
-      const affectedSeriesKeys = [...new Set([...existingKeys, ...changeState.seriesKeys, ...derivedKeys, ...ruleImpact.seriesKeys])];
+      const affectedSeriesKeys = [...new Set([...existingKeys, ...changeState.seriesKeys, ...derivedKeys])];
       // recentCandidates already contains the current articles and the
       // existing series' ten-issue window. Re-reading that same window after
       // deriving keys doubled the largest query in a rollover run.
@@ -3037,7 +3114,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       stage = 'persist_roll_window';
       const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys,
         affectedArticleIds: [...currentArticleIds, ...changeState.articleIds, ...changeState.deletedArticleIds],
-        ruleImpactEventIds: ruleImpact.eventIds, unresolvedRuleImpactIds: ruleImpact.unresolvedEventIds }, runIdentity);
+        ruleGate }, runIdentity);
 
       return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
     }
@@ -3056,7 +3133,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
         ...await readRuleAffectedOrganizerSeriesKeys(env, previous?.startedAt ?? previous?.finishedAt),
         ...await readPendingOrganizerSeriesKeys(env),
       ] : [];
-      const affectedSeriesKeys = [...new Set([...changeState.seriesKeys, ...derivedKeys, ...ruleKeys, ...ruleImpact.seriesKeys, ...(versionBatch?.keys ?? [])])];
+      const affectedSeriesKeys = [...new Set([...changeState.seriesKeys, ...derivedKeys, ...ruleKeys, ...(versionBatch?.keys ?? [])])];
       const candidates = (changeState.articleIds.length || affectedSeriesKeys.length)
         ? await readArticles(env, currentIssue, { articleIds: changeState.articleIds, seriesKeys: affectedSeriesKeys })
         : [];
@@ -3073,7 +3150,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       stage = 'persist_incremental';
       const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, {
         full: false, affectedSeriesKeys, affectedArticleIds: [...changeState.articleIds, ...changeState.deletedArticleIds],
-        ruleImpactEventIds: ruleImpact.eventIds, unresolvedRuleImpactIds: ruleImpact.unresolvedEventIds,
+        ruleGate,
         ...(versionBatch ? { scopeVersion: versionBatch.next, expectedScopeVersion: versionBatch.previous,
           versionSeriesKeys: versionBatch.keys, versionGuards: versionBatch.guards } : {}),
       }, runIdentity);
@@ -3090,7 +3167,7 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext);
     stage = 'persist';
     const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, {
-      full: true, ruleImpactEventIds: ruleImpact.eventIds, unresolvedRuleImpactIds: ruleImpact.unresolvedEventIds,
+      full: true, ruleGate,
     }, runIdentity);
     return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
   } catch (error) {
@@ -3115,8 +3192,14 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
   const trackedEnv = { ...env, DB: tracker.db };
   let status = 'completed';
   try {
+    if (mode === 'rule_impact' && !await readOrganizerRuleImpactGate(trackedEnv.DB)) {
+      await prepareOrganizerRuleImpactGateInitialization(trackedEnv.DB).run();
+    }
     const { identity, trustedDraw, windowPredecessor } = await readOrganizerRunIdentity(trackedEnv);
-    const result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode);
+    let result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 10);
+    if (mode === 'rule_impact' && !result.completed && /(?:selection|record|result)_limit/u.test(result.error ?? '')) {
+      result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 1);
+    }
     status = result.completed ? 'completed' : 'failed';
     const usage = summarizeD1Usage(tracker.results);
     const durationMs = Date.now() - Date.parse(startedAt);
@@ -3136,6 +3219,27 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
     invalidateOrganizerReadCache(env.DB);
     await recordResourceUsage(env, 'article-organizer.run', tracker.results, startedAt, status, { mode, queryCalls: tracker.calls });
   }
+}
+
+export interface OrganizerRuleImpactRunResult {
+  completed: boolean;
+  pending: boolean;
+  phase: 'idle' | 'scan' | 'series';
+  processedSeries: number;
+  error?: string;
+}
+
+/** Explicit admin action. One bounded page, with a smaller retry for large
+ * series. Ordinary organize runs never consume this cursor. */
+export async function processOrganizerRuleImpactBatch(
+  env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>,
+): Promise<OrganizerRuleImpactRunResult> {
+  const result = await organizeArticles(env, 'rule_impact');
+  const gate = await readOrganizerRuleImpactGate(env.DB);
+  const processedSeries = result.changeSummary?.processedSeries ?? 0;
+  return { completed: result.completed, pending: !gate || Boolean(gate.baselineRequired || gate.completed !== gate.latest || gate.seriesCursor),
+    phase: processedSeries ? 'series' : result.changeSummary?.impactScan ? 'scan' : 'idle', processedSeries,
+    ...(result.error ? { error: result.error } : {}) };
 }
 
 export async function clearOrganizerData(env: Pick<Env, 'DB'>, actor: string): Promise<void> {
@@ -3183,21 +3287,45 @@ export async function deleteOrganizerSeries(env: Pick<Env, 'DB'>, ids: number[],
   return deleted;
 }
 
-async function mutateOrganizerRule(db: Env['DB'], statement: D1PreparedStatement, predicate: string, params: readonly unknown[] = []): Promise<D1Result> {
-  if (!await hasDrawRecheckCheckpoints(db)) return statement.run();
-  const results = await db.batch([statement, prepareD1BoundStatement(db, drawCheckpointInvalidationSql(predicate),
-    ['organizer:' + id(), LOTTERY_ID, ...params])]);
-  if (results.some((result) => !result.success)) throw new Error('article_organizer_rule_mutation_failed');
-  return results[0];
+/** Persist only the configuration and a compact pending scope. Historical
+ * verification and frequency updates belong to the resumable organizer run. */
+async function mutateOrganizerScopedConfiguration(db: Env['DB'], statement: D1PreparedStatement,
+  scopes: OrganizerRuleOutboxScope[], actor: string, now: string): Promise<D1Result> {
+  return mutateOrganizerScopedRuleWithImpact(db, statement, { before: [], after: scopes }, actor, now);
+}
+
+function textRuleImpactScopes(...categories: Array<string | undefined>): OrganizerRuleOutboxScope[] {
+  const keys = new Set<string>();
+  for (const category of categories) {
+    const key = category ? organizerRuleCategory(canonicalGameplayName(category)) : '';
+    if (key && RULE_LIBRARY_CATEGORIES.some(item => item.key === key)) keys.add(key);
+    else for (const item of RULE_LIBRARY_CATEGORIES) keys.add(item.key);
+  }
+  return [...keys].map(categoryKey => ({ scopeType: 'catalog', categoryKey, ruleKind: 'fixed' }));
 }
 
 async function mutateOrganizerCatalogRule(
   db: Env['DB'], statement: D1PreparedStatement, impact: OrganizerRuleMutationImpact, actor: string, now: string,
+  afterMutation: readonly D1PreparedStatement[] = [],
 ): Promise<D1Result> {
-  return mutateOrganizerRuleWithImpact(db, statement, impact, actor, now, await hasDrawRecheckCheckpoints(db));
+  return mutateOrganizerRuleWithImpact(db, statement, impact, actor, now, false, afterMutation);
 }
 
-export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: OrganizerRule): Promise<void> {
+function nextCatalogVersion(label: string): string {
+  return (label.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 7) || 'v') + '-' + crypto.randomUUID().replaceAll('-', '');
+}
+
+function prepareCatalogVersion(db: Env['DB'], key: 'id' | 'rule_key', identity: number | string,
+  version: string, actor: string, now: string, reason: string): D1PreparedStatement {
+  return db.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+    SELECT id,version,json_object('ruleKey',rule_key,'categoryKey',category_key,'name',display_name,
+      'kind',rule_kind,'verificationStatus',verification_status,'isEnabled',is_enabled,
+      'sourceReference',source_reference,'notes',notes),?,?,?
+    FROM article_organizer_rule_catalog WHERE ${key}=? AND version=?`)
+    .bind(actor, now, reason, identity, version);
+}
+
+export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: OrganizerRule, actor = 'admin'): Promise<void> {
   if (!input.pattern.trim() || input.pattern.length > 200 || input.replacement.length > 200) throw new Error('整理规则内容无效。');
   if (input.verificationStatus && !['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
   if (input.ruleType === 'gameplay_alias' && input.gameplay) {
@@ -3205,26 +3333,31 @@ export async function upsertOrganizerRule(env: Pick<Env, 'DB'>, input: Organizer
     if (RULE_LIBRARY_CATEGORIES.some(item => item.key === category)) input = { ...input, ruleScope: category };
   }
   const now = nowIso();
+  const previous = input.id ? await env.DB.prepare('SELECT rule_scope AS scope,gameplay FROM article_organizer_rules WHERE id=?')
+    .bind(input.id).first<{ scope: string; gameplay: string | null }>() : null;
+  const scopes = textRuleImpactScopes(previous?.scope, input.ruleScope ?? input.gameplay);
   try {
     if (input.id) {
-      await mutateOrganizerRule(env.DB, env.DB.prepare(`UPDATE article_organizer_rules SET rule_type=?,rule_scope=?,verification_status=?,pattern=?,replacement=?,gameplay=?,updated_at=?,is_enabled=? WHERE id=?`).bind(input.ruleType,input.ruleScope ?? input.gameplay ?? 'custom',input.verificationStatus ?? 'pending_review',input.pattern.trim(),input.replacement,input.gameplay ?? null,now,input.verificationStatus === 'disabled' ? 0 : 1,input.id), 'EXISTS (SELECT 1 FROM article_organizer_rules WHERE id=? AND updated_at=?)', [input.id, now]);
+      await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`UPDATE article_organizer_rules SET rule_type=?,rule_scope=?,verification_status=?,pattern=?,replacement=?,gameplay=?,updated_at=?,is_enabled=? WHERE id=?`).bind(input.ruleType,input.ruleScope ?? input.gameplay ?? 'custom',input.verificationStatus ?? 'pending_review',input.pattern.trim(),input.replacement,input.gameplay ?? null,now,input.verificationStatus === 'disabled' ? 0 : 1,input.id), scopes, actor, now);
     } else {
-      await mutateOrganizerRule(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,rule_scope,verification_status,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET rule_scope=excluded.rule_scope,verification_status=excluded.verification_status,gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.ruleScope ?? input.gameplay ?? 'custom',input.verificationStatus ?? 'pending_review',input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now), 'EXISTS (SELECT 1 FROM article_organizer_rules WHERE rule_type=? AND pattern=? AND replacement=? AND updated_at=?)', [input.ruleType,input.pattern.trim(),input.replacement,now]);
+      await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,rule_scope,verification_status,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET rule_scope=excluded.rule_scope,verification_status=excluded.verification_status,gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.ruleScope ?? input.gameplay ?? 'custom',input.verificationStatus ?? 'pending_review',input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now), scopes, actor, now);
     }
   } catch (error) {
     if (!/no such column|has no column named/i.test(String(error))) throw error;
-    await mutateOrganizerRule(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now), 'EXISTS (SELECT 1 FROM article_organizer_rules WHERE rule_type=? AND pattern=? AND replacement=? AND updated_at=?)', [input.ruleType,input.pattern.trim(),input.replacement,now]);
+    await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rules(rule_type,pattern,replacement,gameplay,created_at,updated_at) VALUES(?,?,?,?,?,?) ON CONFLICT(rule_type,pattern,replacement) DO UPDATE SET gameplay=excluded.gameplay,updated_at=excluded.updated_at,is_enabled=1`).bind(input.ruleType,input.pattern.trim(),input.replacement,input.gameplay ?? null,now,now), textRuleImpactScopes(), actor, now);
   }
 }
 
-export async function setOrganizerRuleEnabled(env: Pick<Env, 'DB'>, id: number, enabled: boolean): Promise<void> {
+export async function setOrganizerRuleEnabled(env: Pick<Env, 'DB'>, id: number, enabled: boolean, actor = 'admin'): Promise<void> {
   if (!Number.isSafeInteger(id) || id <= 0) throw new Error('规则编号无效。');
   const now = nowIso();
+  const row = await env.DB.prepare('SELECT rule_scope AS scope FROM article_organizer_rules WHERE id=?').bind(id).first<{ scope: string }>();
+  const scopes = textRuleImpactScopes(row?.scope);
   try {
-    await mutateOrganizerRule(env.DB, env.DB.prepare('UPDATE article_organizer_rules SET is_enabled=?,verification_status=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, enabled ? 'pending_review' : 'disabled', now, id), 'EXISTS (SELECT 1 FROM article_organizer_rules WHERE id=? AND updated_at=?)', [id,now]);
+    await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare('UPDATE article_organizer_rules SET is_enabled=?,verification_status=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, enabled ? 'pending_review' : 'disabled', now, id), scopes, actor, now);
   } catch (error) {
     if (!/no such column|has no column named/i.test(String(error))) throw error;
-    await mutateOrganizerRule(env.DB, env.DB.prepare('UPDATE article_organizer_rules SET is_enabled=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, now, id), 'EXISTS (SELECT 1 FROM article_organizer_rules WHERE id=? AND updated_at=?)', [id,now]);
+    await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare('UPDATE article_organizer_rules SET is_enabled=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, now, id), textRuleImpactScopes(), actor, now);
   }
 }
 
@@ -3235,25 +3368,25 @@ export async function upsertOrganizerRuleCatalog(env: Pick<Env, 'DB'>, input: Ru
   }
   if (!['fixed', 'annual', 'source_custom'].includes(input.kind)) throw new Error('规则类型无效。');
   if (!['pending_review', 'verified', 'disabled'].includes(input.verificationStatus)) throw new Error('规则核验状态无效。');
+  if (input.categoryKey.trim() === '五行' && input.verificationStatus === 'verified' && input.isEnabled) {
+    throw new Error('五行启用须使用专用的适用范围人工确认。');
+  }
   const now = nowIso();
   const enabled = input.verificationStatus === 'verified' && input.isEnabled ? 1 : 0;
-  const snapshot = JSON.stringify({ ruleKey: input.ruleKey, categoryKey: input.categoryKey, name: input.name, kind: input.kind, verificationStatus: input.verificationStatus, isEnabled: enabled, version: input.version || 'v1', sourceReference: input.sourceReference, notes: input.notes });
+  const version = nextCatalogVersion(input.version || 'v1');
   if (input.id) {
     await mutateOrganizerCatalogRule(env.DB, env.DB.prepare(`UPDATE article_organizer_rule_catalog SET rule_key=?,category_key=?,display_name=?,rule_kind=?,verification_status=?,is_enabled=?,version=?,source_reference=?,notes=?,updated_at=? WHERE id=?`)
-      .bind(input.ruleKey.trim(), input.categoryKey.trim(), input.name.trim(), input.kind, input.verificationStatus, enabled, input.version || 'v1', input.sourceReference ?? '', input.notes ?? '', now, input.id),
-      { operation: 'update', before: { kind: 'catalog_id', id: input.id }, after: { kind: 'catalog_id', id: input.id } }, actor, now);
-    await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason) VALUES(?,?,?,?,?,?)`)
-      .bind(input.id, input.version || 'v1', snapshot, actor, now, '规则库编辑').run();
+      .bind(input.ruleKey.trim(), input.categoryKey.trim(), input.name.trim(), input.kind, input.verificationStatus, enabled, version, input.sourceReference ?? '', input.notes ?? '', now, input.id),
+      { operation: 'update', before: { kind: 'catalog_id', id: input.id }, after: { kind: 'catalog_id', id: input.id } }, actor, now,
+      [prepareCatalogVersion(env.DB, 'id', input.id, version, actor, now, '规则库编辑')]);
     return;
   }
-  const mutation = await mutateOrganizerCatalogRule(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rule_catalog(rule_key,category_key,display_name,rule_kind,verification_status,is_enabled,version,source_reference,notes,created_at,updated_at)
+  await mutateOrganizerCatalogRule(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rule_catalog(rule_key,category_key,display_name,rule_kind,verification_status,is_enabled,version,source_reference,notes,created_at,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(rule_key) DO UPDATE SET category_key=excluded.category_key,display_name=excluded.display_name,rule_kind=excluded.rule_kind,verification_status=excluded.verification_status,is_enabled=excluded.is_enabled,version=excluded.version,source_reference=excluded.source_reference,notes=excluded.notes,updated_at=excluded.updated_at RETURNING id`)
-    .bind(input.ruleKey.trim(), input.categoryKey.trim(), input.name.trim(), input.kind, input.verificationStatus, enabled, input.version || 'v1', input.sourceReference ?? '', input.notes ?? '', now, now),
+    .bind(input.ruleKey.trim(), input.categoryKey.trim(), input.name.trim(), input.kind, input.verificationStatus, enabled, version, input.sourceReference ?? '', input.notes ?? '', now, now),
     { operation: 'create', before: { kind: 'catalog_key', ruleKey: input.ruleKey.trim() },
-      after: { kind: 'catalog_key', ruleKey: input.ruleKey.trim() } }, actor, now);
-  const result = (mutation.results as Array<{ id: number }> | undefined)?.[0];
-  if (result?.id) await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason) VALUES(?,?,?,?,?,?)`)
-    .bind(Number(result.id), input.version || 'v1', snapshot, actor, now, '规则库新增或更新').run();
+      after: { kind: 'catalog_key', ruleKey: input.ruleKey.trim() } }, actor, now,
+    [prepareCatalogVersion(env.DB, 'rule_key', input.ruleKey.trim(), version, actor, now, '规则库新增或更新')]);
 }
 
 export async function setOrganizerRuleCatalogEnabled(env: Pick<Env, 'DB'>, id: number, enabled: boolean, actor = 'admin'): Promise<void> {
@@ -3262,14 +3395,16 @@ export async function setOrganizerRuleCatalogEnabled(env: Pick<Env, 'DB'>, id: n
     const row = await env.DB.prepare('SELECT category_key AS categoryKey FROM article_organizer_rule_catalog WHERE id=?')
       .bind(id).first<{ categoryKey: string }>();
     if (!row || isOtherIdentifiedGameplay(row.categoryKey)) throw new Error('该规则类别已归入其他已识别玩法，不能重新启用。');
+    if (row.categoryKey === '五行') throw new Error('五行启用须使用专用的适用范围人工确认。');
   }
   const now = nowIso();
   const status = enabled ? 'verified' : 'disabled';
-  await mutateOrganizerCatalogRule(env.DB, env.DB.prepare('UPDATE article_organizer_rule_catalog SET is_enabled=?,verification_status=?,updated_at=? WHERE id=?').bind(enabled ? 1 : 0, status, now, id),
-    { operation: 'update', before: { kind: 'catalog_id', id }, after: { kind: 'catalog_id', id } }, actor, now);
-  await env.DB.prepare(`INSERT OR IGNORE INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
-    SELECT id,version,json_object('ruleKey',rule_key,'categoryKey',category_key,'name',display_name,'kind',rule_kind,'verificationStatus',verification_status,'isEnabled',is_enabled,'sourceReference',source_reference,'notes',notes),?,?,?
-    FROM article_organizer_rule_catalog WHERE id=?`).bind(actor, now, enabled ? '启用规则' : '停用规则', id).run();
+  const version = nextCatalogVersion('manual');
+  await mutateOrganizerCatalogRule(env.DB, env.DB.prepare(`UPDATE article_organizer_rule_catalog
+    SET is_enabled=?,verification_status=?,version=?,updated_at=? WHERE id=? AND (is_enabled<>? OR verification_status<>?)`)
+    .bind(enabled ? 1 : 0, status, version, now, id, enabled ? 1 : 0, status),
+    { operation: 'update', before: { kind: 'catalog_id', id }, after: { kind: 'catalog_id', id } }, actor, now,
+    [prepareCatalogVersion(env.DB, 'id', id, version, actor, now, enabled ? '启用规则' : '停用规则')]);
 }
 
 export async function upsertOrganizerRuleValue(env: Pick<Env, 'DB'>, input: {
@@ -3286,7 +3421,7 @@ export async function upsertOrganizerRuleValue(env: Pick<Env, 'DB'>, input: {
   verificationStatus: OrganizerRuleVerificationStatus;
   sourceReference: string;
   notes: string;
-}): Promise<void> {
+}, actor = 'admin'): Promise<void> {
   if (!Number.isSafeInteger(input.ruleId) || input.ruleId <= 0 || !input.value.trim()) throw new Error('规则值字段不完整。');
   if (input.number != null && (!Number.isSafeInteger(input.number) || input.number < 1 || input.number > 49)) throw new Error('号码必须在01至49范围内。');
   if (input.verificationStatus === 'verified' && !input.sourceReference.trim()) throw new Error('已核验规则值必须填写可追溯来源。');
@@ -3301,6 +3436,18 @@ export async function upsertOrganizerRuleValue(env: Pick<Env, 'DB'>, input: {
     throw new Error('来源自定义规则必须填写来源标识。');
   }
   const now = nowIso();
+  const version = nextCatalogVersion('value');
+  const valueVersion = JSON.stringify({ ...input, sourceKey });
+  const saveValueVersion = [
+    prepareD1BoundStatement(env.DB, `UPDATE article_organizer_rule_catalog SET version=?,updated_at=?
+      WHERE id=? AND EXISTS (SELECT 1 FROM article_organizer_rule_values v
+        WHERE v.rule_id=? AND v.updated_at=? AND (? IS NULL OR v.id=?))`,
+      [version, now, input.ruleId, input.ruleId, now, input.id ?? null, input.id ?? null]),
+    prepareD1BoundStatement(env.DB, `INSERT INTO article_organizer_rule_versions
+      (rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
+      SELECT id,version,json(?),?,?,'号码属性配置' FROM article_organizer_rule_catalog WHERE id=? AND version=?`,
+      [valueVersion, actor, now, input.ruleId, version]),
+  ];
   const binds = [input.ruleId, input.year ?? null, input.issueFrom ?? null, input.issueTo ?? null, input.dateFrom || null, input.dateTo || null, input.number ?? null, input.value.trim(), input.verificationStatus, input.sourceReference.trim(), input.notes.trim(), sourceKey, now, now];
   // The 0029 unique constraint predates source_key. Keep each scoped source
   // in its own catalog entry, including when optional date bounds are filled.
@@ -3317,7 +3464,7 @@ export async function upsertOrganizerRuleValue(env: Pick<Env, 'DB'>, input: {
       ? { operation: 'update', before: { kind: 'value_id', id: input.id }, after: { kind: 'value_id', id: input.id } }
       : { operation: 'create', after: { kind: 'value_match', ruleId: input.ruleId, year: input.year,
         number: input.number, value: input.value.trim(), sourceKey, issueFrom: input.issueFrom, issueTo: input.issueTo,
-        dateFrom: input.dateFrom || null, dateTo: input.dateTo || null } }, 'admin', now);
+        dateFrom: input.dateFrom || null, dateTo: input.dateTo || null } }, actor, now, saveValueVersion);
     if (Number(result.meta.changes ?? 0) === 0) throw new Error('来源自定义规则请为每个来源使用独立规则目录（rule_id）；或检查规则值是否存在。');
   } catch (error) {
     if (error instanceof Error && /UNIQUE constraint failed: article_organizer_rule_values/i.test(error.message)) {
@@ -3391,6 +3538,8 @@ async function readOrganizerScope(env: Pick<Env, 'DB'>, seriesRows: ReadonlyArra
 }
 
 async function readOrganizerFrequency(env: Pick<Env, 'DB'>, seriesIds?: readonly number[]): Promise<Array<Record<string, unknown>>> {
+  const ready = await env.DB.prepare(`SELECT ${organizerRuleImpactReadySql()} AS ready`).first<{ ready: number }>();
+  if (ready?.ready !== 1) return [];
   if (seriesIds && !seriesIds.length) return [];
   const visibility = visibleOrganizerSeries('s', await hasOrganizerClosureView(env.DB));
   try {
@@ -3415,6 +3564,9 @@ interface OrganizerCurrentFrequencyRead {
 // the current control epoch and exact article content. Legacy records may have
 // no annual key or epoch; the ledger establishes their current identity.
 async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssue: number | undefined, readyOnly = false, seriesIds?: number[], hiddenIds?: number[]): Promise<Array<Record<string, unknown>>> {
+  const ruleReady = organizerRuleImpactReadySql();
+  const ready = await env.DB.prepare(`SELECT ${ruleReady} AS ready`).first<{ ready: number }>();
+  if (ready?.ready !== 1) return [];
   if (!Number.isSafeInteger(currentIssue) || Number(currentIssue) <= 0) return [];
   if (seriesIds && !seriesIds.length) return [];
   const visibility = adminSeriesVisibility(hiddenIds ?? await hasOrganizerClosureView(env.DB));
@@ -3424,7 +3576,7 @@ async function readOrganizerCurrentPredictions(env: Pick<Env, 'DB'>, currentIssu
     FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id
     JOIN collection_issue_state st ON st.lottery_id=? AND st.status='confirmed' AND st.issue_no=r.issue_no
     JOIN articles a ON a.id=r.article_id AND a.source_id=s.source_id AND a.issue_no=r.issue_no AND a.is_deleted=0
-    WHERE ${visibility} AND r.mark='prediction' AND r.issue_no=? AND st.issue_epoch>0 AND length(trim(st.source))>0
+    WHERE ${ruleReady} AND ${visibility} AND r.mark='prediction' AND r.issue_no=? AND st.issue_epoch>0 AND length(trim(st.source))>0
       ${seriesIds ? 'AND s.id IN (SELECT value FROM json_each(?))' : ''}
       AND length(trim(st.open_time))>0
       AND (r.issue_key=CAST(r.issue_no AS TEXT) OR (typeof(r.issue_year)='integer' AND r.issue_year BETWEEN 1900 AND 2200
@@ -3464,7 +3616,7 @@ async function readOrganizerCurrentFrequency(env: Pick<Env, 'DB'>, currentIssue:
 
 type OrganizerReadEnv = Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>;
 type ReadEntry = { at: number; data: OrganizerData };
-type ReadCache = { entries: Map<string, ReadEntry>; pending: Map<string, Promise<OrganizerData>>; busyUntil: number };
+type ReadCache = { entries: Map<string, ReadEntry>; pending: Map<string, Promise<OrganizerData>>; busyUntil: number; gateBusyUntil?: number };
 const organizerReadCaches = new WeakMap<object, ReadCache>();
 
 export class OrganizerReadBusyError extends Error {
@@ -3496,6 +3648,8 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
     currentIssue, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
     automaticEnabled: false, scopeStats: buildOrganizerScopeStats([], []), query,
   };
+  const readiness = await env.DB.prepare(`SELECT ${organizerRuleImpactReadySql()} AS ready`).first<{ ready: number }>();
+  data.ruleStatisticsPending = readiness?.ready !== 1;
   const page = organizerPage(search);
   const needsVisibility = ['overview','titles','records','history','backfill','evidence','frequency'].includes(tab);
   const hasClosure = needsVisibility && await hasOrganizerClosureView(env.DB);
@@ -3560,7 +3714,31 @@ export async function getArticleOrganizerData(env: OrganizerReadEnv, search: URL
     cache = { entries: new Map(), pending: new Map(), busyUntil: 0 };
     organizerReadCaches.set(env.DB, cache);
   }
-  const key = search.toString();
+  // Cache entries must never survive a rule-generation change or a pending
+  // transition, including stale-on-busy fallbacks in another Worker isolate.
+  // A stale page is safe only after the current generation has been read.
+  // If that read is busy, retry once and fail closed during its cooldown.
+  if (Date.now() < (cache.gateBusyUntil ?? 0)) throw new OrganizerReadBusyError();
+  const readGeneration = async () => {
+    const gate = await readOrganizerRuleImpactGate(readEnv.DB);
+    const ready = await readEnv.DB.prepare(`SELECT ${organizerRuleImpactReadySql()} AS ready`).first<{ ready: number }>();
+    return { gate, ready };
+  };
+  let generation: Awaited<ReturnType<typeof readGeneration>>;
+  try {
+    try { generation = await readGeneration(); }
+    catch (error) {
+      if (!isOrganizerReadBusy(error)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300 + Math.floor(Math.random() * 200)));
+      generation = await readGeneration();
+    }
+  } catch (error) {
+    if (!isOrganizerReadBusy(error)) throw error;
+    cache.gateBusyUntil = Date.now() + 10_000;
+    throw new OrganizerReadBusyError();
+  }
+  const { gate, ready } = generation;
+  const key = `${search.toString()}|ruleGate=${JSON.stringify(gate)}|ready=${ready?.ready === 1}`;
   const now = Date.now();
   const previous = cache.entries.get(key);
   if (previous && now - previous.at < 2_000) return { ...previous.data, readCache: { stale: false, updatedAt: new Date(previous.at).toISOString() } };

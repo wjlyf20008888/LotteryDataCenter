@@ -2,6 +2,7 @@ import { LOTTERY_ID, type Env } from './domain';
 import { visibleOrganizerSeries } from './organizer-closure-visibility';
 import { adminSeriesVisibility } from './organizer-admin-queries';
 import { OTHER_IDENTIFIED_GAMEPLAYS } from './organizer-rule-category';
+import { organizerRuleImpactReadySql } from './organizer-rule-impact';
 import {
   buildCurrentNumberFrequency,
   type CurrentFrequencyEvidence,
@@ -112,6 +113,9 @@ export async function readOrganizerProvenFrequency(
   env: Pick<Env, 'DB'>, currentIssue: number | undefined, requestedIssue?: number, hiddenIds?: number[],
 ): Promise<OrganizerProvenFrequencyRead> {
   if (!positive(currentIssue)) return emptyRead();
+  const ruleReady = organizerRuleImpactReadySql();
+  const readiness = await env.DB.prepare(`SELECT ${ruleReady} AS ready`).first<{ ready: number }>();
+  if (readiness?.ready !== 1) return emptyRead(currentIssue);
   const first = Math.max(1, currentIssue - 9);
   if (requestedIssue !== undefined && (!positive(requestedIssue) || requestedIssue < first || requestedIssue > currentIssue)) {
     return emptyRead();
@@ -152,7 +156,7 @@ export async function readOrganizerProvenFrequency(
       AND (e.source_article_id IS NULL OR e.source_article_id=a.source_article_id)
       AND e.raw_article_deleted=0 AND (e.issue_year IS NULL OR e.issue_year=r.issue_year OR r.issue_year IS NULL)
       AND (e.issue_epoch IS NULL OR e.issue_epoch=t.issue_epoch)
-    WHERE ${visibility} AND r.issue_no=? AND r.mark IN ('prediction','conflict')
+    WHERE ${ruleReady} AND ${visibility} AND r.issue_no=? AND r.mark IN ('prediction','conflict')
       AND s.is_ready=1 AND s.window_span=10 AND s.real_count=10 AND s.recognition_status='recognized' AND ${supportedGameplay}
       AND t.issue_epoch BETWEEN 1 AND ? AND (r.issue_epoch IS NULL OR r.issue_epoch=t.issue_epoch)
     ORDER BY r.issue_no DESC,s.id,r.id,e.id`)

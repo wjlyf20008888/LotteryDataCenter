@@ -142,6 +142,8 @@ function localD1() {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     PRAGMA foreign_keys=OFF;
+    CREATE TABLE audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,action TEXT NOT NULL,actor TEXT NOT NULL,
+      target_type TEXT,target_id TEXT,detail_json TEXT,created_at TEXT NOT NULL);
     CREATE TABLE sources(id INTEGER PRIMARY KEY,name TEXT,lottery_id TEXT);
     CREATE TABLE source_columns(id INTEGER PRIMARY KEY,name TEXT);
     CREATE TABLE articles(id INTEGER PRIMARY KEY,source_id INTEGER,source_column_id INTEGER,

@@ -3,8 +3,9 @@ import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
-import { organizeArticleRecords, organizeArticles, sourceArticleIssueYear, type OrganizerArticle } from '../src/article-organizer';
+import { organizeArticleRecords, organizeArticles, processOrganizerRuleImpactBatch, sourceArticleIssueYear, type OrganizerArticle } from '../src/article-organizer';
 import type { RuleCatalogEntry } from '../src/article-organizer-rule-library';
+import { mutateOrganizerRuleWithImpact } from '../src/organizer-rule-impact';
 
 async function runManual(env: Env) {
   const result = await organizeArticles(env, 'manual');
@@ -165,9 +166,17 @@ describe('local incremental contract checkpoint', () => {
     const readNumbers = () => env.DB.prepare("SELECT numbers_json AS n FROM article_organizer_records WHERE article_id=? AND issue_key='2027-1'").bind(inserted!.id).first<{ n: string }>();
     expect((await readNumbers())?.n).toBe('[1]');
     const untouched = await env.DB.prepare("SELECT id,updated_at AS t FROM article_organizer_series WHERE gameplay='尾数' ORDER BY id LIMIT 1").first<{ id: number; t: string }>();
-    await env.DB.prepare("UPDATE article_organizer_rule_values SET value=CASE number WHEN 1 THEN '木' ELSE '金' END,updated_at='2099-01-01T00:00:00.000Z' WHERE rule_id=? AND number IN (1,2)")
-      .bind(catalog!.id).run();
+    await mutateOrganizerRuleWithImpact(env.DB, env.DB.prepare("UPDATE article_organizer_rule_values SET value=CASE number WHEN 1 THEN '木' ELSE '金' END,updated_at='2099-01-01T00:00:00.000Z' WHERE rule_id=? AND number IN (1,2)")
+      .bind(catalog!.id), { operation: 'update', before: { kind: 'catalog_id', id: catalog!.id },
+      after: { kind: 'catalog_id', id: catalog!.id } }, 'fixture');
     expect(await runManual(env)).toMatchObject({ completed: true });
+    let pending = true;
+    for (let i = 0; i < 100 && pending; i++) {
+      const batch = await processOrganizerRuleImpactBatch(env);
+      expect(batch, batch.error).toMatchObject({ completed: true });
+      pending = batch.pending;
+    }
+    expect(pending).toBe(false);
     expect((await readNumbers())?.n).toBe('[2]');
     const same = await env.DB.prepare("SELECT updated_at AS t FROM article_organizer_series WHERE id=?").bind(untouched!.id).first<{ t: string }>();
     expect(same?.t).toBe(untouched?.t);

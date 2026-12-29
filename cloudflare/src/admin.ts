@@ -16,7 +16,8 @@ import { executeCommentCleanup, getCommentCleanupRun, getCommentRetentionSetting
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { readOrganizerRuleImpactGate, type OrganizerRuleImpactGate } from './organizer-rule-impact';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
 import { reviewLegacyOrganizerRules } from './organizer-legacy-rule-review';
@@ -24,6 +25,7 @@ import { executeOrganizerClosureMerge, planOrganizerClosureMerge, reviewOrganize
 import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import { trackOrganizerPageUsage } from './organizer-page-usage';
 import { importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValues, type HistoricalFiveElementsYear, type HistoricalFiveElementsValue } from './historical-five-elements-import';
+import { activateOrganizerFiveElements } from './organizer-five-elements-activation';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
@@ -697,13 +699,26 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/rule-impact/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/five-elements-enable' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     try {
+      if (path === '/admin/article-organizer/rule-impact/run') {
+        try {
+          const result = await processOrganizerRuleImpactBatch(env);
+          const params = new URLSearchParams({ tab: 'rules', impactRun: result.completed ? 'completed' : 'failed',
+            phase: result.phase, processedSeries: String(result.processedSeries), pending: result.pending ? '1' : '0' });
+          if (result.error) params.set('error', result.error);
+          return redirect(`/admin/article-organizer?${params}`);
+        } catch (error) {
+          console.error('organizer_rule_impact_run_failed', error);
+          return redirect('/admin/article-organizer?tab=rules&impactRun=failed&pending=1&error=' +
+            encodeURIComponent('规则处理失败，游标已保留，请稍后重试。'));
+        }
+      }
       if (path === '/admin/article-organizer/legacy-rule-review') {
         const afterSeriesId = Number(form.get('afterSeriesId') ?? 0);
         if (!Number.isSafeInteger(afterSeriesId) || afterSeriesId < 0) return errorResponse('系列游标无效。', 400);
@@ -777,6 +792,24 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         await importHistoricalFiveElementsCandidates(env, { year, confirmation: form.get('confirmation') ?? '', actor: session.username });
         return redirect(`/admin/article-organizer?tab=rules&ruleYear=${year}&fiveImported=1`);
       }
+      if (path === '/admin/article-organizer/five-elements-enable') {
+        const tracker = createD1UsageTracker(env.DB), started = new Date().toISOString();
+        let status = 'failed';
+        try {
+          await activateOrganizerFiveElements({ ...env, DB: tracker.db }, {
+            year: Number(form.get('year') ?? 0), sourceKey: form.get('sourceKey') ?? '',
+            issueFrom: Number(form.get('issueFrom') ?? 0),
+            issueTo: form.get('issueTo') ? Number(form.get('issueTo')) : undefined,
+            sourceReference: form.get('sourceReference') ?? '', confirmation: form.get('confirmation') ?? '',
+            actor: session.username,
+          });
+          status = 'completed';
+          invalidateOrganizerReadCache(env.DB);
+        } finally {
+          await recordResourceUsage(env, 'article.organizer.five_elements_activation', tracker.results, started, status);
+        }
+        return redirect('/admin/article-organizer?tab=rules&ruleYear=2026&fiveEnabled=1');
+      }
       if (path === '/admin/article-organizer/rule-value') {
         const status = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
         const numeric = (name: string): number | undefined => { const value = Number(form.get(name) ?? ''); return Number.isSafeInteger(value) && value > 0 ? value : undefined; };
@@ -785,7 +818,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
           dateFrom: form.get('dateFrom') ?? undefined, dateTo: form.get('dateTo') ?? undefined, number: numeric('number'), value: form.get('value') ?? '',
           sourceKey: form.get('sourceKey') ?? undefined,
           verificationStatus: status, sourceReference: form.get('sourceReference') ?? '', notes: form.get('notes') ?? '',
-        });
+        }, session.username);
         const year = numeric('year');
         return redirect('/admin/article-organizer?tab=rules&ruleValue=saved' + (year ? `&ruleYear=${year}` : ''));
       }
@@ -801,12 +834,12 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         return redirect('/admin/article-organizer?tab=rules&ruleYearSaved=1');
       }
       if (form.get('action') === 'disable' || form.get('action') === 'enable') {
-        await setOrganizerRuleEnabled(env, Number(form.get('ruleId') ?? 0), form.get('action') === 'enable');
+        await setOrganizerRuleEnabled(env, Number(form.get('ruleId') ?? 0), form.get('action') === 'enable', session.username);
         return redirect('/admin/article-organizer?tab=rules&rule=saved');
       }
       const ruleType = form.get('ruleType') === 'title_alias' ? 'title_alias' : 'gameplay_alias';
       const verificationStatus = form.get('verificationStatus') === 'verified' ? 'verified' : form.get('verificationStatus') === 'disabled' ? 'disabled' : 'pending_review';
-      await upsertOrganizerRule(env, { id: Number(form.get('ruleId') ?? 0) || undefined, ruleType, ruleScope: form.get('ruleScope') ?? 'custom', verificationStatus, pattern: form.get('pattern') ?? '', replacement: form.get('replacement') ?? '', gameplay: form.get('gameplay') ?? undefined });
+      await upsertOrganizerRule(env, { id: Number(form.get('ruleId') ?? 0) || undefined, ruleType, ruleScope: form.get('ruleScope') ?? 'custom', verificationStatus, pattern: form.get('pattern') ?? '', replacement: form.get('replacement') ?? '', gameplay: form.get('gameplay') ?? undefined }, session.username);
       return redirect('/admin/article-organizer?tab=rules&rule=saved');
     } catch (error) {
       return errorResponse(error instanceof Error ? error.message : String(error), 400);
@@ -1042,6 +1075,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     case '/admin/article-organizer': {
       let data: OrganizerData;
       let fiveValues: HistoricalFiveElementsValue[] = [];
+      let impactGate: OrganizerRuleImpactGate | null = null;
       try {
         const tab = url.searchParams.get('tab') ?? 'overview';
         const readParams = new URLSearchParams(url.searchParams);
@@ -1049,6 +1083,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         organizerPageUsage = tracker.usage;
         const readEnv = { ...env, DB: tracker.db };
         data = await getArticleOrganizerData(env, readParams, readEnv);
+        if (tab === 'rules') impactGate = await readOrganizerRuleImpactGate(readEnv.DB);
         const fiveYear = Number(data.query?.ruleYear || data.ruleYearControl?.currentYear);
         if (tab === 'rules' && (fiveYear === 2026 || fiveYear === 2027)) {
           fiveValues = await readHistoricalFiveElementsValues(readEnv, fiveYear as HistoricalFiveElementsYear);
@@ -1062,7 +1097,11 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         }
         return errorResponse(`文章整理读取失败：${message}`, 503);
       }
-      const notice = url.searchParams.get('legacyReviewed') === '1' ? `其他玩法局部核查：检查 ${Number(url.searchParams.get('scanned') ?? 0)} 个，修正 ${Number(url.searchParams.get('updated') ?? 0)} 个，跳过 ${Number(url.searchParams.get('skipped') ?? 0)} 个。`
+      const notice = url.searchParams.has('impactRun') ? (url.searchParams.get('impactRun') === 'failed'
+        ? `规则更新失败，游标已保留：${url.searchParams.get('error') ?? '未知错误'}`
+        : `规则更新本批${url.searchParams.get('phase') === 'series' ? '重算' : '检查'} ${Number(url.searchParams.get('processedSeries') ?? 0)} 个系列，${url.searchParams.get('pending') === '1' ? '仍有待处理' : '已完成'}。`)
+        : url.searchParams.get('fiveEnabled') === '1' ? '2026年五行映射已按人工确认的来源和期号范围启用。受影响的历史结果等待增量更新。'
+        : url.searchParams.get('legacyReviewed') === '1' ? `其他玩法局部核查：检查 ${Number(url.searchParams.get('scanned') ?? 0)} 个，修正 ${Number(url.searchParams.get('updated') ?? 0)} 个，跳过 ${Number(url.searchParams.get('skipped') ?? 0)} 个。`
         : url.searchParams.get('fiveImported') === '1' ? '历史五行候选已导入为待核验，未启用。'
         : url.searchParams.get('cleared') === '1' ? '整理结果已清空，原始文章没有修改。'
         : url.searchParams.has('deleted') ? `已物理删除 ${Number(url.searchParams.get('deleted') ?? 0)} 个整理系列，原始文章没有修改。`
@@ -1071,7 +1110,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
         : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}`
         : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：累计尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
-      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams, fiveValues);
+      content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams, fiveValues, impactGate);
       if (organizerPageUsage) content += `<section class="panel"><h2>本次页面 D1 消耗</h2><p>读取 ${organizerPageUsage.rowsRead} 行，写入 ${organizerPageUsage.rowsWritten} 行，SQL ${organizerPageUsage.statements} 次。仅统计文章整理页面查询，不含登录验证。${organizerPageUsage.incomplete ? '部分查询缺少用量元数据。' : ''}</p></section>`;
       break;
     }

@@ -1,15 +1,9 @@
-import { canonicalGameplayName, evaluateOrganizerRuleValidity, isOrganizerRuleYear, resolveOrganizerAnnualIdentity, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
-import {
-  organizerGameplayDependsOnRule, recognizeOrganizerRuleShape, selectRuleAffectedOrganizerSeriesKeys,
-  type OrganizerRuleChangeScope, type OrganizerRuleImpactRecord,
-} from './article-organizer-rule-recognition';
+import { canonicalGameplayName, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
+import { organizerGameplayDependsOnRule } from './article-organizer-rule-recognition';
 import { prepareD1BoundStatement } from './d1-safe-batch';
-import { LOTTERY_ID } from './domain';
-import { parseDrawNumbersJson } from './lottery-verification';
-import { hasOrganizerClosureView, visibleOrganizerSeries } from './organizer-closure-visibility';
+import { assertOrganizerRuleTriggerMigration } from './organizer-rule-migration-guard';
 
-/** Locators describe the row before and after a mutation. A value insert uses
- * its complete new identity because its generated ID is not known yet. */
+/** Locators are resolved inside the mutation transaction. */
 export type OrganizerRuleImpactLocator =
   | { kind: 'catalog_id'; id: number }
   | { kind: 'catalog_key'; ruleKey: string }
@@ -24,327 +18,393 @@ export type OrganizerRuleMutationImpact =
   | { operation: 'update'; before: OrganizerRuleImpactLocator; after: OrganizerRuleImpactLocator }
   | { operation: 'delete'; before: OrganizerRuleImpactLocator; after?: never };
 
+export type OrganizerTextRuleLocator =
+  | { kind: 'text_id'; id: number }
+  | { kind: 'text_match'; ruleType: string; pattern: string; replacement: string };
+export type OrganizerTextRuleMutationImpact =
+  | { operation: 'create'; after: OrganizerTextRuleLocator; before?: OrganizerTextRuleLocator }
+  | { operation: 'update'; before: OrganizerTextRuleLocator; after: OrganizerTextRuleLocator }
+  | { operation: 'delete'; before: OrganizerTextRuleLocator; after?: never };
+
 type Query = { sql: string; params: unknown[] };
+type Locator = OrganizerRuleImpactLocator | OrganizerTextRuleLocator;
+const IMPACT = 'article_organizer_rule_impact';
+const IGNORED = 'article_organizer_rule_ignored';
+const GATE_ACTION = 'article_organizer_rule_gate_v1';
+// Reserved negative audit ID. Normal audit rows use AUTOINCREMENT. This row is
+// a mutable outbox projection; the positive-ID impact and progress rows remain
+// append-only evidence. No schema change or action index is required.
+export const ORGANIZER_RULE_GATE_ID = -74120261230;
+const GATE = ORGANIZER_RULE_GATE_ID;
 
-function locatorQuery(locator: OrganizerRuleImpactLocator, sourceColumn = true): Query {
-  if (!sourceColumn && locator.kind === 'value_match' && locator.sourceKey) throw new Error('organizer_rule_source_schema_missing');
-  const columns = `v.id AS valueId,c.id AS ruleId,v.updated_at AS valueUpdatedAt,c.updated_at AS catalogUpdatedAt,
-    c.category_key AS categoryKey,c.rule_kind AS ruleKind,v.effective_year AS effectiveYear,
-    v.effective_issue_from AS effectiveIssueFrom,v.effective_issue_to AS effectiveIssueTo,
-    v.effective_date_from AS effectiveDateFrom,v.effective_date_to AS effectiveDateTo,
-    ${sourceColumn ? 'v.source_key' : 'NULL'} AS sourceKey,v.value AS value`;
-  const base = `SELECT ${columns} FROM article_organizer_rule_values v
-    JOIN article_organizer_rule_catalog c ON c.id=v.rule_id`;
-  switch (locator.kind) {
-    case 'catalog_id': return { sql: `${base} WHERE c.id=?`, params: [locator.id] };
-    case 'catalog_key': return { sql: `${base} WHERE c.rule_key=?`, params: [locator.ruleKey] };
-    case 'catalog_year': return { sql: `${base} WHERE c.rule_key=? AND v.effective_year=?`, params: [locator.ruleKey, locator.year] };
-    case 'value_id': return { sql: `${base} WHERE v.id=?`, params: [locator.id] };
-    case 'value_match': return { sql: `${base} WHERE v.rule_id=? AND v.effective_year IS ? AND v.number IS ?
-      AND v.value=? AND ${sourceColumn ? 'v.source_key' : 'NULL'} IS ? AND v.effective_issue_from IS ? AND v.effective_issue_to IS ?
-      AND v.effective_date_from IS ? AND v.effective_date_to IS ?`,
-      params: [locator.ruleId, locator.year ?? null, locator.number ?? null, locator.value,
-        locator.sourceKey ?? null, locator.issueFrom ?? null, locator.issueTo ?? null,
-        locator.dateFrom ?? null, locator.dateTo ?? null] };
+function locatorQuery(locator: Locator, sourceColumn: boolean): Query {
+  if (locator.kind === 'text_id' || locator.kind === 'text_match') {
+    const base = `SELECT id,rule_type AS ruleType,gameplay,updated_at AS updatedAt
+      FROM article_organizer_rules`;
+    return locator.kind === 'text_id'
+      ? { sql: `${base} WHERE id=?`, params: [locator.id] }
+      : { sql: `${base} WHERE rule_type=? AND pattern=? AND replacement=?`,
+          params: [locator.ruleType, locator.pattern, locator.replacement] };
   }
+  const catalog = `SELECT id AS ruleId,category_key AS categoryKey,rule_kind AS ruleKind,
+    updated_at AS catalogUpdatedAt FROM article_organizer_rule_catalog`;
+  if (locator.kind === 'catalog_id') return { sql: `${catalog} WHERE id=?`, params: [locator.id] };
+  if (locator.kind === 'catalog_key') return { sql: `${catalog} WHERE rule_key=?`, params: [locator.ruleKey] };
+  if (locator.kind === 'catalog_year') return {
+    sql: `${catalog} c WHERE c.rule_key=? AND EXISTS (SELECT 1 FROM article_organizer_rule_values v
+      WHERE v.rule_id=c.id AND v.effective_year=?)`, params: [locator.ruleKey, locator.year],
+  };
+  if (!sourceColumn && locator.kind === 'value_match' && locator.sourceKey) {
+    throw new Error('organizer_rule_source_schema_missing');
+  }
+  const source = sourceColumn ? 'v.source_key' : 'NULL';
+  const base = `SELECT v.id AS valueId,c.id AS ruleId,c.category_key AS categoryKey,c.rule_kind AS ruleKind,
+    v.effective_year AS effectiveYear,v.effective_issue_from AS effectiveIssueFrom,
+    v.effective_issue_to AS effectiveIssueTo,v.effective_date_from AS effectiveDateFrom,
+    v.effective_date_to AS effectiveDateTo,${source} AS sourceKey,v.value AS value,
+    v.updated_at AS valueUpdatedAt,c.updated_at AS catalogUpdatedAt
+    FROM article_organizer_rule_values v JOIN article_organizer_rule_catalog c ON c.id=v.rule_id`;
+  if (locator.kind === 'value_id') return { sql: `${base} WHERE v.id=?`, params: [locator.id] };
+  return { sql: `${base} WHERE v.rule_id=? AND v.effective_year IS ? AND v.number IS ?
+    AND v.value=? AND ${source} IS ? AND v.effective_issue_from IS ? AND v.effective_issue_to IS ?
+    AND v.effective_date_from IS ? AND v.effective_date_to IS ?`,
+    params: [locator.ruleId, locator.year ?? null, locator.number ?? null, locator.value,
+      locator.sourceKey ?? null, locator.issueFrom ?? null, locator.issueTo ?? null,
+      locator.dateFrom ?? null, locator.dateTo ?? null] };
 }
 
-function locatorExists(locator: OrganizerRuleImpactLocator, sourceColumn: boolean): Query {
-  if (locator.kind === 'catalog_id') return { sql: 'SELECT 1 FROM article_organizer_rule_catalog WHERE id=?', params: [locator.id] };
-  if (locator.kind === 'catalog_key') return { sql: 'SELECT 1 FROM article_organizer_rule_catalog WHERE rule_key=?', params: [locator.ruleKey] };
-  return locatorQuery(locator, sourceColumn);
-}
-
-function scopeArray(locator?: OrganizerRuleImpactLocator, sourceColumn = true): Query {
+/** Catalog changes deliberately cover the whole category. Text rules can
+ * reclassify any series, including previously unknown ones. Capture at most
+ * one row per side even for a catalog containing many years of values. */
+function scopeArray(locator: Locator | undefined, sourceColumn: boolean): Query {
   if (!locator) return { sql: "'[]'", params: [] };
-  const query = locatorQuery(locator, sourceColumn);
-  if (locator.kind === 'catalog_id' || locator.kind === 'catalog_key') {
-    const match = locator.kind === 'catalog_id' ? 'id=?' : 'rule_key=?';
-    const id = locator.kind === 'catalog_id' ? locator.id : locator.ruleKey;
-    // Fixed formulas are year-independent. An empty annual/custom catalog is
-    // retained as unresolved rather than silently losing its change.
-    return { sql: `(SELECT json_group_array(json(scope)) FROM (
-      SELECT json_object('scopeType','value','categoryKey',categoryKey,'ruleKind',ruleKind,
-        'valueId',valueId,'ruleId',ruleId,'valueUpdatedAt',valueUpdatedAt,'catalogUpdatedAt',catalogUpdatedAt,
-        'effectiveYear',effectiveYear,'effectiveIssueFrom',effectiveIssueFrom,'effectiveIssueTo',effectiveIssueTo,
-        'effectiveDateFrom',effectiveDateFrom,'effectiveDateTo',effectiveDateTo,'sourceKey',sourceKey,'value',value) AS scope
-        FROM (${query.sql})
-      UNION ALL SELECT json_object('scopeType','catalog','categoryKey',c.category_key,'ruleKind',c.rule_kind,
-        'ruleId',c.id,'catalogUpdatedAt',c.updated_at)
-        FROM article_organizer_rule_catalog c WHERE c.${match} AND (c.rule_kind='fixed' OR NOT EXISTS
-          (SELECT 1 FROM article_organizer_rule_values v WHERE v.rule_id=c.id))
-    ))`, params: [...query.params, id] };
+  const q = locatorQuery(locator, sourceColumn);
+  let scope: string;
+  if (locator.kind === 'text_id' || locator.kind === 'text_match') {
+    scope = `json_object('scopeType','catalog','ruleKind','fixed','categoryKey','*',
+      'textRuleId',id,'ruleType',ruleType,'gameplay',gameplay,'updatedAt',updatedAt)`;
+  } else if (locator.kind === 'catalog_id' || locator.kind === 'catalog_key' || locator.kind === 'catalog_year') {
+    scope = `json_object('scopeType','catalog','ruleKind',ruleKind,'categoryKey',categoryKey,
+      'ruleId',ruleId,'catalogUpdatedAt',catalogUpdatedAt)`;
+  } else {
+    scope = `json_object('scopeType','value','ruleKind',ruleKind,'categoryKey',categoryKey,
+      'ruleId',ruleId,'valueId',valueId,'effectiveYear',effectiveYear,
+      'effectiveIssueFrom',effectiveIssueFrom,'effectiveIssueTo',effectiveIssueTo,
+      'effectiveDateFrom',effectiveDateFrom,'effectiveDateTo',effectiveDateTo,
+      'sourceKey',sourceKey,'value',value,'valueUpdatedAt',valueUpdatedAt,'catalogUpdatedAt',catalogUpdatedAt)`;
   }
-  return { sql: `(SELECT json_group_array(json_object('scopeType','value','categoryKey',categoryKey,'ruleKind',ruleKind,
-    'valueId',valueId,'ruleId',ruleId,'valueUpdatedAt',valueUpdatedAt,'catalogUpdatedAt',catalogUpdatedAt,
-    'effectiveYear',effectiveYear,'effectiveIssueFrom',effectiveIssueFrom,'effectiveIssueTo',effectiveIssueTo,
-    'effectiveDateFrom',effectiveDateFrom,'effectiveDateTo',effectiveDateTo,'sourceKey',sourceKey,'value',value))
-    FROM (${query.sql}))`, params: query.params };
+  return { sql: `(SELECT json_group_array(json(scope)) FROM
+    (SELECT ${scope} AS scope FROM (${q.sql}) LIMIT 1))`, params: q.params };
 }
 
-/** Execute the mutation and capture both scopes in one D1 transaction.
- * The audit entry is a durable outbox. Failed conditional writes are ignored.
- * A missing expected post-write row aborts the batch through action NOT NULL. */
-export async function mutateOrganizerRuleWithImpact(
-  db: D1Database, statement: D1PreparedStatement, impact: OrganizerRuleMutationImpact,
-  actor: string, now = new Date().toISOString(), invalidateDraw = false,
-  afterMutation: readonly D1PreparedStatement[] = [],
-): Promise<D1Result> {
-  const token = crypto.randomUUID();
+/** Initialize by discovering existing outbox events, without rebuilding the
+ * organizer. MAX(id) uses the audit primary key. Discovery is bounded below. */
+export function prepareOrganizerRuleImpactGateInitialization(db: D1Database): D1PreparedStatement {
+  return db.prepare(`INSERT INTO audit_logs(id,action,actor,target_type,target_id,detail_json,created_at)
+    SELECT ${GATE},'${GATE_ACTION}','organizer','article_organizer_rule','gate-v1',
+      json_object('version',1,'latest',COALESCE(MAX(id),0),'completed',0,'seriesCursor',0,
+        'baselineRequired',CASE WHEN COALESCE(MAX(id),0)>0 THEN 1 ELSE 0 END,
+        'legacyEventId',0,'legacyProbeId',0),strftime('%Y-%m-%dT%H:%M:%fZ','now')
+    FROM audit_logs WHERE id>0
+    ON CONFLICT(id) DO UPDATE SET action=CASE WHEN audit_logs.action='${GATE_ACTION}'
+      AND audit_logs.target_type='article_organizer_rule' AND audit_logs.target_id='gate-v1'
+      AND json_valid(audit_logs.detail_json) THEN audit_logs.action ELSE NULL END`);
+}
+
+const gateJson = `CASE WHEN json_valid(g.detail_json) THEN g.detail_json ELSE '{}' END`;
+const gateIdentity = `g.id=${GATE} AND g.action='${GATE_ACTION}'
+  AND g.target_type='article_organizer_rule' AND g.target_id='gate-v1'`;
+const validGate = `json_extract(${gateJson},'$.version')=1
+  AND json_type(${gateJson},'$.latest')='integer'
+  AND json_type(${gateJson},'$.completed')='integer'
+  AND json_type(${gateJson},'$.seriesCursor')='integer'
+  AND json_type(${gateJson},'$.legacyEventId')='integer'
+  AND json_type(${gateJson},'$.legacyProbeId')='integer'
+  AND json_extract(${gateJson},'$.baselineRequired') IN (0,1)
+  AND json_extract(${gateJson},'$.latest')>=json_extract(${gateJson},'$.completed')
+  AND json_extract(${gateJson},'$.completed')>=0
+  AND json_extract(${gateJson},'$.seriesCursor')>=0`;
+
+/** Uncorrelated PK lookup. Apply to statistics/frequency SQL as well as the
+ * rendered page. A missing gate preserves existing results until the first
+ * mutation. Malformed and pending gates hide counts and rates as unknown. */
+export function organizerRuleImpactReadySql(): string {
+  return `(CASE WHEN EXISTS (SELECT 1 FROM audit_logs WHERE id=${GATE}) THEN
+    EXISTS (SELECT 1 FROM audit_logs g WHERE ${gateIdentity} AND ${validGate}
+    AND json_extract(${gateJson},'$.baselineRequired')=0
+    AND json_extract(${gateJson},'$.latest')=json_extract(${gateJson},'$.completed')
+    AND json_extract(${gateJson},'$.seriesCursor')=0
+    AND json_extract(${gateJson},'$.legacyEventId')=0 AND json_extract(${gateJson},'$.legacyProbeId')=0)
+    ELSE 1 END)`;
+}
+
+export interface OrganizerRuleImpactGate {
+  version: 1;
+  latest: number;
+  completed: number;
+  seriesCursor: number;
+  baselineRequired: 0 | 1;
+  legacyEventId: number;
+  legacyProbeId: number;
+}
+
+export async function readOrganizerRuleImpactGate(db: D1Database): Promise<OrganizerRuleImpactGate | null> {
+  const row = await db.prepare(`SELECT g.detail_json AS state FROM audit_logs g
+    WHERE ${gateIdentity} AND ${validGate}`).first<{ state: string }>();
+  if (!row) return null;
+  const state = JSON.parse(row.state) as OrganizerRuleImpactGate;
+  if (![state.latest, state.completed, state.seriesCursor, state.legacyEventId, state.legacyProbeId].every(n => Number.isSafeInteger(n) && n >= 0)
+    || state.completed > state.latest || ![0, 1].includes(state.baselineRequired)) return null;
+  return state;
+}
+
+function stateMatch(state: OrganizerRuleImpactGate): Query {
+  validateState(state);
+  return { sql: `SELECT 1 FROM audit_logs g WHERE ${gateIdentity} AND ${validGate}
+    AND json_extract(${gateJson},'$.latest')=? AND json_extract(${gateJson},'$.completed')=?
+    AND json_extract(${gateJson},'$.seriesCursor')=? AND json_extract(${gateJson},'$.baselineRequired')=?
+    AND json_extract(${gateJson},'$.legacyEventId')=? AND json_extract(${gateJson},'$.legacyProbeId')=?`,
+    params: [state.latest, state.completed, state.seriesCursor, state.baselineRequired, state.legacyEventId, state.legacyProbeId] };
+}
+function validateState(state: OrganizerRuleImpactGate): void {
+  if (!state || state.version !== 1 || ![state.latest, state.completed, state.seriesCursor, state.legacyEventId, state.legacyProbeId]
+    .every(n => Number.isSafeInteger(n) && n >= 0) || state.completed > state.latest
+    || ![0, 1].includes(state.baselineRequired)) throw new Error('organizer_rule_gate_invalid');
+}
+
+async function mutate(db: D1Database, statement: D1PreparedStatement,
+  impact: { before?: Locator; after?: Locator }, actor: string, now: string,
+  afterMutation: readonly D1PreparedStatement[],
+  explicitScopes?: { before: unknown[]; after: unknown[] }): Promise<D1Result> {
+  await assertOrganizerRuleTriggerMigration(db);
   const columns = await db.prepare('PRAGMA table_info(article_organizer_rule_values)').all<{ name: string }>();
-  const sourceColumn = (columns.results ?? []).some((column) => column.name === 'source_key');
-  const before = scopeArray(impact.before, sourceColumn);
-  const after = scopeArray(impact.after, sourceColumn);
-  const expected = impact.after ? locatorExists(impact.after, sourceColumn) : undefined;
+  const sourceColumn = (columns.results ?? []).some(c => c.name === 'source_key');
+  const before = explicitScopes ? { sql: 'json(?)', params: [JSON.stringify(explicitScopes.before)] }
+    : scopeArray(impact.before, sourceColumn);
+  const after = explicitScopes ? { sql: 'json(?)', params: [JSON.stringify(explicitScopes.after)] }
+    : scopeArray(impact.after, sourceColumn);
+  const expected = impact.after ? locatorQuery(impact.after, sourceColumn) : undefined;
   const capture = prepareD1BoundStatement(db, `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
     VALUES('article_organizer_rule_capture',?,'article_organizer_rule',?,${before.sql},?)`,
-  [actor, token, ...before.params, now]);
-  // changes() refers to the immediately preceding mutation in the same batch.
+    [actor, crypto.randomUUID(), ...before.params, now]);
+  // last_insert_rowid() refers to capture, inside the same D1 batch. No
+  // historical tables are read or written. Every attempt advances the gate,
+  // including a no-op, which is later consumed as an ignored event.
+  const mark = db.prepare(`UPDATE audit_logs SET detail_json=json_set(detail_json,
+    '$.previousLatest',json_extract(detail_json,'$.latest'),'$.latest',last_insert_rowid())
+    WHERE id=${GATE} AND action='${GATE_ACTION}'`);
   const finish = prepareD1BoundStatement(db, `UPDATE audit_logs SET
-    action=CASE WHEN changes()=0 THEN 'article_organizer_rule_ignored'
+    action=CASE WHEN changes()=0 THEN '${IGNORED}'
       ${expected ? `WHEN NOT EXISTS (${expected.sql}) THEN NULL` : ''}
-      ELSE 'article_organizer_rule_impact' END,
+      ELSE '${IMPACT}' END,
     detail_json=json_object('before',json(detail_json),'after',json(${after.sql}))
-    WHERE action='article_organizer_rule_capture' AND target_id=?`,
-  [...(expected?.params ?? []), ...after.params, token]);
-  const drawInvalidations: D1PreparedStatement[] = [];
-  if (invalidateDraw) {
-    // Match stored aliases and composite dependencies using the same predicate as
-    // the organizer's pending-impact reader.
-    const games = await db.prepare('SELECT DISTINCT gameplay FROM article_organizer_series').all<{ gameplay: string }>();
-    const dependencies = (games.results ?? []).flatMap(({ gameplay }) => RULE_LIBRARY_CATEGORIES
-      .filter(({ key }) => organizerGameplayDependsOnRule(gameplay, key)).map(({ key }) => [gameplay, key]));
-    const matched = `WITH event AS (
-      SELECT detail_json FROM audit_logs WHERE action='article_organizer_rule_impact' AND target_id=?
-    ), scopes AS (
-      SELECT j.value AS scope FROM event,json_each(event.detail_json,'$.before') j
-      UNION ALL SELECT j.value FROM event,json_each(event.detail_json,'$.after') j
-    ), matched AS (
-    SELECT DISTINCT r.id AS record_id,d.id AS issue_id FROM scopes
-      JOIN json_each(?) dep ON json_extract(dep.value,'$[1]')=json_extract(scope,'$.categoryKey')
-      JOIN article_organizer_series s ON s.gameplay=json_extract(dep.value,'$[0]')
-      JOIN article_organizer_records r ON r.series_id=s.id
-      LEFT JOIN sources src ON src.id=s.source_id
-      JOIN issues d ON d.issue_no=r.issue_no AND (r.issue_year IS NULL OR d.issue_year=r.issue_year)
-    WHERE d.lottery_id=? AND d.issue_year BETWEEN 2000 AND 2100
-      AND (json_extract(scope,'$.effectiveYear') IS NULL OR d.issue_year=json_extract(scope,'$.effectiveYear'))
-      AND (json_extract(scope,'$.sourceKey') IS NULL OR src.source_key IS NULL OR src.source_key=json_extract(scope,'$.sourceKey'))
-      AND (json_extract(scope,'$.effectiveIssueFrom') IS NULL OR r.issue_no>=json_extract(scope,'$.effectiveIssueFrom'))
-      AND (json_extract(scope,'$.effectiveIssueTo') IS NULL OR r.issue_no<=json_extract(scope,'$.effectiveIssueTo'))
-      AND (d.draw_date IS NULL OR json_extract(scope,'$.effectiveDateFrom') IS NULL OR d.draw_date>=json_extract(scope,'$.effectiveDateFrom'))
-      AND (d.draw_date IS NULL OR json_extract(scope,'$.effectiveDateTo') IS NULL OR d.draw_date<=json_extract(scope,'$.effectiveDateTo'))
-    )`;
-    const matchParams = [token, JSON.stringify(dependencies), LOTTERY_ID];
-    const evidence = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_organizer_draw_pre_evidence'").first();
-    if (evidence) {
-      // Withdraw only the exact result owned by the verifier. Changing the
-      // record timestamp also fences writes from an already-running verifier.
-      const owned = `EXISTS (SELECT 1 FROM article_organizer_draw_pre_evidence p
-        WHERE p.record_id=r.id AND p.valid=1 AND p.record_updated_at=r.updated_at
-          AND p.verification_status=r.verification_status AND p.hit_count=r.verified_hit_count)`;
-      drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
-        UPDATE article_organizer_records AS r SET
-          verification_status=CASE WHEN ${owned} THEN 'unverified' ELSE verification_status END,
-          verified_hit_count=CASE WHEN ${owned} THEN NULL ELSE verified_hit_count END,
-          updated_at=CASE WHEN updated_at=? THEN strftime('%Y-%m-%dT%H:%M:%fZ',?,'+0.001 seconds') ELSE ? END
-        WHERE r.id IN (SELECT record_id FROM matched)`, [...matchParams, now, now, now]));
-      drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
-        UPDATE article_organizer_draw_pre_evidence SET valid=0 WHERE record_id IN (SELECT record_id FROM matched)`, matchParams));
-      drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
-        UPDATE article_organizer_draw_checks SET evidence_valid=0 WHERE record_id IN (SELECT record_id FROM matched)`, matchParams));
-    }
-    drawInvalidations.push(prepareD1BoundStatement(db, `${matched}
-    INSERT INTO draw_recheck_checkpoints(issue_id,draw_updated_at,corroboration_count,corroboration_updated_at,checked_at)
-    SELECT DISTINCT issue_id,'organizer_invalidated',0,NULL,? FROM matched WHERE 1
-    ON CONFLICT(issue_id) DO UPDATE SET draw_updated_at=excluded.draw_updated_at,
-      corroboration_count=excluded.corroboration_count,corroboration_updated_at=NULL,checked_at=excluded.checked_at`,
-    [...matchParams, 'organizer:' + token]));
-  }
-  const result = await db.batch([capture, statement, finish, ...drawInvalidations, ...afterMutation]);
-  if (result.some((item) => !item.success)) throw new Error('organizer_rule_impact_mutation_failed');
-  return result[1];
+    WHERE id=(SELECT json_extract(detail_json,'$.latest') FROM audit_logs WHERE id=${GATE})
+      AND action='article_organizer_rule_capture'`,
+    [...(expected?.params ?? []), ...after.params]);
+  const settle = db.prepare(`UPDATE audit_logs AS g SET detail_json=json_remove(json_set(g.detail_json,'$.latest',
+    CASE WHEN (SELECT action FROM audit_logs WHERE id=json_extract(g.detail_json,'$.latest'))='${IGNORED}'
+      THEN json_extract(g.detail_json,'$.previousLatest') ELSE json_extract(g.detail_json,'$.latest') END),'$.previousLatest')
+    WHERE g.id=${GATE}`);
+  const result = await db.batch([prepareOrganizerRuleImpactGateInitialization(db), capture, mark,
+    statement, finish, settle, ...afterMutation]);
+  if (result.some(item => !item.success)) throw new Error('organizer_rule_impact_mutation_failed');
+  return result[3];
 }
 
-const IMPACT_ACTION = 'article_organizer_rule_impact';
-const ACK_ACTION = 'article_organizer_rule_impact_ack';
-
-/** Import pre-outbox writes made by older versions. Their current scope is
- * known, but the previous scope is not recoverable. Keep these events pending
- * for review and only recheck their known, bounded scope. */
-export async function captureLegacyOrganizerRuleImpacts(db: D1Database, since: string): Promise<void> {
-  const schema = await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_organizer_rule_values'").first();
-  if (!schema) return;
-  const columns = await db.prepare('PRAGMA table_info(article_organizer_rule_values)').all<{ name: string }>();
-  const sourceColumn = (columns.results ?? []).some((column) => column.name === 'source_key') ? 'v.source_key' : 'NULL';
-  const sql = `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
-    SELECT 'article_organizer_rule_impact','organizer','article_organizer_rule',
-      'legacy-value:' || v.id || ':' || v.updated_at || ':' || c.updated_at,
-      json_object('legacyUntracked',1,'before',json('[]'),'after',json_array(json_object(
-        'scopeType','value','categoryKey',c.category_key,'ruleKind',c.rule_kind,'effectiveYear',v.effective_year,
-        'effectiveIssueFrom',v.effective_issue_from,'effectiveIssueTo',v.effective_issue_to,
-        'effectiveDateFrom',v.effective_date_from,'effectiveDateTo',v.effective_date_to,
-        'sourceKey',${sourceColumn},'value',''))),strftime('%Y-%m-%dT%H:%M:%fZ','now')
-    FROM article_organizer_rule_values v JOIN article_organizer_rule_catalog c ON c.id=v.rule_id
-    WHERE (julianday(v.updated_at)>=julianday(?) OR julianday(c.updated_at)>=julianday(?))
-      AND NOT EXISTS (SELECT 1 FROM audit_logs e WHERE e.action='article_organizer_rule_impact'
-        AND (e.target_id='legacy-value:' || v.id || ':' || v.updated_at || ':' || c.updated_at
-          OR EXISTS (SELECT 1 FROM json_each(e.detail_json,'$.after') j WHERE
-            json_extract(j.value,'$.valueId')=v.id AND json_extract(j.value,'$.valueUpdatedAt')=v.updated_at
-            AND json_extract(j.value,'$.catalogUpdatedAt')=c.updated_at)))`;
-  const result = await prepareD1BoundStatement(db, sql, [since, since]).run();
-  if (!result.success) throw new Error('organizer_legacy_rule_impact_capture_failed');
+/** Atomic mutation + small outbox event. The deprecated invalidateDraw
+ * argument is ignored. Consumers must use the gate and bounded worker API. */
+export function mutateOrganizerRuleWithImpact(db: D1Database, statement: D1PreparedStatement,
+  impact: OrganizerRuleMutationImpact, actor: string, now = new Date().toISOString(),
+  _invalidateDraw = false, afterMutation: readonly D1PreparedStatement[] = []): Promise<D1Result> {
+  return mutate(db, statement, impact, actor, now, afterMutation);
 }
 
-type CapturedScope = OrganizerRuleChangeScope & { ruleKind: string };
-
-function parseScopes(json: string): CapturedScope[] {
-  const data: unknown = JSON.parse(json);
-  if (!data || typeof data !== 'object') throw new Error('organizer_rule_impact_invalid');
-  const { before, after } = data as { before?: unknown; after?: unknown };
-  if (!Array.isArray(before) || !Array.isArray(after)) throw new Error('organizer_rule_impact_invalid');
-  return [...before, ...after].map((scope: unknown) => {
-    if (!scope || typeof scope !== 'object') throw new Error('organizer_rule_impact_invalid');
-    const s = scope as CapturedScope;
-    if (!['value', 'catalog'].includes(s.scopeType) || typeof s.categoryKey !== 'string'
-      || (s.scopeType === 'value' && typeof s.value !== 'string')
-      || !['fixed', 'annual', 'source_custom'].includes(s.ruleKind)) {
-      throw new Error('organizer_rule_impact_invalid');
-    }
-    return s;
-  });
+/** Text aliases may change the identity of previously unknown series.
+ * Their catalog/fixed '*' scope conservatively covers every series. */
+export function mutateOrganizerTextRuleWithImpact(db: D1Database, statement: D1PreparedStatement,
+  impact: OrganizerTextRuleMutationImpact, actor: string, now = new Date().toISOString(),
+  afterMutation: readonly D1PreparedStatement[] = []): Promise<D1Result> {
+  return mutate(db, statement, impact, actor, now, afterMutation);
 }
 
-export interface PendingOrganizerRuleImpact {
-  /** Only these IDs may be acknowledged after successful persistence. */
-  eventIds: number[];
-  /** Remain pending for review when a scope or matching record is unresolved. */
-  unresolvedEventIds: number[];
-  lastEventId: number;
+/** For rule-year controls and other rule changes without a row locator.
+ * Include both old and new scopes. Use catalog/fixed '*' if either scope is
+ * uncertain. The caller must establish the old scope in the same transaction
+ * or conservatively use '*'. A conditional no-op produces an ignored event. */
+export interface OrganizerRuleOutboxScope {
+  scopeType: 'catalog' | 'value';
+  ruleKind: 'fixed' | 'annual' | 'source_custom';
+  categoryKey: string;
+  effectiveYear?: number | null;
+  [key: string]: unknown;
+}
+export function mutateOrganizerScopedRuleWithImpact(db: D1Database, statement: D1PreparedStatement,
+  scopes: { before: OrganizerRuleOutboxScope[]; after: OrganizerRuleOutboxScope[] }, actor: string,
+  now = new Date().toISOString(), afterMutation: readonly D1PreparedStatement[] = []): Promise<D1Result> {
+  if (!scopes.before.length && !scopes.after.length) throw new Error('organizer_rule_impact_scope_empty');
+  return mutate(db, statement, {}, actor, now, afterMutation, scopes);
+}
+
+export interface OrganizerRuleImpactPage {
+  kind: 'idle' | 'scan' | 'series';
+  state: OrganizerRuleImpactGate;
+  eventId: number | null;
   seriesKeys: string[];
+  seriesIds: number[];
+  /** Proposed next durable state. Persist only after this page's work succeeds. */
+  next: OrganizerRuleImpactGate;
 }
 
-/** Read a bounded number of unacknowledged events. All matching historical
- * records are examined in keyset pages; no event is acknowledged here. */
-export async function readPendingOrganizerRuleImpact(db: D1Database, limit = 16, afterEventId = 0): Promise<PendingOrganizerRuleImpact> {
+/** One bounded page per call. No acknowledgement or writes occur here.
+ * Scan at most 64 audit rows and at most limit+1 series by primary key.
+ * Scope matching is deliberately conservative and ignores year/source bounds. */
+export async function readOrganizerRuleImpactPage(db: D1Database, limit = 25): Promise<OrganizerRuleImpactPage> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new RangeError('organizer_rule_impact_limit');
-  if (!Number.isSafeInteger(afterEventId) || afterEventId < 0) throw new RangeError('organizer_rule_impact_cursor');
-  const events = await prepareD1BoundStatement(db, `SELECT e.id,e.detail_json AS detailJson FROM audit_logs e
-    WHERE e.action=? AND e.id>? AND NOT EXISTS (SELECT 1 FROM audit_logs a WHERE a.action=? AND a.target_id=CAST(e.id AS TEXT))
-    ORDER BY e.id LIMIT ?`, [IMPACT_ACTION, afterEventId, ACK_ACTION, limit]).all<{ id: number; detailJson: string }>();
-  const rows = events.results ?? [];
-  const unresolved = new Set<number>();
-  const changes = rows.flatMap((event) => {
-    if ((JSON.parse(event.detailJson) as { legacyUntracked?: number }).legacyUntracked) unresolved.add(event.id);
-    return parseScopes(event.detailJson).flatMap((scope) => {
-    if (!(scope.scopeType === 'catalog' && scope.ruleKind === 'fixed') && !isOrganizerRuleYear(scope.effectiveYear)
-      || ((scope.ruleKind === 'source_custom'
-      || ['前后肖', '号码段'].includes(scope.categoryKey)) && !scope.sourceKey?.trim())) {
-      unresolved.add(event.id);
-      return [];
+  const state = await readOrganizerRuleImpactGate(db);
+  if (!state) throw new Error('organizer_rule_gate_missing');
+  const base = { state, next: { ...state }, eventId: null, seriesKeys: [], seriesIds: [] };
+  if (state.completed === state.latest) {
+    if (state.seriesCursor || state.legacyEventId || state.legacyProbeId) throw new Error('organizer_rule_gate_invalid');
+    if (state.baselineRequired) return { ...base, kind: 'scan', next: { ...state, baselineRequired: 0 } };
+    return { ...base, kind: 'idle' };
+  }
+  type Event = { id: number; action: string; targetId: string | null; detail: string };
+  const readAuditPage = async (after: number): Promise<Event[]> => {
+    const result = await prepareD1BoundStatement(db, `SELECT id,action,target_id AS targetId,detail_json AS detail
+      FROM audit_logs WHERE id>? AND id<=? ORDER BY id LIMIT 64`, [after, state.latest]).all<Event>();
+    return result.results ?? [];
+  };
+  const advance = (completed: number): OrganizerRuleImpactGate => ({ ...state, completed, seriesCursor: 0,
+    legacyEventId: 0, legacyProbeId: 0, baselineRequired: completed === state.latest ? 0 : state.baselineRequired });
+  let event: Event | undefined;
+  if (state.legacyEventId) {
+    if (!state.baselineRequired || state.legacyEventId <= state.completed || state.legacyProbeId < state.legacyEventId) {
+      throw new Error('organizer_rule_gate_invalid');
     }
-      return [{ eventId: event.id, scope }];
-    });
-  });
-  const result = (seriesKeys: string[]): PendingOrganizerRuleImpact => ({
-    eventIds: rows.filter((event) => !unresolved.has(event.id)).map((event) => event.id),
-    unresolvedEventIds: [...unresolved].sort((a, b) => a - b),
-    lastEventId: rows.at(-1)?.id ?? afterEventId, seriesKeys,
-  });
-  if (!changes.length) return result([]);
-
-  const categories = new Set(changes.map(({ scope }) => canonicalGameplayName(scope.categoryKey)));
-  const closure = await hasOrganizerClosureView(db);
-  const visibility = visibleOrganizerSeries('s', closure);
-  const existing = await db.prepare(`SELECT DISTINCT s.gameplay FROM article_organizer_series s WHERE ${visibility}`).all<{ gameplay: string }>();
-  const games = (existing.results ?? []).map((row) => row.gameplay)
-    .filter((game) => [...categories].some((category) => organizerGameplayDependsOnRule(game, category)));
-  const years = [...new Set(changes.map(({ scope }) => scope.effectiveYear).filter(isOrganizerRuleYear))];
-  const allYears = changes.some(({ scope }) => scope.scopeType === 'catalog' && scope.ruleKind === 'fixed');
-  if (!games.length || (!years.length && !allYears)) return result([]);
-
-  // Match the organizer's verified, latest-12 draw-date context. Missing dates
-  // remain unresolved for date-bounded changes.
-  const dates = new Map<string, string>();
-  if (changes.some(({ scope }) => scope.effectiveDateFrom || scope.effectiveDateTo)) {
-    const draws = await prepareD1BoundStatement(db, `SELECT issue_year AS year,issue_no AS issueNo,
-      draw_date AS drawDate,numbers_json AS numbersJson FROM draw_results
-      WHERE lottery_id=? AND source_verified=1 ORDER BY draw_date DESC LIMIT 12`, [LOTTERY_ID])
-      .all<{ year: number; issueNo: number; drawDate: string; numbersJson: string }>();
-    for (const draw of draws.results ?? []) {
-      const parsed = parseDrawNumbersJson(draw.numbersJson);
-      if (parsed.status === 'confirmed' && parsed.frontSix && parsed.specialNumber !== undefined) {
-        dates.set(`${draw.year}-${draw.issueNo}`, draw.drawDate);
+    if (state.legacyProbeId < state.latest) {
+      // Old versions acknowledged events in audit rows without an action
+      // index. Probe at most 64 rows per call and persist the cursor.
+      const probe = await readAuditPage(state.legacyProbeId);
+      if (probe.some(row => row.action === 'article_organizer_rule_impact_ack' && row.targetId === String(state.legacyEventId))) {
+        return { ...base, kind: 'scan', eventId: state.legacyEventId, next: advance(state.legacyEventId) };
       }
+      const legacyProbeId = probe.at(-1)?.id ?? state.latest;
+      return { ...base, kind: 'scan', eventId: state.legacyEventId, next: { ...state, legacyProbeId } };
+    }
+    event = await db.prepare('SELECT id,action,target_id AS targetId,detail_json AS detail FROM audit_logs WHERE id=?')
+      .bind(state.legacyEventId).first<Event>() ?? undefined;
+    if (!event || event.action !== IMPACT) throw new Error('organizer_rule_impact_event_missing');
+  } else {
+    const rows = await readAuditPage(state.completed);
+    event = rows.find(row => row.action === IMPACT || row.action === IGNORED);
+    if (!event) {
+      if (state.seriesCursor) throw new Error('organizer_rule_impact_event_missing');
+      const completed = rows.at(-1)?.id ?? state.latest;
+      return { ...base, kind: 'scan', next: advance(completed) };
+    }
+    if (state.baselineRequired && event.action === IMPACT) {
+      return { ...base, kind: 'scan', eventId: event.id,
+        next: { ...state, legacyEventId: event.id, legacyProbeId: event.id } };
     }
   }
-
-  let cursor = 0;
-  const keys = new Set<string>();
-  for (;;) {
-    const page = await prepareD1BoundStatement(db, `SELECT r.id,s.series_key AS seriesKey,s.gameplay,s.sub_play AS subPlay,
-      r.issue_year AS issueYear,r.issue_no AS issueNo,r.issue_key AS issueKey,r.pick_text AS pickText,
-      r.source_label AS sourceLabel,src.source_key AS sourceKey
-      FROM article_organizer_series s CROSS JOIN article_organizer_records r INDEXED BY idx_article_organizer_records_series_issue
-      LEFT JOIN sources src ON src.id=s.source_id
-      WHERE r.series_id=s.id AND r.id>? AND ${visibility} AND s.gameplay IN (SELECT value FROM json_each(?))
-      AND (?=1 OR r.issue_year IS NULL OR r.issue_year IN (SELECT value FROM json_each(?))
-        OR r.issue_key IS NOT (CAST(r.issue_year AS TEXT) || '-' || CAST(r.issue_no AS TEXT)))
-      ORDER BY r.id LIMIT 500`, [cursor, JSON.stringify(games), allYears ? 1 : 0, JSON.stringify(years)]).all<{
-        id: number; seriesKey: string; gameplay: string; subPlay: string; issueYear: number | null;
-        issueNo: number; issueKey: string; pickText: string; sourceLabel: string; sourceKey: string | null;
-      }>();
-    const records = page.results ?? [];
-    if (!records.length) break;
-    const candidates: OrganizerRuleImpactRecord[] = records.map((row) => {
-      const identity = resolveOrganizerAnnualIdentity({ issueNo: row.issueNo, issueYear: row.issueYear, issueKey: row.issueKey });
-      const shape = recognizeOrganizerRuleShape(row.sourceLabel, row.pickText);
-      // Only exclude by value when extraction is unambiguous for these alphabets.
-      const gameplay = canonicalGameplayName(row.gameplay);
-      const pattern = gameplay === '生肖' || gameplay === '前后肖' ? /^[鼠牛虎兔龙蛇马羊猴鸡狗猪]$/u
-        : gameplay === '五行' ? /^[金木水火土]$/u : undefined;
-      const values = pattern && !shape.evidenceUncertain && shape.gameplay === gameplay
-        && shape.values.length && shape.values.every((value) => pattern.test(value)) ? shape.values : undefined;
-      return { seriesKey: row.seriesKey, gameplay: row.gameplay, subPlay: row.subPlay,
-        issueYear: identity.status === 'resolved' ? identity.issueYear : undefined,
-        issueNo: row.issueNo, sourceKey: row.sourceKey, values,
-        effectiveDate: identity.status === 'resolved' ? dates.get(identity.issueKey) : undefined };
-    });
-    for (const candidate of candidates) {
-      // Missing identity cannot establish applicability. Retain a potentially
-      // affected series for rechecking without assigning either identity to it.
-      // Known years and sources still have to match the changed scope.
-      for (const { eventId, scope: change } of changes) {
-        const possible = { ...candidate,
-          issueYear: candidate.issueYear ?? change.effectiveYear,
-          sourceKey: candidate.sourceKey?.trim() ? candidate.sourceKey : change.sourceKey,
-        };
-        const matched = selectRuleAffectedOrganizerSeriesKeys([change], [possible]);
-        if (matched.length && ((change.scopeType !== 'catalog' && candidate.issueYear == null)
-          || (change.sourceKey != null && !candidate.sourceKey?.trim())
-          || (change.scopeType !== 'catalog' && evaluateOrganizerRuleValidity(change, candidate.issueYear, {
-            issueNo: candidate.issueNo ?? undefined, sourceKey: candidate.sourceKey ?? undefined,
-            effectiveDate: candidate.effectiveDate ?? undefined,
-          }) === 'unknown'))) unresolved.add(eventId);
-        for (const key of matched) keys.add(key);
-      }
-    }
-    const next = records[records.length - 1].id;
-    if (!Number.isSafeInteger(next) || next <= cursor) throw new Error('organizer_rule_impact_cursor');
-    cursor = next;
-    if (records.length < 500) break;
+  if (event.action === IGNORED) {
+    if (state.seriesCursor) throw new Error('organizer_rule_gate_invalid');
+    return { ...base, kind: 'scan', eventId: event.id, next: advance(event.id) };
   }
-  return result([...keys].sort());
+  let detail: { before?: unknown; after?: unknown; legacyUntracked?: number };
+  try { detail = JSON.parse(event.detail); } catch { throw new Error('organizer_rule_impact_invalid'); }
+  if (!detail || !Array.isArray(detail.before) || !Array.isArray(detail.after)) {
+    throw new Error('organizer_rule_impact_invalid');
+  }
+  const scopes: Array<{ scopeType?: string; ruleKind?: string; categoryKey?: string }> = [...detail.before, ...detail.after];
+  const known = new Set(RULE_LIBRARY_CATEGORIES.map(c => canonicalGameplayName(c.key)));
+  const broad = Boolean(detail.legacyUntracked) || !scopes.length || scopes.some(s =>
+    !s || !['catalog', 'value'].includes(s.scopeType ?? '') || !s.categoryKey
+      || !known.has(canonicalGameplayName(s.categoryKey)));
+  const categories = scopes.map(s => canonicalGameplayName(s?.categoryKey ?? ''));
+  const page = await prepareD1BoundStatement(db, `SELECT id,series_key AS seriesKey,gameplay
+    FROM article_organizer_series WHERE id>? ORDER BY id LIMIT ?`, [state.seriesCursor, limit + 1])
+    .all<{ id: number; seriesKey: string; gameplay: string }>();
+  const series = page.results ?? [];
+  const consumed = series.slice(0, limit);
+  const affected = consumed.filter(s => broad || ['待识别', '其他'].includes(s.gameplay)
+    || categories.some(category => organizerGameplayDependsOnRule(s.gameplay, category)));
+  const more = series.length > limit;
+  const next = more ? { ...state, seriesCursor: consumed[consumed.length - 1].id }
+    : advance(event.id);
+  return { kind: 'series', state, next, eventId: event.id,
+    seriesKeys: [...new Set(affected.map(s => s.seriesKey))], seriesIds: affected.map(s => s.id) };
 }
 
-/** Append acknowledgements in the same transaction that persists all selected
- * series. Never acknowledge a partially processed or failed run. */
-export function prepareOrganizerRuleImpactAcknowledgement(
-  db: D1Database, eventIds: readonly number[], runId: string, now = new Date().toISOString(),
-): D1PreparedStatement {
-  if (eventIds.some((id) => !Number.isSafeInteger(id) || id < 1) || !runId.trim()) throw new Error('organizer_rule_impact_ack_invalid');
+/** Fence any organizer result write against the rule generation used to
+ * compute it. A failed guard violates audit_logs.action NOT NULL and rolls
+ * back the entire D1 batch. Call in the same batch as the result writes. */
+export function prepareOrganizerRuleImpactFence(db: D1Database, state: OrganizerRuleImpactGate | null,
+  runId: string, now = new Date().toISOString()): D1PreparedStatement {
+  if (state) validateState(state);
+  if (!runId.trim()) throw new Error('organizer_rule_impact_run_id');
+  if (!state) return prepareD1BoundStatement(db, `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
+    SELECT CASE WHEN NOT EXISTS (SELECT 1 FROM audit_logs WHERE id=${GATE}) THEN 'article_organizer_rule_fence' ELSE NULL END,
+      'organizer','article_organizer_rule',?,'{}',?`, [runId, now]);
   return prepareD1BoundStatement(db, `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
-    SELECT ?,'organizer','article_organizer_rule',CAST(e.id AS TEXT),json_object('runId',?),?
-    FROM audit_logs e WHERE e.action=? AND e.id IN (SELECT value FROM json_each(?))
-      AND NOT EXISTS (SELECT 1 FROM audit_logs a WHERE a.action=? AND a.target_id=CAST(e.id AS TEXT))`,
-  [ACK_ACTION, runId, now, IMPACT_ACTION, JSON.stringify([...new Set(eventIds)]), ACK_ACTION]);
+    SELECT CASE WHEN EXISTS (SELECT 1 FROM audit_logs g WHERE ${gateIdentity} AND ${validGate}
+      AND json_extract(${gateJson},'$.latest')=?) THEN 'article_organizer_rule_fence' ELSE NULL END,
+      'organizer','article_organizer_rule',?,json_object('latest',?),?`,
+    [state.latest, runId, state.latest, now]);
+}
+
+/** Append only after the exact page has been rebuilt, stale draw evidence
+ * withdrawn/rechecked, and frequency refreshed. Include in the SAME atomic
+ * batch as those writes. No separate acknowledgement is safe. */
+export function prepareOrganizerRuleImpactProgress(db: D1Database, page: OrganizerRuleImpactPage,
+  runId: string, now = new Date().toISOString()): D1PreparedStatement[] {
+  if (!['scan', 'series'].includes(page.kind) || !runId.trim()) throw new Error('organizer_rule_progress_invalid');
+  validateState(page.next);
+  if (page.next.latest !== page.state.latest || page.next.completed < page.state.completed
+    || JSON.stringify(page.next) === JSON.stringify(page.state)
+    || (page.next.baselineRequired < page.state.baselineRequired &&
+      (page.next.completed !== page.next.latest || page.next.seriesCursor || page.next.legacyEventId || page.next.legacyProbeId))
+    || page.next.baselineRequired > page.state.baselineRequired) {
+    throw new Error('organizer_rule_progress_invalid');
+  }
+  const match = stateMatch(page.state);
+  const guard = prepareD1BoundStatement(db, `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
+    SELECT CASE WHEN EXISTS (${match.sql}) THEN 'article_organizer_rule_impact_progress' ELSE NULL END,
+      'organizer','article_organizer_rule',?,json_object('eventId',?,'next',json(?)),?`,
+    [...match.params, runId, page.eventId, JSON.stringify(page.next), now]);
+  const advance = prepareD1BoundStatement(db, `UPDATE audit_logs SET detail_json=?
+    WHERE id=${GATE} AND action='${GATE_ACTION}'`, [JSON.stringify(page.next)]);
+  return [guard, advance];
+}
+
+/** Only a fully verified baseline under the captured rule generation may
+ * open a missing/legacy gate. The caller must prove all materialized results
+ * and draw evidence/frequency were reconciled, including legacy rows. */
+export function prepareOrganizerRuleImpactBaselineAcknowledgement(db: D1Database, state: OrganizerRuleImpactGate,
+  runId: string, now = new Date().toISOString()): D1PreparedStatement[] {
+  if (state.baselineRequired !== 1 || !runId.trim()) throw new Error('organizer_rule_baseline_invalid');
+  const match = stateMatch(state);
+  const guard = prepareD1BoundStatement(db, `INSERT INTO audit_logs(action,actor,target_type,target_id,detail_json,created_at)
+    SELECT CASE WHEN EXISTS (${match.sql}) THEN 'article_organizer_rule_baseline_verified' ELSE NULL END,
+      'organizer','article_organizer_rule',?,json_object('latest',?),?`, [...match.params, runId, state.latest, now]);
+  const next = { ...state, completed: state.latest, seriesCursor: 0, baselineRequired: 0 };
+  return [guard, prepareD1BoundStatement(db, `UPDATE audit_logs SET detail_json=? WHERE id=${GATE}`,
+    [JSON.stringify(next)])];
+}
+
+// Fail closed for old consumers. They must switch to readOrganizerRuleImpactPage
+// and commit progress with the page's result writes. No unbounded scans remain.
+export async function captureLegacyOrganizerRuleImpacts(_db: D1Database, _since: string): Promise<void> {
+  throw new Error('organizer_rule_baseline_required');
+}
+export interface PendingOrganizerRuleImpact {
+  eventIds: number[]; unresolvedEventIds: number[]; lastEventId: number; seriesKeys: string[];
+}
+export async function readPendingOrganizerRuleImpact(_db: D1Database, _limit = 16, _afterEventId = 0): Promise<PendingOrganizerRuleImpact> {
+  throw new Error('organizer_rule_bounded_runner_required');
+}
+export function prepareOrganizerRuleImpactAcknowledgement(_db: D1Database, eventIds: readonly number[],
+  _runId: string, _now?: string): D1PreparedStatement {
+  if (eventIds.length) throw new Error('organizer_rule_bounded_runner_required');
+  throw new Error('organizer_rule_bounded_runner_required');
 }

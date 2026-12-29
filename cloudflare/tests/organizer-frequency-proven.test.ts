@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { readOrganizerProvenFrequency } from '../src/organizer-frequency-proven';
+import { ORGANIZER_RULE_GATE_ID } from '../src/organizer-rule-impact';
 import type { Env } from '../src/domain';
 
 const databases: DatabaseSync[] = [];
@@ -12,6 +13,9 @@ function fixture() {
   const db = new DatabaseSync(':memory:');
   databases.push(db);
   db.exec(`
+    CREATE TABLE audit_logs(id INTEGER PRIMARY KEY,action TEXT,target_type TEXT,target_id TEXT,detail_json TEXT);
+    INSERT INTO audit_logs VALUES(${ORGANIZER_RULE_GATE_ID},'article_organizer_rule_gate_v1','article_organizer_rule','gate-v1',
+      '{"version":1,"latest":0,"completed":0,"seriesCursor":0,"baselineRequired":0,"legacyEventId":0,"legacyProbeId":0}');
     CREATE TABLE collection_issue_state(lottery_id TEXT,issue_no INTEGER,issue_epoch INTEGER,open_time TEXT,source TEXT,status TEXT);
     CREATE TABLE article_organizer_series(id INTEGER,source_id INTEGER,column_id INTEGER,series_key TEXT,normalized_title TEXT,
       gameplay TEXT,sub_play TEXT,direction TEXT,is_ready INTEGER,window_span INTEGER,real_count INTEGER,recognition_status TEXT);
@@ -58,7 +62,7 @@ describe('proven organizer frequency', () => {
     const selected = await readOrganizerProvenFrequency(env, 362, 361);
     expect(selected).toMatchObject({ status: 'ok', issueNo: 361, currentFrequency: { issueNo: 361 } });
     expect(selected.currentFrequency.series.map(row => row.seriesId)).toEqual([2]);
-    expect(queries).toHaveLength(2);
+    expect(queries).toHaveLength(3);
     expect((await readOrganizerProvenFrequency(env, 362, 353)).issueNo).toBe(353);
     for (const issue of [352, 363, 0, -1, 361.5, NaN]) {
       const result = await readOrganizerProvenFrequency(env, 362, issue);
@@ -78,7 +82,7 @@ describe('proven organizer frequency', () => {
     expect(result.status).toBe('no_data');
     expect(result.issueNo).toBeUndefined();
     expect(result.rows).toEqual([]);
-    expect(queries).toHaveLength(2);
+    expect(queries).toHaveLength(3);
     db.exec("UPDATE collection_issue_state SET status='stale'");
     expect((await readOrganizerProvenFrequency(env, 362, 360)).status).toBe('no_data');
   });
@@ -162,8 +166,8 @@ describe('proven organizer frequency', () => {
     const { db, env, add, queries } = fixture();
     add(1); add(2, 361, 41); add(3, 350, 30);
     await readOrganizerProvenFrequency(env, 362);
-    expect(queries).toHaveLength(2);
-    const directed = queries[1];
+    expect(queries).toHaveLength(3);
+    const directed = queries[2];
     const plan = db.prepare('EXPLAIN QUERY PLAN ' + directed).all(362, 42).map(row => String(row.detail)).join('\n');
     expect(plan).toContain('idx_article_organizer_records_no_year');
     expect(directed).toMatch(/r\.issue_no=\?/u);
@@ -171,10 +175,22 @@ describe('proven organizer frequency', () => {
     queries.length = 0;
     const result = await readOrganizerProvenFrequency(env, 362);
     expect(result.issueNo).toBe(361);
-    expect(queries).toHaveLength(4);
-    expect(queries[2]).toMatch(/SELECT DISTINCT r\.issue_no/u);
-    expect(queries[2]).not.toMatch(/body_text|sourceBody/u);
-    expect(queries[3]).toMatch(/r\.issue_no=\?/u);
+    expect(queries).toHaveLength(5);
+    expect(queries[3]).toMatch(/SELECT DISTINCT r\.issue_no/u);
+    expect(queries[3]).not.toMatch(/body_text|sourceBody/u);
+    expect(queries[4]).toMatch(/r\.issue_no=\?/u);
+  });
+
+  it('does not expose proven frequency while the rule gate is pending or malformed', async () => {
+    const { db, env, add, queries } = fixture();
+    add(1);
+    db.exec(`UPDATE audit_logs SET detail_json=json_set(detail_json,'$.latest',1) WHERE id=${ORGANIZER_RULE_GATE_ID}`);
+    const pending = await readOrganizerProvenFrequency(env, 362);
+    expect(pending.currentFrequency.status).toBe('no_data');
+    expect(pending.rows).toEqual([]);
+    expect(queries).toHaveLength(1);
+    db.exec(`UPDATE audit_logs SET detail_json='invalid' WHERE id=${ORGANIZER_RULE_GATE_ID}`);
+    expect((await readOrganizerProvenFrequency(env, 362)).currentFrequency.status).toBe('no_data');
   });
 
   it('fails closed on ambiguous epochs and unconfirmed control state', async () => {

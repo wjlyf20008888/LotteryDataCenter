@@ -1,6 +1,7 @@
 import type { Env } from './domain';
 import { durableOrganizerClosureSql } from './organizer-closure-visibility';
 import { OTHER_IDENTIFIED_GAMEPLAYS } from './organizer-rule-category';
+import { organizerRuleImpactReadySql } from './organizer-rule-impact';
 
 type Row = Record<string, unknown>;
 type Database = Pick<Env, 'DB'>;
@@ -199,6 +200,8 @@ export async function readAdminSeriesPage(env: Database, search: URLSearchParams
   // Statistics are indexed by series_id. Only compute global aggregates when
   // the user explicitly requests a statistics filter.
   const statsFilter = ['hits', 'misses', 'gaps', 'hitRateMin', 'hitRateMax'].some(key => Boolean(search.get(key)));
+  const ruleReady = organizerRuleImpactReadySql();
+  if (statsFilter) where.push(ruleReady);
   const stats = `SELECT series_id,
     SUM(CASE WHEN verification_status='verified_hit' THEN 1 ELSE 0 END) AS hits,
     SUM(CASE WHEN verification_status='verified_miss' THEN 1 ELSE 0 END) AS misses,
@@ -223,13 +226,14 @@ export async function readAdminSeriesPage(env: Database, search: URLSearchParams
     page AS MATERIALIZED (SELECT s.id FROM article_organizer_series s ${statJoin}
       WHERE ${where.join(' AND ')} ORDER BY s.is_ready DESC,s.updated_at DESC,s.id DESC LIMIT ? OFFSET ?)
     SELECT ${seriesColumns},
-      (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND s.recognition_status<>'conflict' AND r.verification_status='verified_hit') AS hitCount,
-      (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND s.recognition_status<>'conflict' AND r.verification_status='verified_miss') AS missCount,
+      CASE WHEN ${ruleReady} AND s.recognition_status='recognized' THEN (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND r.verification_status='verified_hit') END AS hitCount,
+      CASE WHEN ${ruleReady} AND s.recognition_status='recognized' THEN (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND r.verification_status='verified_miss') END AS missCount,
       s.gap_count AS historyGapCount
     FROM page p CROSS JOIN article_organizer_series s ON s.id=p.id ${seriesJoins}
     ORDER BY s.is_ready DESC,s.updated_at DESC,s.id DESC`;
   const result = await env.DB.prepare(sql).bind(...binds, page.size + 1, (page.page - 1) * page.size).all<Row>();
   return finishPage((result.results ?? []).map(row => {
+    if (row.hitCount == null || row.missCount == null) return { ...row, hitRate: null };
     const hits = Number(row.hitCount), misses = Number(row.missCount);
     return { ...row, hitRate: hits + misses ? 100 * hits / (hits + misses) : null };
   }), page);
@@ -237,6 +241,9 @@ export async function readAdminSeriesPage(env: Database, search: URLSearchParams
 
 export async function readAdminRecordPage(env: Database, search: URLSearchParams, hasClosure: Visibility, page: OrganizerPage, tab: string): Promise<Row[]> {
   const where = [adminSeriesVisibility(hasClosure)];
+  const ruleReady = organizerRuleImpactReadySql();
+  const statusSql = `CASE WHEN r.verification_status IN ('verified_hit','verified_miss')
+    AND (NOT (${ruleReady}) OR s.recognition_status<>'recognized') THEN 'unverified' ELSE r.verification_status END`;
   const binds: unknown[] = [];
   seriesFilters(search, where, binds);
   if (tab === 'history' || tab === 'backfill') where.push("r.mark<>'prediction' AND r.verification_status<>'not_applicable'");
@@ -249,7 +256,7 @@ export async function readAdminRecordPage(env: Database, search: URLSearchParams
   }
   for (const [key, field] of [
     ['issueKey', 'r.issue_key'], ['mark', 'r.mark'], ['missingKind', 'r.missing_kind'],
-    ['verificationStatus', 'r.verification_status'],
+    ['verificationStatus', `(${statusSql})`],
   ] as const) {
     const value = search.get(key);
     if (value) { where.push(`${field}=?`); binds.push(value); }
@@ -274,7 +281,7 @@ export async function readAdminRecordPage(env: Database, search: URLSearchParams
     SELECT r.id,r.series_id AS seriesId,r.issue_no AS issueNo,r.issue_key AS issueKey,
       r.issue_epoch AS issueEpoch,r.issue_year AS issueYear,r.mark,r.missing_kind AS missingKind,
       r.pick_text AS pickText,r.numbers_json AS numbersJson,r.source_label AS sourceLabel,
-      r.verification_status AS verificationStatus,r.verified_hit_count AS verifiedHitCount,
+      ${statusSql} AS verificationStatus,CASE WHEN (${statusSql}) IN ('verified_hit','verified_miss') THEN r.verified_hit_count END AS verifiedHitCount,
       s.normalized_title AS title,s.gameplay,${ruleCategorySql('s')} AS ruleCategory,${recognitionSql('s')} AS recognitionStatus,s.sub_play AS subPlay,s.direction,
       c.name AS columnName,src.name AS sourceName
     FROM page p CROSS JOIN article_organizer_records r ON r.id=p.id
@@ -288,7 +295,7 @@ export async function readAdminRecordPage(env: Database, search: URLSearchParams
   const checks = await env.DB.prepare(`SELECT record_id AS recordId,check_status AS drawCheckStatus,
     hit_count AS drawCheckHitCount,expected_hit_count AS drawCheckExpectedHitCount,
     collection_timing AS drawCheckTiming,source_unverified AS drawCheckSourceUnverified
-    FROM article_organizer_draw_check_current WHERE record_id IN (SELECT value FROM json_each(?))`)
+    FROM article_organizer_draw_check_current WHERE record_id IN (SELECT value FROM json_each(?)) AND ${ruleReady}`)
     .bind(JSON.stringify(rows.map(row => Number(row.id)))).all<Row>();
   const byId = new Map((checks.results ?? []).map(row => [Number(row.recordId), row]));
   return rows.map(row => ({ ...row, ...byId.get(Number(row.id)) }));

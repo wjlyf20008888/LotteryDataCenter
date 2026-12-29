@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { organizerPage, readAdminEvidencePage, readAdminRecordPage, readAdminSeriesPage, readAdminScope, readAdminVisibility, invalidateAdminVisibility } from '../src/organizer-admin-queries';
 import { getArticleOrganizerData, OrganizerReadBusyError } from '../src/article-organizer';
+import { ORGANIZER_RULE_GATE_ID } from '../src/organizer-rule-impact';
 import type { Env } from '../src/domain';
 
 const databases: DatabaseSync[] = [];
@@ -11,6 +12,9 @@ function fixture() {
   const sqlite = new DatabaseSync(':memory:');
   databases.push(sqlite);
   sqlite.exec(`
+    CREATE TABLE audit_logs(id INTEGER PRIMARY KEY,action TEXT,target_type TEXT,target_id TEXT,detail_json TEXT);
+    INSERT INTO audit_logs VALUES(${ORGANIZER_RULE_GATE_ID},'article_organizer_rule_gate_v1','article_organizer_rule','gate-v1',
+      '{"version":1,"latest":0,"completed":0,"seriesCursor":0,"baselineRequired":0,"legacyEventId":0,"legacyProbeId":0}');
     CREATE TABLE sources(id INTEGER PRIMARY KEY,name TEXT);
     CREATE TABLE articles(id INTEGER PRIMARY KEY,is_deleted INTEGER);
     CREATE TABLE source_columns(id INTEGER PRIMARY KEY,name TEXT);
@@ -104,6 +108,14 @@ describe('organizer admin read model', () => {
     expect(filtered).toHaveLength(0);
     const found = await readAdminSeriesPage(env, new URLSearchParams('q=系列127'), [], organizerPage(new URLSearchParams()));
     expect(found.map(row => row.id)).toEqual([127]);
+  });
+
+  it('hides historical verification counts while the rule gate is pending', async () => {
+    const { env, sqlite } = fixture();
+    const list = () => readAdminSeriesPage(env, new URLSearchParams(), [], organizerPage(new URLSearchParams()));
+    expect((await list())[0]).toMatchObject({ hitCount: 1, missCount: 0 });
+    sqlite.exec(`UPDATE audit_logs SET detail_json=json_set(detail_json,'$.latest',1) WHERE id=${ORGANIZER_RULE_GATE_ID}`);
+    expect((await list())[0]).toMatchObject({ hitCount: null, missCount: null, hitRate: null });
   });
   it('pages records and only loads evidence text on explicit selection', async () => {
     const { env, queries } = fixture();

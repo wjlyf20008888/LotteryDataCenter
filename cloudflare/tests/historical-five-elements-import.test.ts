@@ -7,6 +7,7 @@ import { historicalFiveElementsConfirmation, importHistoricalFiveElementsCandida
   readHistoricalFiveElementsValues, type HistoricalFiveElementsYear } from '../src/historical-five-elements-import';
 import type { Env } from '../src/domain';
 import { setOrganizerRuleCatalogEnabled, upsertOrganizerRuleValue } from '../src/article-organizer';
+import { activateOrganizerFiveElements } from '../src/organizer-five-elements-activation';
 
 function fixture() {
   const raw = new DatabaseSync(':memory:');
@@ -81,13 +82,15 @@ describe('historical five elements explicit import', () => {
         .toMatchObject({ verification_status: 'pending_review', is_enabled: 0, version: result.version });
       const version = f.rows('SELECT * FROM article_organizer_rule_versions')[0];
       expect(version).toMatchObject({ version: result.version, changed_by: 'admin-test' });
-      expect(JSON.parse(String(version.snapshot_json)).historicalCandidate.rows).toHaveLength(49);
+      const candidate = JSON.parse(String(version.snapshot_json)).historicalCandidate;
+      expect(candidate).toMatchObject({ year, status: 'pending_review', isEnabled: false,
+        targetSourceKey: null, effectiveBoundary: null, rows: getHistoricalNaYinCandidate(year).rows });
       const audit = f.rows("SELECT * FROM audit_logs WHERE action='article_organizer_rule_impact'")[0];
       expect(audit).toMatchObject({ actor: 'admin-test' });
       expect(JSON.parse(String(audit.detail_json))).toMatchObject({ before: [], after: expect.arrayContaining([
-        expect.objectContaining({ scopeType: 'value', categoryKey: '五行', effectiveYear: year }),
+        expect.objectContaining({ scopeType: 'catalog', categoryKey: '五行', ruleKind: 'annual' }),
       ]) });
-      expect(JSON.parse(String(audit.detail_json)).after).toHaveLength(49);
+      expect(JSON.parse(String(audit.detail_json)).after).toHaveLength(1);
       await expect(importHistoricalFiveElementsCandidates(f.env, input(year))).rejects.toThrow('已有值');
       const other = year === 2026 ? 2027 : 2026;
       await importHistoricalFiveElementsCandidates(f.env, input(other));
@@ -95,8 +98,13 @@ describe('historical five elements explicit import', () => {
       expect(await readHistoricalFiveElementsValues(f.env, other)).toHaveLength(49);
       const impacts = f.rows("SELECT detail_json FROM audit_logs WHERE action='article_organizer_rule_impact' ORDER BY id");
       expect(impacts).toHaveLength(2);
-      expect(JSON.parse(String(impacts[1].detail_json)).after).toHaveLength(49);
-      expect(JSON.parse(String(impacts[1].detail_json)).after.every((row: { effectiveYear: number }) => row.effectiveYear === other)).toBe(true);
+      expect(JSON.parse(String(impacts[1].detail_json)).after).toMatchObject([
+        { scopeType: 'catalog', categoryKey: '五行', ruleKind: 'annual' },
+      ]);
+      const otherVersion = f.raw.prepare('SELECT snapshot_json FROM article_organizer_rule_versions WHERE version=?')
+        .get(f.raw.prepare("SELECT version FROM article_organizer_rule_catalog WHERE rule_key='builtin.五行'").get()!.version);
+      expect(JSON.parse(String(otherVersion?.snapshot_json)).historicalCandidate)
+        .toMatchObject({ year: other, rows: getHistoricalNaYinCandidate(other).rows });
     } finally { f.raw.close(); }
   });
 
@@ -186,6 +194,7 @@ describe('historical five elements explicit import', () => {
   it('keeps the existing value ID available for later manual review and catalog enable', async () => {
     const f = fixture();
     try {
+      f.raw.exec("CREATE TABLE sources(id INTEGER PRIMARY KEY,source_key TEXT NOT NULL); INSERT INTO sources VALUES(1,'confirmed-source')");
       await importHistoricalFiveElementsCandidates(f.env, input(2026));
       const [value] = await readHistoricalFiveElementsValues(f.env, 2026);
       await upsertOrganizerRuleValue(f.env, { id: value.valueId, ruleId: value.ruleId, year: value.year,
@@ -194,10 +203,13 @@ describe('historical five elements explicit import', () => {
       const [reviewed] = await readHistoricalFiveElementsValues(f.env, 2026);
       expect(reviewed).toMatchObject({ valueId: value.valueId, verificationStatus: 'verified', sourceKey: 'confirmed-source', issueFrom: 1 });
       expect(f.rows("SELECT is_enabled FROM article_organizer_rule_catalog WHERE rule_key='builtin.五行'")[0]).toMatchObject({ is_enabled: 0 });
-      await setOrganizerRuleCatalogEnabled(f.env, value.ruleId, true, 'admin-test');
+      await expect(setOrganizerRuleCatalogEnabled(f.env, value.ruleId, true, 'admin-test')).rejects.toThrow('人工确认');
+      expect(f.rows("SELECT * FROM article_organizer_rule_values WHERE verification_status='pending_review'")).toHaveLength(48);
+      await activateOrganizerFiveElements(f.env, { year: 2026, sourceKey: 'confirmed-source', issueFrom: 1,
+        sourceReference: '管理员核验的来源原表', confirmation: 'CONFIRM_FIVE_ELEMENTS_2026', actor: 'admin-test' });
       expect(f.rows("SELECT is_enabled,verification_status FROM article_organizer_rule_catalog WHERE rule_key='builtin.五行'")[0])
         .toMatchObject({ is_enabled: 1, verification_status: 'verified' });
-      expect(f.rows("SELECT * FROM article_organizer_rule_values WHERE verification_status='pending_review'")).toHaveLength(48);
+      expect(f.rows("SELECT * FROM article_organizer_rule_values WHERE verification_status='verified' AND source_key='confirmed-source' AND effective_issue_from=1")).toHaveLength(49);
     } finally { f.raw.close(); }
   });
 });

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { getArticleOrganizerData, organizeArticleRecords, organizeArticles, type OrganizerArticle } from '../src/article-organizer';
 import { nowIso, type Env } from '../src/domain';
+import { ORGANIZER_RULE_GATE_ID, prepareOrganizerRuleImpactGateInitialization } from '../src/organizer-rule-impact';
 
 const article = (id: number, issueNo: number, label: string, pick: string): OrganizerArticle => ({
   id, sourceId: 1, columnId: 1, columnName: '资料', title: '同题资料', issueNo,
@@ -38,6 +39,8 @@ describe('persisted structural conflict', () => {
     for (const file of (await readdir(dir)).filter((name) => name.endsWith('.sql')).sort()) {
       await env.DB.batch(unstable_splitSqlQuery(await readFile(new URL(file, dir), 'utf8')).map((sql) => env.DB.prepare(sql)));
     }
+    // Establish the empty baseline before any organizer run writes audit rows.
+    await prepareOrganizerRuleImpactGateInitialization(env.DB).run();
     const now = nowIso();
     const source = await env.DB.prepare(`INSERT INTO sources(source_key,name,base_url,lottery_id,license_status,access_status,is_enabled,created_at,updated_at)
       VALUES('structure-test','测试','https://structure.test','new_macau_mark_six','approved','allowed',1,?,?) RETURNING id`).bind(now, now).first<{ id: number }>();
@@ -70,6 +73,11 @@ describe('persisted structural conflict', () => {
     await env.DB.prepare("UPDATE article_organizer_records SET verification_status='verified_hit' WHERE series_id=?").bind(series!.id).run();
     const titles = await getArticleOrganizerData(env, new URLSearchParams('tab=titles'));
     expect(titles.currentPredictions).toEqual([]);
-    expect(titles.series[0]).toMatchObject({ id: series!.id, hitCount: 0, missCount: 0 });
+    // Conflicting series have no trustworthy hit-rate denominator.
+    expect(titles.series[0]).toMatchObject({ id: series!.id, hitCount: null, missCount: null });
+    await env.DB.prepare("UPDATE audit_logs SET detail_json=json_set(detail_json,'$.baselineRequired',1) WHERE id=?")
+      .bind(ORGANIZER_RULE_GATE_ID).run();
+    expect((await getArticleOrganizerData(env, new URLSearchParams('tab=titles'))).series[0])
+      .toMatchObject({ id: series!.id, hitCount: null, missCount: null });
   });
 });

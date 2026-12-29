@@ -2,7 +2,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
 import { getPlatformProxy, unstable_splitSqlQuery, type PlatformProxy } from 'wrangler';
 import { nowIso, type Env } from '../src/domain';
-import { classifyOrganizerPrediction, deleteOrganizerSeries, getArticleOrganizerData, organizeArticleRecords, organizeArticles, setOrganizerRuleCatalogEnabled, type OrganizerArticle } from '../src/article-organizer';
+import { classifyOrganizerPrediction, deleteOrganizerSeries, getArticleOrganizerData, organizeArticleRecords, organizeArticles, processOrganizerRuleImpactBatch, setOrganizerRuleCatalogEnabled, type OrganizerArticle } from '../src/article-organizer';
+import { readOrganizerRuleImpactGate } from '../src/organizer-rule-impact';
 
 describe('organizer segment isolation', () => {
   const title = '特码杀肖令 / 特码出肖令 / 五肖中特 / 特必出生肖';
@@ -282,6 +283,18 @@ describe('article organizer local resource regression', () => {
     const tailRule = await env.DB.prepare("SELECT id FROM article_organizer_rule_catalog WHERE rule_key='builtin.尾数'").first<{ id: number }>();
     expect(tailRule).not.toBeNull();
     await setOrganizerRuleCatalogEnabled(env, tailRule!.id, false);
+    // Saving the rule records an outbox event without touching historical
+    // checkpoints. The explicit bounded worker invalidates them as it runs.
+    expect(await checkpoints()).toEqual(invalidated);
+    const gate = await readOrganizerRuleImpactGate(env.DB);
+    expect(gate && gate.completed < gate.latest).toBe(true);
+    let pending = true;
+    for (let batch = 0; batch < 100 && pending; batch++) {
+      const result = await processOrganizerRuleImpactBatch(env);
+      expect(result, result.error).toMatchObject({ completed: true });
+      pending = result.pending;
+    }
+    expect(pending).toBe(false);
     const ruleInvalidated = await checkpoints();
     expect(ruleInvalidated.find((row) => row.issueNo === 100)?.checkedAt).toBe('original');
     expect(ruleInvalidated.find((row) => row.issueNo === 355)?.checkedAt).not.toBe(invalidated.find((row) => row.issueNo === 355)?.checkedAt);

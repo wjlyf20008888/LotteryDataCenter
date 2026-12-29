@@ -10,6 +10,7 @@ import { NUMBER_ATTRIBUTE_COLUMNS, RULE_LIBRARY_CATEGORIES } from './article-org
 import { organizerRuleCategory } from './organizer-rule-category';
 import { getHistoricalNaYinCandidate } from './historical-nayin-candidates';
 import { historicalFiveElementsConfirmation, type HistoricalFiveElementsValue } from './historical-five-elements-import';
+import type { OrganizerRuleImpactGate } from './organizer-rule-impact';
 import { ORGANIZER_PLAY_DEFINITIONS } from './organizer-play-policy';
 import type { CurrentNumberFrequency } from './current-number-frequency';
 import type { ResourceUsageSnapshot } from './resource-monitor';
@@ -1394,6 +1395,85 @@ function isCurrentOrganizerCategory(value: unknown): boolean {
   return RULE_LIBRARY_CATEGORIES.some((category) => category.key === value);
 }
 
+/** The counters are durable audit and series IDs, not counts of remaining
+ * events or series. A batch can scan metadata without rebuilding a series. */
+function organizerRuleImpactSection(csrf: string, gate: OrganizerRuleImpactGate | null | undefined): string {
+  const pending = gate != null && (gate.baselineRequired === 1 || gate.completed < gate.latest
+    || gate.seriesCursor > 0 || gate.legacyEventId > 0 || gate.legacyProbeId > 0);
+  const status = gate === undefined ? '进度未读取' : gate === null ? '尚未初始化'
+    : pending ? '有待处理的规则变更' : '当前无待处理规则变更';
+  const progress = gate ? `<dl>
+    <dt>审计位置</dt><dd>已处理至 #${gate.completed}，当前 #${gate.latest}</dd>
+    <dt>系列扫描游标</dt><dd>${gate.seriesCursor ? `#${gate.seriesCursor}` : '未在扫描系列'}</dd>
+    <dt>历史基线复核</dt><dd>${gate.baselineRequired ? '待处理' : '已完成或无需复核'}</dd>
+    ${gate.legacyEventId ? `<dt>旧变更核查</dt><dd>变更 #${gate.legacyEventId}，审计游标 #${gate.legacyProbeId}</dd>` : ''}
+  </dl>` : '';
+  const action = gate === undefined ? '<p class="muted">请刷新页面读取进度。</p>'
+    : `<form class="inline-form" method="post" action="/admin/article-organizer/rule-impact/run">${csrfField(csrf)}
+      <button class="secondary" type="submit"${gate && !pending ? ' disabled' : ''}>${gate === null ? '初始化并执行一批' : pending ? '执行下一批' : '暂无待处理批次'}</button>
+    </form>`;
+  return `<section class="panel"><h2>规则变更增量处理</h2>
+    <p>状态：<strong>${status}</strong></p>${progress}
+    <p class="muted">每次只执行一个有界批次，检查变更并处理本批受影响系列，不启动全量整理。批次可能仅扫描审计记录，处理后请查看状态并按需继续。待处理期间命中统计可能暂不展示。游标为记录编号。</p>
+    ${action}</section>`;
+}
+
+/** The historical import is only a candidate. Activation needs an explicit
+ * source and issue range for the complete 2026 mapping. */
+function fiveElementsActivationSection(data: OrganizerData, csrf: string, values: HistoricalFiveElementsValue[]): string {
+  const year = Number(data.query?.ruleYear || data.ruleYearControl?.currentYear);
+  if (year !== 2026) {
+    return `<section class="panel"><h2>2026年五行人工启用</h2><p class="muted">请选择2026年查看配置及启用状态。</p><a class="secondary button-link" href="/admin/article-organizer?tab=rules&amp;ruleYear=2026">查看2026年五行</a></section>`;
+  }
+  const catalog = (data.ruleCatalog ?? []).find(row =>
+    row.ruleKey === 'builtin.五行' && row.categoryKey === '五行' && row.kind === 'annual');
+  const rows = values.filter(value => value.year === 2026 && value.ruleId === catalog?.id);
+  const complete = rows.length === 49 && new Set(rows.map(row => row.number)).size === 49
+    && rows.every(row => Number.isSafeInteger(row.number) && Number(row.number) >= 1 && Number(row.number) <= 49
+      && /^[金木水火土]$/u.test(row.value));
+  const first = rows[0];
+  const sharedScope = complete && first && rows.every(row => row.sourceKey === first.sourceKey
+    && row.issueFrom === first.issueFrom && row.issueTo === first.issueTo
+    && row.dateFrom === first.dateFrom && row.dateTo === first.dateTo
+    && row.sourceReference === first.sourceReference);
+  const sources = data.ruleSources ?? [];
+  const sourceName = first?.sourceKey ? sources.find(source => source.key === first.sourceKey)?.name : undefined;
+  const configured = !!(catalog?.isEnabled && catalog.verificationStatus === 'verified' && sharedScope
+    && sourceName && Number.isSafeInteger(first.issueFrom) && Number(first.issueFrom) > 0 && Number(first.issueFrom) <= 9999
+    && (first.issueTo == null || Number.isSafeInteger(first.issueTo) && first.issueTo >= Number(first.issueFrom) && first.issueTo <= 9999)
+    && (first.sourceReference?.trim().length ?? 0) >= 4 && first.dateFrom == null && first.dateTo == null
+    && rows.every(row => row.verificationStatus === 'verified'));
+  const status = configured ? '已启用（已核验配置）'
+    : catalog?.isEnabled ? '目录已启用，2026年适用范围待确认'
+    : '待人工启用';
+  const scope = sharedScope && first.sourceKey && first.issueFrom != null
+    ? `来源 ${escapeHtml(sourceName ?? first.sourceKey)}（${escapeHtml(first.sourceKey)}），2026年第${first.issueFrom}期至${first.issueTo == null ? '本年度结束' : `第${first.issueTo}期`}${first.dateFrom || first.dateTo
+      ? `，另有日期限制 ${escapeHtml(first.dateFrom ?? '未指定起日')} 至 ${escapeHtml(first.dateTo ?? '未指定止日')}` : ''}`
+    : '尚无一致的来源和期号范围';
+  const form = !configured && catalog && complete && sources.length && !data.readCache?.stale
+    ? `<form class="config-form" method="post" action="/admin/article-organizer/five-elements-enable">${csrfField(csrf)}
+      <input type="hidden" name="year" value="2026">
+      <div class="form-grid">
+        <label>适用来源<select name="sourceKey" required><option value="">请选择已核验的来源</option>${sources.map(source =>
+          `<option value="${escapeHtml(source.key)}">${escapeHtml(source.name)}（${escapeHtml(source.key)}）</option>`).join('')}</select></label>
+        <label>生效起始期号<input name="issueFrom" type="number" min="1" max="9999" step="1" required></label>
+        <label>生效截止期号<input name="issueTo" type="number" min="1" max="9999" step="1"><small>留空表示从起始期至2026年结束。</small></label>
+        <label>人工核验依据<input name="sourceReference" required minlength="4" maxlength="1000" placeholder="填写可追溯的来源及核验依据"></label>
+      </div>
+      <label><input type="checkbox" name="confirmation" value="CONFIRM_FIVE_ELEMENTS_2026" required>
+        我已核对2026年01–49五行映射，并确认上述来源和生效期号范围。</label>
+      <button type="submit">确认启用2026年五行</button>
+    </form>`
+    : !configured ? `<p class="muted">${!catalog || !complete ? '请先保存完整且有效的2026年01–49五行候选。' : data.readCache?.stale ? '当前显示缓存，请刷新后确认。' : '暂无可选择的采集来源。'}</p>` : '';
+  return `<section class="panel"><h2>2026年五行人工启用</h2>
+    <p>配置状态：<strong>${status}</strong>。有效号码配置 ${complete ? 49 : new Set(rows.filter(row =>
+      Number.isSafeInteger(row.number) && Number(row.number) >= 1 && Number(row.number) <= 49 && /^[金木水火土]$/u.test(row.value)).map(row => row.number)).size}/49。</p>
+    <p class="muted">已保存范围：${scope}。</p>
+    ${configured ? `<p>核验依据：${escapeHtml(first.sourceReference)}</p>` : ''}
+    <p class="muted">启用仅适用于所选来源及2026年指定期号。规则变更会标记受影响系列，等待增量整理处理。历史记录保留原状。</p>
+    ${form}</section>`;
+}
+
 /** Historical reference only. It is never used as an active number attribute. */
 function historicalFiveElementsSection(yearText: string, csrf: string, values: HistoricalFiveElementsValue[], search: URLSearchParams): string {
   const year = /^\d{4}$/u.test(yearText) ? Number(yearText) : 0;
@@ -1550,7 +1630,7 @@ function organizerBackfillContent(data: OrganizerData, csrf: string, search: URL
     ${progress}<div class="actions">${snapshotForm(8, '补充快照（8条批次）')}${snapshotForm(48, '继续补充快照（48条批次）')}</div></section>`;
 }
 
-export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = []): string {
+export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null): string {
   if (!search.toString() && data.query) {
     search = new URLSearchParams(Object.entries(data.query).filter(([, value]) => value != null && value !== '')
       .map(([key, value]) => [key, String(value)]));
@@ -1596,7 +1676,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       const status = pending > 0 ? '含待核验规则' : enabled > 0 ? '有已核验启用规则' : '暂无已核验启用规则';
       return `<tr><td>${escapeHtml(category.label)}</td><td>${escapeHtml(category.description)}</td><td>${configured.length + catalogRows.length}</td><td>${enabled}</td><td>${used}</td><td>${pending}</td><td>${escapeHtml(status)}</td></tr>`;
     }).join('');
-    const scopeOptionsFor = (selected: string) => RULE_LIBRARY_CATEGORIES.map((category) =>
+    const scopeOptionsFor = (selected: string, excludeFive = false) => RULE_LIBRARY_CATEGORIES.filter(category => !excludeFive || category.key !== '五行').map((category) =>
       `<option value="${escapeHtml(category.key)}"${category.key === selected ? ' selected' : ''}>${escapeHtml(category.label)}</option>`).join('');
     const rules = data.rules.map((row) => {
       const enabled = Number(row.isEnabled ?? 0) === 1;
@@ -1612,7 +1692,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     const ruleValue = (key: string): string => editRule ? String(editRule[key] ?? '') : String(data.query?.[key as keyof NonNullable<OrganizerData['query']>] ?? '');
     const verificationOptions = ['pending_review', 'verified', 'disabled'].map((value) => `<option value="${value}"${ruleValue('verificationStatus') === value ? ' selected' : ''}>${escapeHtml(organizerStatus(value))}</option>`).join('');
     const catalogId = Number(data.query?.catalogId ?? 0);
-    const editCatalog = catalog.find((row) => Number(row.id ?? 0) === catalogId && isCurrentOrganizerCategory(row.categoryKey));
+    const editCatalog = catalog.find((row) => Number(row.id ?? 0) === catalogId
+      && row.categoryKey !== '五行' && isCurrentOrganizerCategory(row.categoryKey));
     const catalogValue = (key: keyof NonNullable<OrganizerData['ruleCatalog']>[number]): string => editCatalog ? String(editCatalog[key] ?? '') : '';
     const numberYear = data.query?.ruleYear || String(data.ruleYearControl?.currentYear ?? '');
     const catalogOptions = catalog.filter((row) => Number(row.id ?? 0) > 0
@@ -1630,9 +1711,15 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       if (!isCurrentOrganizerCategory(row.categoryKey)) {
         return `<tr><td>${escapeHtml(organizerCategoryLabel(row.categoryKey))}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.version)}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}</td><td>${row.isEnabled ? '启用' : '停用'}</td><td>${escapeHtml(row.sourceReference || '—')}</td><td>历史配置</td></tr>`;
       }
+      if (row.categoryKey === '五行') {
+        const action = row.isEnabled
+          ? `<form class="inline-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}<input type="hidden" name="action" value="disable"><input type="hidden" name="ruleId" value="${Number(row.id ?? 0)}"><button class="secondary" type="submit">停用</button></form>`
+          : '请使用2026年五行人工启用表单';
+        return `<tr><td>${escapeHtml(row.categoryKey)}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.version)}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}</td><td>${row.isEnabled ? '启用' : '停用'}</td><td>${escapeHtml(row.sourceReference || '—')}</td><td>${action}</td></tr>`;
+      }
       return `<tr><td>${escapeHtml(row.categoryKey)}</td><td>${escapeHtml(row.name)}</td><td>${escapeHtml(row.kind)}</td><td>${escapeHtml(row.version)}</td><td>${escapeHtml(organizerStatus(row.verificationStatus))}</td><td>${row.isEnabled ? '启用' : '停用'}</td><td>${escapeHtml(row.sourceReference || '—')}</td><td><a class="button-link secondary" href="/admin/article-organizer?tab=rules&catalogId=${Number(row.id ?? 0)}">编辑</a><form class="inline-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}<input type="hidden" name="action" value="${row.isEnabled ? 'disable' : 'enable'}"><input type="hidden" name="ruleId" value="${Number(row.id ?? 0)}"><button class="secondary" type="submit">${row.isEnabled ? '停用' : '启用'}</button></form></td></tr>`;
     }).join('');
-    body = `<section class="panel"><h2>统一玩法规则库</h2><p class="muted">规则目录按当前15类展示；旧目录保留为历史配置，不提供新增或号码属性录入。规则目录由固定公式、年度映射和来源自定义规则组成。待核验或停用规则只展示，不参与文章识别和号码派生；规则变化后由增量整理标记受影响系列。</p><div class="table-wrap"><table><thead><tr><th>规则类别</th><th>范围说明</th><th>规则数</th><th>已核验启用数</th><th>使用系列数</th><th>待核验数</th><th>状态</th></tr></thead><tbody>${categoryRows}</tbody></table></div></section><section class="panel"><h2>01–49 号码属性总表</h2><form class="actions" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="rules"><input type="hidden" name="ruleSource" value="${escapeHtml(data.query?.ruleSource ?? '')}"><label>适用年份<input name="ruleYear" type="number" min="2000" max="2100" value="${escapeHtml(numberYear)}" placeholder="默认生效年度"></label><button type="submit">查看</button><small>固定算术属性可直接计算；生肖、波色、五行等没有经过核验的年度/来源映射显示为“待核验”。</small></form><div class="table-wrap"><table><thead><tr>${numberHeader}</tr></thead><tbody>${numberRows || `<tr><td colspan="${NUMBER_ATTRIBUTE_COLUMNS.length + 1}">尚未加载号码属性。</td></tr>`}</tbody></table></div><h3>新增年度/来源号码属性</h3><form class="config-form" method="post" action="/admin/article-organizer/rule-value">${csrfField(csrf)}<div class="form-grid"><label>规则目录<select name="ruleId" required>${catalogOptions || '<option value="">请先新增规则库条目</option>'}</select></label><label>来源标识<input name="sourceKey" maxlength="80" placeholder="填写采集来源标识"><small>来源自定义规则必填，须与采集来源标识一致。每个来源请使用独立规则目录（rule_id），先新增对应目录。</small></label><label>适用年份<input name="year" type="number" min="2000" max="2100"></label><label>号码<input name="number" type="number" min="1" max="49"></label><label>属性值<input name="value" maxlength="80" required placeholder="例如：鼠、红波"></label><label>生效期号<input name="issueFrom" type="number" min="1"></label><label>失效期号<input name="issueTo" type="number" min="1"></label><label>生效日期<input name="dateFrom" type="date"></label><label>失效日期<input name="dateTo" type="date"></label><label>核验状态<select name="verificationStatus"><option value="pending_review">待核验</option><option value="verified">已核验</option><option value="disabled">停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" required placeholder="已核验时必填"></label><label>说明<textarea name="notes" maxlength="1000"></textarea></label></div><button type="submit">保存号码属性</button></form></section><section class="panel"><h2>${editCatalog ? '修改规则库条目' : '新增规则库条目'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}${editCatalog ? `<input type="hidden" name="ruleId" value="${Number(editCatalog.id ?? 0)}">` : ''}<div class="form-grid"><label>规则键<input name="ruleKey" required maxlength="120" value="${escapeHtml(catalogValue('ruleKey'))}" placeholder="例如：source.amzc.wave"></label><label>规则类别<select name="categoryKey">${scopeOptionsFor(catalogValue('categoryKey'))}</select></label><label>显示名称<input name="name" required maxlength="120" value="${escapeHtml(catalogValue('name'))}"></label><label>规则类型<select name="kind"><option value="fixed"${catalogValue('kind') === 'fixed' ? ' selected' : ''}>固定规则</option><option value="annual"${catalogValue('kind') === 'annual' ? ' selected' : ''}>年度变化规则</option><option value="source_custom"${catalogValue('kind') === 'source_custom' ? ' selected' : ''}>来源自定义规则</option></select></label><label>版本<input name="version" required maxlength="40" value="${escapeHtml(catalogValue('version') || 'v1')}"></label><label>核验状态<select name="verificationStatus"><option value="pending_review"${catalogValue('verificationStatus') !== 'verified' && catalogValue('verificationStatus') !== 'disabled' ? ' selected' : ''}>待核验</option><option value="verified"${catalogValue('verificationStatus') === 'verified' ? ' selected' : ''}>已核验</option><option value="disabled"${catalogValue('verificationStatus') === 'disabled' ? ' selected' : ''}>停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" value="${escapeHtml(catalogValue('sourceReference'))}" placeholder="必须能追溯到可靠来源"></label><label>说明<textarea name="notes" maxlength="1000">${escapeHtml(catalogValue('notes'))}</textarea></label><label><input type="checkbox" name="isEnabled" value="1"${editCatalog?.isEnabled ? ' checked' : ''}> 允许规则参与计算（仅已核验状态生效）</label></div><div class="actions"><button type="submit">${editCatalog ? '保存规则库条目' : '新增规则库条目'}</button>${editCatalog ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section><section class="panel table-wrap"><h2>规则库历史与条目</h2><table><thead><tr><th>类别</th><th>名称</th><th>类型</th><th>版本</th><th>核验</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>${catalogForms || '<tr><td colspan="8">暂无规则库条目；请先应用规则库迁移。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>文本同义词与标题归集规则</h2><table><thead><tr><th>类别</th><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>核验</th><th>启用</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rules || '<tr><td colspan="9">暂无自定义文本规则。</td></tr>'}</tbody></table></section><section class="panel"><h2>${editRule ? '修改文本规则' : '新增文本规则'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}${editRule ? `<input type="hidden" name="ruleId" value="${editRuleId}">` : ''}<div class="form-grid"><label>规则类别<select name="ruleScope">${scopeOptionsFor(ruleValue('ruleScope'))}</select></label><label>规则类型<select name="ruleType"><option value="gameplay_alias"${ruleValue('ruleType') === 'gameplay_alias' ? ' selected' : ''}>玩法同义词</option><option value="title_alias"${ruleValue('ruleType') === 'title_alias' ? ' selected' : ''}>标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200" value="${escapeHtml(ruleValue('pattern'))}" placeholder="例如：平肖|平特肖"></label><label>替换内容<input name="replacement" required maxlength="200" value="${escapeHtml(ruleValue('replacement'))}" placeholder="统一玩法名称或标题片段"></label><label>玩法标识<input name="gameplay" maxlength="100" value="${escapeHtml(ruleValue('gameplay'))}" placeholder="可留空，待识别规则不强行归类"></label><label>核验状态<select name="verificationStatus">${verificationOptions}</select></label></div><div class="actions"><button type="submit">${editRule ? '保存修改' : '保存规则'}</button>${editRule ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section>`;
+    body = `<section class="panel"><h2>统一玩法规则库</h2><p class="muted">规则目录按当前15类展示；旧目录保留为历史配置，不提供新增或号码属性录入。规则目录由固定公式、年度映射和来源自定义规则组成。待核验或停用规则只展示，不参与文章识别和号码派生；规则变化后由增量整理标记受影响系列。</p><div class="table-wrap"><table><thead><tr><th>规则类别</th><th>范围说明</th><th>规则数</th><th>已核验启用数</th><th>使用系列数</th><th>待核验数</th><th>状态</th></tr></thead><tbody>${categoryRows}</tbody></table></div></section><section class="panel"><h2>01–49 号码属性总表</h2><form class="actions" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="rules"><input type="hidden" name="ruleSource" value="${escapeHtml(data.query?.ruleSource ?? '')}"><label>适用年份<input name="ruleYear" type="number" min="2000" max="2100" value="${escapeHtml(numberYear)}" placeholder="默认生效年度"></label><button type="submit">查看</button><small>固定算术属性可直接计算；生肖、波色、五行等没有经过核验的年度/来源映射显示为“待核验”。</small></form><div class="table-wrap"><table><thead><tr>${numberHeader}</tr></thead><tbody>${numberRows || `<tr><td colspan="${NUMBER_ATTRIBUTE_COLUMNS.length + 1}">尚未加载号码属性。</td></tr>`}</tbody></table></div><h3>新增年度/来源号码属性</h3><form class="config-form" method="post" action="/admin/article-organizer/rule-value">${csrfField(csrf)}<div class="form-grid"><label>规则目录<select name="ruleId" required>${catalogOptions || '<option value="">请先新增规则库条目</option>'}</select></label><label>来源标识<input name="sourceKey" maxlength="80" placeholder="填写采集来源标识"><small>来源自定义规则必填，须与采集来源标识一致。每个来源请使用独立规则目录（rule_id），先新增对应目录。</small></label><label>适用年份<input name="year" type="number" min="2000" max="2100"></label><label>号码<input name="number" type="number" min="1" max="49"></label><label>属性值<input name="value" maxlength="80" required placeholder="例如：鼠、红波"></label><label>生效期号<input name="issueFrom" type="number" min="1"></label><label>失效期号<input name="issueTo" type="number" min="1"></label><label>生效日期<input name="dateFrom" type="date"></label><label>失效日期<input name="dateTo" type="date"></label><label>核验状态<select name="verificationStatus"><option value="pending_review">待核验</option><option value="verified">已核验</option><option value="disabled">停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" required placeholder="已核验时必填"></label><label>说明<textarea name="notes" maxlength="1000"></textarea></label></div><button type="submit">保存号码属性</button></form></section><section class="panel"><h2>${editCatalog ? '修改规则库条目' : '新增规则库条目'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rule-catalog">${csrfField(csrf)}${editCatalog ? `<input type="hidden" name="ruleId" value="${Number(editCatalog.id ?? 0)}">` : ''}<div class="form-grid"><label>规则键<input name="ruleKey" required maxlength="120" value="${escapeHtml(catalogValue('ruleKey'))}" placeholder="例如：source.amzc.wave"></label><label>规则类别<select name="categoryKey">${scopeOptionsFor(catalogValue('categoryKey'), true)}</select></label><label>显示名称<input name="name" required maxlength="120" value="${escapeHtml(catalogValue('name'))}"></label><label>规则类型<select name="kind"><option value="fixed"${catalogValue('kind') === 'fixed' ? ' selected' : ''}>固定规则</option><option value="annual"${catalogValue('kind') === 'annual' ? ' selected' : ''}>年度变化规则</option><option value="source_custom"${catalogValue('kind') === 'source_custom' ? ' selected' : ''}>来源自定义规则</option></select></label><label>版本<input name="version" required maxlength="40" value="${escapeHtml(catalogValue('version') || 'v1')}"></label><label>核验状态<select name="verificationStatus"><option value="pending_review"${catalogValue('verificationStatus') !== 'verified' && catalogValue('verificationStatus') !== 'disabled' ? ' selected' : ''}>待核验</option><option value="verified"${catalogValue('verificationStatus') === 'verified' ? ' selected' : ''}>已核验</option><option value="disabled"${catalogValue('verificationStatus') === 'disabled' ? ' selected' : ''}>停用</option></select></label><label>规则来源<input name="sourceReference" maxlength="300" value="${escapeHtml(catalogValue('sourceReference'))}" placeholder="必须能追溯到可靠来源"></label><label>说明<textarea name="notes" maxlength="1000">${escapeHtml(catalogValue('notes'))}</textarea></label><label><input type="checkbox" name="isEnabled" value="1"${editCatalog?.isEnabled ? ' checked' : ''}> 允许规则参与计算（仅已核验状态生效）</label></div><div class="actions"><button type="submit">${editCatalog ? '保存规则库条目' : '新增规则库条目'}</button>${editCatalog ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section><section class="panel table-wrap"><h2>规则库历史与条目</h2><table><thead><tr><th>类别</th><th>名称</th><th>类型</th><th>版本</th><th>核验</th><th>状态</th><th>来源</th><th>操作</th></tr></thead><tbody>${catalogForms || '<tr><td colspan="8">暂无规则库条目；请先应用规则库迁移。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>文本同义词与标题归集规则</h2><table><thead><tr><th>类别</th><th>类型</th><th>匹配</th><th>替换</th><th>玩法</th><th>核验</th><th>启用</th><th>更新时间</th><th>操作</th></tr></thead><tbody>${rules || '<tr><td colspan="9">暂无自定义文本规则。</td></tr>'}</tbody></table></section><section class="panel"><h2>${editRule ? '修改文本规则' : '新增文本规则'}</h2><form class="config-form" method="post" action="/admin/article-organizer/rules">${csrfField(csrf)}${editRule ? `<input type="hidden" name="ruleId" value="${editRuleId}">` : ''}<div class="form-grid"><label>规则类别<select name="ruleScope">${scopeOptionsFor(ruleValue('ruleScope'))}</select></label><label>规则类型<select name="ruleType"><option value="gameplay_alias"${ruleValue('ruleType') === 'gameplay_alias' ? ' selected' : ''}>玩法同义词</option><option value="title_alias"${ruleValue('ruleType') === 'title_alias' ? ' selected' : ''}>标题归集</option></select></label><label>匹配内容<input name="pattern" required maxlength="200" value="${escapeHtml(ruleValue('pattern'))}" placeholder="例如：平肖|平特肖"></label><label>替换内容<input name="replacement" required maxlength="200" value="${escapeHtml(ruleValue('replacement'))}" placeholder="统一玩法名称或标题片段"></label><label>玩法标识<input name="gameplay" maxlength="100" value="${escapeHtml(ruleValue('gameplay'))}" placeholder="可留空，待识别规则不强行归类"></label><label>核验状态<select name="verificationStatus">${verificationOptions}</select></label></div><div class="actions"><button type="submit">${editRule ? '保存修改' : '保存规则'}</button>${editRule ? '<a class="secondary button-link" href="/admin/article-organizer?tab=rules">取消编辑</a>' : ''}</div></form></section>`;
   } else if (tab === 'overview') {
     body = '<section class="panel"><h2>系列明细</h2><p class="muted">按栏目、玩法及完整度筛选整理系列。</p><a class="secondary button-link" href="/admin/article-organizer?tab=titles">查看栏目与标题</a></section>';
   } else if (tab === 'records' || tab === 'history') {
@@ -1885,6 +1972,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   const yearControl = data.ruleYearControl;
   const historicalFiveElements = tab === 'rules'
     ? historicalFiveElementsSection(data.query?.ruleYear || String(yearControl?.currentYear ?? ''), csrf, fiveValues, search) : '';
+  const fiveActivation = tab === 'rules' ? fiveElementsActivationSection(data, csrf, fiveValues) : '';
+  const impactSection = tab === 'rules' ? organizerRuleImpactSection(csrf, impactGate) : '';
   const yearOptions = (yearControl?.candidates ?? []).map((year) => `<option value="${year}"${year === yearControl?.currentYear ? ' selected' : ''}>${year}年</option>`).join('');
   const historyRows = (yearControl?.history ?? []).map((entry) => `<tr><td>${entry.year}年</td><td>第${entry.effectiveIssue}期</td><td>${escapeHtml(entry.changeReason)}</td><td>${escapeHtml(entry.changedBy)}</td><td>${escapeHtml(adminDate(entry.changedAt))}</td><td><form class="inline-form" method="post" action="/admin/article-organizer/rule-year" onsubmit="return confirm('确认恢复这个年度规则配置？旧版本不会修改。')">${csrfField(csrf)}<input type="hidden" name="action" value="restore"><input type="hidden" name="historyId" value="${entry.id}"><button class="secondary" type="submit">恢复配置</button></form></td></tr>`).join('');
   const manualYearSection = tab === 'rules' ? `<section class="panel"><h2>手动年度规则切换</h2><p class="muted">当前生效年度：<strong>${yearControl?.currentYear ?? '未确认'}年</strong>${yearControl?.effectiveIssue ? `，指定从第${yearControl.effectiveIssue}期生效` : '，尚未执行手动切换'}。不会按公历或农历自动切换，且不会改写旧期历史记录。</p><form class="config-form" method="post" action="/admin/article-organizer/rule-year" onsubmit="return confirm('确认切换年度规则？旧期历史记录不会修改。')">${csrfField(csrf)}<div class="form-grid"><label>候选年度<select name="year" required>${yearOptions || '<option value="">暂无完整已核验年度</option>'}</select></label><label>指定生效期号<input name="effectiveIssue" type="number" min="1" max="9999" required value="${yearControl?.effectiveIssue ?? ''}"></label></div><div class="actions"><button type="submit"${yearOptions ? '' : ' disabled'}>确认手动切换</button><span class="muted">候选年度必须有完整且已核验的生肖映射，未配置的2027年度不会被创建。</span></div></form><h3>切换版本记录</h3><div class="table-wrap"><table><thead><tr><th>年度</th><th>生效期号</th><th>操作</th><th>操作人</th><th>时间</th><th>操作</th></tr></thead><tbody>${historyRows || '<tr><td colspan="6">暂无手动切换记录。</td></tr>'}</tbody></table></div></section>` : '';
@@ -1909,7 +1998,8 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   const cacheNotice = data.readCache?.stale ? `<p class="notice" role="status">数据库繁忙，显示上次成功读取的缓存（${escapeHtml(adminDate(data.readCache.updatedAt))}）。请稍后刷新。</p>` : '';
   const pageControls = tab === 'titles' ? organizerPagination(data, search, tab) : '';
   const legacyReviewAction = tab === 'rules' ? `<section class="panel"><h2>其他玩法存量核查</h2><p class="muted">仅修正有一致原文证据的旧分类，保留系列、历史记录及证据；未核验号码转换的资料不参与号码统计。</p><form class="inline-form" method="post" action="/admin/article-organizer/legacy-rule-review" onsubmit="return confirm('确认核查并修正本批符合条件的旧分类？')">${csrfField(csrf)}<input type="hidden" name="afterSeriesId" value="${Math.max(0, Number(search.get('nextCursor') ?? 0) || 0)}"><button class="secondary" type="submit">${search.has('nextCursor') ? '继续核查下一批' : '核查并修正其他玩法'}</button></form></section>` : '';
-  return `<div class="organizer-content">${notice ? `<p class="notice success" role="status">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${legacyReviewAction}${body}${historicalFiveElements}${pageControls}${playPolicySection}${closurePanel}</div>`;
+  const impactFailed = search.get('impactRun') === 'failed';
+  return `<div class="organizer-content">${notice ? `<p class="notice${impactFailed ? '' : ' success'}" role="${impactFailed ? 'alert' : 'status'}">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${legacyReviewAction}${impactSection}${body}${historicalFiveElements}${fiveActivation}${pageControls}${playPolicySection}${closurePanel}</div>`;
 }
 
 export function settingsContent(session: AdminSession): string {
