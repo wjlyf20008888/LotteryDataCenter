@@ -49,6 +49,38 @@ export interface CommentCursor {
   updatedAt: string;
 }
 
+/** Public admin status only. Never pass the source URL or cursor identities to the view. */
+export interface CommentReconciliationStatus {
+  state: 'pending' | 'scanning' | 'blocked';
+  nextDueAt: string | null;
+  scanPage: number | null;
+  lastTraversalEndedAt: string | null;
+  coverageGapBefore: string | null;
+}
+
+export function readCommentReconciliationStatus(cursorJson: unknown): CommentReconciliationStatus | null {
+  let cursor: unknown;
+  try { cursor = typeof cursorJson === 'string' ? JSON.parse(cursorJson) : cursorJson; }
+  catch { return null; }
+  if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) return null;
+  const rec = (cursor as { reconciliation?: unknown }).reconciliation;
+  if (!rec || typeof rec !== 'object' || Array.isArray(rec)) return null;
+  const r = rec as Record<string, unknown>;
+  if (r.version !== 1 || (r.state !== 'pending' && r.state !== 'scanning' && r.state !== 'blocked')) return null;
+  const time = (value: unknown): string | null => {
+    if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)) return null;
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) && date.toISOString() === value ? value : null;
+  };
+  const scan = r.scan && typeof r.scan === 'object' && !Array.isArray(r.scan) ? r.scan as Record<string, unknown> : {};
+  const page = scan.page;
+  return {
+    state: r.state, nextDueAt: time(r.nextDueAt),
+    scanPage: Number.isSafeInteger(page) && Number(page) >= 1 && Number(page) <= 10000 ? Number(page) : null,
+    lastTraversalEndedAt: time(r.lastTraversalEndedAt), coverageGapBefore: time(r.coverageGapBefore),
+  };
+}
+
 export interface CommentSyncResult {
   status: 'completed' | 'partial' | 'failed' | 'busy' | 'disabled';
   runId?: string;

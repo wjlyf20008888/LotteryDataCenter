@@ -8,6 +8,7 @@ import { commentRunnerAdminScript } from './comment-runner-admin-script';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
+import type { CommentReconciliationStatus } from './jinniu-comment-sync';
 import type { OrganizerData } from './article-organizer';
 import { NUMBER_ATTRIBUTE_COLUMNS, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
 import { organizerRuleCategory } from './organizer-rule-category';
@@ -329,6 +330,14 @@ function elapsedSince(value: string | null): number | null {
   return Number.isFinite(timestamp) ? Math.max(0, Date.now() - timestamp) : null;
 }
 
+/** Render only the sanitized reconciliation fields, never the cursor or source URL. */
+export function commentReconciliationStatusHtml(status: CommentReconciliationStatus | null | undefined): string {
+  if (!status) return '';
+  const labels = { pending: '等待遍历核对', scanning: '正在遍历核对', blocked: '遍历核对已阻断' };
+  const page = status.scanPage === null ? '—' : String(status.scanPage);
+  return `<p class="muted"><strong>覆盖核对：</strong>${escapeHtml(labels[status.state])}；<strong>扫描页：</strong>${escapeHtml(page)}；<strong>下次核对：</strong>${escapeHtml(formatBeijingDateTime(status.nextDueAt))}</p><p class="muted"><strong>上次遍历结束：</strong>${escapeHtml(formatBeijingDateTime(status.lastTraversalEndedAt))}；<strong>覆盖缺口早于：</strong>${escapeHtml(formatBeijingDateTime(status.coverageGapBefore))}</p>`;
+}
+
 export function commentAdminContent(result: { items: Array<Record<string, unknown>>; total: number; limit: number; offset: number }, query: CommentListQuery, csrf: string, data: { columns: CommentAdminColumn[]; commentScheduler: CommentSchedulerControlSetting; retention: CommentRetentionSettings; cleanup?: CommentCleanupResult; runnerActive?: boolean }): string {
   const previous = result.offset > 0 ? `<a class="secondary button-link" href="/admin/comments?offset=${Math.max(0, result.offset - result.limit)}&limit=${result.limit}">上一页</a>` : '';
   const next = result.offset + result.items.length < result.total ? `<a class="secondary button-link" href="/admin/comments?offset=${result.offset + result.limit}&limit=${result.limit}">下一页</a>` : '';
@@ -346,16 +355,18 @@ export function commentAdminContent(result: { items: Array<Record<string, unknow
   const syncNotice = query.syncStatus ? `<section class="panel"><strong>本次手动采集：${escapeHtml(runLabels[query.syncStatus] ?? query.syncStatus)}</strong><p class="muted">Run：${escapeHtml(query.syncRunId ?? '未生成')}${query.syncInserted === undefined ? '' : `；新增 ${query.syncInserted} 条`}${query.syncUpdated === undefined ? '' : `；更新 ${query.syncUpdated} 条`}${query.syncDeduplicated === undefined ? '' : `；去重 ${query.syncDeduplicated} 条`}${query.syncContinuations === undefined ? '' : `；已续采 ${query.syncContinuations} 批`}${query.syncError ? `；错误：${escapeHtml(query.syncError)}` : ''}</p></section>` : '';
   const cursorResetNotice = query.cursorReset ? `<section class="panel"><strong>评论同步游标已重置</strong><p class="muted">栏目：${escapeHtml(query.cursorResetColumn ?? '已选栏目')}。现在请点击“立即采集”，系统才会从源站第一批开始重新扫描；重置本身不会自动采集。</p></section>` : '';
   const statusCards = data.columns.length ? data.columns.map((column) => {
+    const reconciliation = (column as CommentAdminColumn & { reconciliation?: CommentReconciliationStatus | null }).reconciliation;
+    const reconciliationHtml = commentReconciliationStatusHtml(reconciliation);
     const heartbeatAge = elapsedSince(column.stateUpdatedAt);
     const runAge = elapsedSince(column.lastRunStartedAt);
     const stalled = column.status === 'running' && column.lastRunStatus === 'running' && heartbeatAge !== null && heartbeatAge >= 120_000;
     const stateLabel = stalled ? `已卡住（${durationText(heartbeatAge)}无心跳）` : column.status === 'backoff' && !column.lastError && column.backoffSeconds === 0 ? '部分完成，等待续采' : (stateLabels[column.status] ?? column.status);
     const phase = column.lastRunStatus === 'running'
       ? (column.lastRunPagesScanned > 0 ? `正在处理第 ${column.lastRunPagesScanned} 页` : '正在发现评论服务或等待首个响应')
-      : column.lastRunStatus === 'partial' ? '已保存游标，等待下一批' : column.lastRunStatus === 'completed' ? '本轮扫描完成' : column.lastRunStatus === 'failed' ? '本轮失败，等待处理' : '尚未运行';
+      : column.lastRunStatus === 'partial' ? '已保存游标，等待下一批' : column.lastRunStatus === 'completed' ? (reconciliation ? '头部增量批次完成' : '本轮扫描完成') : column.lastRunStatus === 'failed' ? '本轮失败，等待处理' : '尚未运行';
     const runId = column.lastRunId ?? '未生成';
     const action = stalled ? `<form class="inline-form" method="post" action="/admin/comments/sync"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><input type="hidden" name="commentColumn" value="${escapeHtml(`${column.sourceId}:${column.columnId}`)}"><button type="submit">恢复卡住任务并继续</button></form>` : '';
-    return `<article class="panel" data-comment-status-card="${escapeHtml(`${column.sourceId}:${column.columnId}`)}" data-comment-running="${column.status === 'running' ? 'true' : 'false'}"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>当前阶段：</strong>${escapeHtml(phase)}；<strong>Run：</strong><code>${escapeHtml(runId)}</code></p><p class="muted"><strong>最近成功：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>运行时长：</strong>${escapeHtml(durationText(runAge))}；<strong>最后心跳：</strong>${escapeHtml(formatBeijingDateTime(column.stateUpdatedAt))}（${escapeHtml(durationText(heartbeatAge))}前）</p><p class="muted"><strong>本批：</strong>扫描 ${column.lastRunPagesScanned} 页、发现 ${column.lastRunDiscovered} 条、新增 ${column.lastRunInserted} 条、更新 ${column.lastRunUpdated} 条、去重 ${Math.max(0, column.lastRunDiscovered - column.lastRunInserted - column.lastRunUpdated)} 条；<strong>游标：</strong>${escapeHtml(column.cursorKey ?? '—')}；<strong>下次续采：</strong>${escapeHtml(formatBeijingDateTime(column.nextRunAt))}</p><p class=\"muted\"><strong>本批 D1：</strong>${column.lastRunUsage ? `读取 ${column.lastRunUsage.rowsRead} 行、写入 ${column.lastRunUsage.rowsWritten} 行、SQL ${column.lastRunUsage.queries} 次` : '未记录'}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}${action}</article>`;
+    return `<article class="panel" data-comment-status-card="${escapeHtml(`${column.sourceId}:${column.columnId}`)}" data-comment-running="${column.status === 'running' ? 'true' : 'false'}"><h3>${escapeHtml(column.sourceName)} / ${escapeHtml(column.columnName)}</h3><p><strong>采集状态：</strong>${escapeHtml(stateLabel)}；<strong>评论数：</strong>${column.commentCount}</p><p class="muted"><strong>当前阶段：</strong>${escapeHtml(phase)}；<strong>Run：</strong><code>${escapeHtml(runId)}</code></p><p class="muted"><strong>${reconciliation ? '最近头部成功' : '最近成功'}：</strong>${escapeHtml(formatBeijingDateTime(column.lastSuccessAt))}；<strong>运行时长：</strong>${escapeHtml(durationText(runAge))}；<strong>最后心跳：</strong>${escapeHtml(formatBeijingDateTime(column.stateUpdatedAt))}（${escapeHtml(durationText(heartbeatAge))}前）</p><p class="muted"><strong>本批：</strong>扫描 ${column.lastRunPagesScanned} 页、发现 ${column.lastRunDiscovered} 条、新增 ${column.lastRunInserted} 条、更新 ${column.lastRunUpdated} 条、去重 ${Math.max(0, column.lastRunDiscovered - column.lastRunInserted - column.lastRunUpdated)} 条；<strong>游标：</strong>${escapeHtml(column.cursorKey ?? '—')}；<strong>下次续采：</strong>${escapeHtml(formatBeijingDateTime(column.nextRunAt))}</p>${reconciliationHtml}<p class=\"muted\"><strong>本批 D1：</strong>${column.lastRunUsage ? `读取 ${column.lastRunUsage.rowsRead} 行、写入 ${column.lastRunUsage.rowsWritten} 行、SQL ${column.lastRunUsage.queries} 次` : '未记录'}</p>${column.lastError ? `<p class="error"><strong>错误：</strong>${escapeHtml(column.lastError)}</p>` : ''}${action}</article>`;
   }).join('') : '<section class="panel"><p class="muted">没有启用且已批准的“多说评论”来源栏目。</p></section>';
   const commentControl = data.commentScheduler;
   const plan = commentRunnerScheduleStatus(new Date());

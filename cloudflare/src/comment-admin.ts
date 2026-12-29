@@ -1,7 +1,7 @@
 import type { Env } from './domain';
 import { addDays, beijingDate, beijingDayUtcRange, nowIso, jsonResponse, errorResponse } from './domain';
 import { logAudit } from './db';
-import { reclassifyStoredComments, syncJinniuComments, type CommentSyncResult } from './jinniu-comment-sync';
+import { readCommentReconciliationStatus, reclassifyStoredComments, syncJinniuComments, type CommentReconciliationStatus, type CommentSyncResult } from './jinniu-comment-sync';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 
@@ -274,6 +274,7 @@ export interface CommentAdminColumn {
   lastRunUsage: { rowsRead: number; rowsWritten: number; queries: number } | null;
   stateUpdatedAt: string | null;
   cursorKey: string | null;
+  reconciliation: CommentReconciliationStatus | null;
   commentCount: number;
 }
 
@@ -316,6 +317,7 @@ export async function listCommentAdminColumns(env: Env): Promise<CommentAdminCol
     lastRunUsage: (() => { try { const value = JSON.parse(String(row.lastRunUsage ?? 'null')) as CommentAdminColumn['lastRunUsage']; return value; } catch { return null; } })(),
     stateUpdatedAt: row.stateUpdatedAt == null ? null : String(row.stateUpdatedAt),
     cursorKey: (() => { try { const value = JSON.parse(String(row.cursorJson ?? '{}')) as { lastCommentKey?: unknown }; return typeof value.lastCommentKey === 'string' ? value.lastCommentKey : null; } catch { return null; } })(),
+    reconciliation: readCommentReconciliationStatus(row.cursorJson),
     commentCount: Number(row.commentCount ?? 0),
   }));
 }
