@@ -854,6 +854,52 @@ export function dispatchDetailContent(detail: Record<string, unknown>): string {
 
 export function adminScript(): Response {
   const script = `(() => {
+  const manualForm = document.getElementById('organizer-manual-form');
+  if (manualForm) {
+    const start = document.getElementById('organizer-manual-start');
+    const stop = document.getElementById('organizer-manual-stop');
+    const output = document.getElementById('organizer-manual-status');
+    let running = false, stopping = false;
+    stop.addEventListener('click', () => {
+      stopping = true; stop.disabled = true;
+      output.textContent += ' 正在等待当前请求结束。';
+    });
+    manualForm.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (running) return;
+      running = true; stopping = false; start.disabled = true; stop.disabled = false;
+      const started = Date.now();
+      let read = 0, written = 0, requests = 0;
+      output.textContent = '正在开始整理。';
+      try {
+        while (!stopping && requests < 12) {
+          const response = await fetch(manualForm.action, { method: 'POST', credentials: 'same-origin',
+            headers: { accept: 'application/json' }, body: new URLSearchParams(new FormData(manualForm)) });
+          const result = await response.json();
+          requests++;
+          const pending = result.pending === true && result.error === 'article_organizer_rollover_pending';
+          if (!response.ok || (!result.completed && !pending) || (result.completed && result.pending)) {
+            throw new Error(result.error || '文章整理失败，请检查状态后重试。');
+          }
+          if (Number.isFinite(result.rowsRead) && Number.isFinite(result.rowsWritten)) {
+            read += result.rowsRead; written += result.rowsWritten;
+          } else if (pending) {
+            output.textContent = '已执行 ' + requests + ' 次请求，资源用量未确认，续跑已暂停。'; return;
+          }
+          output.textContent = '已执行 ' + requests + ' 次请求，当前第 ' + result.currentIssue + ' 期，已存系列 ' + result.seriesCount + ' 个，D1 读取 ' + read + ' 行、写入 ' + written + ' 行。';
+          if (result.completed) { output.textContent += ' 已完成，请刷新页面查看最新结果。'; return; }
+          if (stopping) break;
+          if (read >= 100000 || written >= 20000 || Date.now() - started >= 120000) {
+            output.textContent += ' 已达到本次预算，续跑已暂停，可再次点击立即整理。'; return;
+          }
+          await new Promise(resolve => window.setTimeout(resolve, 500));
+        }
+        output.textContent += stopping ? ' 已停止，可再次点击立即整理继续。' : ' 已达到本次请求上限，续跑已暂停，可再次点击立即整理。';
+      } catch (error) {
+        output.textContent = '整理已停止，最后请求状态可能未确认。请刷新页面检查后重试。' + (error.message ? ' ' + error.message : '');
+      } finally { running = false; start.disabled = false; stop.disabled = true; }
+    });
+  }
   const impactForm = document.getElementById('organizer-impact-form');
   if (impactForm) {
     const start = document.getElementById('organizer-impact-start');
@@ -1453,7 +1499,7 @@ function organizerRuleImpactSection(csrf: string, gate: OrganizerRuleImpactGate 
   return `<section class="panel"><h2>规则变更增量处理</h2>
     <p>状态：<strong>${status}</strong></p>${progress}
     <p class="muted">每次只执行一个有界批次，检查变更并处理本批受影响系列，不启动全量整理。批次可能仅扫描审计记录，处理后请查看状态并按需继续。待处理期间命中统计可能暂不展示。游标为记录编号。</p>
-    ${action}</section><script src="/admin/app.js" defer></script>`;
+    ${action}</section>`;
 }
 
 /** Year selection is explicit; historical mappings remain available. */
@@ -1643,7 +1689,9 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   const lastRun = data.lastRun;
   const runChanges = lastRun?.changeSummary ? (() => { try { const value = JSON.parse(String(lastRun.changeSummary)) as Record<string, unknown>; return `；本次新增系列 ${Number(value.newSeries ?? 0)}，更新系列 ${Number(value.updatedSeries ?? 0)}，新增历史记录 ${Number(value.newHistoricalRecords ?? 0)}，新增当期记录 ${Number(value.newCurrentRecords ?? 0)}，淘汰记录 ${Number(value.evictedRecords ?? 0)}，无变化跳过 ${Number(value.skippedSeries ?? 0)}`; } catch { return ''; } })() : '';
   const runSummary = lastRun ? `最近整理：${organizerStatus(lastRun.status)}，${escapeHtml(lastRun.mode ?? '')}，文章 ${Number(lastRun.articleCount ?? 0)} 篇，系列 ${Number(lastRun.seriesCount ?? 0)} 个，读取 ${Number(lastRun.rowsRead ?? 0)} 行，写入 ${Number(lastRun.rowsWritten ?? 0)} 行，耗时 ${Number(lastRun.durationMs ?? 0)}ms${runChanges}，开始 ${adminDate(lastRun.startedAt == null ? null : String(lastRun.startedAt))}` : '尚未执行整理。';
-  const runError = lastRun?.error ? `<p class="notice" role="alert">最近运行错误：${escapeHtml(lastRun.error)}</p>` : '';
+  const runError = lastRun?.error === 'article_organizer_rollover_pending'
+    ? '<p class="notice" role="status">最近整理已保存分页进度，等待继续。</p>'
+    : lastRun?.error ? `<p class="notice" role="alert">最近运行错误：${escapeHtml(lastRun.error)}</p>` : '';
   const scope = data.scopeStats;
   const summary = `<section class="panel organizer-summary"><div class="metrics">${[
     ['原始采集资料总数', scope.rawMaterials],
@@ -1660,7 +1708,16 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     ['待开奖核对系列数量', scope.pendingDrawSeriesCount ?? 0],
     ['真正待识别系列数量', scope.pendingRecognitionSeriesCount],
   ].map(([label, value]) => `<div class="metric panel"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><p class="muted">当前有效期：${escapeHtml(data.currentIssue ?? '未确认')}；评论资料不参与整理${scope.excludedCommentMaterials ? `，已排除 ${scope.excludedCommentMaterials} 条误入文章表的评论记录` : ''}。纯图片仅在栏目属性显示为图片类且正文没有有效玩法文字时排除；图文混合资料保留有效正文。</p><p class="muted">${runSummary}</p>${runError}</section>`;
-  const actions = `<section class="panel"><div class="actions"><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="targeted"><button type="submit">整理待识别系列</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="repair"><button class="secondary" type="submit">局部合并重复系列</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button type="submit">立即整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form><form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="8"><button class="secondary" type="submit">补充历史快照（8条验证批次）</button></form><form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="48"><button class="secondary" type="submit">继续补充历史快照（48条）</button></form><form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理数据？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form></div><p class="muted">“整理待识别系列”只读取待识别/冲突系列；“局部合并重复系列”只读取检测到重复归集键的系列；“立即整理”按正常增量规则运行；“重新整理”才会处理全部有效文字资料。历史快照补充只保存必要正文片段，优先使用8条小批次验证，确认成功后使用48条继续；原始文章、图片、评论和采集任务不会被修改。</p></section>`;
+  const actions = `<section class="panel"><div class="actions">
+    <form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="targeted"><button type="submit">整理待识别系列</button></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="repair"><button class="secondary" type="submit">局部合并重复系列</button></form>
+    <form id="organizer-manual-form" class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual"><button id="organizer-manual-start" type="submit">立即整理</button>
+      <button id="organizer-manual-stop" class="secondary" type="button" disabled>停止续跑</button><span id="organizer-manual-status" role="status" aria-live="polite"></span></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="8"><button class="secondary" type="submit">补充历史快照（8条验证批次）</button></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="48"><button class="secondary" type="submit">继续补充历史快照（48条）</button></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理数据？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form>
+    </div><p class="muted">“整理待识别系列”只读取待识别/冲突系列；“局部合并重复系列”只读取检测到重复归集键的系列；“立即整理”按正常增量规则运行；“重新整理”才会处理全部有效文字资料。历史快照补充只保存必要正文片段，优先使用8条小批次验证，确认成功后使用48条继续；原始文章、图片、评论和采集任务不会被修改。</p></section>`;
   let body = '';
   if (tab === 'backfill') {
     body = organizerBackfillContent(data, csrf, search);
@@ -2001,7 +2058,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
   const pageControls = tab === 'titles' ? organizerPagination(data, search, tab) : '';
   const legacyReviewAction = tab === 'rules' ? `<section class="panel"><h2>其他玩法存量核查</h2><p class="muted">仅修正有一致原文证据的旧分类，保留系列、历史记录及证据；未核验号码转换的资料不参与号码统计。</p><form class="inline-form" method="post" action="/admin/article-organizer/legacy-rule-review" onsubmit="return confirm('确认核查并修正本批符合条件的旧分类？')">${csrfField(csrf)}<input type="hidden" name="afterSeriesId" value="${Math.max(0, Number(search.get('nextCursor') ?? 0) || 0)}"><button class="secondary" type="submit">${search.has('nextCursor') ? '继续核查下一批' : '核查并修正其他玩法'}</button></form></section>` : '';
   const impactFailed = search.get('impactRun') === 'failed';
-  return `<div class="organizer-content">${notice ? `<p class="notice${impactFailed ? '' : ' success'}" role="${impactFailed ? 'alert' : 'status'}">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${legacyReviewAction}${impactSection}${body}${historicalFiveElements}${fiveActivation}${pageControls}${playPolicySection}${closurePanel}</div>`;
+  return `<div class="organizer-content">${notice ? `<p class="notice${impactFailed ? '' : ' success'}" role="${impactFailed ? 'alert' : 'status'}">${escapeHtml(notice)}</p>` : ''}<div class="article-center-nav organizer-tabs">${tabs}</div>${cacheNotice}${tab === 'overview' ? summary : ''}${actions}${statisticsNote}${annualSafetyNote}${manualYearSection}${ruleSourceSection}${legacyReviewAction}${impactSection}${body}${historicalFiveElements}${fiveActivation}${pageControls}${playPolicySection}${closurePanel}</div><script src="/admin/app.js" defer></script>`;
 }
 
 export type SafeGitHubPreflight = {

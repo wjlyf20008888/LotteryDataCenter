@@ -1,5 +1,6 @@
-import { canonicalGameplayName, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
+import { ATTRIBUTE_COMPOSITION_RULES, canonicalGameplayName, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
 import { organizerGameplayDependsOnRule } from './article-organizer-rule-recognition';
+import { organizerRuleCategory } from './organizer-rule-category';
 import { prepareD1BoundStatement } from './d1-safe-batch';
 import { assertOrganizerRuleTriggerMigration } from './organizer-rule-migration-guard';
 
@@ -28,6 +29,22 @@ export type OrganizerTextRuleMutationImpact =
 
 type Query = { sql: string; params: unknown[] };
 type Locator = OrganizerRuleImpactLocator | OrganizerTextRuleLocator;
+
+/** A changed component also affects series using its composed attributes. */
+function seriesDependsOnCategory(gameplay: string, category: string): boolean {
+  const name = canonicalGameplayName(gameplay);
+  if (organizerRuleCategory(name) === category) return true;
+  const seen = new Set<string>();
+  const depends = (attribute: string): boolean => {
+    if (seen.has(attribute)) return false;
+    seen.add(attribute);
+    if (organizerGameplayDependsOnRule(attribute, category)) return true;
+    const components = Object.prototype.hasOwnProperty.call(ATTRIBUTE_COMPOSITION_RULES, attribute)
+      ? ATTRIBUTE_COMPOSITION_RULES[attribute] : [];
+    return components.some(depends);
+  };
+  return depends(name);
+}
 const IMPACT = 'article_organizer_rule_impact';
 const IGNORED = 'article_organizer_rule_ignored';
 const GATE_ACTION = 'article_organizer_rule_gate_v1';
@@ -320,9 +337,9 @@ export async function readOrganizerRuleImpactPage(db: D1Database, limit = 25): P
   const scopes: Array<{ scopeType?: string; ruleKind?: string; categoryKey?: string }> = [...detail.before, ...detail.after];
   const known = new Set(RULE_LIBRARY_CATEGORIES.map(c => canonicalGameplayName(c.key)));
   const broad = Boolean(detail.legacyUntracked) || !scopes.length || scopes.some(s =>
-    !s || !['catalog', 'value'].includes(s.scopeType ?? '') || !s.categoryKey
+    !s || !['catalog', 'value'].includes(s.scopeType ?? '') || typeof s.categoryKey !== 'string' || !s.categoryKey
       || !known.has(canonicalGameplayName(s.categoryKey)));
-  const categories = scopes.map(s => canonicalGameplayName(s?.categoryKey ?? ''));
+  const categories = scopes.flatMap(s => typeof s?.categoryKey === 'string' ? [canonicalGameplayName(s.categoryKey)] : []);
   const scanLimit = 250;
   const page = await prepareD1BoundStatement(db, `SELECT id,series_key AS seriesKey,gameplay
     FROM article_organizer_series WHERE id>? ORDER BY id LIMIT ?`, [state.seriesCursor, scanLimit + 1])
@@ -330,7 +347,7 @@ export async function readOrganizerRuleImpactPage(db: D1Database, limit = 25): P
   const series = page.results ?? [];
   const consumed = series.slice(0, scanLimit);
   const matches = consumed.filter(s => broad || ['待识别', '其他'].includes(s.gameplay)
-    || categories.some(category => organizerGameplayDependsOnRule(s.gameplay, category)));
+    || categories.some(category => seriesDependsOnCategory(s.gameplay, category)));
   const affected = matches.slice(0, limit);
   // Never advance past an affected series that was not included in this batch.
   const hasUnprocessedMatches = matches.length > limit;

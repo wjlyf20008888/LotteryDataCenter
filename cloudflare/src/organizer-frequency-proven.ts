@@ -186,6 +186,13 @@ export async function readOrganizerProvenFrequency(
       || (resolutionYear !== undefined && resolutionYear !== confirmedYear)
       || (issue !== controlIssue && !header.years.has(confirmedYear) && resolutionYear !== confirmedYear)) continue;
     if (issue === controlIssue && epoch !== controlEpoch && !header.years.has(confirmedYear)) continue;
+    const hasEvidence = row.evidenceId != null && (row.evidenceYear == null || Number(row.evidenceYear) === confirmedYear);
+    // A task and article alone do not establish an alternative epoch for a
+    // record. Only a matching snapshot can make another epoch ambiguous.
+    if (!hasEvidence && epoch !== controlEpoch) continue;
+    // An unproven prediction must not introduce a second issue key into the
+    // frequency builder. Keep explicit conflicts so their series stays blocked.
+    if (!hasEvidence && row.mark !== 'conflict') continue;
     const candidate = candidates.get(issue) ?? { epochs: new Set<number>(), records: new Map<number, CurrentFrequencyRecord>() };
     candidate.epochs.add(epoch);
     candidates.set(issue, candidate);
@@ -193,7 +200,7 @@ export async function readOrganizerProvenFrequency(
     const id = Number(row.recordId);
     let record = candidate.records.get(id);
     if (!record) { record = materialize(row); candidate.records.set(id, record); }
-    const evidence = row.evidenceYear == null || Number(row.evidenceYear) === confirmedYear ? evidenceFrom(row) : undefined;
+    const evidence = hasEvidence ? evidenceFrom(row) : undefined;
     if (evidence && !record.evidence.some(item => item.id === evidence.id)) {
       (record.evidence as CurrentFrequencyEvidence[]).push(evidence);
     }

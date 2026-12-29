@@ -787,8 +787,21 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       if (path === '/admin/article-organizer/run') {
         const requestedMode = form.get('mode');
         const mode = requestedMode === 'reprocess' || requestedMode === 'targeted' || requestedMode === 'repair' ? requestedMode : 'manual';
-        const result = await organizeArticles(env, mode);
-        const params = new URLSearchParams({ tab: 'overview', run: result.completed ? 'completed' : 'failed' });
+        const wantsJson = requestedMode === 'manual' && request.headers.get('accept')?.includes('application/json');
+        let result: Awaited<ReturnType<typeof organizeArticles>>;
+        try {
+          result = await organizeArticles(env, mode);
+        } catch (error) {
+          if (!wantsJson) throw error;
+          console.error('organizer_manual_run_failed', error instanceof Error ? error.name : 'unknown');
+          return jsonResponse({ completed: false, pending: false, error: '文章整理请求失败，请刷新状态后重试。' }, 503,
+            { 'cache-control': 'private, no-store' });
+        }
+        const pending = mode === 'manual' && result.pending === true && result.error === 'article_organizer_rollover_pending';
+        if (wantsJson) {
+          return jsonResponse(result, result.completed || pending ? 200 : 503, { 'cache-control': 'private, no-store' });
+        }
+        const params = new URLSearchParams({ tab: 'overview', run: result.completed ? 'completed' : pending ? 'pending' : 'failed' });
         if (result.error) params.set('error', result.error);
         return redirect(`/admin/article-organizer?${params.toString()}`);
       }
@@ -1156,6 +1169,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         : url.searchParams.get('automaticSaved') === '1' ? '自动整理设置已保存。'
         : url.searchParams.get('rule') === 'saved' ? '整理规则已保存，下次整理时生效。'
         : url.searchParams.get('run') === 'completed' ? '文章整理已完成。'
+        : url.searchParams.get('run') === 'pending' ? '文章整理已保存本批进度，仍有待续跑内容。请点击立即整理继续。'
         : url.searchParams.get('run') === 'failed' ? `文章整理失败：${url.searchParams.get('error') ?? '未知错误'}`
         : url.searchParams.get('snapshotBackfill') === '1' ? `快照补充${url.searchParams.get('status') === 'completed' ? '已完成' : url.searchParams.get('status') === 'failed' ? '失败' : '已保存断点'}：累计尝试 ${Number(url.searchParams.get('attempted') ?? 0)} 条，新增 ${Number(url.searchParams.get('inserted') ?? 0)} 条，${url.searchParams.get('hasMore') === '1' ? '仍有后续批次' : '没有后续批次'}；D1读取 ${Number(url.searchParams.get('rowsRead') ?? 0)} 行，写入 ${Number(url.searchParams.get('rowsWritten') ?? 0)} 行${url.searchParams.get('error') ? `；错误：${url.searchParams.get('error')}` : ''}` : '';
       content = articleOrganizerContent(data, csrf, url.searchParams.get('tab') ?? 'overview', notice, url.searchParams, fiveValues, impactGate);

@@ -77,6 +77,25 @@ function eventDetails(sql: DatabaseSync) {
 }
 
 describe('durable organizer rule impacts', () => {
+  it.each([
+    ['波色', ['wave', 'half', 'quarter', 'wave-size']],
+    ['单双', ['half', 'quarter', 'size-parity', 'parity', 'late', 'segment']],
+    ['大小', ['quarter', 'wave-size', 'size-parity', 'size']],
+    ['其他', ['front', 'zodiac-numbers']],
+  ])('includes series depending on %s', async (category, expected) => {
+    const f = fixture();
+    try {
+      f.sql.exec(`INSERT INTO article_organizer_series VALUES
+        (10,'wave',1,'波色','波色'),(11,'half',1,'半波','半波'),(12,'quarter',1,'半半波','半半波'),
+        (13,'wave-size',1,'波色大小','波色大小'),(14,'size-parity',1,'大小单双','大小单双'),
+        (15,'parity',1,'单双','单双'),(16,'size',1,'大小','大小'),(17,'zodiac-numbers',1,'生肖号码组合','生肖号码组合')`);
+      f.sql.prepare('UPDATE article_organizer_rule_catalog SET category_key=? WHERE id=3').run(category);
+      await mutateOrganizerRuleWithImpact(f.db, f.db.prepare('UPDATE article_organizer_rule_catalog SET is_enabled=0 WHERE id=3'),
+        { operation: 'update', before: { kind: 'catalog_id', id: 3 }, after: { kind: 'catalog_id', id: 3 } }, 'admin');
+      expect((await drain(f.db)).flatMap(page => page.seriesKeys).sort()).toEqual([...expected].sort());
+    } finally { f.close(); }
+  });
+
   it('captures old and new scope in a local D1 batch without touching history', async () => {
     const platform = await getPlatformProxy({ configPath: fileURLToPath(new URL('../wrangler.admin-local.toml', import.meta.url)), persist: false, remoteBindings: false });
     const db = platform.env.DB as D1Database;

@@ -361,15 +361,18 @@ export type RuleValidityScope = Pick<RuleCatalogEntry,
 function appliesToContext(entry: RuleValidityScope, context: RuleEvaluationContext): RuleApplicability {
   // These definitions vary by source. An unscoped row cannot establish one.
   if (['前后肖', '号码段'].includes(entry.categoryKey) && !entry.sourceKey?.trim()) return 'no';
-  if (entry.sourceKey != null && (!entry.sourceKey.trim() || entry.sourceKey !== context.sourceKey)) return 'no';
+  let unknown = false;
+  if (entry.sourceKey != null) {
+    if (!entry.sourceKey.trim() || !context.sourceKey?.trim()) unknown = true;
+    else if (entry.sourceKey !== context.sourceKey) return 'no';
+  }
   const issue = context.issueNo ?? context.issue;
   const date = context.effectiveDate ?? context.date;
-  let unknown = false;
   const from = entry.effectiveIssueFrom;
   const to = entry.effectiveIssueTo;
   if (from != null || to != null) {
     if ((from != null && (!Number.isSafeInteger(from) || from < 1)) || (to != null && (!Number.isSafeInteger(to) || to < 1)) || (from != null && to != null && from > to)) return 'unknown';
-    if (!Number.isSafeInteger(issue) || Number(issue) < 1) unknown = true;
+    if (!Number.isSafeInteger(issue) || Number(issue) < 1 || Number(issue) > 9999) unknown = true;
     else if ((from != null && Number(issue) < from) || (to != null && Number(issue) > to)) return 'no';
   }
   const dateFrom = entry.effectiveDateFrom;
@@ -408,7 +411,7 @@ function valueLookup(entries: readonly RuleCatalogEntry[], context: RuleEvaluati
     const applicability = evaluateOrganizerRuleValidity(entry, entry.effectiveYear, context);
     if (applicability === 'no') continue;
     if (applicability === 'unknown') { map.set(key, null); continue; }
-    const value = entry.name.trim();
+    const value = normalizeAttributeValue(entry.categoryKey, entry.name);
     // Conflicting verified values are ambiguous, independent of input order.
     if (!map.has(key)) map.set(key, value);
     else if (map.get(key) !== value) map.set(key, null);
@@ -619,8 +622,6 @@ function verificationEntries(entries: readonly RuleCatalogEntry[], year: number 
     && (date == null || (validDate(date) && Number(date.slice(0, 4)) === year));
   return entries.map(entry => entry.number == null
     || validIdentity && entry.categoryKey === '五行' && entry.effectiveYear === year
-      && entry.sourceKey == null && entry.effectiveIssueFrom == null && entry.effectiveIssueTo == null
-      && entry.effectiveDateFrom == null && entry.effectiveDateTo == null
       && entry.version?.startsWith('manual-') && entry.sourceReference.startsWith('管理员选择 ')
     || validIdentity && entry.version?.trim() && (entry.effectiveIssueFrom != null || entry.effectiveDateFrom != null)
     ? entry : { ...entry, verificationStatus: 'pending_review' as const });

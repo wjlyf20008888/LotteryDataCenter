@@ -202,15 +202,19 @@ export async function readAdminSeriesPage(env: Database, search: URLSearchParams
   const statsFilter = ['hits', 'misses', 'gaps', 'hitRateMin', 'hitRateMax'].some(key => Boolean(search.get(key)));
   const ruleReady = organizerRuleImpactReadySql();
   if (statsFilter) where.push(ruleReady);
+  // The displayed verification counts are defined only for recognized series.
+  // Filtering must use the same population and record marks as the display.
+  if (['hits', 'misses', 'hitRateMin', 'hitRateMax'].some(key => Boolean(search.get(key)))) {
+    where.push("s.recognition_status='recognized'");
+  }
   const stats = `SELECT series_id,
-    SUM(CASE WHEN verification_status='verified_hit' THEN 1 ELSE 0 END) AS hits,
-    SUM(CASE WHEN verification_status='verified_miss' THEN 1 ELSE 0 END) AS misses,
-    SUM(CASE WHEN mark='missing' THEN 1 ELSE 0 END) AS gaps
+    SUM(CASE WHEN mark='observed' AND verification_status='verified_hit' THEN 1 ELSE 0 END) AS hits,
+    SUM(CASE WHEN mark='observed' AND verification_status='verified_miss' THEN 1 ELSE 0 END) AS misses
     FROM article_organizer_records GROUP BY series_id`;
   const statJoin = statsFilter ? "LEFT JOIN stats rs ON rs.series_id=s.id AND s.recognition_status<>'conflict'" : '';
   for (const [key, expr, op] of [
     ['hits', 'COALESCE(rs.hits,0)', '='], ['misses', 'COALESCE(rs.misses,0)', '='],
-    ['gaps', 'COALESCE(rs.gaps,0)', '='],
+    ['gaps', 's.gap_count', '='],
     ['hitRateMin', '100.0*rs.hits/NULLIF(rs.hits+rs.misses,0)', '>='],
     ['hitRateMax', '100.0*rs.hits/NULLIF(rs.hits+rs.misses,0)', '<='],
   ] as const) {
@@ -226,8 +230,8 @@ export async function readAdminSeriesPage(env: Database, search: URLSearchParams
     page AS MATERIALIZED (SELECT s.id FROM article_organizer_series s ${statJoin}
       WHERE ${where.join(' AND ')} ORDER BY s.is_ready DESC,s.updated_at DESC,s.id DESC LIMIT ? OFFSET ?)
     SELECT ${seriesColumns},
-      CASE WHEN ${ruleReady} AND s.recognition_status='recognized' THEN (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND r.verification_status='verified_hit') END AS hitCount,
-      CASE WHEN ${ruleReady} AND s.recognition_status='recognized' THEN (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND r.verification_status='verified_miss') END AS missCount,
+      CASE WHEN ${ruleReady} AND s.recognition_status='recognized' THEN (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND r.mark='observed' AND r.verification_status='verified_hit') END AS hitCount,
+      CASE WHEN ${ruleReady} AND s.recognition_status='recognized' THEN (SELECT COUNT(*) FROM article_organizer_records r WHERE r.series_id=s.id AND r.mark='observed' AND r.verification_status='verified_miss') END AS missCount,
       s.gap_count AS historyGapCount
     FROM page p CROSS JOIN article_organizer_series s ON s.id=p.id ${seriesJoins}
     ORDER BY s.is_ready DESC,s.updated_at DESC,s.id DESC`;
@@ -243,7 +247,7 @@ export async function readAdminRecordPage(env: Database, search: URLSearchParams
   const where = [adminSeriesVisibility(hasClosure)];
   const ruleReady = organizerRuleImpactReadySql();
   const statusSql = `CASE WHEN r.verification_status IN ('verified_hit','verified_miss')
-    AND (NOT (${ruleReady}) OR s.recognition_status<>'recognized') THEN 'unverified' ELSE r.verification_status END`;
+    AND (r.mark<>'observed' OR NOT (${ruleReady}) OR s.recognition_status<>'recognized') THEN 'unverified' ELSE r.verification_status END`;
   const binds: unknown[] = [];
   seriesFilters(search, where, binds);
   if (tab === 'history' || tab === 'backfill') where.push("r.mark<>'prediction' AND r.verification_status<>'not_applicable'");
@@ -314,6 +318,8 @@ export async function readAdminEvidencePage(env: Database, search: URLSearchPara
   const order = search.get('recordId') ? 'e.captured_at DESC,e.id DESC' : 'e.id DESC';
   const result = await env.DB.prepare(`WITH page AS MATERIALIZED (
       SELECT e.id FROM article_organizer_evidence_snapshots e JOIN article_organizer_records r ON r.id=e.record_id
+        AND r.issue_no=e.issue_no AND r.issue_key=e.issue_key
+        AND (r.issue_year IS NULL OR e.issue_year IS NULL OR r.issue_year=e.issue_year)
         JOIN article_organizer_series s ON s.id=r.series_id
       WHERE ${where.join(' AND ')} ORDER BY ${order} LIMIT ? OFFSET ?)
     SELECT e.id,e.record_id AS recordId,e.article_id AS articleId,

@@ -264,6 +264,54 @@ describe('rule mutation failure protection', () => {
 });
 
 describe('manual five-element activation', () => {
+  it('rejects an unconfirmed mapping that differs from the historical table', async () => {
+    const f = fixture(250);
+    try {
+      await importFive(f);
+      const original = getHistoricalNaYinCandidate(2026).rows[0].element;
+      const replacement = original === '金' ? '木' : '金';
+      f.raw.prepare('UPDATE article_organizer_rule_values SET value=? WHERE rule_id=? AND effective_year=2026 AND number=1')
+        .run(replacement, f.catalogId('builtin.五行'));
+      const before = f.raw.prepare('SELECT * FROM article_organizer_rule_values ORDER BY id').all();
+      const audit = f.raw.prepare('SELECT * FROM audit_logs ORDER BY id').all();
+      await expect(enableOrganizerFiveElementsForYear(f.env, { year: 2026, actor: 'admin-test' })).rejects.toThrow('逐条核验');
+      expect(f.raw.prepare('SELECT * FROM article_organizer_rule_values ORDER BY id').all()).toEqual(before);
+      expect(f.raw.prepare('SELECT * FROM audit_logs ORDER BY id').all()).toEqual(audit);
+    } finally { f.close(); }
+  });
+
+  it.each([false, true])('enables a confirmed manual mapping while preserving its scope (scoped=%s)', async scoped => {
+    const f = fixture();
+    try {
+      await importFive(f);
+      const ruleId = f.catalogId('builtin.五行');
+      f.raw.prepare(`UPDATE article_organizer_rule_values SET verification_status='verified',source_reference='人工原表',
+        source_key=?,effective_issue_from=?,effective_issue_to=? WHERE rule_id=? AND effective_year=2026`)
+        .run(scoped ? 'fixture-a' : null, scoped ? 10 : null, scoped ? 20 : null, ruleId);
+      const first = f.raw.prepare('SELECT id,value FROM article_organizer_rule_values WHERE rule_id=? AND effective_year=2026 AND number=1')
+        .get(ruleId)!;
+      const value = first.value === '金' ? '木' : '金';
+      await upsertOrganizerRuleValue(f.env, { id: Number(first.id), ruleId, year: 2026, number: 1, value,
+        verificationStatus: 'verified', sourceReference: '人工核对原表', notes: '',
+        sourceKey: scoped ? 'fixture-a' : undefined, issueFrom: scoped ? 10 : undefined, issueTo: scoped ? 20 : undefined });
+      const before = await readHistoricalFiveElementsValues(f.env, 2026);
+      await enableOrganizerFiveElementsForYear(f.env, { year: 2026, actor: 'admin-test' });
+      const after = await readHistoricalFiveElementsValues(f.env, 2026);
+      expect(after.map(r => [r.value, r.sourceKey, r.issueFrom, r.issueTo, r.dateFrom, r.dateTo]))
+        .toEqual(before.map(r => [r.value, r.sourceKey, r.issueFrom, r.issueTo, r.dateFrom, r.dateTo]));
+      expect(after[0].sourceReference).toContain('人工核对原表');
+      expect(after.every(r => r.verificationStatus === 'verified')).toBe(true);
+      const catalog = await readOrganizerRuleCatalog(f.env, 2026, scoped ? 'fixture-a' : undefined);
+      const context = scoped ? { sourceKey: 'fixture-a', issue: 10 } : {};
+      const rows = buildVerificationAttributeRows(catalog.entries, 2026, context);
+      expect(rows.map(r => r.values.五行)).toEqual(after.map(r => r.value));
+      if (scoped) expect(buildVerificationAttributeRows(catalog.entries, 2026, { sourceKey: 'other', issue: 10 })
+        .every(r => r.statuses.五行 === 'pending_review')).toBe(true);
+      const version = f.raw.prepare("SELECT snapshot_json FROM article_organizer_rule_versions WHERE change_reason='管理员选择五行年度' ORDER BY id DESC LIMIT 1").get();
+      expect(JSON.parse(String(version?.snapshot_json)).sourceReference).toContain('人工依据');
+    } finally { f.close(); }
+  });
+
   it('enables a selected year without source or issue input and preserves earlier years', async () => {
     const f = fixture(250);
     try {

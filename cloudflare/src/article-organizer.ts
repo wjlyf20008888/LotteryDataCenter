@@ -148,6 +148,7 @@ export interface OrganizerRunResult {
   articleCount: number;
   seriesCount: number;
   completed: boolean;
+  pending?: boolean;
   error?: string;
   changeSummary?: Record<string, number>;
   rowsRead?: number;
@@ -782,6 +783,14 @@ function stableSeriesBaseKey(seriesKey: string): string {
   return gameplaySeparator < 0 ? seriesKey : seriesKey.slice(0, gameplaySeparator);
 }
 
+// Input checkpoints use the title and author key, before gameplay and an
+// optional independently proved segment are appended.
+function organizerCheckpointKey(seriesKey: string): string {
+  const base = stableSeriesBaseKey(seriesKey);
+  const segment = base.lastIndexOf('|label:');
+  return segment < 0 ? base : base.slice(0, segment);
+}
+
 const STRUCTURAL_CONFLICT = '同一系列存在不同结构细分玩法，需人工核对';
 
 // Only compare structural forms. Zodiac names, numbers and attribute values
@@ -866,6 +875,8 @@ export interface OrganizerRuleContext {
   windowPredecessor?: WindowControlPredecessor;
   /** Required when passing legacy prebuilt attributes to the organizer. */
   attributeYear?: number;
+  /** Materialized segment keys provide identity when a later article has one label. */
+  knownSeriesKeys?: readonly string[];
 }
 
 function completeOrganizerAttributes(rows: readonly NumberAttributeRow[]): NumberAttributeRow[] {
@@ -925,6 +936,17 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
       candidates.push({ ...identity, article, prediction, classification, seriesKey: segmentSeriesKey(article, normalizedTitle, classification, prediction), articleIds: [article.id] });
 
     }
+  }
+  // A later issue may publish only one of the independently paired labels.
+  // Reuse its proved segment identity rather than creating an unsegmented series.
+  const knownKeys = new Set([...(ruleContext.knownSeriesKeys ?? []), ...candidates.map((c) => c.seriesKey)]);
+  for (const candidate of candidates) {
+    if (candidate.prediction.explicitSegment || candidate.prediction.conflictReason
+      || /[\/／|｜]/u.test(candidate.prediction.label) || !predictionLabelLikely(candidate.prediction.label)) continue;
+    const base = stableGroupKey(candidate.article, normalizeOrganizerTitle(candidate.article.title, rules));
+    const label = predictionSegmentLabel(candidate.prediction.label);
+    const segmented = `${base}|label:${label}|${flat(canonicalGameplayName(candidate.classification.gameplay))}|${candidate.classification.direction}`;
+    if (label && knownKeys.has(segmented)) candidate.seriesKey = segmented;
   }
   const groups = new Map<string, ClassifiedArticlePrediction[]>();
   for (const candidate of candidates) groups.set(candidate.seriesKey, [...(groups.get(candidate.seriesKey) ?? []), candidate]);
@@ -1377,8 +1399,6 @@ async function readArticles(env: Pick<Env, 'DB'>, currentIssue: number, selectio
       matched AS (
         SELECT w.scope,x.article_id,x.issue_no,x.issue_year FROM wanted w CROSS JOIN article_organizer_inputs x
           WHERE x.series_key=w.scope
-        UNION ALL SELECT w.scope,x.article_id,x.issue_no,x.issue_year FROM wanted w CROSS JOIN article_organizer_inputs x
-          WHERE x.series_key>=w.scope || '|' AND x.series_key<w.scope || '}'
       ), anchors AS (
         SELECT scope,CASE WHEN count(DISTINCT CASE WHEN issue_no=? THEN issue_year END)=1
           THEN max(CASE WHEN issue_no=? THEN issue_year END) END AS year FROM matched GROUP BY scope
@@ -1609,6 +1629,7 @@ type OrganizerChangeState = {
   articleIds: number[];
   seriesKeys: string[];
   deletedArticleIds: number[];
+  deletedKeys?: Array<{ id: number; key: string | null }>;
   rulesChanged: boolean;
   rolloverSeriesKeys?: string[];
   algorithmRepair?: boolean;
@@ -1632,7 +1653,8 @@ async function readOrganizerChangeState(env: Pick<Env, 'DB'>, currentIssue: numb
   const rolloverSeriesKeys = [...new Set((rows.results ?? []).filter(r => r.deleted === 2).map(r => r.previousSeriesKey).filter((v): v is string => Boolean(v)))];
   const rulesChanged = Number(state?.rulesChanged ?? 0) === 1;
   const known = Number(state?.hasCheckpoints ?? 0) === 1 && Number(state?.unmappedEligible ?? 0) === 0;
-  return { known, changed: articleIds.length + deletedArticleIds.length + (rulesChanged ? 1 : 0), articleIds, seriesKeys, deletedArticleIds, rulesChanged, rolloverSeriesKeys };
+  const deletedKeys = (rows.results ?? []).filter(r => r.deleted === 1).map(r => ({ id: Number(r.articleId), key: r.previousSeriesKey }));
+  return { known, changed: articleIds.length + deletedArticleIds.length + (rulesChanged ? 1 : 0), articleIds, seriesKeys, deletedArticleIds, deletedKeys, rulesChanged, rolloverSeriesKeys };
 }
 
 type OrganizerVersionGuard = { id: number; seriesKey: string; updatedAt: string };
@@ -1742,6 +1764,14 @@ async function readRowsBySeriesKeys<T>(db: Env['DB'], queryPrefix: string, value
   return rows;
 }
 
+async function readKnownOrganizerKeys(db: Env['DB'], keys: readonly string[]): Promise<string[]> {
+  if (!keys.length) return [];
+  const closure = await hasOrganizerClosureView(db);
+  const rows = await readRowsBySeriesKeys<{ seriesKey: string }>(db,
+    'SELECT series_key AS seriesKey FROM article_organizer_series s', keys, visibleOrganizerSeries('s', closure));
+  return rows.map((row) => String(row.seriesKey));
+}
+
 function isD1Overloaded(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /D1(?:_ERROR)?:?\s*D1 DB is overloaded|Too many resources consumed within a 10 second window/i.test(message);
@@ -1801,10 +1831,17 @@ type OrganizerPersistMode = {
   versionGuards?: readonly OrganizerVersionGuard[];
   ruleGate?: OrganizerRuleImpactGate | null;
   ruleImpactPage?: OrganizerRuleImpactPage;
+  rolloverPage?: { fromRunId: string; cursor: string };
+  rolloverFinalFromRunId?: string;
+  targetedOperation?: 'targeted' | 'repair';
 };
 
 
 class OrganizerCommitUncertainError extends Error {}
+
+// Snapshot backfills only append evidence snapshots. Their resumable running
+// rows must not hold the organizer writer lock between requests.
+const ORGANIZER_WRITER_RUNNING = "status='running' AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'snapshot_backfill'";
 
 // Plan every mutation before issuing a write. D1 executes one batch as a
 // transaction. Splitting this plan into batches would expose partial results.
@@ -2025,7 +2062,7 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   plan.statements.push(prepareOrganizerRuleImpactFence(env.DB, mode.ruleGate ?? null, runId, now));
   // The invalid status deliberately violates the existing CHECK if this run
   // has been fenced or removed. The guard and all writes share the transaction.
-  plan.add("INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE NOT EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id=? AND status='running') OR EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id<>? AND status='running')", [runId, currentIssue, now, runId, runId]);
+  plan.add("INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at) SELECT ?,'manual','invalid',?,? WHERE NOT EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id=? AND status='running') OR EXISTS (SELECT 1 FROM article_organizer_runs WHERE run_id<>? AND " + ORGANIZER_WRITER_RUNNING + ')', [runId, currentIssue, now, runId, runId]);
   if (closure) {
     const guards = routing.guards.map((row) => [...row, runId]);
     const routeMatch = `FROM article_organizer_series d JOIN (${routing.closureSql ?? durableOrganizerClosureSql()}) h
@@ -2745,25 +2782,33 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
   }
 
   const checkpointFields = ['article_id','source_id','column_id','issue_no','content_hash','series_key','is_comment','is_pure_image','is_eligible','updated_checkpoint_at','issue_key','issue_epoch','issue_year'];
+  const candidateById = new Map(candidates.map(a => [a.id, a]));
   const checkpoints = buildOrganizerInputCheckpoints(candidates, active, rules)
     .filter((row) => !row.isEligible || coveredArticles.has(row.articleId))
-    .map((row) => [row.articleId,row.sourceId,row.columnId,row.issueNo,row.contentHash,row.seriesKey,row.isComment,row.isPureImage,row.isEligible,now,row.issueKey,row.issueEpoch ?? null,row.issueYear ?? null,runId])
+    .map((row) => {
+      const updated = candidateById.get(row.articleId)?.updatedAt ?? '';
+      return [row.articleId,row.sourceId,row.columnId,row.issueNo,row.contentHash,row.seriesKey,row.isComment,row.isPureImage,row.isEligible,
+        updated > now ? updated : now,row.issueKey,row.issueEpoch ?? null,row.issueYear ?? null,runId,updated];
+    })
     .filter((row) => {
       const old = inputRows.get(Number(row[0]));
-      return !old || checkpointFields.some((field, index) => index !== 9 && old[field] !== row[index]);
+      return !old || String(old.updated_checkpoint_at ?? '') < String(row[14])
+        || checkpointFields.some((field, index) => index !== 9 && old[field] !== row[index]);
     });
   // A changed or removed raw article must be read again before its checkpoint
   // can advance. The invalid status aborts the whole transaction.
   plan.rows(checkpoints, "UPDATE article_organizer_runs SET status='invalid' WHERE run_id IN (SELECT " + jsonField(13)
     + ' FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=' + jsonField(0)
     + " AND a.is_deleted=0 AND a.source_id=" + jsonField(1) + ' AND (a.source_column_id IS NULL OR a.source_column_id='
-    + jsonField(2) + ") AND COALESCE(a.content_hash,'')=" + jsonField(4) + '))');
+    + jsonField(2) + ") AND COALESCE(a.content_hash,'')=" + jsonField(4)
+    + " AND COALESCE(a.updated_at,'')=" + jsonField(14) + '))');
   const checkpointColumns = ['article_id','source_id','column_id','issue_no','content_hash','series_key','is_comment','is_pure_image','is_eligible','updated_checkpoint_at','issue_key','issue_epoch','issue_year'];
   const checkpointUpdate = checkpointColumns.slice(1).map((column) => column + '=excluded.' + column).join(',');
   const checkpointChanged = checkpointColumns.slice(1).filter((column) => column !== 'updated_checkpoint_at')
     .map((column) => 'article_organizer_inputs.' + column + ' IS NOT excluded.' + column).join(' OR ');
   plan.rows(checkpoints, 'INSERT INTO article_organizer_inputs(' + checkpointColumns.join(',') + ') SELECT ' + jsonFields(0,13)
-    + ' FROM json_each(?) j WHERE 1 ON CONFLICT(article_id) DO UPDATE SET ' + checkpointUpdate + ' WHERE ' + checkpointChanged);
+    + ' FROM json_each(?) j WHERE 1 ON CONFLICT(article_id) DO UPDATE SET ' + checkpointUpdate + ' WHERE ' + checkpointChanged
+    + ' OR article_organizer_inputs.updated_checkpoint_at < excluded.updated_checkpoint_at');
   if (mode.full) {
     plan.add('DELETE FROM article_organizer_inputs WHERE NOT EXISTS (SELECT 1 FROM articles a WHERE a.id=article_organizer_inputs.article_id AND a.is_deleted=0)');
   } else {
@@ -2800,9 +2845,32 @@ async function persistResultsWithRecovery(env: Pick<Env, 'DB'>, runId: string, r
     COALESCE((SELECT series_count FROM article_organizer_scope WHERE id=1),0) AS seriesCount` : ORGANIZER_PERSISTED_SCOPE_SQL);
   if (mode.ruleImpactPage) plan.statements.push(...prepareOrganizerRuleImpactProgress(env.DB, mode.ruleImpactPage, runId, now));
 
-  plan.add("UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=(SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),series_count=(SELECT series_count FROM article_organizer_scope WHERE id=1),finished_at=?,error=NULL,change_summary_json=? WHERE run_id=? AND status='running'",
-    [currentIssue,now,JSON.stringify({ ...summary, ...(mode.ruleImpactPage ? { operation: 'rule_impact',
-      processedSeries: mode.ruleImpactPage.seriesIds.length, impactScan: 0 } : {}), _issueIdentity: runIdentity }),runId]);
+  const runSummary = JSON.stringify({ ...summary, ...(mode.ruleImpactPage ? { operation: 'rule_impact',
+      processedSeries: mode.ruleImpactPage.seriesIds.length, impactScan: 0 } : {}),
+      ...(mode.targetedOperation ? { operation: mode.targetedOperation } : mode.rolloverPage ? { operation: 'roll_window_page', _rollover: { ...mode.rolloverPage, target: runIdentity } }
+        : { _issueIdentity: runIdentity }) });
+  const completeRunSql = "UPDATE article_organizer_runs SET status='completed',current_issue=?,article_count=(SELECT valid_text_materials FROM article_organizer_scope WHERE id=1),series_count=(SELECT series_count FROM article_organizer_scope WHERE id=1),finished_at=?,error=NULL,change_summary_json=";
+  if (mode.rolloverFinalFromRunId) {
+    // Sum committed pages inside the final transaction. Only pages for this
+    // baseline and exact target belong to this rollover. The final row keeps
+    // _issueIdentity and is never included in the page sum.
+    const fields = ['newSeries','updatedSeries','newHistoricalRecords','newCurrentRecords',
+      'becameComplete','stillIncomplete','evictedRecords','skippedSeries','failedSeries'] as const;
+    const safeSummary = "CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END";
+    const totals = fields.map(field => `COALESCE(SUM(CAST(json_extract(${safeSummary},'$.${field}') AS INTEGER)),0) AS ${field}`).join(',');
+    const pairs = fields.map(field => `'$.${field}',? + totals.${field}`).join(',');
+    plan.add(`WITH totals AS (SELECT ${totals} FROM article_organizer_runs
+      WHERE status='completed' AND json_extract(${safeSummary},'$.operation')='roll_window_page'
+        AND json_extract(${safeSummary},'$._rollover.fromRunId')=?
+        AND json_extract(${safeSummary},'$._rollover.target.issueNo')=?
+        AND json_extract(${safeSummary},'$._rollover.target.issueEpoch')=?
+        AND json_extract(${safeSummary},'$._rollover.target.openTime')=?)
+      ${completeRunSql}json_set(?,${pairs}) FROM totals WHERE run_id=? AND status='running'`,
+      [mode.rolloverFinalFromRunId,currentIssue,runIdentity.issueEpoch,runIdentity.openTime,
+        currentIssue,now,runSummary,...fields.map(field => summary[field] ?? 0),runId]);
+  } else {
+    plan.add(completeRunSql + "? WHERE run_id=? AND status='running'", [currentIssue,now,runSummary,runId]);
+  }
   plan.checkSize();
 
   try {
@@ -2962,10 +3030,10 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       WHERE status='running' AND error='atomic_pending_v1' AND julianday(started_at)<=julianday('now','-1 day')`).bind(startedAt),
     env.DB.prepare(`INSERT INTO article_organizer_runs(run_id,mode,status,current_issue,started_at,error)
       SELECT ?,?,'running',?,?,'atomic_pending_v1' WHERE NOT EXISTS
-      (SELECT 1 FROM article_organizer_runs WHERE status='running')`).bind(runId,persistedMode,currentIssue,startedAt),
+      (SELECT 1 FROM article_organizer_runs WHERE ${ORGANIZER_WRITER_RUNNING})`).bind(runId,persistedMode,currentIssue,startedAt),
   ]);
   if (!Number(admission.meta.changes ?? 0)) {
-    const legacy = await env.DB.prepare("SELECT 1 FROM article_organizer_runs WHERE status='running' AND (error IS NULL OR error<>'atomic_pending_v1') LIMIT 1").first();
+    const legacy = await env.DB.prepare("SELECT 1 FROM article_organizer_runs WHERE " + ORGANIZER_WRITER_RUNNING + " AND (error IS NULL OR error<>'atomic_pending_v1') LIMIT 1").first();
     return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: false,
       error: legacy ? 'article_organizer_legacy_writer_unverified' : 'article_organizer_already_running' };
   }
@@ -2989,10 +3057,12 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       return { runId, currentIssue, articleCount: 0, seriesCount: 0, completed: true };
     };
     if (impactPage && (impactPage.kind !== 'series' || !impactPage.seriesKeys.length)) return finishImpactPage();
-    const previous = await env.DB.prepare(`SELECT current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,finished_at AS finishedAt,started_at AS startedAt,change_summary_json AS summary FROM article_organizer_runs WHERE status='completed'
+    const previous = await env.DB.prepare(`SELECT run_id AS runId,current_issue AS currentIssue,article_count AS articleCount,series_count AS seriesCount,finished_at AS finishedAt,started_at AS startedAt,change_summary_json AS summary FROM article_organizer_runs WHERE status='completed'
       AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'snapshot_backfill'
       AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'rule_impact'
-      ORDER BY finished_at DESC, started_at DESC, rowid DESC LIMIT 1`).first<{ currentIssue: number; articleCount: number; seriesCount: number; finishedAt: string | null; startedAt: string | null; summary: string | null }>();
+      AND (CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END) IS NOT 'roll_window_page'
+      AND COALESCE((CASE WHEN json_valid(change_summary_json) THEN json_extract(change_summary_json,'$.operation') END),'') NOT IN ('targeted','repair')
+      ORDER BY finished_at DESC, started_at DESC, rowid DESC LIMIT 1`).first<{ runId: string; currentIssue: number; articleCount: number; seriesCount: number; finishedAt: string | null; startedAt: string | null; summary: string | null }>();
     let transition: 'same' | 'forward' | 'regressed' | 'unproven' = 'same';
     if (previous) {
       let recorded: OrganizerRunIssueIdentity | undefined;
@@ -3064,7 +3134,8 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       const draws = await readDraws(env, currentIssue);
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
       stage = 'organize_rule_impact';
-      const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext)
+      const knownSeriesKeys = await readKnownOrganizerKeys(env.DB, impactPage.seriesKeys);
+      const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], { ...organizerContext, knownSeriesKeys })
         .filter(result => impactPage.seriesKeys.some(key => result.seriesKey === key || result.seriesKey.startsWith(key + '|')));
       if (results.length > 20) throw new Error('organizer_rule_impact_result_limit');
       stage = 'persist_rule_impact';
@@ -3080,11 +3151,13 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       const draws = await readDraws(env, currentIssue);
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
       stage = `organize_${targetStage}`;
+      const knownSeriesKeys = await readKnownOrganizerKeys(env.DB, affectedSeriesKeys);
       const results = affectedSeriesKeys.length
-        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext)
+        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], { ...organizerContext, knownSeriesKeys })
         : [];
       stage = `persist_${targetStage}`;
-      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys, ruleGate }, runIdentity);
+      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules,
+        { full: false, affectedSeriesKeys, ruleGate, targetedOperation: targetStage === 'targeted' ? 'targeted' : 'repair' }, runIdentity);
       return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
     };
     if (mode === 'targeted') {
@@ -3101,28 +3174,67 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
     // the current window and changed checkpoints, even with an older version.
     const canRollWindow = mode !== 'reprocess' && Boolean(previous)
       && transition === 'forward' && Boolean(changeState?.known);
-    if (canRollWindow && changeState) {
+    if (canRollWindow && changeState && previous) {
       const existingKeys = changeState.rolloverSeriesKeys ?? [];
-      const recentCandidates = await readArticles(env, currentIssue, { articleIds: changeState.articleIds,
-        recentSeriesKeys: [...existingKeys, ...changeState.seriesKeys].map(stableSeriesBaseKey) });
-      const currentArticleIds = recentCandidates.filter((article) => article.issueNo === currentIssue).map((article) => article.id);
-      const derivedKeys = recentCandidates.filter(isEligibleOrganizerArticle).map((article) => stableGroupKey(article, normalizeOrganizerTitle(article.title, rules)));
-      const affectedSeriesKeys = [...new Set([...existingKeys, ...changeState.seriesKeys, ...derivedKeys])];
-      // recentCandidates already contains the current articles and the
-      // existing series' ten-issue window. Re-reading that same window after
-      // deriving keys doubled the largest query in a rollover run.
-      const candidates = recentCandidates;
-      const articles = candidates.filter(isEligibleOrganizerArticle);
-      const draws = await readDraws(env, currentIssue);
-      const collectionStatuses = await readCollectionStatuses(env, currentIssue);
-      stage = 'organize_roll_window';
-      const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext);
-      stage = 'persist_roll_window';
-      const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, { full: false, affectedSeriesKeys,
-        affectedArticleIds: [...currentArticleIds, ...changeState.articleIds, ...changeState.deletedArticleIds],
-        ruleGate }, runIdentity);
-
-      return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount, completed: true };
+      const changedCandidates = changeState.articleIds.length
+        ? await readArticles(env, currentIssue, { articleIds: changeState.articleIds }) : [];
+      const groupKey = (a: OrganizerArticle) => stableGroupKey(a, normalizeOrganizerTitle(a.title, rules));
+      const cursorRow = await prepareD1BoundStatement(env.DB, `SELECT change_summary_json AS summary FROM article_organizer_runs
+        WHERE status='completed' AND CASE WHEN json_valid(change_summary_json) THEN
+          json_extract(change_summary_json,'$.operation') END='roll_window_page'
+          AND json_extract(CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END,'$._rollover.fromRunId')=?
+          AND json_extract(CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END,'$._rollover.target.issueNo')=?
+          AND json_extract(CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END,'$._rollover.target.issueEpoch')=?
+          AND json_extract(CASE WHEN json_valid(change_summary_json) THEN change_summary_json ELSE '{}' END,'$._rollover.target.openTime')=?
+        ORDER BY rowid DESC LIMIT 1`, [previous.runId,currentIssue,runIdentity.issueEpoch,runIdentity.openTime])
+        .first<{ summary: string }>();
+      const cursor = cursorRow ? String(JSON.parse(cursorRow.summary)._rollover.cursor) : '';
+      const allGroups = [...new Set([...existingKeys.map(organizerCheckpointKey), ...changeState.seriesKeys,
+        ...changedCandidates.map(groupKey)])].sort();
+      // A source can change after its page committed. Revisit dirty groups
+      // behind the cursor before publishing the new overall issue identity.
+      const dirtyBefore = cursor ? [...new Set([...changedCandidates.map(groupKey),
+        ...(changeState.deletedKeys ?? []).flatMap(row => row.key ? [row.key] : [])])]
+        .filter(key => key <= cursor).sort() : [];
+      const groups = dirtyBefore.length ? dirtyBefore : allGroups.filter(key => key > cursor);
+      // Each page owns complete title groups, including all their gameplay
+      // segments. A page and its cursor commit in the same transaction.
+      let size = Math.min(48, groups.length);
+      for (;;) {
+        const selected = groups.slice(0, size);
+        const selectedSet = new Set(selected);
+        const scopedChanged = changedCandidates.filter(a => selectedSet.has(groupKey(a)));
+        const recent = await readArticles(env, currentIssue, { recentSeriesKeys: selected });
+        const candidates = [...new Map([...recent, ...scopedChanged].map(a => [a.id,a])).values()];
+        const articles = candidates.filter(isEligibleOrganizerArticle);
+        const knownSeriesKeys = existingKeys.filter(key => selectedSet.has(organizerCheckpointKey(key)));
+        const affectedSeriesKeys = [...selected, ...knownSeriesKeys];
+        const deleted = (changeState.deletedKeys ?? []).filter(row => row.key ? selectedSet.has(row.key) : size === groups.length).map(row => row.id);
+        const more = dirtyBefore.length > 0 || size < groups.length;
+        const draws = await readDraws(env, currentIssue);
+        const collectionStatuses = await readCollectionStatuses(env, currentIssue);
+        stage = 'organize_roll_window';
+        const results = organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [],
+          { ...organizerContext, knownSeriesKeys }).filter(r => selectedSet.has(organizerCheckpointKey(r.seriesKey)));
+        stage = 'persist_roll_window';
+        try {
+          const scope = await persistResultsWithRecovery(env, runId, results, currentIssue, articles.length, candidates, rules, {
+            full: false, affectedSeriesKeys, affectedArticleIds: [...scopedChanged.map(a => a.id), ...deleted], ruleGate,
+            ...(more ? { rolloverPage: { fromRunId: previous.runId, cursor: dirtyBefore.length ? cursor : selected[selected.length - 1] } } : {}),
+            ...(!more && cursorRow ? { rolloverFinalFromRunId: previous.runId } : {}),
+          }, runIdentity);
+          return { runId, currentIssue, articleCount: scope.validTextMaterials, seriesCount: scope.seriesCount,
+            completed: !more, ...(more ? { pending: true } : {}) };
+        } catch (error) {
+          // Planning limits are checked before any batch is sent. Retry with
+          // fewer whole groups; an oversized single group remains a failure.
+          if (size > 1 && error instanceof Error && /article_organizer_atomic_(?:payload|row|batch|guard_payload)_too_large/u.test(error.message)) {
+            size = Math.max(1, Math.floor(size / 2));
+            continue;
+          }
+          throw error;
+        }
+      }
     }
     const canIncrement = mode !== 'reprocess'
       && Boolean(previous)
@@ -3147,8 +3259,9 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
       const draws = await readDraws(env, currentIssue);
       const collectionStatuses = await readCollectionStatuses(env, currentIssue);
       stage = 'organize_incremental';
+      const knownSeriesKeys = await readKnownOrganizerKeys(env.DB, affectedSeriesKeys);
       const organized = affectedSeriesKeys.length
-        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], organizerContext)
+        ? organizeArticleRecords(articles, currentIssue, rules, draws, collectionStatuses, [], { ...organizerContext, knownSeriesKeys })
         : [];
       // A selected article can contain multiple independent plays. Persist
       // only the selected series or descendants of an explicitly selected base.
@@ -3203,10 +3316,16 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
     }
     const { identity, trustedDraw, windowPredecessor } = await readOrganizerRunIdentity(trackedEnv);
     let result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 10);
+    // Bound work per request. Committed page cursors are durable; the next
+    // invocation resumes without advancing the overall issue identity early.
+    for (let page = 1; page < 4 && result.pending; page++) {
+      result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 10);
+    }
+    if (result.pending) result = { ...result, error: 'article_organizer_rollover_pending' };
     if (mode === 'rule_impact' && !result.completed && /(?:selection|record|result)_limit/u.test(result.error ?? '')) {
       result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 1);
     }
-    status = result.completed ? 'completed' : 'failed';
+    status = result.pending ? 'partial' : result.completed ? 'completed' : 'failed';
     const usage = summarizeD1Usage(tracker.results);
     const durationMs = Date.now() - Date.parse(startedAt);
     try {

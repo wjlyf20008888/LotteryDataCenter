@@ -71,4 +71,17 @@ describe('fixed attribute catalog controls', () => {
     expect(buildNumberAttributeRows([{ ...entry, sourceReference: '' }], 2026)[0].statuses.生肖).toBe('pending_review');
     expect(buildNumberAttributeRows([{ ...entry, isEnabled: false }], 2026)[0].statuses.生肖).toBe('pending_review');
   });
+
+  it('treats equivalent spellings alike and requires a source for scoped conflicts', () => {
+    const wave: RuleCatalogEntry = { ...fixed(), ruleKey: 'wave', categoryKey: '波色', kind: 'annual',
+      effectiveYear: 2026, number: 1, name: '红' };
+    const same = { ...wave, ruleKey: 'wave.2', name: '红波' };
+    expect(buildNumberAttributeRows([wave, same], 2026)[0]).toMatchObject({
+      values: { 波色: '红波' }, statuses: { 波色: 'verified' },
+    });
+    const scoped = { ...wave, ruleKey: 'wave.scoped', sourceKey: 'a', name: '蓝波' };
+    expect(buildNumberAttributeRows([wave, scoped], 2026)[0].statuses.波色).toBe('pending_review');
+    expect(buildNumberAttributeRows([wave, scoped], 2026, { sourceKey: 'b' })[0].values.波色).toBe('红波');
+    expect(buildNumberAttributeRows([wave, scoped], 2026, { sourceKey: 'a' })[0].statuses.波色).toBe('pending_review');
+  });
 });

@@ -40,40 +40,58 @@ export async function enableOrganizerFiveElementsForYear(
       'dateFrom',effective_date_from,'dateTo',effective_date_to,'updatedAt',updated_at) AS item
     FROM article_organizer_rule_values WHERE rule_id=? AND effective_year=? ORDER BY number,id)`;
   const previous = await prepareD1BoundStatement(env.DB, snapshotSql, [catalog.id, year]).first<{ snapshot: string }>();
-  const rows = JSON.parse(previous?.snapshot ?? '[]') as Array<{ number: number; value: string }>;
+  const rows = JSON.parse(previous?.snapshot ?? '[]') as Array<{
+    number: number; value: string; status: string; reference: string | null;
+    source: string | null; from: number | null; to: number | null; dateFrom: string | null; dateTo: string | null;
+  }>;
   if (rows.length && (rows.length !== 49 || new Set(rows.map(row => row.number)).size !== 49
     || rows.some(row => !Number.isSafeInteger(row.number) || row.number < 1 || row.number > 49 || !/^[金木水火土]$/u.test(row.value)))) {
     throw new Error('该年度五行映射不完整或存在重复，请先修复映射。');
   }
+  const isHistorical = rows.every((row, index) => row.number === candidate.rows[index].number && row.value === candidate.rows[index].element);
+  const isConfirmed = (row: typeof rows[number]) => row.status === 'verified' && !!row.reference?.trim();
+  if (!isHistorical && !rows.every(isConfirmed)) {
+    throw new Error('与历史候选不同的五行映射须先逐条核验并填写人工依据。');
+  }
   const now = new Date().toISOString();
   const version = 'manual-' + crypto.randomUUID().replaceAll('-', '');
-  const reference = `管理员选择 ${year} 年五行规则；历史依据：${HISTORICAL_NAYIN_PROVENANCE.algorithmPath} SHA-256 ${HISTORICAL_NAYIN_PROVENANCE.algorithmSha256}`;
-  // The submitted selection authorizes the whole selected year. Preserve
-  // existing values; only seed a missing year from the historical table.
+  const prefix = `管理员选择 ${year} 年五行规则；`;
+  const historicalReference = `${prefix}历史依据：${HISTORICAL_NAYIN_PROVENANCE.algorithmPath} SHA-256 ${HISTORICAL_NAYIN_PROVENANCE.algorithmSha256}`;
+  const reference = !isHistorical || rows.some(row => isConfirmed(row) && !row.reference?.startsWith(historicalReference))
+    ? `${prefix}人工依据见各号码已核验的来源。${isHistorical ? ' 未核验候选采用历史依据。' : ''}` : historicalReference;
+  // Seed only an absent year from the historical table.
   const insert = prepareD1BoundStatement(env.DB, `INSERT INTO article_organizer_rule_values
     (rule_id,effective_year,number,value,verification_status,source_reference,notes,source_key,created_at,updated_at)
     SELECT ?,?,json_extract(j.value,'$.number'),json_extract(j.value,'$.element'),'pending_review',?,'管理员选择年度规则',NULL,?,?
     FROM json_each(?) j WHERE NOT EXISTS (SELECT 1 FROM article_organizer_rule_values WHERE rule_id=? AND effective_year=?)
       AND EXISTS (SELECT 1 FROM article_organizer_rule_catalog WHERE id=? AND version=? AND updated_at=?)
-    RETURNING number`, [catalog.id, year, reference, now, now, JSON.stringify(candidate.rows),
+    RETURNING number`, [catalog.id, year, historicalReference, now, now, JSON.stringify(candidate.rows),
     catalog.id, year, catalog.id, catalog.version, catalog.updatedAt]);
   // Use the initial snapshot for an existing mapping and the exact inserted
   // timestamp for a newly seeded one. The version row below fences failure.
+  const confirmed = `(verification_status='verified' AND length(trim(COALESCE(source_reference,'')))>0)`;
   const update = prepareD1BoundStatement(env.DB, `UPDATE article_organizer_rule_values SET verification_status='verified',
-    source_key=NULL,source_reference=?,effective_issue_from=NULL,effective_issue_to=NULL,
-    effective_date_from=NULL,effective_date_to=NULL,updated_at=?
+    source_key=CASE WHEN ${confirmed} THEN source_key ELSE NULL END,
+    source_reference=CASE WHEN ${confirmed} THEN CASE WHEN substr(source_reference,1,length(?))=? THEN source_reference
+      ELSE ? || '人工依据：' || source_reference END ELSE ? END,
+    effective_issue_from=CASE WHEN ${confirmed} THEN effective_issue_from ELSE NULL END,
+    effective_issue_to=CASE WHEN ${confirmed} THEN effective_issue_to ELSE NULL END,
+    effective_date_from=CASE WHEN ${confirmed} THEN effective_date_from ELSE NULL END,
+    effective_date_to=CASE WHEN ${confirmed} THEN effective_date_to ELSE NULL END,updated_at=?
     WHERE rule_id=? AND effective_year=? AND EXISTS (
       SELECT 1 FROM article_organizer_rule_catalog WHERE id=? AND version=? AND updated_at=?)
     AND ((?=1 AND (${snapshotSql})=?) OR (?=0 AND
       (SELECT count(*) FROM article_organizer_rule_values WHERE rule_id=? AND effective_year=? AND updated_at=?)=49))
-    RETURNING number`, [reference, now, catalog.id, year, catalog.id, catalog.version, catalog.updatedAt,
+    RETURNING number`, [prefix, prefix, prefix, historicalReference, now, catalog.id, year, catalog.id, catalog.version, catalog.updatedAt,
     rows.length ? 1 : 0, catalog.id, year, previous?.snapshot ?? '[]', rows.length ? 1 : 0, catalog.id, year, now]);
   const activate = prepareD1BoundStatement(env.DB, `UPDATE article_organizer_rule_catalog SET verification_status='verified',
     is_enabled=1,version=?,source_reference=?,updated_at=? WHERE id=? AND version=? AND updated_at=?
     AND (SELECT count(*) FROM article_organizer_rule_values WHERE rule_id=? AND effective_year=?
-      AND verification_status='verified' AND source_key IS NULL AND updated_at=? AND source_reference=?)=49`,
-  [version, reference, now, catalog.id, catalog.version, catalog.updatedAt, catalog.id, year, now, reference]);
-  const snapshot = JSON.stringify({ year, scope: 'all_sources_full_year', previousVersion: catalog.version,
+      AND verification_status='verified' AND updated_at=?)=49`,
+  [version, reference, now, catalog.id, catalog.version, catalog.updatedAt, catalog.id, year, now]);
+  const hasScope = rows.some(row => isConfirmed(row) && [row.source, row.from, row.to, row.dateFrom, row.dateTo]
+    .some(value => value != null));
+  const snapshot = JSON.stringify({ year, scope: hasScope ? 'preserved_value_scopes' : 'all_sources_full_year', previousVersion: catalog.version,
     previousValues: rows, sourceReference: reference });
   const saveVersion = prepareD1BoundStatement(env.DB, `INSERT INTO article_organizer_rule_versions
     (rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
