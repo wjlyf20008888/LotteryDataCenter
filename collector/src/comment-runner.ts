@@ -82,6 +82,8 @@ const diagnosticCodes = new Set([
   'invalid_comment_pagination_page_missing', 'invalid_comment_pagination_page_behind', 'invalid_comment_pagination_page_ahead',
   'invalid_comment_pagination_total_invalid', 'invalid_comment_pagination_total_range',
   'invalid_comment_pagination_total_before_page',
+  'invalid_comment_pagination_cursor_anchor_missing', 'invalid_comment_pagination_cursor_tail_missing',
+  'invalid_comment_pagination_cursor_stalled',
   'invalid_comment_cursor', 'invalid_comment_scan', 'invalid_comment_limits', 'comment_legacy_lookup_required',
   'unexpected_comment_page', 'comment_time_budget_exceeded', 'comment_resume_anchor_missing',
   'comment_attachment_limit_exceeded', 'comment_payload_limit_exceeded', 'comment_image_budget_exceeded',
