@@ -58,7 +58,7 @@ export interface RunnerCommentPage {
 
 /** Parse the same record.html JSONP shape used by the Worker, including replies. */
 export function parseRunnerCommentPage(payload: string, listUrl: string, currentIssue: number,
-  allowedHosts: readonly string[], expectedPage: number): RunnerCommentPage {
+  allowedHosts: readonly string[], expectedPage: number, lastId?: string): RunnerCommentPage {
   if (Buffer.byteLength(payload, 'utf8') > MAX_COMMENT_RESPONSE_BYTES) throw new Error('comment_response_limit_exceeded');
   const match = /^\s*codexCommentResponse\s*\(([\s\S]*)\)\s*;?\s*$/.exec(payload);
   if (!match) throw new Error('invalid_comment_jsonp');
@@ -68,10 +68,23 @@ export function parseRunnerCommentPage(payload: string, listUrl: string, current
   const page = Number(value.page ?? 1);
   if (value.page_total == null) throw new Error('invalid_comment_pagination_total_missing');
   const total = Number(value.page_total);
+  const tail = value.data.at(-1) as Record<string, unknown> | undefined;
+  const nextLastId = tail?.id == null ? undefined : String(tail.id);
+  const nextLastTop = typeof tail?.top === 'number' && Number.isSafeInteger(tail.top) && tail.top >= 0 ? tail.top : undefined;
+  const cursorRequest = expectedPage > 1 && lastId !== undefined;
+  if (cursorRequest) {
+    if (!lastId.trim()) throw new Error('invalid_comment_pagination_cursor_anchor_missing');
+    if (!tail || (typeof tail.id !== 'string' && !Number.isSafeInteger(tail.id)) || !nextLastId?.trim()) {
+      throw new Error('invalid_comment_pagination_cursor_tail_missing');
+    }
+    if (nextLastId.trim() === lastId.trim()) throw new Error('invalid_comment_pagination_cursor_stalled');
+  }
+  // Cursor responses can reset page to 1 and report the remaining pages.
+  const keysetPage = cursorRequest && value.page != null && page === 1;
   // Keep the existing acceptance rules while distinguishing protocol failures.
   // Codes never contain source values or response content.
   if (!Number.isSafeInteger(page)) throw new Error('invalid_comment_pagination_page_invalid');
-  if (page !== expectedPage) {
+  if (page !== expectedPage && !keysetPage) {
     if (value.page == null) throw new Error('invalid_comment_pagination_page_missing');
     throw new Error(page < expectedPage ? 'invalid_comment_pagination_page_behind' : 'invalid_comment_pagination_page_ahead');
   }
@@ -141,9 +154,7 @@ export function parseRunnerCommentPage(payload: string, listUrl: string, current
       for (const reply of parent.reference_data) parseItem(reply, parent.id == null ? undefined : String(parent.id));
     }
   }
-  const tail = value.data.at(-1) as Record<string, unknown> | undefined;
-  const nextLastId = tail?.id == null ? undefined : String(tail.id);
-  const nextLastTop = typeof tail?.top === 'number' && Number.isSafeInteger(tail.top) && tail.top >= 0 ? tail.top : undefined;
-  if (page < total && (!tail || !nextLastId)) throw new Error('missing_comment_page_anchor');
-  return { comments, page, hasNext: page < total, nextLastId, nextLastTop };
+  const hasNext = keysetPage ? total > 1 : page < total;
+  if (hasNext && (!tail || !nextLastId)) throw new Error('missing_comment_page_anchor');
+  return { comments, page: keysetPage ? expectedPage : page, hasNext, nextLastId, nextLastTop };
 }
