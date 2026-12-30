@@ -42,6 +42,8 @@ export interface FullTenArchiveQuery {
   page?: number;
   pageSize?: number;
   hiddenSeriesIds?: readonly number[];
+  /** Resolve closure visibility only for series present in this archive. */
+  applyClosureVisibility?: boolean;
 }
 
 export interface FullTenArchivePage {
@@ -55,13 +57,45 @@ export interface FullTenArchivePage {
 }
 
 function isMissingTable(error: unknown): boolean {
-  return /no such table: article_organizer_full_ten_archive|does not exist/iu.test(error instanceof Error ? error.message : String(error));
+  return /no such table: (?:article_organizer_full_ten_archive|article_organizer_closure_hidden_series)|does not exist/iu.test(error instanceof Error ? error.message : String(error));
 }
 
 function hiddenSql(ids: readonly number[] | undefined, alias = 'a'): string {
   if (!ids?.length) return '';
   const safe = [...new Set(ids)].filter((id) => Number.isSafeInteger(id) && id > 0);
   return safe.length ? ` AND ${alias}.series_id NOT IN (${safe.join(',')})` : '';
+}
+
+/**
+ * The general organizer tabs need the complete hidden-series projection. That
+ * projection compares every closure snapshot and is deliberately not used by
+ * the full-ten archive page. This page only needs to test the small set of
+ * series referenced by its archive index. A stale operation is intentionally
+ * not hidden here: the existing closure semantics expose it for administrator
+ * review, while only active duplicate identities are suppressed.
+ */
+export async function readFullTenHiddenSeries(db: Db['DB'], seriesIds: readonly number[]): Promise<number[]> {
+  const candidates = [...new Set(seriesIds)]
+    .filter((id) => Number.isSafeInteger(id) && id > 0)
+    .map(Number);
+  if (!candidates.length) return [];
+  const hidden = new Set<number>();
+  try {
+    for (let offset = 0; offset < candidates.length; offset += 100) {
+      const scope = candidates.slice(offset, offset + 100);
+      const rows = await db.prepare(`SELECT DISTINCT duplicate_id AS seriesId
+        FROM article_organizer_closure_hidden_series
+        WHERE state='active' AND duplicate_id IN (${scope.join(',')})`).all<Row>();
+      for (const row of rows.results ?? []) {
+        const id = Number(row.seriesId);
+        if (Number.isSafeInteger(id) && id > 0) hidden.add(id);
+      }
+    }
+  } catch (error) {
+    if (isMissingTable(error)) return [];
+    throw error;
+  }
+  return [...hidden];
 }
 
 /** Rebuild only one issue's archive projection. Existing rows are updated only
@@ -139,16 +173,22 @@ export async function readFullTenArchivePage(db: Db['DB'], query: FullTenArchive
   if (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0) { where.push('a.issue_no=?'); binds.push(query.issueNo); }
   if (query.gameplay) { where.push('a.gameplay=?'); binds.push(query.gameplay); }
   if (Number.isSafeInteger(query.columnId) && Number(query.columnId) > 0) { where.push('a.column_id=?'); binds.push(query.columnId); }
-  where.push(hiddenSql(query.hiddenSeriesIds, 'a').replace(/^\s*AND\s*/u, '') || '1=1');
   try {
+    let hiddenSeriesIds = query.hiddenSeriesIds;
+    if (query.applyClosureVisibility && hiddenSeriesIds === undefined) {
+      const candidates = await db.prepare(`SELECT DISTINCT a.series_id AS seriesId
+        FROM article_organizer_full_ten_archive a WHERE ${where.join(' AND ')}`).bind(...binds).all<Row>();
+      hiddenSeriesIds = await readFullTenHiddenSeries(db, (candidates.results ?? []).map((row) => Number(row.seriesId)));
+    }
+    const archiveWhere = [...where, hiddenSql(hiddenSeriesIds, 'a').replace(/^\s*AND\s*/u, '') || '1=1'];
     const dates = await db.prepare(`SELECT archive_date AS archiveDate,issue_key AS issueKey,issue_no AS issueNo,issue_year AS issueYear,COUNT(*) AS count
-      FROM article_organizer_full_ten_archive GROUP BY archive_date,issue_key,issue_no,issue_year
+      FROM article_organizer_full_ten_archive a WHERE ${archiveWhere.join(' AND ')} GROUP BY archive_date,issue_key,issue_no,issue_year
       ORDER BY archive_date DESC,issue_year DESC,issue_no DESC,issue_key DESC`).all<Row>();
     const groups = (dates.results ?? []).map((row) => ({ archiveDate: row.archiveDate == null ? null : String(row.archiveDate), issueKey: String(row.issueKey), issueNo: Number(row.issueNo), issueYear: row.issueYear == null ? null : Number(row.issueYear), count: Number(row.count) }));
     const selected = query.archiveDate || query.issueNo
       ? groups.find((row) => (!query.archiveDate || row.archiveDate === query.archiveDate) && (!query.issueNo || row.issueNo === query.issueNo))
       : groups[0];
-    const rowWhere = [...where];
+    const rowWhere = [...archiveWhere];
     const rowBinds = [...binds];
     // The page opens at the newest archived issue. Date navigation selects one
     // issue group and never falls back to the live current-issue value.

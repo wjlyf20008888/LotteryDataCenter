@@ -244,6 +244,9 @@ async function main() {
     const backup = backupD1();
     console.log(`Preview D1 备份完成：${backup.directory}；SHA-256 ${backup.hash}。`);
   } else if (command.startsWith('--backfill-full-ten=')) {
+    await verifyD1Identity();
+    const applied = await appliedMigrations();
+    if (!applied.has(migrationName)) throw new Error('0044 尚未在 Preview D1 应用，已阻止满十期归档写入。');
     const issueNos = command.slice('--backfill-full-ten='.length).split(',').map((value) => Number(value.trim()))
       .filter((value) => Number.isSafeInteger(value) && value > 0);
     if (!issueNos.length || issueNos.length > 10) throw new Error('满十期回填必须提供 1-10 个有效期号。');

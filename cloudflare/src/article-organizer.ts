@@ -4259,7 +4259,10 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
   const readiness = await env.DB.prepare(`SELECT ${organizerRuleImpactReadySql()} AS ready`).first<{ ready: number }>();
   data.ruleStatisticsPending = readiness?.ready !== 1;
   const page = organizerPage(search);
-  const needsVisibility = ['overview','titles','records','history','backfill','evidence','frequency','full-ten'].includes(tab);
+  // full-ten has its own compact archive index. Do not run the general
+  // closure-snapshot projection here; it scans every organizer merge snapshot
+  // even though this page only needs visibility for archived series.
+  const needsVisibility = ['overview','titles','records','history','backfill','evidence','frequency'].includes(tab);
   const hasClosure = needsVisibility && await hasOrganizerClosureView(env.DB);
   const hiddenIds = needsVisibility ? await readAdminVisibility(env, hasClosure) : [];
   if (tab === 'titles') {
@@ -4293,7 +4296,7 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
       columnId: query.columnId ? Number(query.columnId) : undefined,
       page: page.page,
       pageSize: page.size,
-      hiddenSeriesIds: hiddenIds,
+      applyClosureVisibility: true,
     }));
     data.fullTenArchive = pageData;
     data.pagination = { ...page, hasNext: pageData.hasNext };

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readFullTenArchivePage, syncFullTenArchiveForIssue } from '../src/article-organizer-full-ten';
+import { readFullTenArchivePage, readFullTenHiddenSeries, syncFullTenArchiveForIssue } from '../src/article-organizer-full-ten';
 import { articleOrganizerContent } from '../src/admin-view';
 import type { OrganizerData } from '../src/article-organizer';
 
@@ -19,9 +19,11 @@ class FakeStatement {
 
 class FakeDb {
   batches: unknown[][] = [];
+  queries: string[] = [];
   constructor(private readonly responses: Array<{ match: RegExp; rows: Record<string, unknown>[] }>) {}
   prepare(sql: string) { return new FakeStatement(sql, this); }
   async all(sql: string) {
+    this.queries.push(sql);
     const response = this.responses.find((entry) => entry.match.test(sql));
     return { results: response?.rows ?? [] };
   }
@@ -55,6 +57,31 @@ describe('full-ten archive', () => {
     expect(page.rows).toHaveLength(1);
     expect(page.rows[0].issueNo).toBe(363);
     expect(page.dates).toHaveLength(2);
+  });
+
+  it('scopes closure visibility to archived series and hides active duplicates only', async () => {
+    const db = new FakeDb([
+      { match: /SELECT DISTINCT a\.series_id AS seriesId/, rows: [{ seriesId: 7 }, { seriesId: 8 }] },
+      { match: /FROM article_organizer_closure_hidden_series/, rows: [{ seriesId: 8 }] },
+      { match: /GROUP BY archive_date/, rows: [{ archiveDate: '2026-12-29', issueKey: '2026:363', issueNo: 363, issueYear: 2026, count: 1 }] },
+      { match: /FROM article_organizer_full_ten_archive a WHERE/, rows: [archiveRow({ seriesId: 7 })] },
+    ]);
+    const page = await readFullTenArchivePage(db as never, { applyClosureVisibility: true });
+    expect(page.rows).toHaveLength(1);
+    expect(page.rows[0].seriesId).toBe(7);
+    const closureQuery = db.queries.find((sql) => sql.includes('article_organizer_closure_hidden_series')) ?? '';
+    expect(closureQuery).toContain("state='active'");
+    expect(closureQuery).not.toContain('json_each');
+    expect(db.batches).toHaveLength(0);
+  });
+
+  it('keeps the active-only lookup bounded for large archive indexes', async () => {
+    const ids = Array.from({ length: 101 }, (_, index) => index + 1);
+    const db = new FakeDb([
+      { match: /FROM article_organizer_closure_hidden_series/, rows: [{ seriesId: 1 }, { seriesId: 101 }] },
+    ]);
+    const hidden = await readFullTenHiddenSeries(db as never, ids);
+    expect(hidden).toEqual([1, 101]);
   });
 
   it('renders the independent tab with date navigation and 10/10 rows', () => {
