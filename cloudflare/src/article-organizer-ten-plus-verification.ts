@@ -53,6 +53,23 @@ export interface TenPlusVerificationSummary {
 
 function safeString(value: unknown): string { return value == null ? '' : String(value); }
 
+/**
+ * The ten-plus archive stores the original current-prediction line so the
+ * evidence remains readable.  Verification needs the value after the last
+ * colon, not the whole line (for example, "...杀 : 【4头】开 ?? 准").
+ * Keep the original label separate so explicit scope words such as 特码 or
+ * 平码 remain available to the shared verification policy.
+ */
+export function extractTenPlusPredictionParts(text: string): { label: string; pickText: string } {
+  const line = text.split(/[\n；;]/u).map((item) => item.trim()).find(Boolean) ?? text.trim();
+  const colon = Math.max(line.lastIndexOf(':'), line.lastIndexOf('：'));
+  const label = (colon >= 0 ? line.slice(0, colon) : '').trim();
+  const rawPick = (colon >= 0 ? line.slice(colon + 1) : line).trim();
+  const bracket = rawPick.match(/[【\[]([^】\]]+)[】\]]/u);
+  if (bracket?.[1]?.trim()) return { label, pickText: bracket[1].trim() };
+  return { label, pickText: rawPick.replace(/\s+(?:开|開|准|準|不准|不準|命中)(?:\s|$).*/u, '').trim() };
+}
+
 function parseJson<T>(value: unknown, fallback: T): T {
   if (typeof value !== 'string') return fallback;
   try { return JSON.parse(value) as T; } catch { return fallback; }
@@ -147,23 +164,29 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       let subPlay = candidate?.subPlay || row.subPlay;
       let direction = candidate?.direction || row.direction;
       let pickText = candidate?.pickText || row.currentPredictionText;
+      let ruleSourceLabel = candidate?.sourceLabel || row.sourceLabel;
+      let classificationReason = '';
       let numbers = parseJson<unknown>(candidate?.numbersJson ?? '', []);
       if (!Array.isArray(numbers) || !numbers.every((value) => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 49)) {
         const records = parseJson<Array<{ issueNo?: unknown; isCurrentPrediction?: unknown; sourceLabel?: unknown; text?: unknown }>>(row.recordsJson, []);
         const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === issueNo);
-        pickText = safeString(current?.text || row.currentPredictionText);
-        const classification = classifyOrganizerPrediction(pickText, safeString(current?.sourceLabel || row.sourceLabel), row.title, [], []);
+        const storedText = safeString(current?.text || row.currentPredictionText);
+        const extracted = extractTenPlusPredictionParts(storedText);
+        pickText = extracted.pickText || storedText;
+        ruleSourceLabel = extracted.label || safeString(current?.sourceLabel || row.sourceLabel);
+        const classification = classifyOrganizerPrediction(pickText, ruleSourceLabel, row.title, [], []);
         gameplay = candidate?.gameplay || classification.gameplay || gameplay;
         subPlay = candidate?.subPlay || classification.subPlay || subPlay;
         direction = candidate?.direction || classification.direction || direction;
         numbers = classification.numbers;
+        classificationReason = classification.reason ?? '';
       }
       const predictionNumbers = (Array.isArray(numbers) ? numbers : []).map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
-      const rule = resolveReverificationPlay({ gameplay, subPlay, direction, sourceLabel: candidate?.sourceLabel || row.sourceLabel, title: row.title, pickText });
+      const rule = resolveReverificationPlay({ gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText });
       if (!row.drawYear || !row.drawDate || !row.drawNumbers) {
         status = 'pending_verification'; reason = '没有对应的完整开奖记录，待核验';
       } else if (!rule) {
-        status = 'pending_verification'; reason = '玩法范围或规则无法确定，待核验';
+        status = 'pending_verification'; reason = classificationReason || '玩法范围或规则无法确定，待核验';
       } else if (!predictionNumbers.length) {
         status = 'pending_verification'; reason = '当期预测未解析出有效号码，待核验';
       } else {

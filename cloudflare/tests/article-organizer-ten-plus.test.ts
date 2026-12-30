@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { extractTenPlusArticleRecords, upsertTenPlusArchiveArticle } from '../src/article-organizer-ten-plus';
+import { extractTenPlusPredictionParts } from '../src/article-organizer-ten-plus-verification';
 
 function article(bodyText: string) {
   return {
@@ -25,6 +26,13 @@ class FakeDb {
 }
 
 describe('article-level ten-plus archive', () => {
+  it('separates the current prediction value from the evidence suffix', () => {
+    expect(extractTenPlusPredictionParts('[总坛]绝杀一头 杀 : 【4头】开 ?? 准'))
+      .toEqual({ label: '[总坛]绝杀一头 杀', pickText: '4头' });
+    expect(extractTenPlusPredictionParts('单双推荐：大单、中双；开：待核'))
+      .toEqual({ label: '单双推荐', pickText: '大单、中双' });
+  });
+
   it('counts distinct valid issue records in one article and keeps non-contiguous issues', () => {
     const body = [363, 361, 358, 356, 355, 353, 350, 348, 345, 341, 341].map((issue) => `${issue}期：六肖 01 02 03`).join('\n');
     const result = extractTenPlusArticleRecords(article(body));
