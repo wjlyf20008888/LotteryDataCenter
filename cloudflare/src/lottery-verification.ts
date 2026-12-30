@@ -253,3 +253,177 @@ export function summarizeHistory(results: readonly VerificationResult[]): Histor
   const sampleCount = hitCount + missCount;
   return { sampleCount, hitCount, missCount, pendingCount, conflictCount, postDrawCount, notApplicableCount, notDrawnCount, invalidDrawCount, unknownDrawCount, hitRate: sampleCount ? hitCount / sampleCount : null };
 }
+
+/**
+ * The objective comparison and the trust of the evidence are separate facts.
+ * A result can therefore be a real hit/miss comparison while still being only
+ * provisional when the draw source is not verified or the capture time is not
+ * proven to be before the draw.
+ */
+export type VerificationSourceState = 'verified' | 'unverified' | 'unknown';
+export type VerificationEvidenceTier = 'formal' | 'provisional' | 'pending' | 'not_applicable';
+export type VerificationOutcome = 'hit' | 'miss' | 'pending' | 'conflict' | 'not_applicable';
+
+export interface SourcedVerificationResult extends VerificationResult {
+  /** The normalized D1 source_verified value; null means it was not known. */
+  sourceVerified: 0 | 1 | null;
+  sourceState: VerificationSourceState;
+  evidenceTier: VerificationEvidenceTier;
+  outcome: VerificationOutcome;
+  /** Stable article/archive/record identity used for idempotent summaries. */
+  subjectKey?: string;
+}
+
+export interface VerificationBatchSummary extends HistoryStats {
+  /** Number of rows supplied before stable-key de-duplication. */
+  totalCount: number;
+  /** Number of unique rows counted. A key is required to de-duplicate safely. */
+  uniqueCount: number;
+  duplicateCount: number;
+  /** Both formal and provisional objective comparisons. */
+  comparedCount: number;
+  formalCount: number;
+  provisionalCount: number;
+  formalHitCount: number;
+  formalMissCount: number;
+  provisionalHitCount: number;
+  provisionalMissCount: number;
+  objectiveHitCount: number;
+  objectiveMissCount: number;
+}
+
+function normalizeSourceVerified(value: unknown): 0 | 1 | null {
+  if (value === 1 || value === true || value === '1') return 1;
+  if (value === 0 || value === false || value === '0') return 0;
+  return null;
+}
+
+function sourceStateFor(value: 0 | 1 | null): VerificationSourceState {
+  return value === 1 ? 'verified' : value === 0 ? 'unverified' : 'unknown';
+}
+
+function outcomeFor(status: VerificationResult['checkStatus']): VerificationOutcome {
+  if (status === 'verified_hit') return 'hit';
+  if (status === 'verified_miss') return 'miss';
+  if (status === 'conflict') return 'conflict';
+  if (status === 'not_applicable') return 'not_applicable';
+  return 'pending';
+}
+
+/**
+ * Attach source/timing provenance without changing the objective comparison.
+ * Formal history statistics require both a verified draw source and proven
+ * pre-draw evidence. Unknown timing or an unverified source remains visible as
+ * a provisional hit/miss, rather than being silently dropped or promoted.
+ */
+export function classifyVerificationResult(
+  result: VerificationResult,
+  sourceVerified?: unknown,
+  subjectKey?: string,
+): SourcedVerificationResult {
+  const normalizedSource = normalizeSourceVerified(sourceVerified);
+  const outcome = outcomeFor(result.checkStatus);
+  const compared = outcome === 'hit' || outcome === 'miss';
+  const formal = compared && normalizedSource === 1 && result.collectionTiming === 'pre_draw' && result.eligibleForRate;
+  const evidenceTier: VerificationEvidenceTier = outcome === 'not_applicable'
+    ? 'not_applicable'
+    : compared ? (formal ? 'formal' : 'provisional')
+      : outcome === 'conflict' || outcome === 'pending' ? 'pending' : 'pending';
+  return {
+    ...result,
+    sourceVerified: normalizedSource,
+    sourceState: sourceStateFor(normalizedSource),
+    evidenceTier,
+    outcome,
+    eligibleForRate: formal,
+    ...(subjectKey ? { subjectKey } : {}),
+  };
+}
+
+/**
+ * Compare a prediction against the stored seven-number draw and classify the
+ * evidence in one operation. This is the adapter used by callers that have
+ * the D1 `source_verified` flag; callers without that flag must not infer a
+ * formal historical result.
+ */
+export function verifyPredictionWithSourceState(
+  prediction: PredictionRecord,
+  draw: DrawRecord | undefined,
+  options: { sourceVerified?: unknown; subjectKey?: string } = {},
+): SourcedVerificationResult {
+  return classifyVerificationResult(verifyPrediction(prediction, draw), options.sourceVerified, options.subjectKey);
+}
+
+/**
+ * Summarize a batch without mixing formal and provisional results. Duplicate
+ * rows are removed only when the caller provides the same stable subjectKey;
+ * this avoids accidentally merging two different articles for one issue.
+ */
+export function summarizeVerificationBatch(
+  results: readonly SourcedVerificationResult[],
+): VerificationBatchSummary {
+  const unique: SourcedVerificationResult[] = [];
+  const seen = new Set<string>();
+  let duplicateCount = 0;
+  for (const result of results) {
+    if (result.subjectKey && seen.has(result.subjectKey)) {
+      duplicateCount += 1;
+      continue;
+    }
+    if (result.subjectKey) seen.add(result.subjectKey);
+    unique.push(result);
+  }
+
+  let formalHitCount = 0;
+  let formalMissCount = 0;
+  let provisionalHitCount = 0;
+  let provisionalMissCount = 0;
+  let pendingCount = 0;
+  let conflictCount = 0;
+  let postDrawCount = 0;
+  let notApplicableCount = 0;
+  let notDrawnCount = 0;
+  let invalidDrawCount = 0;
+  let unknownDrawCount = 0;
+  for (const result of unique) {
+    if (result.postDrawCollected) postDrawCount += 1;
+    if (result.evidenceTier === 'formal' && result.outcome === 'hit') formalHitCount += 1;
+    else if (result.evidenceTier === 'formal' && result.outcome === 'miss') formalMissCount += 1;
+    else if (result.evidenceTier === 'provisional' && result.outcome === 'hit') provisionalHitCount += 1;
+    else if (result.evidenceTier === 'provisional' && result.outcome === 'miss') provisionalMissCount += 1;
+    else if (result.outcome === 'not_applicable') notApplicableCount += 1;
+    else if (result.outcome === 'conflict') conflictCount += 1;
+    else if (result.drawStatus === 'not_drawn') notDrawnCount += 1;
+    else if (result.drawStatus === 'invalid') invalidDrawCount += 1;
+    else if (result.drawStatus === 'unknown') unknownDrawCount += 1;
+    else pendingCount += 1;
+  }
+  const formalCount = formalHitCount + formalMissCount;
+  const provisionalCount = provisionalHitCount + provisionalMissCount;
+  const comparedCount = formalCount + provisionalCount;
+  return {
+    sampleCount: formalCount,
+    hitCount: formalHitCount,
+    missCount: formalMissCount,
+    pendingCount,
+    conflictCount,
+    postDrawCount,
+    notApplicableCount,
+    notDrawnCount,
+    invalidDrawCount,
+    unknownDrawCount,
+    hitRate: formalCount ? formalHitCount / formalCount : null,
+    totalCount: results.length,
+    uniqueCount: unique.length,
+    duplicateCount,
+    comparedCount,
+    formalCount,
+    provisionalCount,
+    formalHitCount,
+    formalMissCount,
+    provisionalHitCount,
+    provisionalMissCount,
+    objectiveHitCount: formalHitCount + provisionalHitCount,
+    objectiveMissCount: formalMissCount + provisionalMissCount,
+  };
+}
