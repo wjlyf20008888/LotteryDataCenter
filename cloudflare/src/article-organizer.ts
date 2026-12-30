@@ -1204,6 +1204,30 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
   }));
 }
 
+/**
+ * Read the complete, currently effective recognition context for isolated
+ * article-level consumers (for example the ten-plus verifier).  Keeping this
+ * behind the organizer module prevents those consumers from silently falling
+ * back to empty alias rules or a different annual-attribute source.
+ */
+export async function readOrganizerVerificationContext(env: Pick<Env, 'DB'>): Promise<{
+  rules: OrganizerRule[];
+  catalog: RuleCatalogEntry[];
+  numberAttributes: NumberAttributeRow[];
+  activeYear: number;
+}> {
+  const [rules, catalog] = await Promise.all([
+    readRules(env),
+    readOrganizerRuleCatalog(env),
+  ]);
+  return {
+    rules,
+    catalog: catalog.catalog,
+    numberAttributes: catalog.numberAttributes,
+    activeYear: catalog.activeYear,
+  };
+}
+
 type OrganizerRuleCatalogRead = { catalog: RuleCatalogEntry[]; entries: RuleCatalogEntry[]; numberAttributes: NumberAttributeRow[]; activeYear: number; provenance?: NumberAttributeSnapshot['provenance'] };
 
 const MANUAL_RULE_YEAR_REASONS = [MANUAL_RULE_YEAR_CHANGE_REASON, MANUAL_RULE_YEAR_RESTORE_REASON] as const;

@@ -191,16 +191,14 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         status = result.checkStatus;
         reason = result.verificationReason;
         if (result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss') {
-          // Formal results and provisional comparisons are separate buckets.
-          // Unknown/post-draw timing still gets an objective comparison, but
-          // it must not inflate the formal hit/miss counters.
-          if (row.sourceVerified === 1 && timing === 'pre_draw') {
-            summary.checked++;
-            if (result.checkStatus === 'verified_hit') summary.hits++;
-            else summary.misses++;
-          } else {
-            summary.provisional++;
-          }
+          // `checked`, `hits`, and `misses` describe the objective comparison
+          // and are mutually exclusive outcomes. `provisional` is an
+          // evidence-quality annotation on that same comparison, not another
+          // result bucket; unknown timing/source therefore never blocks it.
+          summary.checked++;
+          if (result.checkStatus === 'verified_hit') summary.hits++;
+          else summary.misses++;
+          if (row.sourceVerified !== 1 || timing === 'unknown' || timing === 'post_draw') summary.provisional++;
         }
       }
       if (status === 'pending_verification' || status === 'conflict') summary.pending++;

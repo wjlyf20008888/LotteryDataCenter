@@ -1752,7 +1752,7 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
   }).join('');
   const pagination = data.pagination ? organizerPagination(data, search, 'full-ten') : '';
   const heading = isTenPlus ? '十期及以上资料' : '满十期资料';
-  const operationNotice = search.get('tenPlusVerify') ? `<div class="notice" role="status">本期核对：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，已核对 ${escapeHtml(search.get('checked') ?? '未确认')} 篇，命中 ${escapeHtml(search.get('hits') ?? '未确认')}，未中 ${escapeHtml(search.get('misses') ?? '未确认')}，暂比对 ${escapeHtml(search.get('provisional') ?? '未确认')}，待核验 ${escapeHtml(search.get('pending') ?? '未确认')}，更新 ${escapeHtml(search.get('updated') ?? '未确认')}，未变化 ${escapeHtml(search.get('unchanged') ?? '未确认')}。</div>`
+  const operationNotice = search.get('tenPlusVerify') ? `<div class="notice" role="status">本期核对：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，客观比较 ${escapeHtml(search.get('checked') ?? '未确认')} 篇（命中 ${escapeHtml(search.get('hits') ?? '未确认')}，未中 ${escapeHtml(search.get('misses') ?? '未确认')}；其中证据暂核 ${escapeHtml(search.get('provisional') ?? '未确认')} 篇），待核验 ${escapeHtml(search.get('pending') ?? '未确认')} 篇，更新 ${escapeHtml(search.get('updated') ?? '未确认')}，未变化 ${escapeHtml(search.get('unchanged') ?? '未确认')}。</div>`
     : search.get('tenPlusRun') ? `<div class="notice" role="status">本期归档：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，符合资格 ${escapeHtml(search.get('archived') ?? '未确认')} 篇，新增或更新 ${escapeHtml(search.get('changed') ?? '未确认')} 篇，跳过 ${escapeHtml(search.get('skipped') ?? '未确认')} 篇。</div>` : '';
   const description = isTenPlus
     ? '按单篇原始采集文章统计正文中实际存在的不同期号有效记录；不要求连续、最近十期或已经完成开奖核对。每篇文章独立归档，不会把多篇文章拼接计数。'

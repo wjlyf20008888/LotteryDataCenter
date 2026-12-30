@@ -74,7 +74,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
 
     const summary = await verifyTenPlusArchiveForIssue(db as never, 363);
 
-    expect(summary).toMatchObject({ scanned: 2, checked: 1, hits: 0, misses: 1, provisional: 1, pending: 0, updated: 2 });
+    expect(summary).toMatchObject({ scanned: 2, checked: 2, hits: 1, misses: 1, provisional: 1, pending: 0, updated: 2 });
     expect(db.writes).toHaveLength(2);
     expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
     expect(String(db.archiveRows[1].verificationStatus)).toMatch(/^verified_miss\|pre_draw\|/u);
