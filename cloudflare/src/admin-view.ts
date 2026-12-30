@@ -1459,8 +1459,23 @@ function organizerNumbers(value: unknown): number[] {
 }
 
 function organizerStatus(value: unknown): string {
-  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核验', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失记录', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', not_applicable: '不适用历史核对', unverified: '待核验', verified: '已核验', disabled: '已停用', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中', completed: '已完成', partial: '部分完成', running: '运行中', failed: '失败', unknown: '未确认', fixed: '固定规则', annual: '年度变化规则', source_custom: '来源自定义规则', gameplay_alias: '玩法同义词', title_alias: '标题归集' };
+  const labels: Record<string, string> = { recognized: '已识别', pending_review: '待核验', conflict: '内容冲突', prediction: '当期预测', observed: '历史记录', missing: '缺失记录', not_collected: '未采集', collection_failure: '采集失败或未完成', source_omission: '来源漏期', not_applicable: '不适用历史核对', unverified: '待核验', pending_verification: '待核验', verified: '已核验', disabled: '已停用', verified_hit: '核对命中', verified_miss: '核对未中', provisional_hit: '暂比对命中', provisional_miss: '暂比对未中', completed: '已完成', partial: '部分完成', running: '运行中', failed: '失败', unknown: '未确认', fixed: '固定规则', annual: '年度变化规则', source_custom: '来源自定义规则', gameplay_alias: '玩法同义词', title_alias: '标题归集' };
   return labels[String(value ?? '')] ?? String(value ?? '—');
+}
+
+function tenPlusVerificationStatus(value: unknown): string {
+  const parts = String(value ?? 'unverified').split('|');
+  const status = organizerStatus(parts[0]);
+  const timing = parts[1] === 'pre_draw' ? '开奖前记录' : parts[1] === 'post_draw' ? '事后核对' : parts[1] === 'unknown' ? '采集时点未确认' : '';
+  const reason = parts.slice(2).join('|').trim();
+  return [status, timing, reason].filter(Boolean).join('；');
+}
+
+function tenPlusDrawText(value: unknown): string {
+  const parsed = parseDrawNumbersJson(value == null ? null : String(value));
+  if (parsed.status !== 'confirmed' || parsed.orderedNumbers.length !== 7) return parsed.reason || '暂无完整开奖数据';
+  const front = parsed.orderedNumbers.slice(0, 6).map((number) => String(number).padStart(2, '0')).join('、');
+  return `平码 ${front} + 特码 ${String(parsed.orderedNumbers[6]).padStart(2, '0')}`;
 }
 
 function drawTimingLabel(value: unknown): string {
@@ -1718,7 +1733,7 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
         <td>${escapeHtml(ten.direction || '待核')}</td>
         <td>${ten.recordCount}期（${escapeHtml(issueNumbers)}）</td>
         <td>${escapeHtml(ten.currentPredictionText || '无当期预测')}</td>
-        <td>${escapeHtml(organizerStatus(ten.verificationStatus))}</td>
+        <td>${escapeHtml(tenPlusDrawText(ten.drawNumbers))}<br><small>${escapeHtml(tenPlusVerificationStatus(ten.verificationStatus))}</small></td>
         <td>${articleLink} · <a href="/admin/article-organizer?tab=evidence&amp;articleId=${ten.articleId ?? ''}">历史证据</a></td>
       </tr>`;
     }
@@ -1737,14 +1752,16 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
   }).join('');
   const pagination = data.pagination ? organizerPagination(data, search, 'full-ten') : '';
   const heading = isTenPlus ? '十期及以上资料' : '满十期资料';
+  const operationNotice = search.get('tenPlusVerify') ? `<div class="notice" role="status">本期核对：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，已核对 ${escapeHtml(search.get('checked') ?? '未确认')} 篇，命中 ${escapeHtml(search.get('hits') ?? '未确认')}，未中 ${escapeHtml(search.get('misses') ?? '未确认')}，暂比对 ${escapeHtml(search.get('provisional') ?? '未确认')}，待核验 ${escapeHtml(search.get('pending') ?? '未确认')}，更新 ${escapeHtml(search.get('updated') ?? '未确认')}，未变化 ${escapeHtml(search.get('unchanged') ?? '未确认')}。</div>`
+    : search.get('tenPlusRun') ? `<div class="notice" role="status">本期归档：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，符合资格 ${escapeHtml(search.get('archived') ?? '未确认')} 篇，新增或更新 ${escapeHtml(search.get('changed') ?? '未确认')} 篇，跳过 ${escapeHtml(search.get('skipped') ?? '未确认')} 篇。</div>` : '';
   const description = isTenPlus
     ? '按单篇原始采集文章统计正文中实际存在的不同期号有效记录；不要求连续、最近十期或已经完成开奖核对。每篇文章独立归档，不会把多篇文章拼接计数。'
     : '兼容旧版本归档索引。新归档使用“十期及以上资料”按单篇文章统计。';
   const countLabel = isTenPlus ? '实际记录数 / 全部期号' : '完整度';
   const titleLabel = isTenPlus ? '原始文章标题' : '系列标题';
-  return `<section class="panel"><h2>${heading}</h2><p class="muted">${description}</p><div class="actions"><strong>按日期 / 期号</strong>${dateNav}</div></section>
+  return `${operationNotice}<section class="panel"><h2>${heading}</h2><p class="muted">${description}</p><div class="actions"><strong>按日期 / 期号</strong>${dateNav}</div></section>
     <section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="full-ten"><div class="form-grid"><label>归档日期<input type="date" name="archiveDate" value="${q('archiveDate')}"></label><label>期号<input type="number" min="1" name="issueNo" value="${q('issueNo')}" placeholder="选择期号"></label><label>玩法<input name="gameplay" value="${q('gameplay')}" placeholder="例如：生肖"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columns}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="${queryLink({ archiveDate: undefined, issueNo: undefined, gameplay: undefined, columnId: undefined })}">最近一期</a></div></form></section>
-    <section class="panel table-wrap"><h2>${archive?.selectedIssue == null ? '未确认期号' : `第${archive.selectedIssue}期`}${isTenPlus ? '十期及以上资料' : '满十期资料'}</h2><table><thead><tr><th>来源</th><th>栏目</th><th>${titleLabel}</th><th>玩法 / 细分</th><th>方向</th><th>${countLabel}</th><th>当期预测</th><th>核对状态</th><th>详情</th></tr></thead><tbody>${rows || `<tr><td colspan="9">该期没有符合条件的${heading}。</td></tr>`}</tbody></table>${pagination}</section>`;
+    <section class="panel table-wrap"><h2>${archive?.selectedIssue == null ? '未确认期号' : `第${archive.selectedIssue}期`}${isTenPlus ? '十期及以上资料' : '满十期资料'}</h2><table><thead><tr><th>来源</th><th>栏目</th><th>${titleLabel}</th><th>玩法 / 细分</th><th>方向</th><th>${countLabel}</th><th>当期预测</th><th>开奖结果 / 核对</th><th>详情</th></tr></thead><tbody>${rows || `<tr><td colspan="9">该期没有符合条件的${heading}。</td></tr>`}</tbody></table>${pagination}</section>`;
 }
 
 export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null, catchUpTargetIssue?: number): string {
@@ -1753,7 +1770,7 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       .map(([key, value]) => [key, String(value)]));
   }
   const tabs = [
-    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['full-ten', '十期及以上资料'], ['records', '十期记录'], ['history', '历史核对'], ['evidence', '文章证据'], ['backfill', '缺期与快照补充'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
+    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['full-ten', '十期及以上资料'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
   ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
   const lastRun = data.lastRun;
   const runChanges = lastRun?.changeSummary ? (() => { try { const value = JSON.parse(String(lastRun.changeSummary)) as Record<string, unknown>; return `；本次新增系列 ${Number(value.newSeries ?? 0)}，更新系列 ${Number(value.updatedSeries ?? 0)}，新增历史记录 ${Number(value.newHistoricalRecords ?? 0)}，新增当期记录 ${Number(value.newCurrentRecords ?? 0)}，淘汰记录 ${Number(value.evictedRecords ?? 0)}，无变化跳过 ${Number(value.skippedSeries ?? 0)}`; } catch { return ''; } })() : '';
@@ -1777,26 +1794,23 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     ['待开奖核对系列数量', scope.pendingDrawSeriesCount ?? 0],
     ['真正待识别系列数量', scope.pendingRecognitionSeriesCount],
   ].map(([label, value]) => `<div class="metric panel"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`).join('')}</div><p class="muted">当前有效期：${escapeHtml(data.currentIssue ?? '未确认')}；评论资料不参与整理${scope.excludedCommentMaterials ? `，已排除 ${scope.excludedCommentMaterials} 条误入文章表的评论记录` : ''}。纯图片仅在栏目属性显示为图片类且正文没有有效玩法文字时排除；图文混合资料保留有效正文。</p><p class="muted">${runSummary}</p>${runError}</section>`;
-  const actions = `<section class="panel"><div class="actions">
-    <form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="targeted"><button type="submit">整理待识别系列</button></form>
-    <form class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="repair"><button class="secondary" type="submit">局部合并重复系列</button></form>
-    <form id="organizer-manual-form" class="inline-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="hidden" name="mode" value="manual">
-      <label><input id="organizer-manual-catchup" type="checkbox" name="catchUp" value="1"${search.get('run') === 'pending' && search.get('catchUp') === '1' ? ' checked' : ''}>补整理最近已采集期</label>
-      <span class="muted">当前期 ${data.currentIssue == null ? '未确认' : `第${escapeHtml(data.currentIssue)}期`}，最近已采集候选目标 ${catchUpTargetIssue == null ? '未确认' : `第${escapeHtml(catchUpTargetIssue)}期`}，执行时由服务端复核。</span>
-      <button id="organizer-manual-start" type="submit">立即整理</button>
-      <button id="organizer-manual-stop" class="secondary" type="button" disabled>停止续跑</button><span id="organizer-manual-status" role="status" aria-live="polite"></span></form>
-    <form class="inline-form" method="post" action="/admin/article-organizer/run" onsubmit="return confirm('确认重新整理全部已采集文章？原始文章不会修改。')">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><button class="secondary" type="submit">重新整理</button></form>
-    <form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="8"><button class="secondary" type="submit">补充历史快照（8条验证批次）</button></form>
-    <form class="inline-form" method="post" action="/admin/article-organizer/snapshot-backfill">${csrfField(csrf)}<input type="hidden" name="batchSize" value="48"><button class="secondary" type="submit">继续补充历史快照（48条）</button></form>
-    <form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理数据？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form>
-    </div><p class="muted">“整理待识别系列”只读取待识别/冲突系列；“局部合并重复系列”只读取检测到重复归集键的系列；“立即整理”按正常增量规则运行；“重新整理”才会处理全部有效文字资料。历史快照补充只保存必要正文片段，优先使用8条小批次验证，确认成功后使用48条继续；原始文章、图片、评论和采集任务不会被修改。</p></section>`;
+  const selectedIssue = Number(search.get('issueNo') ?? data.currentIssue ?? 0);
+  const issueValue = Number.isSafeInteger(selectedIssue) && selectedIssue > 0 ? String(selectedIssue) : '';
+  const actions = `<section class="panel"><h2>本期操作</h2><div class="actions">
+    <label>期号<input form="ten-plus-run-form" type="number" name="issueNo" min="1" required value="${escapeHtml(issueValue)}"></label>
+    <form id="ten-plus-run-form" class="inline-form" method="post" action="/admin/article-organizer/ten-plus/run">${csrfField(csrf)}<input type="hidden" name="mode" value="run"><button type="submit">整理本期</button></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/ten-plus/run">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><input type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><button class="secondary" type="submit">重新整理本期</button></form>
+    <button class="secondary" type="button" disabled title="本期整理采用单次有界请求；刷新页面即可停止等待">停止整理</button>
+    <form class="inline-form" method="post" action="/admin/article-organizer/ten-plus/verify">${csrfField(csrf)}<input type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><button class="secondary" type="submit">核对本期</button></form>
+    </div><div hidden aria-hidden="true"><form id="organizer-manual-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="checkbox" name="catchUp" value="1"${search.get('run') === 'pending' && search.get('catchUp') === '1' ? ' checked' : ''}><span>当前期 ${data.currentIssue == null ? '未确认' : `第${escapeHtml(data.currentIssue)}期`}；最近已采集候选目标 ${catchUpTargetIssue == null ? '未确认' : `第${escapeHtml(catchUpTargetIssue)}期`}</span></form></div><p class="muted">新流程只处理指定期号的单篇“十期及以上资料”归档及对应当期预测核对，不执行跨文章补期，不扫描其他期。重复执行按文章内容幂等更新；停止整理按钮仅用于提示当前请求是有界操作。</p></section>`;
   let body = '';
   if (tab === 'full-ten') {
     body = fullTenArchiveContent(data, search);
   } else if (tab === 'backfill') {
     body = organizerBackfillContent(data, csrf, search);
   } else if (tab === 'settings') {
-    body = `<section class="panel"><h2>自动整理</h2><p class="muted">自动整理与文章/图片采集调度、评论调度独立。开启后在已有 Cron 触发的北京时间半点检查新文章，默认关闭，不会启动采集任务。</p><form class="inline-form" method="post" action="/admin/article-organizer/automatic">${csrfField(csrf)}<input type="hidden" name="enabled" value="${data.automaticEnabled ? '0' : '1'}"><button type="submit">${data.automaticEnabled ? '关闭自动整理' : '开启自动整理'}</button><span class="muted">当前：${data.automaticEnabled ? '已开启' : '已关闭'}</span></form></section>`;
+    body = `<section class="panel"><h2>自动整理</h2><p class="muted">自动整理与文章/图片采集调度、评论调度独立。开启后在已有 Cron 触发的北京时间半点检查新文章，默认关闭，不会启动采集任务。</p><form class="inline-form" method="post" action="/admin/article-organizer/automatic">${csrfField(csrf)}<input type="hidden" name="enabled" value="${data.automaticEnabled ? '0' : '1'}"><button type="submit">${data.automaticEnabled ? '关闭自动整理' : '开启自动整理'}</button><span class="muted">当前：${data.automaticEnabled ? '已开启' : '已关闭'}</span></form></section>
+      <section class="panel"><h2>整理数据清理</h2><p class="muted">只清理文章整理派生数据，不删除原始文章、图片、评论、开奖资料或十期及以上独立归档。执行前必须二次确认。</p><form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空旧版整理派生数据？十期及以上独立归档和原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空旧版整理数据</button></form></section>`;
   } else if (tab === 'rules') {
     const catalog = data.ruleCatalog ?? [];
     const categoryRows = RULE_LIBRARY_CATEGORIES.map((category) => {

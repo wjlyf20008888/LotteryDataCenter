@@ -1,3 +1,4 @@
+import { LOTTERY_ID } from './domain';
 import type { Env } from './domain';
 import { isEligibleOrganizerArticle, classifyOrganizerPrediction, type OrganizerArticle } from './article-organizer';
 import { nowIso } from './domain';
@@ -52,6 +53,11 @@ export interface TenPlusArchiveRow {
   currentPredictionText: string;
   contentHash: string;
   verificationStatus: string;
+  drawYear?: number | null;
+  drawDate?: string | null;
+  drawTime?: string | null;
+  drawNumbers?: string | null;
+  drawSourceVerified?: number | null;
 }
 
 export interface TenPlusArchiveDate {
@@ -171,6 +177,9 @@ function toArchiveRow(row: Row): TenPlusArchiveRow {
     title: String(row.title ?? ''), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''),
     recordCount: Number(row.recordCount ?? 0), issueNumbers: jsonParse<number[]>(row.issueNumbersJson, []), records: jsonParse<TenPlusIssueRecord[]>(row.recordsJson, []),
     currentPredictionText: String(row.currentPredictionText ?? ''), contentHash: String(row.contentHash ?? ''), verificationStatus: String(row.verificationStatus ?? 'unverified'),
+    drawYear: row.drawYear == null ? null : Number(row.drawYear), drawDate: row.drawDate == null ? null : String(row.drawDate),
+    drawTime: row.drawTime == null ? null : String(row.drawTime), drawNumbers: row.drawNumbers == null ? null : String(row.drawNumbers),
+    drawSourceVerified: row.drawSourceVerified == null ? null : Number(row.drawSourceVerified),
   };
 }
 
@@ -269,10 +278,15 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
       && (!query.issueNo || row.issueNo === query.issueNo)) ?? groups[0];
     const rowWhere = [...where]; const rowBinds = [...binds];
     if (selected) { rowWhere.push('archive_date IS ?'); rowBinds.push(selected.archiveDate); rowWhere.push('current_issue_no IS ?'); rowBinds.push(selected.issueNo); }
-    const rows = await db.prepare(`SELECT id,article_key AS articleKey,article_id AS articleId,source_id AS sourceId,column_id AS columnId,source_article_id AS sourceArticleId,
+    const rows = await db.prepare(`SELECT a.id,a.article_key AS articleKey,a.article_id AS articleId,a.source_id AS sourceId,a.column_id AS columnId,a.source_article_id AS sourceArticleId,
       archive_date AS archiveDate,current_issue_no AS currentIssueNo,current_issue_key AS currentIssueKey,source_name AS sourceName,column_name AS columnName,title,
       gameplay,sub_play AS subPlay,direction,record_count AS recordCount,issue_numbers_json AS issueNumbersJson,records_json AS recordsJson,current_prediction_text AS currentPredictionText,
-      content_hash AS contentHash,verification_status AS verificationStatus FROM article_organizer_ten_plus_archive WHERE ${rowWhere.join(' AND ')} ORDER BY archive_date DESC,current_issue_no DESC,title,id LIMIT ? OFFSET ?`).bind(...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
+      content_hash AS contentHash,verification_status AS verificationStatus,
+      d.issue_year AS drawYear,d.draw_date AS drawDate,d.draw_time AS drawTime,d.numbers_json AS drawNumbers,d.source_verified AS drawSourceVerified
+      FROM article_organizer_ten_plus_archive a
+      LEFT JOIN draw_results d ON d.lottery_id=? AND d.issue_no=a.current_issue_no
+        AND d.issue_year=CAST(substr(COALESCE(a.archive_date,''),1,4) AS INTEGER)
+      WHERE ${rowWhere.map((part) => part.replace(/\barchive_date\b/gu, 'a.archive_date').replace(/\bcurrent_issue_no\b/gu, 'a.current_issue_no').replace(/\barticle_id\b/gu, 'a.article_id').replace(/\bgameplay\b/gu, 'a.gameplay').replace(/\bcolumn_id\b/gu, 'a.column_id')).join(' AND ')} ORDER BY a.archive_date DESC,a.current_issue_no DESC,a.title,a.id LIMIT ? OFFSET ?`).bind(LOTTERY_ID, ...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
     const resultRows = (rows.results ?? []).map(toArchiveRow);
     return { dates: groups, rows: resultRows.slice(0, pageSize), selectedDate: selected?.archiveDate ?? null, selectedIssue: selected?.issueNo ?? null, page, pageSize, hasNext: resultRows.length > pageSize };
   } catch (error) {

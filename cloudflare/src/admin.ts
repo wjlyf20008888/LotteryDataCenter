@@ -28,6 +28,8 @@ import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, su
 import { trackOrganizerPageUsage } from './organizer-page-usage';
 import { importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValues, type HistoricalFiveElementsYear, type HistoricalFiveElementsValue } from './historical-five-elements-import';
 import { enableOrganizerFiveElementsForYear, readOrganizerFiveElementsYear } from './organizer-five-elements-activation';
+import { syncTenPlusArchiveForIssue } from './article-organizer-ten-plus';
+import { verifyTenPlusArchiveForIssue } from './article-organizer-ten-plus-verification';
 import { readCommentScheduleHealth } from './admin-schedule-status';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
@@ -771,13 +773,34 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/rule-impact/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/five-elements-enable' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify' || path === '/admin/article-organizer/rule-impact/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/five-elements-enable' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     try {
+      if (path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify') {
+        const issueNo = Number(form.get('issueNo') ?? 0);
+        if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) return errorResponse('期号无效，请选择已采集期号。', 400);
+        const tracker = createD1UsageTracker(env.DB);
+        const started = new Date().toISOString();
+        let status = 'failed';
+        try {
+          if (path === '/admin/article-organizer/ten-plus/run') {
+            const result = await syncTenPlusArchiveForIssue(tracker.db, issueNo);
+            status = result.available ? 'completed' : 'failed';
+            const params = new URLSearchParams({ tab: 'full-ten', issueNo: String(issueNo), tenPlusRun: result.available ? 'completed' : 'failed', scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
+            return redirect(`/admin/article-organizer?${params}`);
+          }
+          const result = await verifyTenPlusArchiveForIssue(tracker.db, issueNo);
+          status = result.available ? 'completed' : 'failed';
+          const params = new URLSearchParams({ tab: 'full-ten', issueNo: String(issueNo), tenPlusVerify: result.available ? 'completed' : 'failed', scanned: String(result.scanned), checked: String(result.checked), hits: String(result.hits), misses: String(result.misses), provisional: String(result.provisional), pending: String(result.pending), unchanged: String(result.unchanged), updated: String(result.updated) });
+          return redirect(`/admin/article-organizer?${params}`);
+        } finally {
+          await recordResourceUsage(env, path.endsWith('/verify') ? 'article.organizer.ten_plus.verify' : 'article.organizer.ten_plus.run', tracker.results, started, status, { issueNo });
+        }
+      }
       if (path === '/admin/article-organizer/rule-impact/run') {
         try {
           const result = await processOrganizerRuleImpactBatch(env);
