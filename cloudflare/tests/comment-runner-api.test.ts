@@ -242,4 +242,30 @@ describe('comment runner API with SQLite transactions', () => {
     expect((await post('claim', { ...claimBody('comments:manual:2'), mode: 'preflight' })).body.targets).toEqual([{ sourceId: 1, columnId: 2 }]);
     expect(await claim('comments:manual:2')).toBeDefined();
   });
+
+  it('accepts a valid scheduled slot delayed across the 10-to-5 minute boundary', async () => {
+    env.COMMENT_RUNNER_ACTIVE = 'true';
+    vi.useFakeTimers({ now: new Date('2026-12-30T10:00:00.000Z') });
+    try {
+      const response = await post('claim', claimBody('comments:slot:2026-12-30T09:50:00.000Z', 'scheduled'));
+      expect(response.status).toBe(200);
+      expect(response.body.claims).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps reconciliation slots strict to the current slot', async () => {
+    env.COMMENT_RUNNER_ACTIVE = 'true';
+    vi.useFakeTimers({ now: new Date('2026-12-29T18:20:00.000Z') });
+    try {
+      const expired = await post('claim', claimBody('comments:slot:2026-12-29T18:00:00.000Z:reconcile', 'scheduled'));
+      expect(expired.status).toBe(409);
+      const current = await post('claim', claimBody('comments:slot:2026-12-29T18:20:00.000Z:reconcile', 'scheduled'));
+      expect(current.status).toBe(200);
+      expect(current.body.error).not.toBe('slot_expired');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

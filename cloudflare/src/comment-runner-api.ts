@@ -1,6 +1,6 @@
 import { storeImageFromResponse } from './collector';
 import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
-import { COMMENT_RUNNER_CRONS, planCommentRunner } from './comment-runner-schedule';
+import { COMMENT_RUNNER_CRONS, COMMENT_RUNNER_DELAY_TOLERANCE_MS, planCommentRunner } from './comment-runner-schedule';
 import { JINNIU_BASE_URL } from '../../collector/src/parsing/jinniu-rules';
 import { isCommentSchedulerEffective } from './collection-control';
 import { classifyCommentCategory, filterComment, nextCommentBackoffSeconds, type CommentDraft } from './jinniu-comment-sync';
@@ -196,10 +196,25 @@ function slot(value: unknown, trigger?: Trigger): string {
 function baseSlot(slotKey: string): string { return slotKey.endsWith(':reconcile') ? slotKey.slice(0, -':reconcile'.length) : slotKey; }
 function isReconciliationSlot(slotKey: string): boolean { return slotKey.endsWith(':reconcile'); }
 function requireCurrentScheduledSlot(slotKey: string): void {
+  const expectedSlot = baseSlot(slotKey);
   const now = new Date();
+  if (isReconciliationSlot(slotKey)) {
+    const recognized = COMMENT_RUNNER_CRONS.some((schedule) => {
+      const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', createdAt: now, now });
+      return plan.run && plan.key === expectedSlot;
+    });
+    if (!recognized) fail(409, 'slot_expired');
+    return;
+  }
+  const plannedTimestamp = expectedSlot.slice('comments:slot:'.length);
+  const plannedAt = new Date(plannedTimestamp);
+  const delay = now.getTime() - plannedAt.getTime();
+  if (!Number.isFinite(plannedAt.getTime()) || delay < 0 || delay > COMMENT_RUNNER_DELAY_TOLERANCE_MS) {
+    fail(409, 'slot_expired');
+  }
   const recognized = COMMENT_RUNNER_CRONS.some((schedule) => {
-    const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', createdAt: now, now });
-    return plan.run && plan.key === baseSlot(slotKey);
+    const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', createdAt: plannedAt, now });
+    return plan.run && plan.key === expectedSlot;
   });
   if (!recognized) fail(409, 'slot_expired');
 }
