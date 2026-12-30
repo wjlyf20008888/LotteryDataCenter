@@ -150,7 +150,7 @@ export function resolveVerificationPlayDetailed(input: VerificationPlayInput): V
   const sourceScopes = organizerExplicitDrawScopes(sourceLabel);
   const evidenceScopes = organizerExplicitDrawScopes(evidenceText);
 
-  if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(evidenceText)) {
+  if (/待识别|待核|生肖号码|肖码组合/u.test(evidenceText)) {
     return unresolved('unresolved_play', '原文仍包含待识别或未确认的玩法标记', input, canonical, sourceScopes, evidenceScopes);
   }
 
@@ -166,6 +166,15 @@ export function resolveVerificationPlayDetailed(input: VerificationPlayInput): V
   const definition = findDefinition(input, canonical, evidenceText);
   if (!definition || definition.direction === '待核') {
     return unresolved('unresolved_play', '玩法定义存在，但方向或规则仍待核验', input, canonical, sourceScopes, evidenceScopes, definition);
+  }
+  if (/(?:平特[一二三四五六七八九十两\d]*肖|特[一二三四五六七八九十两\d]*肖)/u.test(evidenceText) && canonical !== '生肖') {
+    return resolved('scope_conflict', '原文为特肖玩法，但整理结果不是生肖玩法', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
+  }
+  if (/(?:平特[一二三四五六七八九十两\d]*尾|特[一二三四五六七八九十两\d]*尾)/u.test(evidenceText) && canonical !== '尾数') {
+    return resolved('scope_conflict', '原文为特尾玩法，但整理结果不是尾数玩法', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
+  }
+  if (/(?:平特[一二三四五六七八九十两\d]*头|特[一二三四五六七八九十两\d]*头)/u.test(evidenceText) && canonical !== '头数') {
+    return resolved('scope_conflict', '原文为特头玩法，但整理结果不是头数玩法', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
   }
   if (evidenceScopes.length > 1) {
     return resolved('ambiguous_scope', '原文同时出现多个开奖范围，无法安全确定平码、特码或全部七位', input, canonical, definition, sourceScopes, evidenceScopes, 'none');

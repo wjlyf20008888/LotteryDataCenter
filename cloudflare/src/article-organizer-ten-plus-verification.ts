@@ -2,7 +2,7 @@ import { classifyOrganizerPrediction, readOrganizerVerificationContext, type Org
 import { LOTTERY_ID, nowIso } from './domain';
 import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
-import { resolveReverificationPlay } from './draw-reverification';
+import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
 
 type Db = Pick<D1Database, 'prepare' | 'batch'>;
@@ -176,11 +176,14 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       const numbers = classification.numbers;
       classificationReason = classification.reason ?? '';
       const predictionNumbers = (Array.isArray(numbers) ? numbers : []).map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
-      const rule = resolveReverificationPlay({ gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText });
+      const playResolution = resolveVerificationPlayDetailed({
+        gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText,
+      });
+      const rule = playResolution.rule;
       if (!row.drawYear || !row.drawDate || !row.drawNumbers) {
         status = 'pending_verification'; reason = '没有对应的完整开奖记录，待核验';
       } else if (!rule) {
-        status = 'pending_verification'; reason = classificationReason || '玩法范围或规则无法确定，待核验';
+        status = 'pending_verification'; reason = playResolution.reason || classificationReason || '玩法范围或规则无法确定，待核验';
       } else if (!predictionNumbers.length) {
         status = 'pending_verification'; reason = '当期预测未解析出有效号码，待核验';
       } else {

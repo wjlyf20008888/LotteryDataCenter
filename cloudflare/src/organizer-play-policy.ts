@@ -63,6 +63,11 @@ export function organizerExplicitDrawScopes(text: string): DrawScope[] {
   if (/特码/u.test(normalized)) scopes.push('seventh');
   if (/平码/u.test(normalized)) scopes.push('front_six');
   if (/全七位|七位开奖号码|七个开奖号码|all_7/iu.test(normalized)) scopes.push('all_7');
+  // These are explicit special-number play names, not generic mentions of
+  // the character “特”.  Their conventional rule definition is the seventh
+  // number, so archived article titles can provide the same auditable scope
+  // evidence as a literal “特码” label.
+  if (/(?:平特[一二三四五六七八九十两\d]*肖|特[一二三四五六七八九十两\d]*肖|平特[一二三四五六七八九十两\d]*尾|特[一二三四五六七八九十两\d]*尾|平特[一二三四五六七八九十两\d]*头|特[一二三四五六七八九十两\d]*头|平特[一二三四五六七八九十两\d]*半波|特半波|特波|特号)/u.test(normalized)) scopes.push('seventh');
   return scopes;
 }
 
