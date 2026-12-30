@@ -78,7 +78,7 @@ SOURCE_ALLOWED_HTTPS_PORTS = "17466"
 SOURCE_ALLOWED_HTTPS_HOSTS = "wuujou.8onmt-kne3l-yqdoqc.cyou"
 # Comment polling is independently enabled; article/image scheduling remains off.
 COMMENT_SYNC_ENABLED = "true"
-COMMENT_RUNNER_ACTIVE = "true"
+COMMENT_RUNNER_ACTIVE = "false"
 COMMENT_SYNC_MAX_PAGES = "3"
 IMAGE_ALLOWED_HOSTS = "lottery-data-center-preview.liming12345688.workers.dev,xamtu.49tu.vip,tk.tutu.finance,daai01.chypqpfc.wkgka.cn,daai02.chypqpfc.wkgka.cn,daai03.chypqpfc.wkgka.cn"
 IMAGE_MAX_BYTES = "10485760"
