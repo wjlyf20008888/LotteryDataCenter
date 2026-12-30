@@ -111,6 +111,8 @@ function migrationPath() {
 }
 
 function listLocalMigrations() {
+  const names = readdirSync(join(cloudflareRoot, 'migrations'));
+  return names.filter((name) => /^[0-9]{4}_.+\.sql$/u.test(name)).sort();
   return readdirSync(join(cloudflareRoot, 'migrations')).filter((name) => /^\\d{4}_.+\\.sql$/u.test(name)).sort();
 }
 
