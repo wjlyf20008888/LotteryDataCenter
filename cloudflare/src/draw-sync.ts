@@ -1,10 +1,20 @@
 import { beijingDate, LOTTERY_ID, type Env } from './domain';
 import { persistCurrentIssueState } from './current-issue';
-import { fetchDrawHistory, fetchLatestDraw, type DrawFeedOptions, type DrawFeedRecord } from './draw-feed';
+import {
+  fetchDrawHistory,
+  fetchLatestDraw,
+  parseDrawAttributes,
+  type DrawAttributeBatch,
+  type DrawAttributeBatchOptions,
+  type DrawFeedOptions,
+  type DrawFeedRecord,
+} from './draw-feed';
 import { persistDrawResult } from './draw-persistence';
 import { recheckStoredDraws } from './draw-recheck';
 import type { AffectedDrawIssue } from './draw-reverification';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
+import type { NumberAttributeRow } from './article-organizer-rule-library';
+import { readOrganizerRuleYearControl } from './article-organizer';
 
 export interface DrawSyncResult {
   status: 'completed' | 'partial';
@@ -23,6 +33,8 @@ export interface DrawSyncResult {
   unverifiedDrawRecords: number;
   unprovenTiming: number;
   unresolvedLegacyRecords: number;
+  /** Present only when the caller supplies a rule-library snapshot. */
+  attributeBatch?: DrawAttributeBatch;
   /** Durable progress can also be inspected using the manual page endpoint. */
   recheckContinuation?: AffectedDrawIssue & { afterRecordId: number };
   errors: string[];
@@ -30,6 +42,11 @@ export interface DrawSyncResult {
   rowsWritten: number;
   queries: number;
   durationMs: number;
+}
+
+export interface DrawSyncOptions extends DrawFeedOptions, DrawAttributeBatchOptions {
+  /** Existing rule-library output; sync never invents or writes an attribute mapping. */
+  attributeRows?: readonly NumberAttributeRow[];
 }
 
 // These are existing Preview cron schedules. Collection switches are independent.
@@ -68,15 +85,30 @@ function isPastDraw(draw: DrawFeedRecord, now: Date): boolean {
   return Number.isFinite(Date.parse(draw.openTime)) && Date.parse(draw.openTime) <= now.getTime();
 }
 
+async function readManualDrawRuleContext(db: Env['DB']): Promise<{ ruleYear?: number; ruleVersion?: string }> {
+  try {
+    const control = await readOrganizerRuleYearControl({ DB: db });
+    return { ruleYear: control.currentYear, ruleVersion: control.version };
+  } catch {
+    // Draw persistence remains usable on a pre-rule-library database. It will
+    // simply omit the optional context until the additive migration is present.
+    return {};
+  }
+}
+
 /** Sync only confirmed source observations and the identities used by the recent organizer window. */
 export async function syncLotteryDraws(
   env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_URL'>,
   now = new Date(),
-  options: DrawFeedOptions = {},
+  options: DrawSyncOptions = {},
 ): Promise<DrawSyncResult> {
   const started = Date.now();
   const tracker = createD1UsageTracker(env.DB);
   const db = tracker.db;
+  const manualRuleContext = options.ruleYear === undefined && options.ruleVersion === undefined
+    ? await readManualDrawRuleContext(db) : {};
+  const effectiveRuleYear = options.ruleYear ?? manualRuleContext.ruleYear;
+  const effectiveRuleVersion = options.ruleVersion ?? manualRuleContext.ruleVersion;
   const errors: string[] = [];
   let latestFromLive = true;
   let fallbackHistory: DrawFeedRecord[] | undefined;
@@ -113,7 +145,9 @@ export async function syncLotteryDraws(
     if (saved.has(identity)) return;
     const outcome = await databaseStage('draw', () => persistDrawResult(db, {
       lotteryId: LOTTERY_ID, issueNo: draw.issueNo, issueYear: draw.issueYear, drawDate: draw.drawDate, drawTime: draw.openTime,
+      frontSix: draw.frontSix, specialNumber: draw.specialNumber,
       numbers: draw.orderedNumbers, source: draw.source, sourceVerified: draw.sourceVerified,
+      ruleYear: effectiveRuleYear, ruleVersion: effectiveRuleVersion, sourceAttributes: draw.sourceAttributes,
     }));
     result[outcome.status === 'inserted' ? 'inserted' : outcome.status === 'unchanged' ? 'unchanged' : 'conflicts']++;
     if (outcome.status !== 'conflict') saved.set(identity, draw);
@@ -155,6 +189,11 @@ export async function syncLotteryDraws(
   }
   const recent = [...window.values()].sort((a, b) => Date.parse(b.openTime) - Date.parse(a.openTime)).slice(0, 10);
   for (const draw of recent) await save(draw);
+  if (options.attributeRows !== undefined) {
+    result.attributeBatch = parseDrawAttributes(recent, options.attributeRows, {
+      ...options, ruleYear: effectiveRuleYear, ruleVersion: effectiveRuleVersion,
+    });
+  }
   // Advance only after the latest observation has passed source and storage
   // conflict checks. A stale observation or year boundary must not invent an issue.
   const dayDelta = (Date.parse(`${beijingDate(now)}T00:00:00Z`) - Date.parse(`${latest.drawDate}T00:00:00Z`)) / 86_400_000;

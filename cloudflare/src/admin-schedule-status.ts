@@ -189,7 +189,7 @@ export async function readCommentScheduleHealth(env: Env, control: CommentSchedu
       .filter((column) => column.lastError)
       .sort((a, b) => (timestamp(b.stateUpdatedAt) ?? 0) - (timestamp(a.stateUpdatedAt) ?? 0));
     const failureReason = failureCandidates[0]?.lastError ?? null;
-    // The watchdog table is introduced by the protected 0045 migration. Keep
+    // The watchdog table is introduced by the protected 0047 migration. Keep
     // this optional so the schedule page remains readable during a staged
     // migration rollout instead of turning a missing table into a fake empty
     // state or a page-wide failure.

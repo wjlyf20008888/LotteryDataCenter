@@ -1,5 +1,11 @@
 import { parseDrawNumbersJson } from './lottery-verification';
 import type { DrawRecord } from './lottery-verification-model';
+import {
+  NUMBER_ATTRIBUTE_COLUMNS,
+  normalizeAttributeValue,
+  type NumberAttributeRow,
+  type RuleCatalogStatus,
+} from './article-organizer-rule-library';
 
 const latestEndpoint = 'https://macaumarksix.com/api/macaujc2.com';
 const historyEndpoint = 'https://history.macaumarksix.com/history/macaujc2/y/{year}';
@@ -18,6 +24,64 @@ export interface DrawFeedRecord extends DrawRecord {
   sourceVerified: boolean | null;
   /** True only when the upstream explicitly reports verification. */
   verified: boolean;
+  /** Optional, position-safe source attributes. Unknown or malformed source fields are omitted. */
+  sourceAttributes?: DrawSourceAttributes;
+}
+
+export type DrawAttributeCategory = '生肖' | '波色';
+export type DrawAttributePosition = 'front_six' | 'seventh';
+export type DrawSourceAttributeSeries = readonly (string | null)[] | Readonly<Record<string, string | null>>;
+
+/** Source-supplied values are retained separately from rule-library values. */
+export interface DrawSourceAttributes {
+  生肖?: DrawSourceAttributeSeries;
+  波色?: DrawSourceAttributeSeries;
+}
+
+export interface DrawAttributeCell {
+  value: string | null;
+  status: RuleCatalogStatus;
+}
+
+export interface DrawAttributeConflict {
+  number: number;
+  position: DrawAttributePosition;
+  category: DrawAttributeCategory;
+  sourceValue: string;
+  ruleValue: string;
+  ruleStatus: RuleCatalogStatus;
+}
+
+export interface DrawAttributeNumber {
+  number: number;
+  position: DrawAttributePosition;
+  attributes: Record<string, DrawAttributeCell>;
+  sourceAttributes?: Partial<Record<DrawAttributeCategory, string>>;
+}
+
+export interface DrawAttributeRecord {
+  issueKey: string;
+  issueYear: number;
+  issueNo: number;
+  orderedNumbers: number[];
+  frontSix: number[];
+  specialNumber: number;
+  positions: DrawAttributeNumber[];
+  conflicts: DrawAttributeConflict[];
+}
+
+export interface DrawAttributeBatch {
+  schema: 'lottery-data-center.draw-attributes.v1';
+  ruleYear?: number;
+  ruleVersion?: string;
+  records: DrawAttributeRecord[];
+}
+
+export interface DrawAttributeBatchOptions {
+  /** The manually selected rule year. It is never inferred across years. */
+  ruleYear?: number;
+  /** Version of the supplied rule-library snapshot, when the caller has it. */
+  ruleVersion?: string;
 }
 
 export interface DrawFeedOptions {
@@ -31,6 +95,154 @@ export interface DrawFeedOptions {
   /** Maximum returned records for a single year, from 1 through 500. */
   limit?: number;
 }
+
+const sourceAttributeAliases: Record<DrawAttributeCategory, readonly string[]> = {
+  生肖: ['生肖', 'zodiac', 'shengxiao', 'animal', 'animalName', 'sourceZodiac'],
+  波色: ['波色', 'wave', 'color', 'colour', 'colorName', 'sourceWave', 'sourceColor'],
+};
+
+function readRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function sanitizeSourceAttributeSeries(value: unknown): DrawSourceAttributeSeries | undefined {
+  if (Array.isArray(value)) {
+    if (value.length !== 7) return undefined;
+    const values = value.map((item) => {
+      if (item == null) return null;
+      if (typeof item !== 'string') return undefined;
+      const text = item.trim();
+      return text && text.length <= 64 ? text : undefined;
+    });
+    return values.every((item) => item !== undefined) ? values as (string | null)[] : undefined;
+  }
+  const object = readRecord(value);
+  if (!object || Object.keys(object).length > 49) return undefined;
+  const values: Record<string, string | null> = {};
+  for (const [key, item] of Object.entries(object)) {
+    if (!/^\d{1,2}$/u.test(key) || Number(key) < 1 || Number(key) > 49) return undefined;
+    if (item == null) { values[key] = null; continue; }
+    if (typeof item !== 'string') return undefined;
+    const text = item.trim();
+    if (!text || text.length > 64) return undefined;
+    values[key] = text;
+  }
+  return Object.keys(values).length ? values : undefined;
+}
+
+function readSourceAttributes(row: Record<string, unknown>): DrawSourceAttributes | undefined {
+  const containers = [row.sourceAttributes, row.numberAttributes, row.attributes, row];
+  const result: DrawSourceAttributes = {};
+  for (const category of ['生肖', '波色'] as const) {
+    for (const container of containers) {
+      const object = readRecord(container);
+      if (!object) continue;
+      const key = sourceAttributeAliases[category].find((candidate) => Object.prototype.hasOwnProperty.call(object, candidate));
+      if (!key) continue;
+      const values = sanitizeSourceAttributeSeries(object[key]);
+      if (values !== undefined) {
+        result[category] = values;
+        break;
+      }
+    }
+  }
+  return result.生肖 === undefined && result.波色 === undefined ? undefined : result;
+}
+
+function sourceAttributeValue(series: DrawSourceAttributeSeries | undefined, number: number, index: number): string | undefined {
+  if (Array.isArray(series)) {
+    const value = series[index];
+    return typeof value === 'string' ? value : undefined;
+  }
+  const value = series && typeof series === 'object' ? (series as Readonly<Record<string, string | null>>)[String(number)] : undefined;
+  return typeof value === 'string' ? value : undefined;
+}
+
+function validRuleStatus(value: unknown): value is RuleCatalogStatus {
+  return value === 'verified' || value === 'pending_review' || value === 'disabled';
+}
+
+function inferRuleYear(rows: readonly NumberAttributeRow[], requested?: number): number | undefined {
+  if (requested !== undefined) return requested;
+  const years = [...new Set(rows.map((row) => row.ruleYear).filter((year): year is number => Number.isSafeInteger(year)))];
+  return years.length === 1 ? years[0] : undefined;
+}
+
+function ruleCell(row: NumberAttributeRow | undefined, category: string): DrawAttributeCell {
+  const value = typeof row?.values[category] === 'string' && row.values[category].trim() ? row.values[category] : null;
+  const status = validRuleStatus(row?.statuses[category]) ? row!.statuses[category] : 'pending_review';
+  return { value, status };
+}
+
+/**
+ * Resolve a bounded set of positioned draw records through the existing
+ * rule-library rows. This is a pure read/parse operation: it never opens or
+ * writes D1, and it never supplies a fallback number-to-attribute mapping.
+ */
+export function parseDrawAttributes(
+  records: readonly DrawFeedRecord[],
+  rows: readonly NumberAttributeRow[],
+  options: DrawAttributeBatchOptions = {},
+): DrawAttributeBatch {
+  if (!Array.isArray(records) || records.length > 500) throw new Error('draw_feed_invalid_attribute_batch');
+  if (!Array.isArray(rows)) throw new Error('draw_feed_invalid_attribute_rows');
+  if (options.ruleYear !== undefined && (!Number.isSafeInteger(options.ruleYear) || options.ruleYear < 1900 || options.ruleYear > 2200)) {
+    throw new Error('draw_feed_invalid_rule_year');
+  }
+  if (options.ruleVersion !== undefined && (typeof options.ruleVersion !== 'string' || !options.ruleVersion.trim() || options.ruleVersion.trim().length > 128)) {
+    throw new Error('draw_feed_invalid_rule_version');
+  }
+  const byNumber = new Map<number, NumberAttributeRow>();
+  const ambiguous = new Set<number>();
+  for (const row of rows) {
+    if (!Number.isSafeInteger(row?.number) || row.number < 1 || row.number > 49) continue;
+    if (byNumber.has(row.number)) ambiguous.add(row.number);
+    else byNumber.set(row.number, row);
+  }
+  const ruleYear = inferRuleYear(rows, options.ruleYear);
+  const recordsOut = records.map((record) => {
+    const frontSix = record?.frontSix;
+    const specialNumber = record?.specialNumber;
+    if (!record || !record.positioned || record.orderedNumbers.length !== 7 || frontSix?.length !== 6
+      || specialNumber !== record.orderedNumbers[6] || frontSix.some((number: number, index: number) => number !== record.orderedNumbers[index])) {
+      throw new Error('draw_feed_invalid_attribute_record');
+    }
+    const positions: DrawAttributeNumber[] = [];
+    const conflicts: DrawAttributeConflict[] = [];
+    record.orderedNumbers.forEach((number: number, index: number) => {
+      const position: DrawAttributePosition = index < 6 ? 'front_six' : 'seventh';
+      const row = ambiguous.has(number) ? undefined : byNumber.get(number);
+      const attributes = Object.fromEntries(NUMBER_ATTRIBUTE_COLUMNS.map((category) => [category, ruleCell(row, category)])) as Record<string, DrawAttributeCell>;
+      const sourceForNumber: Partial<Record<DrawAttributeCategory, string>> = {};
+      for (const category of ['生肖', '波色'] as const) {
+        const sourceValue = sourceAttributeValue(record.sourceAttributes?.[category], number, index);
+        if (sourceValue === undefined) continue;
+        sourceForNumber[category] = sourceValue;
+        const cell = attributes[category];
+        if (cell.status === 'verified' && cell.value && cell.value !== '待核验'
+          && normalizeAttributeValue(category, sourceValue) !== normalizeAttributeValue(category, cell.value)) {
+          conflicts.push({ number, position, category, sourceValue, ruleValue: cell.value, ruleStatus: cell.status });
+        }
+      }
+      positions.push({ number, position, attributes, ...(Object.keys(sourceForNumber).length ? { sourceAttributes: sourceForNumber } : {}) });
+    });
+    return {
+      issueKey: record.issueKey, issueYear: record.issueYear, issueNo: record.issueNo,
+      orderedNumbers: [...record.orderedNumbers], frontSix: [...frontSix], specialNumber,
+      positions, conflicts,
+    };
+  });
+  return {
+    schema: 'lottery-data-center.draw-attributes.v1',
+    ...(ruleYear !== undefined ? { ruleYear } : {}),
+    ...(options.ruleVersion !== undefined ? { ruleVersion: options.ruleVersion.trim() } : {}),
+    records: recordsOut,
+  };
+}
+
+/** Descriptive alias for callers that treat the result as a batch builder. */
+export const buildDrawAttributeBatch = parseDrawAttributes;
+export const parseDrawAttributeBatch = parseDrawAttributes;
 
 function parseMacauTime(value: unknown): { openTime: string; drawDate: string; year: number } {
   if (typeof value !== 'string') throw new Error('draw_feed_invalid_time');
@@ -68,12 +280,14 @@ export function parseDrawFeedRecord(value: unknown): DrawFeedRecord {
   if (parsed.status !== 'confirmed' || !parsed.positioned) throw new Error('draw_feed_invalid_numbers');
   const sourceVerified = row.verify === true || row.verify === 'true' || row.verify === 1 || row.verify === '1' ? true
     : row.verify === false || row.verify === 'false' || row.verify === 0 || row.verify === '0' ? false : null;
+  const sourceAttributes = readSourceAttributes(row);
   return {
     issueYear, issueNo, issueKey: `new_macau_mark_six:${issueYear}:${issueNo}`,
     openTime: time.openTime, drawDate: time.drawDate, orderedNumbers: parsed.orderedNumbers,
     drawStatus: 'confirmed', positioned: true, identityReliable: true,
     frontSix: parsed.frontSix, specialNumber: parsed.specialNumber,
     source: latestEndpoint, sourceVerified, verified: sourceVerified === true,
+    ...(sourceAttributes ? { sourceAttributes } : {}),
   };
 }
 

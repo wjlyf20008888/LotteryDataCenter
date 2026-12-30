@@ -15,6 +15,8 @@ export interface VerificationPlayInput {
 
 const SIMPLE_PLAYS = new Set(ORGANIZER_PLAY_DEFINITIONS
   .filter(rule => rule.scopePolicy === 'explicit').flatMap(rule => [rule.name, rule.canonical]));
+const KNOWN_PLAY_NAMES = new Set(ORGANIZER_PLAY_DEFINITIONS
+  .flatMap(rule => [rule.name, rule.canonical]));
 
 /** Source labels may use traditional characters for the same explicit scope. */
 function normalizeVerificationLabel(value: string): string {
@@ -25,7 +27,9 @@ function normalizeVerificationLabel(value: string): string {
 /** Resolve only explicitly stated scopes. Selection count alone cannot establish a draw scope. */
 export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
   if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
-  if (isOtherIdentifiedGameplay(canonicalGameplayName(input.gameplay)) || input.gameplay === '其他') return undefined;
+  const canonical = canonicalGameplayName(input.gameplay);
+  if (!KNOWN_PLAY_NAMES.has(input.gameplay) && !KNOWN_PLAY_NAMES.has(canonical)) return undefined;
+  if (isOtherIdentifiedGameplay(canonical) || input.gameplay === '其他') return undefined;
   const text = [input.sourceLabel, input.subPlay, input.gameplay].map(normalizeVerificationLabel).filter(Boolean).join(' / ');
   if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
   const scopes: DrawScope[] = organizerExplicitDrawScopes(text);

@@ -139,12 +139,12 @@ export default {
       try { await syncLotteryDraws(env, now); }
       catch (error) { console.error('lottery.draw.sync.failed', error instanceof Error ? error.message : 'unknown'); }
     }
-    if (controller.cron === RESOURCE_MONITOR_CRON) {
-      await runOfficialResourceMonitor(env, now);
-      return;
-    }
-    if (controller.cron === COMMENT_RUNNER_WATCHDOG_CRON) {
-      await runCommentRunnerWatchdog(env, now);
+    if (controller.cron === RESOURCE_MONITOR_CRON || controller.cron === COMMENT_RUNNER_WATCHDOG_CRON) {
+      // Both services share the already registered 30-minute heartbeat. A
+      // watchdog failure must not prevent the resource cache from updating.
+      try { await runCommentRunnerWatchdog(env, now); }
+      catch (error) { console.error('comment.runner.watchdog.failed', error instanceof Error ? error.message : 'unknown'); }
+      if (controller.cron === RESOURCE_MONITOR_CRON) await runOfficialResourceMonitor(env, now);
       return;
     }
     if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);

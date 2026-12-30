@@ -132,6 +132,7 @@ export function toDrawRecord(input: {
     specialNumber: parsed.specialNumber,
     positioned: parsed.positioned,
     identityReliable: input.identityReliable !== false && hasReliableDrawIdentity(input),
+    verificationReason: parsed.reason,
   };
 }
 
@@ -168,6 +169,12 @@ function pendingResult(prediction: PredictionRecord, drawStatus: DrawStatus, rea
   };
 }
 
+function drawScopeLabel(scope: DrawScope): string {
+  if (scope === 'front_six') return '前六平码';
+  if (scope === 'seventh') return '第七特码';
+  return '全部7位';
+}
+
 function hasValidPredictionNumbers(numbers: readonly number[]): boolean {
   return numbers.length > 0 && numbers.every(validNumber) && new Set(numbers).size === numbers.length;
 }
@@ -193,10 +200,13 @@ export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord
   if (draw.drawStatus === 'confirmed' && !draw.identityReliable) return pendingResult(prediction, draw.drawStatus, '开奖记录缺少可靠的年份/期号身份');
   if (!sameIssue(prediction, draw)) return pendingResult(prediction, draw.drawStatus, '预测记录与开奖记录不是同一期，拒绝交叉核对');
   if (draw.drawStatus === 'not_drawn') return pendingResult(prediction, draw.drawStatus, '该期尚未开奖');
-  if (draw.drawStatus !== 'confirmed') return pendingResult(prediction, draw.drawStatus, '开奖记录未确认或格式无效');
+  if (draw.drawStatus !== 'confirmed') {
+    const detail = draw.verificationReason?.trim();
+    return pendingResult(prediction, draw.drawStatus, detail ? `开奖记录待核验：${detail}` : '开奖记录未确认或格式无效，待核验');
+  }
   if (!hasValidPredictionNumbers(prediction.numbers) || !['正选', '排除', '不中'].includes(prediction.direction)) return pendingResult(prediction, draw.drawStatus, '预测号码或玩法方向尚未核验');
   const drawn = selectedDrawNumbers(draw, prediction.drawScope);
-  if (!drawn) return pendingResult(prediction, draw.drawStatus, `开奖数据无法按${prediction.drawScope}定位`);
+  if (!drawn) return pendingResult(prediction, draw.drawStatus, `开奖数据无法按${drawScopeLabel(prediction.drawScope)}定位，待核验`);
 
   const hitCount = prediction.numbers.filter((number) => drawn.includes(number)).length;
   const expectedHitCount = prediction.requiredHitCount ?? 1;

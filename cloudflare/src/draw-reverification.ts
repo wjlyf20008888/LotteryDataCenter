@@ -134,8 +134,7 @@ export function resolveReverificationPlay(input: PlayInput): PlayRule | undefine
   if (!FIXED_GAMEPLAYS.has(canonicalGameplayName(input.gameplay))
     || /波色|红波|蓝波|绿波|半波|半半波|大小/u.test(text)) return undefined;
   if (/待识别|生肖号码组合|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
-  // The shared policy owns scope and combination semantics. The guards above
-  // additionally require immutable historical mapping evidence for this path.
+  // The shared policy owns explicit scope and combination semantics.
   return resolveVerificationPlay(input);
 }
 

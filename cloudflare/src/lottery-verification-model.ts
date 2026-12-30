@@ -48,6 +48,8 @@ export interface DrawRecord {
   positioned: boolean;
   /** False when the issue identity cannot be tied to a reliable year/date source. */
   identityReliable: boolean;
+  /** Parser/source detail retained for a pending result; never a trust decision. */
+  verificationReason?: string;
 }
 export interface PredictionRecord {
   issueKey?: string;

@@ -17,7 +17,8 @@ import { dispatchCommentRunner, getCommentRunnerStatus, parseCommentRunnerTarget
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, readOrganizerCatchUpTarget, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, readOrganizerCatchUpTarget, readOrganizerRuleCatalog, readOrganizerRuleYearControl, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { buildNumberAttributeSnapshot } from './article-organizer-rule-library';
 import { readOrganizerRuleImpactGate, type OrganizerRuleImpactGate } from './organizer-rule-impact';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
 import { backfillOrganizerEvidenceSnapshots } from './article-organizer-snapshots';
@@ -122,6 +123,30 @@ function parseDrawRecheckScope(value: string | null): DrawRecheckIdentity[] | nu
 
 function drawRecheckKey(issue: DrawRecheckIdentity): string {
   return `${issue.issueYear}:${issue.issueNo}`;
+}
+
+async function readAdminDrawRuleSnapshot(env: Pick<Env, 'DB'>): Promise<{
+  ruleYear: number;
+  entries: Awaited<ReturnType<typeof readOrganizerRuleCatalog>>['entries'];
+  fixedCatalog: Awaited<ReturnType<typeof readOrganizerRuleCatalog>>['catalog'];
+} | undefined> {
+  try {
+    // Keep the existing local/legacy issues fixture compatible without making
+    // the rule-library fallback query fail the whole read-only draw page.
+    const schema = await env.DB.prepare(`SELECT EXISTS(
+      SELECT 1 FROM sqlite_master WHERE name IN ('article_organizer_rule_catalog','article_organizer_rule_values')
+    ) AS present`).all<{ present: number }>();
+    if (Number(schema.results?.[0]?.present ?? 0) !== 1) return undefined;
+    const catalog = await readOrganizerRuleCatalog(env, undefined, undefined, true);
+    return {
+      ruleYear: catalog.activeYear,
+      entries: catalog.entries,
+      fixedCatalog: catalog.catalog,
+    };
+  } catch (error) {
+    console.error('draw_rule_attributes_unavailable', error instanceof Error ? error.name : 'unknown');
+    return undefined;
+  }
 }
 
 /** Enrich only displayed supplemental checks with the existing draw evidence.
@@ -715,6 +740,8 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const imported = parseManualDrawImport(form.get('payload') ?? '');
     const errors = [...imported.errors];
     if (imported.rows.length > 100) return errorResponse('单次人工导入最多处理100条，请分批导入。', 400);
+    let manualDrawRule: { currentYear: number; version: string } | undefined;
+    try { manualDrawRule = await readOrganizerRuleYearControl(env); } catch { /* legacy databases may not have the rule library yet */ }
     const affected: Array<{ issueNo: number; issueYear: number }> = [];
     let importedCount = 0;
     for (const row of imported.rows) {
@@ -729,7 +756,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       }
       try {
         const result = await persistDrawResult(env.DB, { lotteryId: LOTTERY_ID, issueNo, issueYear, drawDate,
-          numbers: parsed.orderedNumbers, source: 'manual:admin' });
+          numbers: parsed.orderedNumbers, source: 'manual:admin', ruleYear: manualDrawRule?.currentYear, ruleVersion: manualDrawRule?.version });
         if (result.status === 'conflict') errors.push(`第${issueNo}期与已保存开奖冲突，未覆盖`);
         else {
           if (result.status === 'inserted') importedCount++;
@@ -1109,6 +1136,31 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         const result = await env.DB.prepare(`${drawFields},0 AS publicEvidenceAvailable${drawFrom}`)
           .bind(LOTTERY_ID).all<Record<string, unknown>>();
         rows = result.results ?? [];
+      }
+      const drawRuleSnapshot = rows.length ? await readAdminDrawRuleSnapshot(env) : undefined;
+      if (drawRuleSnapshot) {
+        rows = rows.map((row) => {
+          const issueYear = Number(row.issueYear);
+          const issueNo = Number(row.issueNumber);
+          const drawDate = typeof row.drawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(row.drawDate) ? row.drawDate : undefined;
+          // A historical draw uses the rule snapshot for its own recorded
+          // year.  The manually selected current year must not repaint old
+          // rows when the administrator later switches to a new year.
+          const attributeYear = Number.isSafeInteger(issueYear) ? issueYear : drawRuleSnapshot.ruleYear;
+          const applicable = Number.isSafeInteger(issueYear)
+            && Number.isSafeInteger(issueNo) && issueNo >= 1 && issueNo <= 9999;
+          const attributes = applicable
+            ? buildNumberAttributeSnapshot(drawRuleSnapshot.entries, attributeYear, {
+              issueNo, effectiveDate: drawDate, fixedCatalog: drawRuleSnapshot.fixedCatalog,
+            })
+            : undefined;
+          return {
+            ...row,
+            ruleYear: attributeYear,
+            numberAttributes: attributes?.rows,
+            numberAttributeProvenance: attributes?.provenance,
+          };
+        });
       }
       const imported = Number(url.searchParams.get('imported') ?? 0);
       const failed = Number(url.searchParams.get('failed') ?? 0);

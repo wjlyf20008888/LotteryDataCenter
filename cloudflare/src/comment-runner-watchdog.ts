@@ -3,8 +3,8 @@ import { isCommentSchedulerEffective } from './collection-control';
 import { commentRunnerScheduleStatus } from './comment-runner-schedule';
 import type { Env } from './domain';
 
-/** Dedicated Worker trigger. It is intentionally separate from the five existing business crons. */
-export const COMMENT_RUNNER_WATCHDOG_CRON = '*/5 * * * *';
+/** Existing Preview heartbeat used as a low-frequency fallback for GitHub Actions. */
+export const COMMENT_RUNNER_WATCHDOG_CRON = '*/30 * * * *';
 const ACTIVE_STATUSES = new Set(['queued', 'dispatching', 'running', 'partial']);
 const DISPATCH_LEASE_MS = 20 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;

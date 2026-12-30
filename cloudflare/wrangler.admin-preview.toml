@@ -11,10 +11,10 @@ preview_urls = true
 # Existing business crons remain unchanged. The independent monitor cron is
 # exact-match gated in src/index.ts and never enters collection/maintenance.
 # 08:00-20:30 Beijing, every 30 minutes; 02:00/03:00 maintenance; 21:36 draw check;
-# resource monitor, every 30 minutes UTC (08:00-08:00 Beijing quota window),
-# and the independent comment Runner watchdog every five minutes. The Worker
-# applies the Beijing time-window gate before dispatching any Runner work.
-crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *", "*/30 * * * *", "*/5 * * * *"]
+# resource monitor, every 30 minutes UTC (08:00-08:00 Beijing quota window).
+# The comment Runner watchdog shares this existing heartbeat; the GitHub
+# Actions schedules remain the 20/10/5-minute primary dispatch source.
+crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *", "*/30 * * * *"]
 
 # Both entries target the dedicated preview D1.
 [[d1_databases]]

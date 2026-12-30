@@ -12,9 +12,16 @@ const workerName = 'lottery-data-center-preview';
 const accountId = '3e0ba8165b1c80d43e80eb7bf397ca22';
 const databaseId = 'd648ac78-5e57-44b8-9e08-d275d9a58104';
 const databaseName = 'lottery-data-admin-cpu-preview';
-const migrationName = '0045_article_organizer_ten_plus_archive.sql';
-const migrationSha256 = '40dfc22066b11b7c071043289447f6af33a8ddc41e39c1614462904a915e196d';
 const legacyFullTenMigrationName = '0044_article_organizer_full_ten_archive.sql';
+const tenPlusMigrationName = '0045_article_organizer_ten_plus_archive.sql';
+const drawAttributeMigrationName = '0046_draw_attribute_context.sql';
+const migrationName = '0047_comment_runner_watchdog.sql';
+const migrationManifest = [
+  { name: legacyFullTenMigrationName, sha256: 'aa6b15d2a80c49f36db797f72473a24f1ce05cf37aaae3b4d70dea33d7265b23' },
+  { name: tenPlusMigrationName, sha256: '40dfc22066b11b7c071043289447f6af33a8ddc41e39c1614462904a915e196d' },
+  { name: drawAttributeMigrationName, sha256: 'e1da647fd58dd894ba9e213d517f684c5ecbfe9b48582c873a9b39925688f068' },
+  { name: migrationName, sha256: 'a10cff2cb9883ea60e4b0238d6e10658b0a4e1ae2ce98d0fdddaa13cde9b9089' },
+];
 const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
 const d1TokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'd1-migrate-token.dpapi');
 
@@ -103,12 +110,21 @@ function runWrangler(args) {
   return result;
 }
 
-function migrationPath() {
-  const path = join(cloudflareRoot, 'migrations', migrationName);
-  if (!existsSync(path)) throw new Error(`缺少迁移文件：${migrationName}`);
-  const actual = createHash('sha256').update(readFileSync(path)).digest('hex');
-  if (actual !== migrationSha256) throw new Error(`迁移文件 SHA-256 不匹配：${migrationName}`);
+function normalizedSha256(path) {
+  const text = readFileSync(path, 'utf8').replace(/\r\n?/gu, '\n');
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function migrationPath(name = migrationName, expectedSha256 = migrationManifest.find((entry) => entry.name === name)?.sha256) {
+  const path = join(cloudflareRoot, 'migrations', name);
+  if (!existsSync(path)) throw new Error(`缺少迁移文件：${name}`);
+  const actual = normalizedSha256(path);
+  if (!expectedSha256 || actual !== expectedSha256) throw new Error(`迁移文件 SHA-256 不匹配：${name}`);
   return path;
+}
+
+function assertLocalMigrationManifest() {
+  for (const entry of migrationManifest) migrationPath(entry.name, entry.sha256);
 }
 
 function listLocalMigrations() {
@@ -328,7 +344,7 @@ async function reportTenPlusArchive(issueNos) {
 
 function backupPath() {
   const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\..+$/u, '').replace('T', '-');
-  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0045-ten-plus-${stamp}`);
+  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0047-comment-watchdog-${stamp}`);
   mkdirSync(directory, { recursive: true });
   return { directory, sql: join(directory, 'preview-d1.sql') };
 }
@@ -342,7 +358,7 @@ function backupD1() {
 }
 
 async function applyMigration() {
-  migrationPath();
+  assertLocalMigrationManifest();
   await verifyD1Identity();
   const applied = await appliedMigrations();
   const pending = listLocalMigrations().filter((name) => !applied.has(name));
@@ -353,14 +369,14 @@ async function applyMigration() {
   if (!pending.length) return { applied: false, backup };
   runWrangler(['d1', 'migrations', 'apply', databaseName, '--remote', '--config', configFile]);
   const after = await appliedMigrations();
-  if (!after.has(migrationName)) throw new Error('0045 命令返回成功但迁移记录未出现，已停止验收。');
+  if (!after.has(migrationName)) throw new Error('0047 命令返回成功但迁移记录未出现，已停止验收。');
   return { applied: true, backup };
 }
 
 async function main() {
   if (process.env.CLOUDFLARE_ENV && process.env.CLOUDFLARE_ENV !== 'preview') throw new Error('仅允许 Preview 环境。');
   const command = process.argv.slice(2).find((arg) => arg.startsWith('--')) || '--verify-auth';
-  migrationPath();
+  assertLocalMigrationManifest();
   if (command === '--verify-auth') {
     const result = await verifyD1Identity();
     const latest = result.query?.result?.[0]?.results?.[0];
@@ -381,7 +397,7 @@ async function main() {
   } else if (command.startsWith('--backfill-ten-plus=')) {
     await verifyD1Identity();
     const applied = await appliedMigrations();
-    if (!applied.has(migrationName)) throw new Error('0045 尚未在 Preview D1 应用，已阻止十期及以上资料回填。');
+    if (!applied.has(tenPlusMigrationName)) throw new Error('0045 尚未在 Preview D1 应用，已阻止十期及以上资料回填。');
     const issueNos = command.slice('--backfill-ten-plus='.length).split(',').map((value) => Number(value.trim()))
       .filter((value) => Number.isSafeInteger(value) && value > 0);
     if (!issueNos.length || issueNos.length > 10) throw new Error('十期及以上资料回填必须提供 1-10 个有效期号。');
@@ -390,7 +406,7 @@ async function main() {
   } else if (command.startsWith('--report-ten-plus=')) {
     await verifyD1Identity();
     const applied = await appliedMigrations();
-    if (!applied.has(migrationName)) throw new Error('0045 尚未在 Preview D1 应用，已阻止十期及以上资料统计。');
+    if (!applied.has(tenPlusMigrationName)) throw new Error('0045 尚未在 Preview D1 应用，已阻止十期及以上资料统计。');
     const issueNos = command.slice('--report-ten-plus='.length).split(',').map((value) => Number(value.trim()))
       .filter((value) => Number.isSafeInteger(value) && value > 0);
     if (!issueNos.length || issueNos.length > 10) throw new Error('十期及以上资料统计必须提供 1-10 个有效期号。');
@@ -398,7 +414,7 @@ async function main() {
     console.log('十期及以上资料统计：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '。');
   } else if (command === '--apply') {
     const result = await applyMigration();
-    console.log(`0045 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
+    console.log(`0047 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
   } else {
     throw new Error('用法：--verify-auth | --backup | --apply | --backfill-ten-plus=360,361,362,363');
   }

@@ -13,10 +13,11 @@ function controlDb() {
 }
 
 describe('comment Runner Worker watchdog', () => {
-  it('uses its own five-minute Worker trigger and leaves the existing workflow slots intact', () => {
-    expect(COMMENT_RUNNER_WATCHDOG_CRON).toBe('*/5 * * * *');
+  it('uses the existing Worker heartbeat and leaves the GitHub workflow slots intact', () => {
+    expect(COMMENT_RUNNER_WATCHDOG_CRON).toBe('*/30 * * * *');
     const config = readFileSync(new URL('../wrangler.admin-preview.toml', import.meta.url), 'utf8');
-    expect(config).toContain('"*/5 * * * *"');
+    expect(config.match(/crons\s*=\s*\[[^\]]+\]/)?.[0].match(/\"[^\"]+\"/g)).toHaveLength(5);
+    expect(config).not.toContain('"*/5 * * * *"');
     expect(config).toContain('COMMENT_RUNNER_WORKFLOW_ID = "collector-comments-preview.yml"');
   });
 
@@ -31,7 +32,7 @@ describe('comment Runner Worker watchdog', () => {
     expect(db.prepare).not.toHaveBeenCalled();
   });
 
-  it('does not backfill missed slots between five-minute checks', async () => {
+  it('does not backfill missed slots between heartbeat checks', async () => {
     const db = controlDb();
     const fetchImpl = vi.fn();
     const result = await runCommentRunnerWatchdog({

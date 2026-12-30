@@ -202,7 +202,7 @@ export async function syncTenPlusArchiveForIssue(db: Db['DB'], issueNo: number):
       WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' AND l.column_id IS NOT NULL
       ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC LIMIT 1)) AS columnId,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,
       a.body_html AS bodyHtml,a.content_hash AS contentHash,a.source_article_id AS sourceArticleId,a.source_url AS sourceUrl,
-      a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.archive_date AS archiveDate,a.issue_key AS issueKey,a.issue_year AS issueYear,a.issue_epoch AS issueEpoch,
+      a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.archive_date AS archiveDate,
       s.name AS sourceName,COALESCE(sc.name,'') AS columnName,COALESCE(sc.column_key,'') AS columnKey,cat.kind AS categoryKind
       FROM articles a JOIN sources s ON s.id=a.source_id LEFT JOIN source_columns sc ON sc.id=COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l
         WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' AND l.column_id IS NOT NULL
@@ -214,7 +214,7 @@ export async function syncTenPlusArchiveForIssue(db: Db['DB'], issueNo: number):
     for (const row of rows) {
       const columnId = Number(row.columnId);
       if (!Number.isSafeInteger(columnId) || columnId <= 0) { skipped++; continue; }
-      const article: TenPlusArticleInput = { id: Number(row.id), sourceId: Number(row.sourceId), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo: Number(row.issueNo), title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? ''), sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), archiveDate: row.archiveDate == null ? undefined : String(row.archiveDate), issueKey: row.issueKey == null ? undefined : String(row.issueKey), issueYear: row.issueYear == null ? undefined : Number(row.issueYear), issueEpoch: row.issueEpoch == null ? undefined : Number(row.issueEpoch), sourceName: String(row.sourceName ?? '') };
+      const article: TenPlusArticleInput = { id: Number(row.id), sourceId: Number(row.sourceId), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo: Number(row.issueNo), title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? ''), sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), archiveDate: row.archiveDate == null ? undefined : String(row.archiveDate), sourceName: String(row.sourceName ?? '') };
       const saved = await upsertTenPlusArchiveArticle(db, article);
       if (saved.qualified) { archived++; if (saved.changed) changed++; } else skipped++;
     }
