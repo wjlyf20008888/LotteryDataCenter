@@ -1,0 +1,252 @@
+import type { Env } from './domain';
+import { isEligibleOrganizerArticle, classifyOrganizerPrediction, type OrganizerArticle } from './article-organizer';
+import { nowIso } from './domain';
+import { extractFullTenPlusRecords } from './full-ten-plus-extractor';
+
+type Db = Pick<Env, 'DB'>;
+type Row = Record<string, unknown>;
+
+export interface TenPlusIssueRecord {
+  issueNo: number;
+  issueYear?: number;
+  sourceLabel: string;
+  text: string;
+  isCurrentPrediction: boolean;
+}
+
+export interface TenPlusArticleExtraction {
+  qualifies: boolean;
+  records: TenPlusIssueRecord[];
+  issueNumbers: number[];
+  currentPredictionText: string;
+  gameplay: string;
+  subPlay: string;
+  direction: string;
+}
+
+export interface TenPlusArticleInput extends OrganizerArticle {
+  sourceName?: string;
+  columnName: string;
+  archiveDate?: string;
+}
+
+export interface TenPlusArchiveRow {
+  id: number;
+  articleKey: string;
+  articleId: number | null;
+  sourceId: number;
+  columnId: number;
+  sourceArticleId: string;
+  archiveDate: string | null;
+  currentIssueNo: number | null;
+  currentIssueKey: string | null;
+  sourceName: string;
+  columnName: string;
+  title: string;
+  gameplay: string;
+  subPlay: string;
+  direction: string;
+  recordCount: number;
+  issueNumbers: number[];
+  records: TenPlusIssueRecord[];
+  currentPredictionText: string;
+  contentHash: string;
+  verificationStatus: string;
+}
+
+export interface TenPlusArchiveDate {
+  archiveDate: string | null;
+  issueNo: number | null;
+  count: number;
+}
+
+export interface TenPlusArchiveQuery {
+  archiveDate?: string;
+  issueNo?: number;
+  gameplay?: string;
+  columnId?: number;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface TenPlusArchivePage {
+  dates: TenPlusArchiveDate[];
+  rows: TenPlusArchiveRow[];
+  selectedDate: string | null;
+  selectedIssue: number | null;
+  page: number;
+  pageSize: number;
+  hasNext: boolean;
+}
+
+function normaliseText(value: string): string {
+  return value.replace(/\u00a0/gu, ' ').replace(/\r\n?/gu, '\n').trim();
+}
+
+function extractIssueHeader(line: string): { issueNo: number; issueYear?: number; remainder: string } | undefined {
+  const match = line.match(/^\s*(?:(20\d{2})\s*年)?\s*(?:第\s*)?(\d{1,3})\s*期\s*(?:[：:：\-]|\s)?\s*(.*)$/u);
+  if (!match) return undefined;
+  const issueNo = Number(match[2]);
+  if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 999) return undefined;
+  return { issueNo, issueYear: match[1] ? Number(match[1]) : undefined, remainder: match[3] ?? '' };
+}
+
+function isNavigationLine(line: string): boolean {
+  return /^(?:上一篇|下一篇|上篇|下篇)\s*[：:]/u.test(line.trim());
+}
+
+function isValidRecordText(text: string): boolean {
+  const clean = text.replace(/[\s\u3000]+/gu, ' ').trim();
+  if (clean.length < 2) return false;
+  if (/^(?:开奖|開獎|开奖号码|開獎號碼|日期|资料|資料|待补|待補|漏期|暂无|暫無|未采集|未採集|—|-)+[：:：\s]*$/u.test(clean)) return false;
+  // A body record must contain prediction language or a concrete value. A
+  // bare issue header/quoted cross-reference is deliberately not enough.
+  return /生肖|肖|尾|头|頭|码|碼|波|单双|單雙|大小|合数|合數|五行|家禽|野兽|野獸|半波|正选|正選|排除|杀|殺|不中|必出|预测|預測|特|平码|平碼|[【\[][^】\]]+[】\]]|\b(?:[0-4]?\d)\b/iu.test(clean)
+    && !/^(?:第?\d{1,3}期|20\d{2}年第?\d{1,3}期)[：:：\s]*$/u.test(clean);
+}
+
+function parseBodyBlocks(article: Pick<TenPlusArticleInput, 'bodyText' | 'title'>): Array<{ issueNo: number; issueYear?: number; lines: string[] }> {
+  const blocks: Array<{ issueNo: number; issueYear?: number; lines: string[] }> = [];
+  let current: { issueNo: number; issueYear?: number; lines: string[] } | undefined;
+  const lines = normaliseText(article.bodyText).split('\n').map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (isNavigationLine(line)) break;
+    if (line === article.title.trim()) continue;
+    const header = extractIssueHeader(line);
+    if (header) {
+      current = { issueNo: header.issueNo, issueYear: header.issueYear, lines: [] };
+      blocks.push(current);
+      if (header.remainder) current.lines.push(header.remainder);
+      continue;
+    }
+    if (current) current.lines.push(line);
+  }
+  return blocks;
+}
+
+function parsePredictionSummary(text: string, title: string): { gameplay: string; subPlay: string; direction: string } {
+  const line = text.split(/[\n；;]/u).map((item) => item.trim()).find(Boolean) ?? title;
+  const bracket = line.match(/^(.{1,100}?)[【\[](.+?)[】\]]/u);
+  const label = (bracket?.[1] ?? line.split(/[：:]/u)[0] ?? title).trim();
+  const pick = (bracket?.[2] ?? line.split(/[：:]/u).slice(1).join(':') ?? '').trim();
+  const classified = classifyOrganizerPrediction(pick, label, title, [], []);
+  return { gameplay: classified.gameplay || '', subPlay: classified.gameplay || '', direction: classified.direction || '' };
+}
+
+/**
+ * Extracts records from one original article only. It intentionally does not
+ * use organizer series/window state, so a non-contiguous article with ten
+ * valid records is still eligible while two short articles can never be
+ * combined to qualify.
+ */
+export function extractTenPlusArticleRecords(article: TenPlusArticleInput): TenPlusArticleExtraction {
+  if (!isEligibleOrganizerArticle(article)) return { qualifies: false, records: [], issueNumbers: [], currentPredictionText: '', gameplay: '', subPlay: '', direction: '' };
+  const extracted = extractFullTenPlusRecords({ issueNo: article.issueNo, title: article.title, bodyText: article.bodyText, bodyHtml: article.bodyHtml });
+  const records: TenPlusIssueRecord[] = extracted.records.map((record) => ({ issueNo: record.issueNo, text: record.bodyText.slice(0, 2048), sourceLabel: record.rawText.split('\n')[1] ?? record.rawText, isCurrentPrediction: record.mark === 'prediction' }));
+  const current = records.find((record) => record.isCurrentPrediction);
+  const summary = parsePredictionSummary(current?.text ?? records[0]?.text ?? '', article.title);
+  return { qualifies: records.length >= 10, records, issueNumbers: records.map((record) => record.issueNo), currentPredictionText: current?.text ?? '', ...summary };
+}
+
+function archiveKey(article: TenPlusArticleInput): string {
+  const date = article.archiveDate || (article.collectedAt ? article.collectedAt.slice(0, 10) : 'unknown-date');
+  return `${article.sourceId}:${article.sourceArticleId}:${date}:${article.issueNo || 0}`;
+}
+
+function jsonParse<T>(value: unknown, fallback: T): T {
+  if (typeof value !== 'string') return fallback;
+  try { return JSON.parse(value) as T; } catch { return fallback; }
+}
+
+function toArchiveRow(row: Row): TenPlusArchiveRow {
+  return {
+    id: Number(row.id), articleKey: String(row.articleKey ?? ''), articleId: row.articleId == null ? null : Number(row.articleId),
+    sourceId: Number(row.sourceId), columnId: Number(row.columnId), sourceArticleId: String(row.sourceArticleId ?? ''),
+    archiveDate: row.archiveDate == null ? null : String(row.archiveDate), currentIssueNo: row.currentIssueNo == null ? null : Number(row.currentIssueNo),
+    currentIssueKey: row.currentIssueKey == null ? null : String(row.currentIssueKey), sourceName: String(row.sourceName ?? ''), columnName: String(row.columnName ?? ''),
+    title: String(row.title ?? ''), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''),
+    recordCount: Number(row.recordCount ?? 0), issueNumbers: jsonParse<number[]>(row.issueNumbersJson, []), records: jsonParse<TenPlusIssueRecord[]>(row.recordsJson, []),
+    currentPredictionText: String(row.currentPredictionText ?? ''), contentHash: String(row.contentHash ?? ''), verificationStatus: String(row.verificationStatus ?? 'unverified'),
+  };
+}
+
+export async function upsertTenPlusArchiveArticle(db: Db['DB'], article: TenPlusArticleInput, now = nowIso()): Promise<{ qualified: boolean; changed: boolean; recordCount: number }> {
+  const extracted = extractTenPlusArticleRecords(article);
+  if (!extracted.qualifies) return { qualified: false, changed: false, recordCount: extracted.records.length };
+  const key = archiveKey(article);
+  const archiveDate = article.archiveDate || article.collectedAt?.slice(0, 10) || null;
+  const currentIssueKey = article.issueKey || (article.issueNo ? String(article.issueNo) : null);
+  const existing = await db.prepare('SELECT content_hash AS contentHash,record_count AS recordCount,issue_numbers_json AS issueNumbersJson,records_json AS recordsJson,current_prediction_text AS currentPredictionText FROM article_organizer_ten_plus_archive WHERE article_key=?').bind(key).first<Row>();
+  const values = [key, article.id, article.sourceId, article.columnId, article.sourceArticleId || String(article.id), archiveDate, article.issueNo || null, currentIssueKey,
+    article.sourceName || '', article.columnName || '', article.title, extracted.gameplay, extracted.subPlay, extracted.direction, extracted.records.length,
+    JSON.stringify(extracted.issueNumbers), JSON.stringify(extracted.records), extracted.currentPredictionText, article.contentHash || '', 'unverified', now, now];
+  const changed = !existing || String(existing.contentHash ?? '') !== String(article.contentHash ?? '') || Number(existing.recordCount ?? 0) !== extracted.records.length || String(existing.issueNumbersJson ?? '') !== String(values[15]) || String(existing.recordsJson ?? '') !== String(values[16]) || String(existing.currentPredictionText ?? '') !== extracted.currentPredictionText;
+  if (!changed) return { qualified: true, changed: false, recordCount: extracted.records.length };
+  await db.prepare(`INSERT INTO article_organizer_ten_plus_archive(
+    article_key,article_id,source_id,column_id,source_article_id,archive_date,current_issue_no,current_issue_key,
+    source_name,column_name,title,gameplay,sub_play,direction,record_count,issue_numbers_json,records_json,
+    current_prediction_text,content_hash,verification_status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    ON CONFLICT(article_key) DO UPDATE SET article_id=excluded.article_id,source_id=excluded.source_id,column_id=excluded.column_id,
+      source_article_id=excluded.source_article_id,archive_date=excluded.archive_date,current_issue_no=excluded.current_issue_no,
+      current_issue_key=excluded.current_issue_key,source_name=excluded.source_name,column_name=excluded.column_name,title=excluded.title,
+      gameplay=excluded.gameplay,sub_play=excluded.sub_play,direction=excluded.direction,record_count=excluded.record_count,
+      issue_numbers_json=excluded.issue_numbers_json,records_json=excluded.records_json,current_prediction_text=excluded.current_prediction_text,
+      content_hash=excluded.content_hash,verification_status=excluded.verification_status,updated_at=excluded.updated_at`).bind(...values).run();
+  return { qualified: true, changed: true, recordCount: extracted.records.length };
+}
+
+export async function syncTenPlusArchiveForIssue(db: Db['DB'], issueNo: number): Promise<{ available: boolean; scanned: number; archived: number; changed: number; skipped: number }> {
+  try {
+    const result = await db.prepare(`SELECT a.id,a.source_id AS sourceId,COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l
+      WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' AND l.column_id IS NOT NULL
+      ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC LIMIT 1)) AS columnId,a.issue_no AS issueNo,a.title,a.body_text AS bodyText,
+      a.body_html AS bodyHtml,a.content_hash AS contentHash,a.source_article_id AS sourceArticleId,a.source_url AS sourceUrl,
+      a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.archive_date AS archiveDate,a.issue_key AS issueKey,a.issue_year AS issueYear,a.issue_epoch AS issueEpoch,
+      s.name AS sourceName,COALESCE(sc.name,'') AS columnName,COALESCE(sc.column_key,'') AS columnKey,cat.kind AS categoryKind
+      FROM articles a JOIN sources s ON s.id=a.source_id LEFT JOIN source_columns sc ON sc.id=COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l
+        WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' AND l.column_id IS NOT NULL
+        ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC LIMIT 1))
+      LEFT JOIN categories cat ON cat.id=a.category_id
+      WHERE a.is_deleted=0 AND a.issue_no=? AND length(trim(coalesce(a.body_text,'')))>0`).bind(issueNo).all<Row>();
+    const rows = result.results ?? [];
+    let archived = 0; let changed = 0; let skipped = 0;
+    for (const row of rows) {
+      const columnId = Number(row.columnId);
+      if (!Number.isSafeInteger(columnId) || columnId <= 0) { skipped++; continue; }
+      const article: TenPlusArticleInput = { id: Number(row.id), sourceId: Number(row.sourceId), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo: Number(row.issueNo), title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? ''), sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), archiveDate: row.archiveDate == null ? undefined : String(row.archiveDate), issueKey: row.issueKey == null ? undefined : String(row.issueKey), issueYear: row.issueYear == null ? undefined : Number(row.issueYear), issueEpoch: row.issueEpoch == null ? undefined : Number(row.issueEpoch), sourceName: String(row.sourceName ?? '') };
+      const saved = await upsertTenPlusArchiveArticle(db, article);
+      if (saved.qualified) { archived++; if (saved.changed) changed++; } else skipped++;
+    }
+    return { available: true, scanned: rows.length, archived, changed, skipped };
+  } catch (error) {
+    if (/no such table: article_organizer_ten_plus_archive|does not exist/iu.test(error instanceof Error ? error.message : String(error))) return { available: false, scanned: 0, archived: 0, changed: 0, skipped: 0 };
+    throw error;
+  }
+}
+
+export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchiveQuery = {}): Promise<TenPlusArchivePage> {
+  const page = Number.isSafeInteger(query.page) && Number(query.page) > 0 ? Math.min(Number(query.page), 100000) : 1;
+  const pageSize = [25, 50, 100].includes(Number(query.pageSize)) ? Number(query.pageSize) : 50;
+  const where: string[] = ['1=1']; const binds: unknown[] = [];
+  if (query.archiveDate) { where.push('archive_date=?'); binds.push(query.archiveDate); }
+  if (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0) { where.push('current_issue_no=?'); binds.push(query.issueNo); }
+  if (query.gameplay) { where.push('gameplay=?'); binds.push(query.gameplay); }
+  if (Number.isSafeInteger(query.columnId) && Number(query.columnId) > 0) { where.push('column_id=?'); binds.push(query.columnId); }
+  try {
+    const dates = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count FROM article_organizer_ten_plus_archive WHERE ${where.join(' AND ')} GROUP BY archive_date,current_issue_no ORDER BY archive_date DESC,current_issue_no DESC`).bind(...binds).all<Row>();
+    const groups = (dates.results ?? []).map((row) => ({ archiveDate: row.archiveDate == null ? null : String(row.archiveDate), issueNo: row.issueNo == null ? null : Number(row.issueNo), count: Number(row.count ?? 0) }));
+    const selected = query.archiveDate || query.issueNo ? groups.find((row) => (!query.archiveDate || row.archiveDate === query.archiveDate) && (!query.issueNo || row.issueNo === query.issueNo)) : groups[0];
+    const rowWhere = [...where]; const rowBinds = [...binds];
+    if (selected) { rowWhere.push('archive_date IS ?'); rowBinds.push(selected.archiveDate); rowWhere.push('current_issue_no IS ?'); rowBinds.push(selected.issueNo); }
+    const rows = await db.prepare(`SELECT id,article_key AS articleKey,article_id AS articleId,source_id AS sourceId,column_id AS columnId,source_article_id AS sourceArticleId,
+      archive_date AS archiveDate,current_issue_no AS currentIssueNo,current_issue_key AS currentIssueKey,source_name AS sourceName,column_name AS columnName,title,
+      gameplay,sub_play AS subPlay,direction,record_count AS recordCount,issue_numbers_json AS issueNumbersJson,records_json AS recordsJson,current_prediction_text AS currentPredictionText,
+      content_hash AS contentHash,verification_status AS verificationStatus FROM article_organizer_ten_plus_archive WHERE ${rowWhere.join(' AND ')} ORDER BY archive_date DESC,current_issue_no DESC,title,id LIMIT ? OFFSET ?`).bind(...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
+    const resultRows = (rows.results ?? []).map(toArchiveRow);
+    return { dates: groups, rows: resultRows.slice(0, pageSize), selectedDate: selected?.archiveDate ?? null, selectedIssue: selected?.issueNo ?? null, page, pageSize, hasNext: resultRows.length > pageSize };
+  } catch (error) {
+    if (/no such table: article_organizer_ten_plus_archive|does not exist/iu.test(error instanceof Error ? error.message : String(error))) return { dates: [], rows: [], selectedDate: null, selectedIssue: null, page, pageSize, hasNext: false };
+    throw error;
+  }
+}

@@ -12,8 +12,9 @@ const workerName = 'lottery-data-center-preview';
 const accountId = '3e0ba8165b1c80d43e80eb7bf397ca22';
 const databaseId = 'd648ac78-5e57-44b8-9e08-d275d9a58104';
 const databaseName = 'lottery-data-admin-cpu-preview';
-const migrationName = '0044_article_organizer_full_ten_archive.sql';
-const migrationSha256 = 'aa6b15d2a80c49f36db797f72473a24f1ce05cf37aaae3b4d70dea33d7265b23';
+const migrationName = '0045_article_organizer_ten_plus_archive.sql';
+const migrationSha256 = '40dfc22066b11b7c071043289447f6af33a8ddc41e39c1614462904a915e196d';
+const legacyFullTenMigrationName = '0044_article_organizer_full_ten_archive.sql';
 const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
 const d1TokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'd1-migrate-token.dpapi');
 
@@ -200,9 +201,134 @@ async function backfillFullTenArchive(issueNos) {
   return { issues, rowsRead, rowsWritten };
 }
 
+function tenPlusRecords(body, title, currentIssue) {
+  const lines = String(body ?? '').replace(/\r\n?/gu, '\n').split('\n').map((line) => line.replace(/\u00a0/gu, ' ').trim()).filter(Boolean);
+  const blocks = [];
+  let current;
+  for (const line of lines) {
+    if (/^(?:上一篇|下一篇|上篇|下篇)\s*[：:]/u.test(line)) break;
+    if (line === String(title ?? '').trim()) continue;
+    const match = line.match(/^\s*(?:(20\d{2})\s*年)?\s*(?:第\s*)?(\d{1,3})\s*期\s*(?:[：:：\-]|\s)?\s*(.*)$/u);
+    if (match) {
+      const issueNo = Number(match[2]);
+      if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 999) { current = undefined; continue; }
+      current = { issueNo, issueYear: match[1] ? Number(match[1]) : undefined, lines: [] };
+      blocks.push(current);
+      if (match[3]) current.lines.push(match[3]);
+    } else if (current) current.lines.push(line);
+  }
+  const valid = (text) => {
+    const value = String(text ?? '').replace(/\s+/gu, ' ').trim();
+    if (value.length < 2 || /^(?:开奖|開獎|开奖号码|開獎號碼|日期|资料|資料|待补|待補|漏期|暂无|暫無|未采集|未採集|—|-)+[：:：\s]*$/u.test(value)) return false;
+    return /生肖|肖|尾|头|頭|码|碼|波|单双|單雙|大小|合数|合數|五行|家禽|野兽|野獸|半波|正选|正選|排除|杀|殺|不中|必出|预测|預測|特|平码|平碼|[【\[][^】\]]+[】\]]|\b(?:[0-4]?\d)\b/iu.test(value)
+      && !/^(?:第?\d{1,3}期|20\d{2}年第?\d{1,3}期)[：:：\s]*$/u.test(value);
+  };
+  const byIssue = new Map();
+  for (const block of blocks) {
+    const text = block.lines.filter(valid).join(' ').replace(/\s+/gu, ' ').trim();
+    if (!valid(text)) continue;
+    const item = { issueNo: block.issueNo, ...(block.issueYear ? { issueYear: block.issueYear } : {}), sourceLabel: block.lines[0] ?? '', text: text.slice(0, 2048), isCurrentPrediction: block.issueNo === Number(currentIssue) };
+    const previous = byIssue.get(block.issueNo);
+    if (!previous || item.text.length > previous.text.length) byIssue.set(block.issueNo, item);
+  }
+  return [...byIssue.values()].sort((a, b) => a.issueNo - b.issueNo);
+}
+
+function detectTenPlusGameplay(text) {
+  const value = String(text ?? '');
+  for (const [pattern, name] of [[/生肖|肖/u, '生肖'], [/尾/u, '尾数'], [/头|頭/u, '头数'], [/波/u, '波色'], [/单双|單雙/u, '单双'], [/大小/u, '大小'], [/合数|合數/u, '合数'], [/五行/u, '五行'], [/号码|號碼|码|碼/u, '号码']]) {
+    if (pattern.test(value)) return name;
+  }
+  return '';
+}
+
+async function backfillTenPlusArchive(issueNos) {
+  let rowsRead = 0;
+  let rowsWritten = 0;
+  const issues = [];
+  for (const issueNo of issueNos) {
+    const selected = await queryD1(`SELECT a.id,a.source_id AS sourceId,a.source_column_id AS columnId,a.issue_no AS issueNo,
+      a.title,a.body_text AS bodyText,a.content_hash AS contentHash,a.source_article_id AS sourceArticleId,
+      a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.archive_date AS archiveDate,
+      s.name AS sourceName,sc.name AS columnName,cat.kind AS categoryKind
+      FROM articles a JOIN sources s ON s.id=a.source_id JOIN source_columns sc ON sc.id=a.source_column_id
+      LEFT JOIN categories cat ON cat.id=a.category_id
+      WHERE a.is_deleted=0 AND a.issue_no=? AND length(trim(coalesce(a.body_text,'')))>0
+        AND (cat.kind IS NULL OR cat.kind!='comment')`, [issueNo]);
+    rowsRead += Number(selected?.meta?.rows_read ?? 0);
+    const rows = selected?.results ?? [];
+    let scanned = 0; let qualifying = 0; let changed = 0;
+    const pending = [];
+    const flush = async () => {
+      if (!pending.length) return;
+      const placeholders = pending.map(() => '(' + Array.from({ length: 22 }, () => '?').join(',') + ')').join(',');
+      const write = await queryD1(`INSERT INTO article_organizer_ten_plus_archive(
+        article_key,article_id,source_id,column_id,source_article_id,archive_date,current_issue_no,current_issue_key,
+        source_name,column_name,title,gameplay,sub_play,direction,record_count,issue_numbers_json,records_json,
+        current_prediction_text,content_hash,verification_status,created_at,updated_at)
+        VALUES ${placeholders}
+        ON CONFLICT(article_key) DO UPDATE SET article_id=excluded.article_id,source_id=excluded.source_id,column_id=excluded.column_id,
+          source_article_id=excluded.source_article_id,archive_date=excluded.archive_date,current_issue_no=excluded.current_issue_no,
+          current_issue_key=excluded.current_issue_key,source_name=excluded.source_name,column_name=excluded.column_name,title=excluded.title,
+          gameplay=excluded.gameplay,sub_play=excluded.sub_play,direction=excluded.direction,record_count=excluded.record_count,
+          issue_numbers_json=excluded.issue_numbers_json,records_json=excluded.records_json,current_prediction_text=excluded.current_prediction_text,
+          content_hash=excluded.content_hash,verification_status=excluded.verification_status,updated_at=excluded.updated_at
+        WHERE article_organizer_ten_plus_archive.article_id IS NOT excluded.article_id
+          OR article_organizer_ten_plus_archive.content_hash IS NOT excluded.content_hash
+          OR article_organizer_ten_plus_archive.record_count IS NOT excluded.record_count
+          OR article_organizer_ten_plus_archive.issue_numbers_json IS NOT excluded.issue_numbers_json
+          OR article_organizer_ten_plus_archive.records_json IS NOT excluded.records_json
+          OR article_organizer_ten_plus_archive.current_prediction_text IS NOT excluded.current_prediction_text
+          OR article_organizer_ten_plus_archive.title IS NOT excluded.title`, pending.flat());
+      rowsRead += Number(write?.meta?.rows_read ?? 0); rowsWritten += Number(write?.meta?.rows_written ?? 0);
+      pending.length = 0;
+    };
+    for (const row of rows) {
+      scanned++;
+      const records = tenPlusRecords(row.bodyText, row.title, row.issueNo);
+      if (records.length < 10) continue;
+      qualifying++;
+      const archiveDate = row.archiveDate || String(row.collectedAt ?? '').slice(0, 10) || null;
+      const key = `${Number(row.sourceId)}:${String(row.sourceArticleId ?? row.id)}:${archiveDate || 'unknown-date'}:${Number(row.issueNo)}`;
+      const current = records.find((record) => record.isCurrentPrediction);
+      pending.push([
+        key, Number(row.id), Number(row.sourceId), Number(row.columnId), String(row.sourceArticleId ?? row.id), archiveDate, Number(row.issueNo), String(row.issueNo),
+        String(row.sourceName ?? ''), String(row.columnName ?? ''), String(row.title ?? ''), detectTenPlusGameplay(current?.text ?? row.title), '', '', records.length,
+        JSON.stringify(records.map((record) => record.issueNo)), JSON.stringify(records), current?.text ?? '', String(row.contentHash ?? ''), 'unverified', new Date().toISOString(), new Date().toISOString(),
+      ]);
+      changed++;
+      if (pending.length >= 4) await flush();
+    }
+    await flush();
+    issues.push({ issueNo, scanned, qualifying, changed });
+  }
+  return { issues, rowsRead, rowsWritten };
+}
+
+async function reportTenPlusArchive(issueNos) {
+  let rowsRead = 0;
+  const issues = [];
+  for (const issueNo of issueNos) {
+    const source = await queryD1(`SELECT COUNT(*) AS total,
+      SUM(CASE WHEN a.is_deleted=1 OR length(trim(coalesce(a.body_text,'')))=0 THEN 1 ELSE 0 END) AS missingOriginal
+      FROM articles a WHERE a.issue_no=?`, [issueNo]);
+    const archive = await queryD1(`SELECT
+      SUM(CASE WHEN record_count=10 THEN 1 ELSE 0 END) AS exactTen,
+      SUM(CASE WHEN record_count BETWEEN 11 AND 20 THEN 1 ELSE 0 END) AS elevenToTwenty,
+      SUM(CASE WHEN record_count>=21 THEN 1 ELSE 0 END) AS twentyOnePlus,
+      COUNT(*) AS qualifying,COUNT(DISTINCT article_key) AS archived
+      FROM article_organizer_ten_plus_archive WHERE current_issue_no=?`, [issueNo]);
+    rowsRead += Number(source?.meta?.rows_read ?? 0) + Number(archive?.meta?.rows_read ?? 0);
+    const sourceRow = source?.results?.[0] ?? {};
+    const archiveRow = archive?.results?.[0] ?? {};
+    issues.push({ issueNo, totalArticles: Number(sourceRow.total ?? 0), missingOriginal: Number(sourceRow.missingOriginal ?? 0), exactTen: Number(archiveRow.exactTen ?? 0), elevenToTwenty: Number(archiveRow.elevenToTwenty ?? 0), twentyOnePlus: Number(archiveRow.twentyOnePlus ?? 0), qualifying: Number(archiveRow.qualifying ?? 0), archived: Number(archiveRow.archived ?? 0) });
+  }
+  return { issues, rowsRead };
+}
+
 function backupPath() {
   const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\..+$/u, '').replace('T', '-');
-  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0044-full-ten-${stamp}`);
+  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0045-ten-plus-${stamp}`);
   mkdirSync(directory, { recursive: true });
   return { directory, sql: join(directory, 'preview-d1.sql') };
 }
@@ -227,7 +353,7 @@ async function applyMigration() {
   if (!pending.length) return { applied: false, backup };
   runWrangler(['d1', 'migrations', 'apply', databaseName, '--remote', '--config', configFile]);
   const after = await appliedMigrations();
-  if (!after.has(migrationName)) throw new Error('0044 命令返回成功但迁移记录未出现，已停止验收。');
+  if (!after.has(migrationName)) throw new Error('0045 命令返回成功但迁移记录未出现，已停止验收。');
   return { applied: true, backup };
 }
 
@@ -246,17 +372,35 @@ async function main() {
   } else if (command.startsWith('--backfill-full-ten=')) {
     await verifyD1Identity();
     const applied = await appliedMigrations();
-    if (!applied.has(migrationName)) throw new Error('0044 尚未在 Preview D1 应用，已阻止满十期归档写入。');
+    if (!applied.has(legacyFullTenMigrationName)) throw new Error('0044 尚未在 Preview D1 应用，已阻止满十期归档写入。');
     const issueNos = command.slice('--backfill-full-ten='.length).split(',').map((value) => Number(value.trim()))
       .filter((value) => Number.isSafeInteger(value) && value > 0);
     if (!issueNos.length || issueNos.length > 10) throw new Error('满十期回填必须提供 1-10 个有效期号。');
     const result = await backfillFullTenArchive([...new Set(issueNos)]);
     console.log('满十期归档定向回填完成：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '；rows_written=' + result.rowsWritten + '。');
+  } else if (command.startsWith('--backfill-ten-plus=')) {
+    await verifyD1Identity();
+    const applied = await appliedMigrations();
+    if (!applied.has(migrationName)) throw new Error('0045 尚未在 Preview D1 应用，已阻止十期及以上资料回填。');
+    const issueNos = command.slice('--backfill-ten-plus='.length).split(',').map((value) => Number(value.trim()))
+      .filter((value) => Number.isSafeInteger(value) && value > 0);
+    if (!issueNos.length || issueNos.length > 10) throw new Error('十期及以上资料回填必须提供 1-10 个有效期号。');
+    const result = await backfillTenPlusArchive([...new Set(issueNos)]);
+    console.log('十期及以上资料定向回填完成：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '；rows_written=' + result.rowsWritten + '。');
+  } else if (command.startsWith('--report-ten-plus=')) {
+    await verifyD1Identity();
+    const applied = await appliedMigrations();
+    if (!applied.has(migrationName)) throw new Error('0045 尚未在 Preview D1 应用，已阻止十期及以上资料统计。');
+    const issueNos = command.slice('--report-ten-plus='.length).split(',').map((value) => Number(value.trim()))
+      .filter((value) => Number.isSafeInteger(value) && value > 0);
+    if (!issueNos.length || issueNos.length > 10) throw new Error('十期及以上资料统计必须提供 1-10 个有效期号。');
+    const result = await reportTenPlusArchive([...new Set(issueNos)]);
+    console.log('十期及以上资料统计：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '。');
   } else if (command === '--apply') {
     const result = await applyMigration();
-    console.log(`0044 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
+    console.log(`0045 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
   } else {
-    throw new Error('用法：--verify-auth | --backup | --apply');
+    throw new Error('用法：--verify-auth | --backup | --apply | --backfill-ten-plus=360,361,362,363');
   }
 }
 

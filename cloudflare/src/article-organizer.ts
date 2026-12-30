@@ -6,6 +6,7 @@ import { parseDrawNumbersJson } from './lottery-verification';
 import type { CurrentNumberFrequency } from './current-number-frequency';
 import { readOrganizerProvenFrequency } from './organizer-frequency-proven';
 import { syncFullTenArchiveForIssue } from './article-organizer-full-ten';
+import { readTenPlusArchivePage, syncTenPlusArchiveForIssue, type TenPlusArchivePage } from './article-organizer-ten-plus';
 import { isOtherIdentifiedGameplay, organizerRuleCategory } from './organizer-rule-category';
 export { importHistoricalFiveElementsCandidates, historicalFiveElementsConfirmation, readHistoricalFiveElementsValues,
   type HistoricalFiveElementsImportInput, type HistoricalFiveElementsImportResult, type HistoricalFiveElementsYear,
@@ -184,6 +185,7 @@ export interface OrganizerData {
   fiveElementsYear?: number;
   currentPredictions: Array<Record<string, unknown>>;
   fullTenArchive?: import('./article-organizer-full-ten').FullTenArchivePage;
+  tenPlusArchive?: TenPlusArchivePage;
   query?: {
     q: string;
     sourceId: string;
@@ -3804,6 +3806,21 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
         await trackedEnv.DB.prepare('UPDATE article_organizer_runs SET change_summary_json=? WHERE run_id=?').bind(JSON.stringify(summary), result.runId).run();
         result = { ...result, changeSummary: { ...(result.changeSummary ?? {}), fullTenArchived: archive.archived, fullTenRemoved: archive.removed } };
       }
+      // The independent article-level archive deliberately uses a different
+      // eligibility contract from the rolling ten-issue projection above.
+      // It scans only this completed issue and never mutates organizer rows.
+      const tenPlus = await syncTenPlusArchiveForIssue(trackedEnv.DB, result.currentIssue);
+      if (tenPlus.available) {
+        const currentSummary = await trackedEnv.DB.prepare('SELECT change_summary_json AS summary FROM article_organizer_runs WHERE run_id=?').bind(result.runId).first<{ summary: string }>();
+        let summary: Record<string, unknown> = {};
+        try { summary = currentSummary?.summary ? JSON.parse(currentSummary.summary) as Record<string, unknown> : {}; } catch { /* retain a valid replacement summary */ }
+        summary.tenPlusScanned = tenPlus.scanned;
+        summary.tenPlusArchived = tenPlus.archived;
+        summary.tenPlusChanged = tenPlus.changed;
+        summary.tenPlusSkipped = tenPlus.skipped;
+        await trackedEnv.DB.prepare('UPDATE article_organizer_runs SET change_summary_json=? WHERE run_id=?').bind(JSON.stringify(summary), result.runId).run();
+        result = { ...result, changeSummary: { ...(result.changeSummary ?? {}), tenPlusScanned: tenPlus.scanned, tenPlusArchived: tenPlus.archived, tenPlusChanged: tenPlus.changed, tenPlusSkipped: tenPlus.skipped } };
+      }
     }
     const usage = summarizeD1Usage(tracker.results);
     const durationMs = Date.now() - Date.parse(startedAt);
@@ -4289,16 +4306,15 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
       gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction,
     }));
   } else if (tab === 'full-ten') {
-    const pageData = await import('./article-organizer-full-ten').then(({ readFullTenArchivePage }) => readFullTenArchivePage(env.DB, {
+    const pageData = await readTenPlusArchivePage(env.DB, {
       archiveDate: query.archiveDate || undefined,
       issueNo: query.issueNo ? Number(query.issueNo) : undefined,
       gameplay: query.gameplay || undefined,
       columnId: query.columnId ? Number(query.columnId) : undefined,
       page: page.page,
       pageSize: page.size,
-      applyClosureVisibility: true,
-    }));
-    data.fullTenArchive = pageData;
+    });
+    data.tenPlusArchive = pageData;
     data.pagination = { ...page, hasNext: pageData.hasNext };
   } else if (tab === 'rules') {
     data.ruleYearControl = await readOrganizerRuleYearControl(env);
