@@ -33,6 +33,7 @@ describe('organizer play definitions', () => {
     expect(organizerExplicitDrawScopes('特碼范围')).toEqual(['seventh']);
     expect(organizerExplicitDrawScopes('全部7位开奖号码')).toEqual(['all_7']);
     expect(organizerExplicitDrawScopes('八码中平')).toEqual([]);
+    expect(organizerExplicitDrawScopes('平特一尾 / 363期平特一尾 / 尾数')).toEqual(['seventh']);
   });
 
   it('returns traceable reasons for missing, ambiguous, and conflicting scope evidence', () => {

@@ -166,10 +166,16 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       let subPlay = row.subPlay;
       let direction = row.direction;
       let pickText = archived.pickText;
-      let ruleSourceLabel = archived.label || row.sourceLabel || row.subPlay || row.gameplay;
+      // Archive rows sometimes store a compact label such as “平特” while
+      // the article title carries the actual scope (“平特一尾/平特一肖”).
+      // Keep both as auditable evidence; using only the compact label made
+      // otherwise parseable current predictions fail with missing_scope.
+      const classificationLabel = archived.label || row.sourceLabel || row.subPlay || row.gameplay;
+      let ruleSourceLabel = [classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]
+        .map(value => value.trim()).filter(Boolean).join(' / ');
       let classificationReason = '';
       const attributes = row.drawYear === context.activeYear || row.drawYear == null ? context.attributes : [];
-      const classification = classifyOrganizerPrediction(pickText, ruleSourceLabel, row.title, context.rules, attributes);
+      const classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
       gameplay = classification.gameplay || gameplay;
       subPlay = classification.subPlay || subPlay;
       if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;

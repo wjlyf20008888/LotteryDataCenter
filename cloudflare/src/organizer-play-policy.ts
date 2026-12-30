@@ -68,7 +68,7 @@ export function organizerExplicitDrawScopes(text: string): DrawScope[] {
   // number, so archived article titles can provide the same auditable scope
   // evidence as a literal “特码” label.
   if (/(?:平特[一二三四五六七八九十两\d]*肖|特[一二三四五六七八九十两\d]*肖|平特[一二三四五六七八九十两\d]*尾|特[一二三四五六七八九十两\d]*尾|平特[一二三四五六七八九十两\d]*头|特[一二三四五六七八九十两\d]*头|平特[一二三四五六七八九十两\d]*半波|特半波|特波|特号)/u.test(normalized)) scopes.push('seventh');
-  return scopes;
+  return [...new Set(scopes)];
 }
 
 export function organizerCombinationGroups(text: string): string[] {

@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { verifyTenPlusArchiveForIssue } from '../src/article-organizer-ten-plus-verification';
+import { classifyOrganizerPrediction } from '../src/article-organizer';
+import { lotteryManagerBaselineAttributes } from '../src/article-organizer-rule-library';
+import { resolveVerificationPlayDetailed } from '../src/lottery-verification-rules';
 
 type StoredRow = Record<string, unknown>;
 
@@ -62,6 +65,13 @@ function archiveRow(overrides: StoredRow = {}): StoredRow {
 }
 
 describe('ten-plus archive verification uses archived current prediction', () => {
+  it('uses the archive title to resolve a compact special-tail label', () => {
+    const attrs = lotteryManagerBaselineAttributes(2026);
+    const classification = classifyOrganizerPrediction('6尾', '平特一尾', '363期: {天顺}必中平特尾已公开!', [], attrs);
+    const resolution = resolveVerificationPlayDetailed({ gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, sourceLabel: '平特一尾', title: '363期: {天顺}必中平特尾已公开!', pickText: '6尾' });
+    expect({ classification, resolution }).toMatchObject({ classification: { gameplay: '尾数', direction: '正选', numbers: expect.any(Array) }, resolution: { rule: { scope: 'seventh' } } });
+  });
+
   it('parses records_json when numbers are empty and keeps provisional separate from formal counts', async () => {
     const db = new FakeDb([
       archiveRow(),
