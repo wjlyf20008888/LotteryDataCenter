@@ -1,8 +1,9 @@
-import { classifyOrganizerPrediction } from './article-organizer';
+import { classifyOrganizerPrediction, readOrganizerVerificationContext, type OrganizerRule } from './article-organizer';
 import { LOTTERY_ID, nowIso } from './domain';
-import { parseDrawNumbersJson, toDrawRecord, verifyPrediction } from './lottery-verification';
+import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
 import { resolveReverificationPlay } from './draw-reverification';
+import type { NumberAttributeRow } from './article-organizer-rule-library';
 
 type Db = Pick<D1Database, 'prepare' | 'batch'>;
 type Row = Record<string, unknown>;
@@ -10,6 +11,7 @@ type Row = Record<string, unknown>;
 interface ArchiveRow {
   id: number;
   articleId: number | null;
+  currentIssueNo: number;
   title: string;
   sourceLabel: string;
   gameplay: string;
@@ -25,17 +27,6 @@ interface ArchiveRow {
   drawNumbers: string | null;
   sourceVerified: number | null;
   oldStatus: string;
-}
-
-interface OrganizerCandidate {
-  articleId: number;
-  numbersJson: string;
-  pickText: string;
-  sourceLabel: string;
-  gameplay: string;
-  subPlay: string;
-  direction: string;
-  mark: string;
 }
 
 export interface TenPlusVerificationSummary {
@@ -75,13 +66,6 @@ function parseJson<T>(value: unknown, fallback: T): T {
   try { return JSON.parse(value) as T; } catch { return fallback; }
 }
 
-function sameArticleCandidate(a: OrganizerCandidate, b: OrganizerCandidate): number {
-  const score = (candidate: OrganizerCandidate) => (candidate.mark === 'prediction' ? 4 : 0)
-    + (candidate.numbersJson && candidate.numbersJson !== '[]' ? 2 : 0)
-    + (candidate.pickText.trim() ? 1 : 0);
-  return score(b) - score(a);
-}
-
 function timingFor(collectedAt: string | null, archiveDate: string | null, drawDate: string): 'pre_draw' | 'post_draw' | 'unknown' {
   const capturedDate = (collectedAt || archiveDate || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/u.test(capturedDate)) return 'unknown';
@@ -93,19 +77,48 @@ function timingFor(collectedAt: string | null, archiveDate: string | null, drawD
 
 function encodeStatus(status: string, timing: string, reason: string, sourceVerified: number | null): string {
   const token = status === 'verified_hit' || status === 'verified_miss'
-    ? (sourceVerified === 1 ? status : `provisional_${status === 'verified_hit' ? 'hit' : 'miss'}`)
+    ? (sourceVerified === 1 && timing === 'pre_draw' ? status : `provisional_${status === 'verified_hit' ? 'hit' : 'miss'}`)
     : status;
   return [token, timing, reason.replace(/[|]/gu, '／').slice(0, 240)].join('|');
 }
 
-function candidateFor(row: ArchiveRow, candidates: Map<number, OrganizerCandidate[]>): OrganizerCandidate | undefined {
-  if (row.articleId == null) return undefined;
-  const rows = candidates.get(row.articleId) ?? [];
-  return [...rows].sort((a, b) => {
-    const aGameplay = a.gameplay === row.gameplay ? 0 : 1;
-    const bGameplay = b.gameplay === row.gameplay ? 0 : 1;
-    return aGameplay - bGameplay || sameArticleCandidate(a, b);
-  })[0];
+interface ArchivedCurrentRecord {
+  issueNo?: unknown;
+  isCurrentPrediction?: unknown;
+  text?: unknown;
+  bodyText?: unknown;
+}
+
+function archiveRecordText(row: ArchiveRow): string {
+  const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
+  const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === row.currentIssueNo);
+  return row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
+}
+
+function stripArchivedGameplayPrefix(value: string, gameplay: string, subPlay: string): string {
+  let result = value.trim();
+  if (gameplay === '生肖' || /肖/u.test(subPlay)) {
+    result = result.replace(/^(?:[一二三四五六七八九十两\d]+)?肖\s*[：:，,、]?\s*/u, '');
+  }
+  return result.replace(/^(?:正选|正選|推荐|推薦|预测|預測|平码|平碼|特码|特碼|波色|单双|單雙|大小|合数|合數|半波|半半波|家禽野兽|家禽野獸|杀肖|殺肖|杀尾|殺尾|杀头|殺頭|杀码|殺碼|不中|不出|绝杀|絶殺)\s*[：:，,、]?\s*/u, '').trim();
+}
+
+function archivePrediction(row: ArchiveRow): { label: string; pickText: string } {
+  const text = archiveRecordText(row);
+  const extracted = extractTenPlusPredictionParts(text);
+  const label = extracted.label || row.subPlay || row.gameplay;
+  return { label, pickText: stripArchivedGameplayPrefix(extracted.pickText || text, row.gameplay, row.subPlay) };
+}
+
+interface VerificationContext {
+  rules: OrganizerRule[];
+  attributes: NumberAttributeRow[];
+  activeYear: number;
+}
+
+async function readVerificationContext(db: Db): Promise<VerificationContext> {
+  const context = await readOrganizerVerificationContext({ DB: db as D1Database });
+  return { rules: context.rules, attributes: context.numberAttributes, activeYear: context.activeYear };
 }
 
 /**
@@ -117,7 +130,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
   if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) throw new Error('ten_plus_issue_invalid');
   const summary: TenPlusVerificationSummary = { issueNo, available: true, scanned: 0, checked: 0, hits: 0, misses: 0, provisional: 0, pending: 0, unchanged: 0, updated: 0 };
   try {
-    const archiveResult = await db.prepare(`SELECT ar.id,ar.article_id AS articleId,ar.title,ar.source_name AS sourceName,
+    const archiveResult = await db.prepare(`SELECT ar.id,ar.article_id AS articleId,ar.current_issue_no AS currentIssueNo,ar.title,ar.source_name AS sourceName,
       ar.gameplay,ar.sub_play AS subPlay,ar.direction,ar.current_prediction_text AS currentPredictionText,
       ar.records_json AS recordsJson,ar.archive_date AS archiveDate,ar.verification_status AS oldStatus,
       a.collected_at AS collectedAt,
@@ -130,7 +143,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         AND d.issue_year=CAST(substr(COALESCE(a.collected_at,ar.archive_date,''),1,4) AS INTEGER)
       WHERE ar.current_issue_no=? ORDER BY ar.id`).bind(LOTTERY_ID, issueNo).all<Row>();
     const rows: ArchiveRow[] = (archiveResult.results ?? []).map((row) => ({
-      id: Number(row.id), articleId: row.articleId == null ? null : Number(row.articleId), title: safeString(row.title),
+      id: Number(row.id), articleId: row.articleId == null ? null : Number(row.articleId), currentIssueNo: Number(row.currentIssueNo ?? issueNo), title: safeString(row.title),
       sourceLabel: safeString(row.sourceName), gameplay: safeString(row.gameplay), subPlay: safeString(row.subPlay),
       direction: safeString(row.direction), currentPredictionText: safeString(row.currentPredictionText), recordsJson: safeString(row.recordsJson),
       archiveDate: row.archiveDate == null ? null : String(row.archiveDate), collectedAt: row.collectedAt == null ? null : String(row.collectedAt),
@@ -141,46 +154,27 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
     summary.scanned = rows.length;
     if (!rows.length) return summary;
 
-    const candidatesResult = await db.prepare(`SELECT r.article_id AS articleId,r.numbers_json AS numbersJson,r.pick_text AS pickText,
-      r.source_label AS sourceLabel,r.mark,s.gameplay,s.sub_play AS subPlay,s.direction
-      FROM article_organizer_records r JOIN article_organizer_series s ON s.id=r.series_id
-      JOIN article_organizer_ten_plus_archive ar ON ar.article_id=r.article_id
-      WHERE ar.current_issue_no=? AND r.issue_no=? AND r.mark IN ('prediction','observed','unverified')`).bind(issueNo, issueNo).all<Row>();
-    const candidates = new Map<number, OrganizerCandidate[]>();
-    for (const row of candidatesResult.results ?? []) {
-      const candidate: OrganizerCandidate = { articleId: Number(row.articleId), numbersJson: safeString(row.numbersJson), pickText: safeString(row.pickText), sourceLabel: safeString(row.sourceLabel), gameplay: safeString(row.gameplay), subPlay: safeString(row.subPlay), direction: safeString(row.direction), mark: safeString(row.mark) };
-      const list = candidates.get(candidate.articleId) ?? [];
-      list.push(candidate); candidates.set(candidate.articleId, list);
-    }
-
+    const context = await readVerificationContext(db);
     const writes: D1PreparedStatement[] = [];
     const now = nowIso();
     for (const row of rows) {
       let status: string;
       let timing: 'pre_draw' | 'post_draw' | 'unknown' = 'unknown';
       let reason = '';
-      const candidate = candidateFor(row, candidates);
-      let gameplay = candidate?.gameplay || row.gameplay;
-      let subPlay = candidate?.subPlay || row.subPlay;
-      let direction = candidate?.direction || row.direction;
-      let pickText = candidate?.pickText || row.currentPredictionText;
-      let ruleSourceLabel = candidate?.sourceLabel || row.sourceLabel;
+      const archived = archivePrediction(row);
+      let gameplay = row.gameplay;
+      let subPlay = row.subPlay;
+      let direction = row.direction;
+      let pickText = archived.pickText;
+      let ruleSourceLabel = archived.label || row.sourceLabel || row.subPlay || row.gameplay;
       let classificationReason = '';
-      let numbers = parseJson<unknown>(candidate?.numbersJson ?? '', []);
-      if (!Array.isArray(numbers) || !numbers.every((value) => Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 49)) {
-        const records = parseJson<Array<{ issueNo?: unknown; isCurrentPrediction?: unknown; sourceLabel?: unknown; text?: unknown }>>(row.recordsJson, []);
-        const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === issueNo);
-        const storedText = safeString(current?.text || row.currentPredictionText);
-        const extracted = extractTenPlusPredictionParts(storedText);
-        pickText = extracted.pickText || storedText;
-        ruleSourceLabel = extracted.label || safeString(current?.sourceLabel || row.sourceLabel);
-        const classification = classifyOrganizerPrediction(pickText, ruleSourceLabel, row.title, [], []);
-        gameplay = candidate?.gameplay || classification.gameplay || gameplay;
-        subPlay = candidate?.subPlay || classification.subPlay || subPlay;
-        direction = candidate?.direction || classification.direction || direction;
-        numbers = classification.numbers;
-        classificationReason = classification.reason ?? '';
-      }
+      const attributes = row.drawYear === context.activeYear || row.drawYear == null ? context.attributes : [];
+      const classification = classifyOrganizerPrediction(pickText, ruleSourceLabel, row.title, context.rules, attributes);
+      gameplay = classification.gameplay || gameplay;
+      subPlay = classification.subPlay || subPlay;
+      if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
+      const numbers = classification.numbers;
+      classificationReason = classification.reason ?? '';
       const predictionNumbers = (Array.isArray(numbers) ? numbers : []).map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
       const rule = resolveReverificationPlay({ gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText });
       if (!row.drawYear || !row.drawDate || !row.drawNumbers) {
@@ -196,10 +190,18 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         const result = verifyPrediction(prediction, draw);
         status = result.checkStatus;
         reason = result.verificationReason;
-        if (result.checkStatus === 'verified_hit') summary.hits++;
-        if (result.checkStatus === 'verified_miss') summary.misses++;
-        if (row.sourceVerified !== 1 && (result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss')) summary.provisional++;
-        if (result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss') summary.checked++;
+        if (result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss') {
+          // Formal results and provisional comparisons are separate buckets.
+          // Unknown/post-draw timing still gets an objective comparison, but
+          // it must not inflate the formal hit/miss counters.
+          if (row.sourceVerified === 1 && timing === 'pre_draw') {
+            summary.checked++;
+            if (result.checkStatus === 'verified_hit') summary.hits++;
+            else summary.misses++;
+          } else {
+            summary.provisional++;
+          }
+        }
       }
       if (status === 'pending_verification' || status === 'conflict') summary.pending++;
       const encoded = encodeStatus(status, timing, reason, row.sourceVerified);
