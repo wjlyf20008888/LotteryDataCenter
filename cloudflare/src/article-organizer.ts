@@ -5,6 +5,7 @@ import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './r
 import { parseDrawNumbersJson } from './lottery-verification';
 import type { CurrentNumberFrequency } from './current-number-frequency';
 import { readOrganizerProvenFrequency } from './organizer-frequency-proven';
+import { syncFullTenArchiveForIssue } from './article-organizer-full-ten';
 import { isOtherIdentifiedGameplay, organizerRuleCategory } from './organizer-rule-category';
 export { importHistoricalFiveElementsCandidates, historicalFiveElementsConfirmation, readHistoricalFiveElementsValues,
   type HistoricalFiveElementsImportInput, type HistoricalFiveElementsImportResult, type HistoricalFiveElementsYear,
@@ -182,6 +183,7 @@ export interface OrganizerData {
   ruleYearControl?: OrganizerRuleYearControl;
   fiveElementsYear?: number;
   currentPredictions: Array<Record<string, unknown>>;
+  fullTenArchive?: import('./article-organizer-full-ten').FullTenArchivePage;
   query?: {
     q: string;
     sourceId: string;
@@ -208,6 +210,7 @@ export interface OrganizerData {
     ruleYear?: string;
     ruleSource?: string;
     catalogId?: string;
+    archiveDate?: string;
   };
   availableColumns?: Array<{ id: number; name: string }>;
   automaticEnabled: boolean;
@@ -3787,6 +3790,21 @@ export async function organizeArticles(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API_
       result = await organizeArticlesInternal(trackedEnv, identity, trustedDraw, windowPredecessor, mode, 1);
     }
     status = result.pending ? 'partial' : result.completed ? 'completed' : 'failed';
+    if (result.completed && !result.pending && mode !== 'rule_impact') {
+      // The archive is a projection of the committed organizer result. A
+      // missing table is tolerated for pre-0044 local fixtures, while any
+      // post-migration failure is surfaced so the run can be retried safely.
+      const archive = await syncFullTenArchiveForIssue(trackedEnv.DB, result.currentIssue, result.runId);
+      if (archive.available) {
+        const currentSummary = await trackedEnv.DB.prepare('SELECT change_summary_json AS summary FROM article_organizer_runs WHERE run_id=?').bind(result.runId).first<{ summary: string }>();
+        let summary: Record<string, unknown> = {};
+        try { summary = currentSummary?.summary ? JSON.parse(currentSummary.summary) as Record<string, unknown> : {}; } catch { /* retain a valid replacement summary */ }
+        summary.fullTenArchived = archive.archived;
+        summary.fullTenRemoved = archive.removed;
+        await trackedEnv.DB.prepare('UPDATE article_organizer_runs SET change_summary_json=? WHERE run_id=?').bind(JSON.stringify(summary), result.runId).run();
+        result = { ...result, changeSummary: { ...(result.changeSummary ?? {}), fullTenArchived: archive.archived, fullTenRemoved: archive.removed } };
+      }
+    }
     const usage = summarizeD1Usage(tracker.results);
     const durationMs = Date.now() - Date.parse(startedAt);
     try {
@@ -4232,7 +4250,7 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
   const query = Object.fromEntries([
     'q','sourceId','columnId','completeness','hits','misses','gaps','hitRateMin','hitRateMax','currentIssue',
     'number','seriesId','issueNo','issueKey','ruleId','ruleScope','ruleType','pattern','replacement','gameplay',
-    'recognitionStatus','verificationStatus','ruleYear','ruleSource','catalogId',
+    'recognitionStatus','verificationStatus','ruleYear','ruleSource','catalogId','archiveDate',
   ].map(key => [key, search.get(key) ?? ''])) as NonNullable<OrganizerData['query']>;
   const data: OrganizerData = {
     currentIssue, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
@@ -4241,7 +4259,7 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
   const readiness = await env.DB.prepare(`SELECT ${organizerRuleImpactReadySql()} AS ready`).first<{ ready: number }>();
   data.ruleStatisticsPending = readiness?.ready !== 1;
   const page = organizerPage(search);
-  const needsVisibility = ['overview','titles','records','history','backfill','evidence','frequency'].includes(tab);
+  const needsVisibility = ['overview','titles','records','history','backfill','evidence','frequency','full-ten'].includes(tab);
   const hasClosure = needsVisibility && await hasOrganizerClosureView(env.DB);
   const hiddenIds = needsVisibility ? await readAdminVisibility(env, hasClosure) : [];
   if (tab === 'titles') {
@@ -4267,6 +4285,18 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
       seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
       gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction,
     }));
+  } else if (tab === 'full-ten') {
+    const pageData = await import('./article-organizer-full-ten').then(({ readFullTenArchivePage }) => readFullTenArchivePage(env.DB, {
+      archiveDate: query.archiveDate || undefined,
+      issueNo: query.issueNo ? Number(query.issueNo) : undefined,
+      gameplay: query.gameplay || undefined,
+      columnId: query.columnId ? Number(query.columnId) : undefined,
+      page: page.page,
+      pageSize: page.size,
+      hiddenSeriesIds: hiddenIds,
+    }));
+    data.fullTenArchive = pageData;
+    data.pagination = { ...page, hasNext: pageData.hasNext };
   } else if (tab === 'rules') {
     data.ruleYearControl = await readOrganizerRuleYearControl(env);
     const year = query.ruleYear && /^20\d{2}$/u.test(query.ruleYear) ? Number(query.ruleYear) : data.ruleYearControl.currentYear;
@@ -4290,7 +4320,7 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
       rows_read AS rowsRead,rows_written AS rowsWritten,query_count AS queryCount,duration_ms AS durationMs
       FROM article_organizer_runs ORDER BY started_at DESC LIMIT 1`).first<Record<string, unknown>>();
   }
-  if (['titles','records','history','backfill'].includes(tab)) {
+  if (['titles','records','history','backfill','full-ten'].includes(tab)) {
     // Column names are configuration, not a DISTINCT join over all series.
     const columns = await env.DB.prepare('SELECT id,name FROM source_columns ORDER BY name,id').all<Record<string, unknown>>();
     data.availableColumns = (columns.results ?? []).map(row => ({ id: Number(row.id), name: String(row.name ?? '') }));

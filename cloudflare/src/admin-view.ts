@@ -1656,13 +1656,46 @@ function organizerBackfillContent(data: OrganizerData, csrf: string, search: URL
     ${progress}<div class="actions">${snapshotForm(8, '补充快照（8条批次）')}${snapshotForm(48, '继续补充快照（48条批次）')}</div></section>`;
 }
 
+function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): string {
+  const archive = data.fullTenArchive;
+  const q = (key: string): string => escapeHtml(search.get(key) ?? '');
+  const queryLink = (extra: Record<string, string | undefined>): string => {
+    const params = new URLSearchParams(search);
+    params.set('tab', 'full-ten');
+    params.delete('page');
+    for (const [key, value] of Object.entries(extra)) {
+      if (value) params.set(key, value); else params.delete(key);
+    }
+    return `/admin/article-organizer?${escapeHtml(params.toString())}`;
+  };
+  const dateNav = archive?.dates?.length
+    ? archive.dates.map((entry) => `<a class="secondary button-link"${entry.issueNo === archive.selectedIssue ? ' aria-current="page"' : ''} href="${queryLink({ archiveDate: entry.archiveDate ?? undefined, issueNo: String(entry.issueNo) })}">${escapeHtml(entry.archiveDate ?? '日期未确认')} · 第${entry.issueNo}期 · ${entry.count}个系列</a>`).join('')
+    : '<span class="muted">暂无已归档的满十期资料。</span>';
+  const columns = (data.availableColumns ?? []).map((column) => `<option value="${column.id}"${String(column.id) === (search.get('columnId') ?? '') ? ' selected' : ''}>${escapeHtml(column.name)}</option>`).join('');
+  const rows = (archive?.rows ?? []).map((row) => `<tr>
+    <td>${escapeHtml(row.sourceName || '来源未确认')}</td>
+    <td>${escapeHtml(row.columnName || '栏目未确认')}</td>
+    <td><a href="/admin/article-organizer?tab=records&amp;seriesId=${row.seriesId}">${escapeHtml(row.seriesTitle || '标题未确认')}</a></td>
+    <td>${escapeHtml(row.gameplay || '待识别')} / ${escapeHtml(row.subPlay || '—')}</td>
+    <td>${escapeHtml(row.direction || '待核')}</td>
+    <td>10/10</td>
+    <td>${escapeHtml(row.pickText || '—')}</td>
+    <td>${escapeHtml(organizerStatus(row.verificationStatus))}</td>
+    <td><a href="/admin/article-organizer?tab=records&amp;seriesId=${row.seriesId}">查看十期</a> · <a href="/admin/article-organizer?tab=evidence&amp;recordId=${row.recordId}">历史证据</a></td>
+  </tr>`).join('');
+  const pagination = data.pagination ? organizerPagination(data, search, 'full-ten') : '';
+  return `<section class="panel"><h2>满十期资料</h2><p class="muted">只归档现有完整度为10/10、窗口覆盖10期、无漏期且已满足统计条件的系列。这里保存每个整理期的轻量索引，不复制正文、图片或全部十期记录。</p><div class="actions"><strong>按日期 / 期号</strong>${dateNav}</div></section>
+    <section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="full-ten"><div class="form-grid"><label>归档日期<input type="date" name="archiveDate" value="${q('archiveDate')}"></label><label>期号<input type="number" min="1" name="issueNo" value="${q('issueNo')}" placeholder="选择期号"></label><label>玩法<input name="gameplay" value="${q('gameplay')}" placeholder="例如：生肖"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columns}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="${queryLink({ archiveDate: undefined, issueNo: undefined, gameplay: undefined, columnId: undefined })}">最近一期</a></div></form></section>
+    <section class="panel table-wrap"><h2>第${archive?.selectedIssue ?? '未确认'}期满十期资料</h2><table><thead><tr><th>来源</th><th>栏目</th><th>系列标题</th><th>玩法 / 细分</th><th>方向</th><th>完整度</th><th>当期预测</th><th>核对状态</th><th>详情</th></tr></thead><tbody>${rows || '<tr><td colspan="9">该期没有符合条件的满十期资料。</td></tr>'}</tbody></table>${pagination}</section>`;
+}
+
 export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null, catchUpTargetIssue?: number): string {
   if (!search.toString() && data.query) {
     search = new URLSearchParams(Object.entries(data.query).filter(([, value]) => value != null && value !== '')
       .map(([key, value]) => [key, String(value)]));
   }
   const tabs = [
-    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['records', '十期记录'], ['history', '历史核对'], ['evidence', '文章证据'], ['backfill', '缺期与快照补充'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
+    ['overview', '玩法总览'], ['titles', '栏目与标题'], ['full-ten', '满十期资料'], ['records', '十期记录'], ['history', '历史核对'], ['evidence', '文章证据'], ['backfill', '缺期与快照补充'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
   ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
   const lastRun = data.lastRun;
   const runChanges = lastRun?.changeSummary ? (() => { try { const value = JSON.parse(String(lastRun.changeSummary)) as Record<string, unknown>; return `；本次新增系列 ${Number(value.newSeries ?? 0)}，更新系列 ${Number(value.updatedSeries ?? 0)}，新增历史记录 ${Number(value.newHistoricalRecords ?? 0)}，新增当期记录 ${Number(value.newCurrentRecords ?? 0)}，淘汰记录 ${Number(value.evictedRecords ?? 0)}，无变化跳过 ${Number(value.skippedSeries ?? 0)}`; } catch { return ''; } })() : '';
@@ -1700,7 +1733,9 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
     <form class="inline-form" method="post" action="/admin/article-organizer/clear" onsubmit="return confirm('确认清空独立整理数据？原始文章不会删除。')">${csrfField(csrf)}<input type="hidden" name="confirmed" value="yes"><button class="danger" type="submit">清空整理数据</button></form>
     </div><p class="muted">“整理待识别系列”只读取待识别/冲突系列；“局部合并重复系列”只读取检测到重复归集键的系列；“立即整理”按正常增量规则运行；“重新整理”才会处理全部有效文字资料。历史快照补充只保存必要正文片段，优先使用8条小批次验证，确认成功后使用48条继续；原始文章、图片、评论和采集任务不会被修改。</p></section>`;
   let body = '';
-  if (tab === 'backfill') {
+  if (tab === 'full-ten') {
+    body = fullTenArchiveContent(data, search);
+  } else if (tab === 'backfill') {
     body = organizerBackfillContent(data, csrf, search);
   } else if (tab === 'settings') {
     body = `<section class="panel"><h2>自动整理</h2><p class="muted">自动整理与文章/图片采集调度、评论调度独立。开启后在已有 Cron 触发的北京时间半点检查新文章，默认关闭，不会启动采集任务。</p><form class="inline-form" method="post" action="/admin/article-organizer/automatic">${csrfField(csrf)}<input type="hidden" name="enabled" value="${data.automaticEnabled ? '0' : '1'}"><button type="submit">${data.automaticEnabled ? '关闭自动整理' : '开启自动整理'}</button><span class="muted">当前：${data.automaticEnabled ? '已开启' : '已关闭'}</span></form></section>`;
