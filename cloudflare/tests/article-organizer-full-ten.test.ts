@@ -14,7 +14,7 @@ function archiveRow(overrides: Record<string, unknown> = {}) {
 class FakeStatement {
   constructor(private readonly sql: string, private readonly db: FakeDb, private readonly args: unknown[] = []) {}
   bind(...args: unknown[]) { return new FakeStatement(this.sql, this.db, args); }
-  async all() { return this.db.all(this.sql); }
+  async all() { return this.db.all(this.sql, this.args); }
 }
 
 class FakeDb {
@@ -22,8 +22,11 @@ class FakeDb {
   queries: string[] = [];
   constructor(private readonly responses: Array<{ match: RegExp; rows: Record<string, unknown>[] }>) {}
   prepare(sql: string) { return new FakeStatement(sql, this); }
-  async all(sql: string) {
+  async all(sql: string, args: unknown[] = []) {
     this.queries.push(sql);
+    if ((sql.match(/\?/g) ?? []).length !== args.length) {
+      throw new Error(`fixture binding mismatch: placeholders=${(sql.match(/\?/g) ?? []).length} args=${args.length} sql=${sql}`);
+    }
     const response = this.responses.find((entry) => entry.match.test(sql));
     return { results: response?.rows ?? [] };
   }
@@ -82,6 +85,16 @@ describe('full-ten archive', () => {
     ]);
     const hidden = await readFullTenHiddenSeries(db as never, ids);
     expect(hidden).toEqual([1, 101]);
+  });
+
+  it('binds date and issue filters for the selected archive page', async () => {
+    const db = new FakeDb([
+      { match: /GROUP BY archive_date/, rows: [{ archiveDate: '2026-12-28', issueKey: '2026:362', issueNo: 362, issueYear: 2026, count: 1 }] },
+      { match: /FROM article_organizer_full_ten_archive a WHERE/, rows: [archiveRow({ issueNo: 362, issueKey: '2026:362' })] },
+    ]);
+    const page = await readFullTenArchivePage(db as never, { archiveDate: '2026-12-28', issueNo: 362, applyClosureVisibility: false });
+    expect(page.selectedIssue).toBe(362);
+    expect(page.rows).toHaveLength(1);
   });
 
   it('renders the independent tab with date navigation and 10/10 rows', () => {
