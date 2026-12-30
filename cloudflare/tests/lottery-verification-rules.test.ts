@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { buildVerificationAttributeRows, lotteryManagerBaselineAttributes, LOTTERY_MANAGER_2026_REFERENCE, type RuleCatalogEntry } from '../src/article-organizer-rule-library';
-import { createVerificationRuleFingerprint, createVerificationTimingFingerprint, resolveVerificationPlay, resolveVerificationTiming } from '../src/lottery-verification-rules';
+import { createVerificationRuleFingerprint, createVerificationTimingFingerprint, resolveVerificationPlay, resolveVerificationPlayDetailed, resolveVerificationTiming } from '../src/lottery-verification-rules';
 import { toDrawRecord, verifyPrediction } from '../src/lottery-verification';
 import type { VerificationTimingEvidence } from '../src/lottery-verification-model';
 
@@ -51,6 +51,25 @@ describe('verification scope and timing evidence', () => {
     for (const label of ['三十碼', '平碼／特碼', '全七位特碼', '特碼生肖號碼組合', '待識別特碼']) {
       expect(play(label)).toBeUndefined();
     }
+  });
+
+  it('does not infer a scope from gameplay, selection count, or prediction values', () => {
+    for (const input of [
+      { gameplay: '号码', subPlay: '八码', sourceLabel: '独平', direction: '正选' },
+      { gameplay: '生肖', subPlay: '一肖', sourceLabel: '一肖', direction: '正选' },
+      { gameplay: '号码', subPlay: '三中二', sourceLabel: '三中二', direction: '正选' },
+    ]) {
+      expect(resolveVerificationPlayDetailed(input)).toMatchObject({ reasonCode: 'missing_scope', rule: undefined });
+    }
+  });
+
+  it('returns an auditable reason for unresolved and unsupported plays', () => {
+    expect(resolveVerificationPlayDetailed({ gameplay: '其他', subPlay: '来源自定义', sourceLabel: '平码', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'other_gameplay', reason: expect.stringContaining('号码转换') });
+    expect(resolveVerificationPlayDetailed({ gameplay: '不存在玩法', subPlay: '', sourceLabel: '特码', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'unknown_gameplay' });
+    expect(resolveVerificationPlayDetailed({ gameplay: '号码', subPlay: '', sourceLabel: '平码', direction: '待核' }))
+      .toMatchObject({ reasonCode: 'unsupported_direction' });
   });
 
   it('does not use a derived organizer scope when the source label does not establish it', () => {

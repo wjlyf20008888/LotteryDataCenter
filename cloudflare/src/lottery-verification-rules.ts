@@ -7,7 +7,13 @@ import {
   type RuleEffectiveContext,
 } from './article-organizer-rule-library';
 import type { CollectionTiming, DrawScope, PredictionRecord, VerificationPlayRule, VerificationTimingEvidence } from './lottery-verification-model';
-import { ORGANIZER_PLAY_DEFINITIONS, ORGANIZER_COMBINATION_THRESHOLDS, organizerExplicitDrawScopes } from './organizer-play-policy';
+import {
+  ORGANIZER_PLAY_DEFINITIONS,
+  ORGANIZER_COMBINATION_THRESHOLDS,
+  organizerCombinationGroups,
+  organizerExplicitDrawScopes,
+  type OrganizerPlayDefinition,
+} from './organizer-play-policy';
 import { isOtherIdentifiedGameplay } from './organizer-rule-category';
 
 /** Bump when scope, timing, or verification policy changes. */
@@ -67,10 +73,11 @@ export interface VerificationPlayInput {
   subPlay: string;
   sourceLabel: string;
   direction: string;
+  /** Optional evidence fields used by callers that retain the original line. */
+  title?: string;
+  pickText?: string;
 }
 
-const SIMPLE_PLAYS = new Set(ORGANIZER_PLAY_DEFINITIONS
-  .filter(rule => rule.scopePolicy === 'explicit').flatMap(rule => [rule.name, rule.canonical]));
 const KNOWN_PLAY_NAMES = new Set(ORGANIZER_PLAY_DEFINITIONS
   .flatMap(rule => [rule.name, rule.canonical]));
 
@@ -80,29 +87,128 @@ function normalizeVerificationLabel(value: string): string {
     .replace(/號碼/gu, '号码').replace(/組合/gu, '组合').replace(/待識別/gu, '待识别');
 }
 
-/** Resolve only explicitly stated scopes. Selection count alone cannot establish a draw scope. */
-export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
-  if (!['正选', '排除', '不中'].includes(input.direction)) return undefined;
-  const canonical = canonicalGameplayName(input.gameplay);
-  if (!KNOWN_PLAY_NAMES.has(input.gameplay) && !KNOWN_PLAY_NAMES.has(canonical)) return undefined;
-  if (isOtherIdentifiedGameplay(canonical) || input.gameplay === '其他') return undefined;
-  const text = [input.sourceLabel, input.subPlay, input.gameplay].map(normalizeVerificationLabel).filter(Boolean).join(' / ');
-  if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(text)) return undefined;
-  const scopes: DrawScope[] = organizerExplicitDrawScopes(text);
-  // Organizer classifications can contain a derived scope. Only the original
-  // record label establishes it for verification.
-  const sourceScopes = organizerExplicitDrawScopes(normalizeVerificationLabel(input.sourceLabel));
-  if (scopes.length !== 1 || sourceScopes.length !== 1 || sourceScopes[0] !== scopes[0]) return undefined;
-  const groups = [...text.matchAll(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/gu)].map(match => match[0]);
-  const distinctGroups = [...new Set(groups)];
-  if (distinctGroups.length) {
-    const rule = distinctGroups.length === 1 ? ORGANIZER_COMBINATION_THRESHOLDS[distinctGroups[0]] : undefined;
-    if (!rule || scopes[0] !== 'front_six' || input.direction !== '正选') return undefined;
-    return { scope: 'front_six', selectionCount: rule[0], requiredHitCount: rule[1] };
+export type VerificationPlayReasonCode =
+  | 'valid'
+  | 'unsupported_direction'
+  | 'unknown_gameplay'
+  | 'other_gameplay'
+  | 'ambiguous_scope'
+  | 'missing_scope'
+  | 'scope_conflict'
+  | 'direction_conflict'
+  | 'unsupported_combination'
+  | 'combination_scope'
+  | 'combination_direction'
+  | 'unresolved_play';
+
+export interface VerificationPlayResolution {
+  rule?: VerificationPlayRule;
+  reasonCode: VerificationPlayReasonCode;
+  reason: string;
+  canonicalGameplay?: string;
+  definition?: OrganizerPlayDefinition;
+  scopeEvidence: 'source_label' | 'combination_label' | 'none';
+  sourceScopes: readonly DrawScope[];
+  evidenceScopes: readonly DrawScope[];
+}
+
+function findDefinition(input: VerificationPlayInput, canonical: string, text: string): OrganizerPlayDefinition | undefined {
+  const exact = ORGANIZER_PLAY_DEFINITIONS.filter(rule => rule.name === input.gameplay);
+  const canonicalMatches = ORGANIZER_PLAY_DEFINITIONS.filter(rule => rule.canonical === canonical);
+  const candidates = exact.length ? exact : canonicalMatches;
+  if (!candidates.length) return undefined;
+  const marker = /不中/u.test(text) ? '不中' : /(?:杀|排除)/u.test(text) ? '排除' : undefined;
+  return candidates.find(rule => rule.direction === input.direction && (!marker || rule.direction === marker))
+    ?? candidates.find(rule => !marker || rule.direction === marker)
+    ?? candidates[0];
+}
+
+function resolved(reasonCode: VerificationPlayReasonCode, reason: string, input: VerificationPlayInput,
+  canonicalGameplay: string | undefined, definition: OrganizerPlayDefinition | undefined,
+  sourceScopes: readonly DrawScope[], evidenceScopes: readonly DrawScope[], scopeEvidence: VerificationPlayResolution['scopeEvidence'],
+  rule?: VerificationPlayRule): VerificationPlayResolution {
+  return { rule, reasonCode, reason, canonicalGameplay, definition, sourceScopes, evidenceScopes, scopeEvidence };
+}
+
+function unresolved(reasonCode: VerificationPlayReasonCode, reason: string, input: VerificationPlayInput,
+  canonicalGameplay: string, sourceScopes: readonly DrawScope[], evidenceScopes: readonly DrawScope[],
+  definition?: OrganizerPlayDefinition): VerificationPlayResolution {
+  return resolved(reasonCode, reason, input, canonicalGameplay, definition, sourceScopes, evidenceScopes, 'none');
+}
+
+/**
+ * Resolve a play only when the original source label supplies an unambiguous
+ * draw scope. This detailed result is the contract for callers that need to
+ * show why an article remains pending instead of collapsing every failure to
+ * an empty result.
+ */
+export function resolveVerificationPlayDetailed(input: VerificationPlayInput): VerificationPlayResolution {
+  const sourceLabel = normalizeVerificationLabel(input.sourceLabel ?? '');
+  const canonical = canonicalGameplayName(input.gameplay ?? '');
+  const evidenceText = [sourceLabel, input.subPlay, input.gameplay, input.title, input.pickText]
+    .map(value => normalizeVerificationLabel(value ?? '')).filter(Boolean).join(' / ');
+  const sourceScopes = organizerExplicitDrawScopes(sourceLabel);
+  const evidenceScopes = organizerExplicitDrawScopes(evidenceText);
+
+  if (/待识别|待核|生肖号码|肖码组合|平特|特肖|特尾|平肖|平尾/u.test(evidenceText)) {
+    return unresolved('unresolved_play', '原文仍包含待识别或未确认的玩法标记', input, canonical, sourceScopes, evidenceScopes);
   }
-  if (/组合/u.test(text) || (/中[一二三四五六七八九十\d]+/u.test(text) && input.direction !== '不中')) return undefined;
-  if (scopes[0] === 'all_7' && !SIMPLE_PLAYS.has(input.gameplay) && !SIMPLE_PLAYS.has(canonicalGameplayName(input.gameplay))) return undefined;
-  return { scope: scopes[0], requiredHitCount: 1 };
+
+  if (!['正选', '排除', '不中'].includes(input.direction)) {
+    return unresolved('unsupported_direction', '玩法方向不是正选、排除或不中', input, canonical, sourceScopes, evidenceScopes);
+  }
+  if (isOtherIdentifiedGameplay(canonical) || input.gameplay === '其他') {
+    return unresolved('other_gameplay', '该玩法已识别，但缺少可追溯的号码转换规则', input, canonical, sourceScopes, evidenceScopes);
+  }
+  if (!KNOWN_PLAY_NAMES.has(input.gameplay) && !KNOWN_PLAY_NAMES.has(canonical)) {
+    return unresolved('unknown_gameplay', '玩法名称不在已登记规则目录中', input, canonical, sourceScopes, evidenceScopes);
+  }
+  const definition = findDefinition(input, canonical, evidenceText);
+  if (!definition || definition.direction === '待核') {
+    return unresolved('unresolved_play', '玩法定义存在，但方向或规则仍待核验', input, canonical, sourceScopes, evidenceScopes, definition);
+  }
+  if (evidenceScopes.length > 1) {
+    return resolved('ambiguous_scope', '原文同时出现多个开奖范围，无法安全确定平码、特码或全部七位', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
+  }
+  if (sourceScopes.length === 0) {
+    return resolved('missing_scope', '原文标签没有明确写出平码、特码或全部七位开奖范围', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
+  }
+  if (sourceScopes.length !== 1 || evidenceScopes.length !== 1 || sourceScopes[0] !== evidenceScopes[0]) {
+    return resolved('scope_conflict', '原文标签与玩法证据的开奖范围不一致', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
+  }
+  const markerDirection = /不中/u.test(evidenceText) ? '不中' : /(?:杀|排除)/u.test(evidenceText) ? '排除' : undefined;
+  if (markerDirection && markerDirection !== input.direction) {
+    return resolved('direction_conflict', `原文方向为${markerDirection}，但整理结果标记为${input.direction}`, input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
+  }
+
+  const groups = organizerCombinationGroups(evidenceText);
+  if (groups.length > 1) {
+    return resolved('unsupported_combination', '原文包含多个不同组合阈值，无法确定唯一核对条件', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
+  }
+  if (groups.length === 1) {
+    const threshold = ORGANIZER_COMBINATION_THRESHOLDS[groups[0]];
+    if (!threshold || sourceScopes[0] !== 'front_six') {
+      return resolved('combination_scope', '组合玩法必须有明确的平码范围且使用已登记的命中阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
+    }
+    if (input.direction !== '正选') {
+      return resolved('combination_direction', '组合阈值仅支持正选，排除或不中不能复用组合命中规则', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
+    }
+    return resolved('valid', '使用原文明确的平码组合阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label',
+      { scope: 'front_six', selectionCount: threshold[0], requiredHitCount: threshold[1] });
+  }
+  if (/组合/u.test(evidenceText) || /中[一二三四五六七八九十\d]+/u.test(evidenceText)) {
+    return resolved('unsupported_combination', '组合玩法缺少已登记的选数和命中阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
+  }
+  if (sourceScopes[0] === 'all_7' && definition.scopePolicy === 'combination') {
+    return resolved('combination_scope', '该组合玩法不能按全部七位直接核对', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
+  }
+  return resolved('valid', '使用原文标签明确的开奖范围和玩法方向', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label',
+    { scope: sourceScopes[0], requiredHitCount: 1 });
+}
+
+/** Backwards-compatible resolver for existing verification callers. */
+export function resolveVerificationPlay(input: VerificationPlayInput): VerificationPlayRule | undefined {
+  return resolveVerificationPlayDetailed(input).rule;
 }
 
 /** Require an explicit timezone and valid calendar components. Date-only values cannot establish ordering. */

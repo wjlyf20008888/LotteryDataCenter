@@ -9,13 +9,21 @@ export interface OrganizerPlayDefinition {
   attribute: string;
   scopePolicy: 'explicit' | 'source_required' | 'combination';
   condition: string;
+  /**
+   * This is deliberately descriptive rather than an inference rule.  A
+   * verifier still needs an explicit scope in the source label before it can
+   * use the definition.
+   */
+  scopeEvidence: 'source_label' | 'combination_label' | 'unresolved';
 }
 
 const define = (name: string, canonical: string, attribute: string,
   direction: OrganizerPlayDefinition['direction'] = '正选',
   scopePolicy: OrganizerPlayDefinition['scopePolicy'] = 'explicit',
-  condition = '按已确认范围核对所选号码') : OrganizerPlayDefinition =>
-  ({ name, canonical, attribute, direction, scopePolicy, condition });
+  condition = '按已确认范围核对所选号码',
+  scopeEvidence: OrganizerPlayDefinition['scopeEvidence'] = scopePolicy === 'combination'
+    ? 'combination_label' : scopePolicy === 'source_required' ? 'unresolved' : 'source_label') : OrganizerPlayDefinition =>
+  ({ name, canonical, attribute, direction, scopePolicy, condition, scopeEvidence });
 
 export const ORGANIZER_PLAY_DEFINITIONS: readonly OrganizerPlayDefinition[] = [
   define('生肖','生肖','生肖'), define('号码','号码','号码'),
@@ -40,10 +48,25 @@ export const ORGANIZER_COMBINATION_THRESHOLDS: Readonly<Record<string, readonly 
   '一中一': [1,1], '二中一': [2,1], '二中二': [2,2], '三中二': [3,2], '三中三': [3,3],
 };
 
+/**
+ * Return only the draw scopes literally present in a label.  Do not add a
+ * default scope for a play: the same play can be a front-six, special-number,
+ * or all-seven prediction depending on the source.
+ */
 export function organizerExplicitDrawScopes(text: string): DrawScope[] {
+  const normalized = String(text ?? '')
+    .replace(/特碼/gu, '特码')
+    .replace(/平碼/gu, '平码')
+    .replace(/全七個|全部七個|七個號碼|七個开奖号码/gu, '全七位')
+    .replace(/全部7位|全7位/gu, '全七位');
   const scopes: DrawScope[] = [];
-  if (/特码/u.test(text)) scopes.push('seventh');
-  if (/平码/u.test(text)) scopes.push('front_six');
-  if (/全七位|全部七位|全7位|全部7位|七位开奖号码|七个开奖号码|all_7/u.test(text)) scopes.push('all_7');
+  if (/特码/u.test(normalized)) scopes.push('seventh');
+  if (/平码/u.test(normalized)) scopes.push('front_six');
+  if (/全七位|七位开奖号码|七个开奖号码|all_7/iu.test(normalized)) scopes.push('all_7');
   return scopes;
+}
+
+export function organizerCombinationGroups(text: string): string[] {
+  return [...new Set([...String(text ?? '').matchAll(/[一二三四五六七八九十\d]+中[一二三四五六七八九十\d]+/gu)]
+    .map(match => match[0]))];
 }
