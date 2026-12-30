@@ -44,6 +44,14 @@
 - 只有在版本关联、测试和环境隔离均有证据时才能进入发布流程。
 - 版本关联至少记录根 Commit SHA、Source tree SHA-256、Collector checkout SHA/tree hash、构建产物 SHA-256、Worker Version ID、Deployment ID 和环境；取不到的字段写明未验证，不得猜测。
 
+## Preview D1 受保护迁移
+
+- D1 迁移使用独立的 Windows DPAPI 文件 `%LOCALAPPDATA%\\LotteryDataCenter\\d1-migrate-token.dpapi`，不得使用 Deploy Token、Monitor Token 或 Wrangler OAuth 回退。
+- 受保护入口为 `cloudflare/scripts/d1-migrations-protected.mjs`；它固定校验 Preview Worker、账户、数据库 ID 和数据库名称，并在写入前校验迁移文件 SHA-256。
+- `--verify-auth` 只读验证 D1 身份和迁移表；`--backup` 只导出备份；`--apply` 必须先备份、确认只有目标迁移待执行，再调用 Wrangler 应用迁移并复核 `d1_migrations`。
+- DPAPI 解密令牌只注入当前子进程环境，禁止输出、写入源码、Git、日志或报告；迁移输出只能包含脱敏身份、文件路径、哈希和状态。
+- 迁移前必须保留带 SHA-256 的完整 Preview D1 备份；备份、迁移和复核由主 Agent 串行执行，子 Agent 不得线上写入。
+
 ## GitHub 仓库迁移与绑定预检
 
 - 本项目有效运行配置为 `cloudflare/wrangler.admin-preview.toml`。默认 `cloudflare/wrangler.toml` 的 Production 目标保留为历史占位，本轮不得修改其行为或用作验收目标。
