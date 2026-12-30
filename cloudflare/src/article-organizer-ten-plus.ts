@@ -63,6 +63,10 @@ export interface TenPlusArchiveDate {
 export interface TenPlusArchiveQuery {
   archiveDate?: string;
   issueNo?: number;
+  /** Restrict the archive to one original article. This is intentionally an
+   * exact-ID filter so callers do not need to load the article body or scan
+   * the archive to locate it. */
+  articleId?: number;
   gameplay?: string;
   columnId?: number;
   page?: number;
@@ -231,12 +235,38 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
   const where: string[] = ['1=1']; const binds: unknown[] = [];
   if (query.archiveDate) { where.push('archive_date=?'); binds.push(query.archiveDate); }
   if (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0) { where.push('current_issue_no=?'); binds.push(query.issueNo); }
+  if (Number.isSafeInteger(query.articleId) && Number(query.articleId) > 0) { where.push('article_id=?'); binds.push(query.articleId); }
   if (query.gameplay) { where.push('gameplay=?'); binds.push(query.gameplay); }
   if (Number.isSafeInteger(query.columnId) && Number(query.columnId) > 0) { where.push('column_id=?'); binds.push(query.columnId); }
   try {
-    const dates = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count FROM article_organizer_ten_plus_archive WHERE ${where.join(' AND ')} GROUP BY archive_date,current_issue_no ORDER BY archive_date DESC,current_issue_no DESC`).bind(...binds).all<Row>();
-    const groups = (dates.results ?? []).map((row) => ({ archiveDate: row.archiveDate == null ? null : String(row.archiveDate), issueNo: row.issueNo == null ? null : Number(row.issueNo), count: Number(row.count ?? 0) }));
-    const selected = query.archiveDate || query.issueNo ? groups.find((row) => (!query.archiveDate || row.archiveDate === query.archiveDate) && (!query.issueNo || row.issueNo === query.issueNo)) : groups[0];
+    const hasExplicitScope = Boolean(query.archiveDate || (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0)
+      || (Number.isSafeInteger(query.articleId) && Number(query.articleId) > 0));
+    let groups: TenPlusArchiveDate[] = [];
+    if (hasExplicitScope) {
+      // A caller-provided date, issue, or article ID is already a bounded
+      // scope. Keep date navigation bounded as well; callers can request the
+      // next scope explicitly instead of forcing a global GROUP BY.
+      const dates = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count
+        FROM article_organizer_ten_plus_archive WHERE ${where.join(' AND ')}
+        GROUP BY archive_date,current_issue_no ORDER BY archive_date DESC,current_issue_no DESC LIMIT ?`).bind(...binds, 100).all<Row>();
+      groups = (dates.results ?? []).map((row) => ({ archiveDate: row.archiveDate == null ? null : String(row.archiveDate), issueNo: row.issueNo == null ? null : Number(row.issueNo), count: Number(row.count ?? 0) }));
+    } else {
+      // The unfiltered landing page must not aggregate the whole archive.
+      // First seek the newest indexed node, then count and page only that
+      // date/issue. Date navigation for older nodes is requested explicitly.
+      const latest = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo
+        FROM article_organizer_ten_plus_archive WHERE ${where.join(' AND ')} AND archive_date IS NOT NULL
+        ORDER BY archive_date DESC,current_issue_no DESC,id DESC LIMIT 1`).bind(...binds).first<Row>();
+      if (latest) {
+        const selectedWhere = [...where, 'archive_date IS ?', 'current_issue_no IS ?'];
+        const selectedBinds = [...binds, latest.archiveDate ?? null, latest.issueNo ?? null];
+        const count = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count
+          FROM article_organizer_ten_plus_archive WHERE ${selectedWhere.join(' ')}`).bind(...selectedBinds).first<Row>();
+        groups = [{ archiveDate: count?.archiveDate == null ? null : String(count.archiveDate), issueNo: count?.issueNo == null ? null : Number(count.issueNo), count: Number(count?.count ?? 0) }];
+      }
+    }
+    const selected = groups.find((row) => (!query.archiveDate || row.archiveDate === query.archiveDate)
+      && (!query.issueNo || row.issueNo === query.issueNo)) ?? groups[0];
     const rowWhere = [...where]; const rowBinds = [...binds];
     if (selected) { rowWhere.push('archive_date IS ?'); rowBinds.push(selected.archiveDate); rowWhere.push('current_issue_no IS ?'); rowBinds.push(selected.issueNo); }
     const rows = await db.prepare(`SELECT id,article_key AS articleKey,article_id AS articleId,source_id AS sourceId,column_id AS columnId,source_article_id AS sourceArticleId,
