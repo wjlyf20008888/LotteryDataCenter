@@ -5,6 +5,15 @@ export const COMMENT_RUNNER_CRONS = [
   '*/5 10-15 * * *',
 ] as const;
 
+/**
+ * GitHub does not expose the intended cron firing timestamp. The run's
+ * created_at timestamp is therefore the auditable scheduling anchor. Keep a
+ * bounded grace period that covers one 20-minute slot boundary plus a small
+ * queue delay, while preventing arbitrarily old scheduled runs from starting.
+ */
+export const COMMENT_RUNNER_DELAY_TOLERANCE_MINUTES = 25;
+export const COMMENT_RUNNER_DELAY_TOLERANCE_MS = COMMENT_RUNNER_DELAY_TOLERANCE_MINUTES * 60_000;
+
 export interface CommentRunnerScheduleStatus {
   intervalMinutes: number;
   nextPlannedUtc: string;
@@ -25,7 +34,7 @@ export function commentRunnerScheduleStatus(now: Date): CommentRunnerScheduleSta
 
 export type CommentRunnerPlan =
   | { run: true; key: string; slot: string | null; trigger: 'schedule' | 'manual' }
-  | { run: false; reason: 'invalid-time' | 'unsupported-event' | 'invalid-run-id' | 'invalid-target' | 'invalid-request-id' | 'unknown-schedule' | 'outside-window' | 'scheduled-rerun' };
+  | { run: false; reason: 'invalid-time' | 'unsupported-event' | 'invalid-run-id' | 'invalid-target' | 'invalid-request-id' | 'unknown-schedule' | 'outside-window' | 'scheduled-rerun' | 'missing-created-at' | 'scheduled-delay-expired' };
 
 export interface CommentRunnerEvent {
   event: string;
@@ -35,14 +44,16 @@ export interface CommentRunnerEvent {
   sourceId?: string;
   columnId?: string;
   requestId?: string;
+  /** GitHub Actions run.created_at, required for scheduled events. */
+  createdAt?: Date;
   now: Date;
 }
 
 /**
- * GitHub exposes the cron expression, but not the intended firing time.
- * Use only the current slot in that expression's window. Never replay slots.
- * A delayed event in a later slot is indistinguishable from a fresh event.
- * The server must enforce the returned key durably and atomically.
+ * GitHub exposes the cron expression, but not the intended firing time. Use
+ * the immutable run creation timestamp as the anchor and keep that anchor
+ * when the job starts after a slot boundary. The server must enforce the
+ * returned key durably and atomically.
  */
 export function planCommentRunner(event: CommentRunnerEvent): CommentRunnerPlan {
   const time = event.now.getTime();
@@ -62,11 +73,22 @@ export function planCommentRunner(event: CommentRunnerEvent): CommentRunnerPlan 
 
   const index = COMMENT_RUNNER_CRONS.findIndex((cron) => cron === event.schedule);
   if (index < 0) return { run: false, reason: 'unknown-schedule' };
-  const hour = event.now.getUTCHours();
+  const createdAt = event.createdAt;
+  const createdTime = createdAt?.getTime();
+  if (createdAt === undefined || createdTime === undefined || !Number.isFinite(createdTime)) {
+    return { run: false, reason: 'missing-created-at' };
+  }
+  const delay = time - createdTime;
+  if (delay < 0 || delay > COMMENT_RUNNER_DELAY_TOLERANCE_MS) {
+    return { run: false, reason: 'scheduled-delay-expired' };
+  }
+
+  const hour = createdAt.getUTCHours();
   const inWindow = index === 0 ? hour >= 16 : index === 1 ? hour < 10 : hour >= 10 && hour < 16;
   if (!inWindow) return { run: false, reason: 'outside-window' };
 
-  const intervalMs = commentRunnerScheduleStatus(event.now).intervalMinutes * 60_000;
-  const slot = new Date(Math.floor(time / intervalMs) * intervalMs).toISOString();
+  const intervalMinutes = commentRunnerScheduleStatus(createdAt).intervalMinutes;
+  const intervalMs = intervalMinutes * 60_000;
+  const slot = new Date(Math.floor(createdTime / intervalMs) * intervalMs).toISOString();
   return { run: true, key: `comments:slot:${slot}`, slot, trigger: 'schedule' };
 }

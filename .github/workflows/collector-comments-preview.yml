@@ -26,7 +26,10 @@ permissions:
   actions: read
 
 # Beijing 00-08 every 20m, 08-18 every 10m, 18-24 every 5m (156 slots/day).
-# GitHub may delay or drop events. Only the current slot is eligible.
+# GitHub may delay or drop events. Scheduled runs use the immutable GitHub run
+# creation time as their slot anchor, so queue delay across a 20/10/5 minute
+# boundary does not change the slot key. The TypeScript planner enforces a
+# bounded, auditable 25-minute delay tolerance.
 # To activate after Preview acceptance, set the repository variable
 # COMMENT_RUNNER_SCHEDULE_ENABLED=true and the Worker gate
 # COMMENT_RUNNER_ACTIVE=true. The existing comment scheduler must be effective.
@@ -86,10 +89,10 @@ jobs:
             columnId: process.env.COLUMN_ID,
             requestId: process.env.REQUEST_ID,
           };
-          let plan = planCommentRunner({ ...event, now: new Date() });
-          if (event.event === 'schedule' && plan.run) {
-            // Run creation time bounds time spent queued. GitHub does not expose
-            // the intended cron firing time, so a delay before creation is unknowable.
+          let createdAt;
+          if (event.event === 'schedule') {
+            // GitHub does not expose the intended cron firing time. created_at
+            // is the stable anchor shared by the initial and freshness plans.
             const repo = process.env.GITHUB_REPOSITORY;
             const id = process.env.RUN_ID;
             if (!/^[\w.-]+\/[\w.-]+$/.test(repo ?? '') || !/^[1-9]\d*$/.test(id ?? '') || !process.env.GITHUB_TOKEN) {
@@ -101,15 +104,10 @@ jobs:
             });
             if (!response.ok) throw new Error('Cannot verify GitHub run creation time.');
             const metadata = await response.json();
-            const created = new Date(metadata.created_at);
-            const createdPlan = planCommentRunner({ ...event, now: created });
-            if (!createdPlan.run || created.getTime() > Date.now() || createdPlan.key !== plan.key) {
-              console.log('Skipping comment runner: queued slot expired.');
-              appendFileSync(process.env.GITHUB_OUTPUT, 'run=false\n');
-              process.exit(0);
-            }
-            plan = createdPlan;
+            createdAt = new Date(metadata.created_at);
+            if (!Number.isFinite(createdAt.getTime())) throw new Error('Cannot verify GitHub run creation time.');
           }
+          const plan = planCommentRunner({ ...event, now: new Date(), createdAt });
           if (!plan.run) {
             if (process.env.EVENT_NAME === 'workflow_dispatch') {
               console.error('Invalid manual target, request ID or run ID.');
@@ -120,7 +118,8 @@ jobs:
           } else {
             appendFileSync(process.env.GITHUB_OUTPUT,
               'run=true\nkey=' + plan.key + '\ntrigger=' +
-              (plan.trigger === 'schedule' ? 'scheduled' : 'manual') + '\n');
+              (plan.trigger === 'schedule' ? 'scheduled' : 'manual') + '\n' +
+              (createdAt ? 'created_at=' + createdAt.toISOString() + '\n' : ''));
           }
           NODE
 
@@ -152,6 +151,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
+          CREATED_AT: ${{ steps.plan.outputs.created_at }}
           PLANNED_KEY: ${{ steps.plan.outputs.key }}
         run: |
           node --experimental-strip-types --input-type=module <<'NODE'
@@ -161,7 +161,7 @@ jobs:
           if (process.env.EVENT_NAME === 'schedule') {
             const plan = planCommentRunner({
               event: 'schedule', schedule: process.env.EVENT_SCHEDULE,
-              runAttempt: process.env.RUN_ATTEMPT, now: new Date(),
+              runAttempt: process.env.RUN_ATTEMPT, createdAt: new Date(process.env.CREATED_AT), now: new Date(),
             });
             current = plan.run && plan.key === process.env.PLANNED_KEY;
           }

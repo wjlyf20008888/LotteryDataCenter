@@ -198,7 +198,7 @@ function isReconciliationSlot(slotKey: string): boolean { return slotKey.endsWit
 function requireCurrentScheduledSlot(slotKey: string): void {
   const now = new Date();
   const recognized = COMMENT_RUNNER_CRONS.some((schedule) => {
-    const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', now });
+    const plan = planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', createdAt: now, now });
     return plan.run && plan.key === baseSlot(slotKey);
   });
   if (!recognized) fail(409, 'slot_expired');
