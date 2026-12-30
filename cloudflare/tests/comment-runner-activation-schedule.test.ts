@@ -39,16 +39,28 @@ function runPlan(now: string, created: string, extra: Record<string, string> = {
 }
 
 describe('comment runner activation and queue boundaries', () => {
-  it('runs the actual planning script only in the slot in which the run was created', () => {
+  it('uses the run creation anchor when the job starts after a slot boundary', () => {
     const within = runPlan('2026-12-30T10:09:59Z', '2026-12-30T10:05:01Z');
     expect(within.status).toBe(0);
     expect(within.output).toContain('key=comments:slot:2026-12-30T10:05:00.000Z');
-    const expired = runPlan('2026-12-30T10:10:00Z', '2026-12-30T10:05:01Z');
+    const delayed = runPlan('2026-12-30T10:20:00Z', '2026-12-30T10:05:01Z');
+    expect(delayed.status).toBe(0);
+    expect(delayed.output).toContain('key=comments:slot:2026-12-30T10:05:00.000Z');
+    const expired = runPlan('2026-12-30T10:31:00Z', '2026-12-30T10:05:01Z');
     expect(expired.status).toBe(0);
     expect(expired.output).toBe('run=false\n');
-    for (const created of ['invalid', '2026-12-30T10:10:01Z', '2026-12-30T09:59:59Z']) {
+    const invalid = runPlan('2026-12-30T10:10:00Z', 'invalid');
+    expect(invalid.status).not.toBe(0);
+    expect(invalid.output).toBe('');
+    for (const created of ['2026-12-30T10:40:01Z', '2026-12-30T09:59:59Z']) {
       expect(runPlan('2026-12-30T10:10:00Z', created).output).toBe('run=false\n');
     }
+    expect(runPlan('2026-12-30T00:01:00Z', '2026-12-29T23:40:01Z', { EVENT_SCHEDULE: '*/20 16-23 * * *' }).output)
+      .toContain('key=comments:slot:2026-12-29T23:40:00.000Z');
+    expect(runPlan('2026-12-30T10:01:00Z', '2026-12-30T09:50:01Z', { EVENT_SCHEDULE: '*/10 0-9 * * *' }).output)
+      .toContain('key=comments:slot:2026-12-30T09:50:00.000Z');
+    expect(runPlan('2026-12-30T16:01:00Z', '2026-12-30T15:55:01Z').output)
+      .toContain('key=comments:slot:2026-12-30T15:55:00.000Z');
   });
 
   it('fails closed without metadata credentials and rejects scheduled reruns', () => {

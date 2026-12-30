@@ -1,9 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { COMMENT_RUNNER_CRONS, commentRunnerScheduleStatus, planCommentRunner } from '../src/comment-runner-schedule';
+import {
+  COMMENT_RUNNER_CRONS,
+  COMMENT_RUNNER_DELAY_TOLERANCE_MINUTES,
+  commentRunnerScheduleStatus,
+  planCommentRunner,
+} from '../src/comment-runner-schedule';
 
-const scheduled = (time: string, schedule: string, runAttempt = '1') =>
-  planCommentRunner({ event: 'schedule', schedule, runAttempt, now: new Date(time) });
+const scheduled = (time: string, schedule: string, runAttempt = '1', createdAt = time) =>
+  planCommentRunner({ event: 'schedule', schedule, runAttempt, createdAt: new Date(createdAt), now: new Date(time) });
 
 describe('independent comment runner schedule', () => {
   it('covers exactly 156 Beijing-time slots per day with the requested intervals', () => {
@@ -16,7 +21,7 @@ describe('independent comment runner schedule', () => {
       const interval = [20, 10, 5][band];
       expect(commentRunnerScheduleStatus(now).intervalMinutes).toBe(interval);
       const plans = COMMENT_RUNNER_CRONS.map(schedule =>
-        planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', now })
+        planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', createdAt: now, now })
       ).filter(plan => plan.run);
       expect(plans).toHaveLength(1);
       const plan = plans[0];
@@ -50,11 +55,25 @@ describe('independent comment runner schedule', () => {
   it('accepts delays within the current slot, rejects mismatched windows and scheduled reruns', () => {
     const first = scheduled('2026-12-30T10:05:00Z', COMMENT_RUNNER_CRONS[2]);
     expect(first).toEqual({ run: true, key: 'comments:slot:2026-12-30T10:05:00.000Z', slot: '2026-12-30T10:05:00.000Z', trigger: 'schedule' });
-    expect(scheduled('2026-12-30T10:09:59.999Z', COMMENT_RUNNER_CRONS[2])).toEqual(first);
-    expect(scheduled('2026-12-30T10:10:00Z', COMMENT_RUNNER_CRONS[2])).not.toEqual(first);
+    expect(scheduled('2026-12-30T10:09:59.999Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual(first);
+    expect(scheduled('2026-12-30T10:20:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual(first);
+    expect(scheduled('2026-12-30T10:31:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual({ run: false, reason: 'scheduled-delay-expired' });
     expect(scheduled('2026-12-30T10:00:00Z', COMMENT_RUNNER_CRONS[1])).toEqual({ run: false, reason: 'outside-window' });
     expect(scheduled('2026-12-30T10:00:00Z', '* * * * *')).toEqual({ run: false, reason: 'unknown-schedule' });
     expect(scheduled('2026-12-30T10:05:00Z', COMMENT_RUNNER_CRONS[2], '2')).toEqual({ run: false, reason: 'scheduled-rerun' });
+    expect(scheduled('2026-12-30T10:05:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual(first);
+    expect(planCommentRunner({ event: 'schedule', schedule: COMMENT_RUNNER_CRONS[2], runAttempt: '1', now: new Date('2026-12-30T10:05:00Z') }))
+      .toEqual({ run: false, reason: 'missing-created-at' });
+    expect(COMMENT_RUNNER_DELAY_TOLERANCE_MINUTES).toBe(25);
+  });
+
+  it('keeps the original slot key across all three Beijing interval boundaries', () => {
+    const twentyToTen = scheduled('2026-12-30T00:01:00Z', COMMENT_RUNNER_CRONS[0], '1', '2026-12-29T23:40:00Z');
+    expect(twentyToTen).toEqual({ run: true, key: 'comments:slot:2026-12-29T23:40:00.000Z', slot: '2026-12-29T23:40:00.000Z', trigger: 'schedule' });
+    const tenToFive = scheduled('2026-12-30T10:01:00Z', COMMENT_RUNNER_CRONS[1], '1', '2026-12-30T09:50:00Z');
+    expect(tenToFive).toEqual({ run: true, key: 'comments:slot:2026-12-30T09:50:00.000Z', slot: '2026-12-30T09:50:00.000Z', trigger: 'schedule' });
+    const fiveToTwenty = scheduled('2026-12-30T16:01:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T15:55:00Z');
+    expect(fiveToTwenty).toEqual({ run: true, key: 'comments:slot:2026-12-30T15:55:00.000Z', slot: '2026-12-30T15:55:00.000Z', trigger: 'schedule' });
   });
 
   it('validates manual targets and supports stable request correlation across dispatches', () => {
@@ -87,6 +106,8 @@ describe('independent comment runner schedule', () => {
     expect(workflow).toContain('node collector/src/comment-runner-preflight.mjs');
     expect(workflow).toContain("if: steps.preflight.outputs.has_work == 'true'");
     expect(workflow).toContain('node dist/collector/src/comment-runner.js');
+    expect(workflow).toContain('created_at=');
+    expect(workflow).toContain('CREATED_AT: ${{ steps.plan.outputs.created_at }}');
     expect(workflow).not.toMatch(/workers\.dev[^\s]*production/i);
   });
 });
