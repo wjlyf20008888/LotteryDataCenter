@@ -124,8 +124,84 @@ async function appliedMigrations() {
   return new Set((result?.results ?? []).map((row) => String(row.name ?? '')).filter(Boolean));
 }
 
+async function queryD1(sql, params = []) {
+  const response = await apiRequest(`/accounts/${accountId}/d1/database/${databaseId}/query`, {
+    method: 'POST', body: { sql, params },
+  });
+  return Array.isArray(response?.result) ? response.result[0] : response?.result;
+}
+
+const fullTenArchiveUpsertSql = [
+  'INSERT INTO article_organizer_full_ten_archive(',
+  'archive_date,issue_key,issue_no,issue_year,issue_epoch,series_id,record_id,run_id,source_id,column_id,',
+  'source_name,column_name,series_title,gameplay,sub_play,direction,pick_text,verification_status,updated_at)',
+  "SELECT COALESCE(NULLIF(a.archive_date,''),substr(datetime(a.collected_at,'+8 hours'),1,10),substr(datetime(r.updated_at,'+8 hours'),1,10)),",
+  'r.issue_key,r.issue_no,r.issue_year,r.issue_epoch,s.id,r.id,NULL,s.source_id,s.column_id,',
+  "COALESCE(src.name,''),COALESCE(c.name,''),s.normalized_title,s.gameplay,s.sub_play,s.direction,",
+  'r.pick_text,r.verification_status,?',
+  'FROM article_organizer_records r',
+  'JOIN article_organizer_series s ON s.id=r.series_id',
+  'LEFT JOIN articles a ON a.id=r.article_id',
+  'LEFT JOIN sources src ON src.id=s.source_id',
+  'LEFT JOIN source_columns c ON c.id=s.column_id',
+  "WHERE r.issue_no=? AND r.mark='prediction' AND length(trim(r.pick_text))>0",
+  'AND s.window_span=10 AND s.real_count=10 AND s.gap_count=0 AND s.is_ready=1',
+  'ON CONFLICT(issue_key,series_id) DO UPDATE SET',
+  'archive_date=excluded.archive_date,issue_no=excluded.issue_no,issue_year=excluded.issue_year,',
+  'issue_epoch=excluded.issue_epoch,record_id=excluded.record_id,run_id=excluded.run_id,',
+  'source_id=excluded.source_id,column_id=excluded.column_id,source_name=excluded.source_name,',
+  'column_name=excluded.column_name,series_title=excluded.series_title,gameplay=excluded.gameplay,',
+  'sub_play=excluded.sub_play,direction=excluded.direction,pick_text=excluded.pick_text,',
+  'verification_status=excluded.verification_status,updated_at=excluded.updated_at',
+  'WHERE article_organizer_full_ten_archive.archive_date IS NOT excluded.archive_date',
+  'OR article_organizer_full_ten_archive.issue_no IS NOT excluded.issue_no',
+  'OR article_organizer_full_ten_archive.issue_year IS NOT excluded.issue_year',
+  'OR article_organizer_full_ten_archive.issue_epoch IS NOT excluded.issue_epoch',
+  'OR article_organizer_full_ten_archive.record_id IS NOT excluded.record_id',
+  'OR article_organizer_full_ten_archive.source_name IS NOT excluded.source_name',
+  'OR article_organizer_full_ten_archive.column_name IS NOT excluded.column_name',
+  'OR article_organizer_full_ten_archive.series_title IS NOT excluded.series_title',
+  'OR article_organizer_full_ten_archive.gameplay IS NOT excluded.gameplay',
+  'OR article_organizer_full_ten_archive.sub_play IS NOT excluded.sub_play',
+  'OR article_organizer_full_ten_archive.direction IS NOT excluded.direction',
+  'OR article_organizer_full_ten_archive.pick_text IS NOT excluded.pick_text',
+  'OR article_organizer_full_ten_archive.verification_status IS NOT excluded.verification_status',
+].join(String.fromCharCode(10));
+
+const fullTenArchiveStaleDeleteSql = [
+  'DELETE FROM article_organizer_full_ten_archive AS archive',
+  'WHERE archive.issue_no=?',
+  'AND NOT EXISTS (',
+  'SELECT 1 FROM article_organizer_records r',
+  'JOIN article_organizer_series s ON s.id=r.series_id',
+  'WHERE r.issue_key=archive.issue_key AND r.issue_no=archive.issue_no AND s.id=archive.series_id',
+  "AND r.mark='prediction' AND length(trim(r.pick_text))>0",
+  'AND s.window_span=10 AND s.real_count=10 AND s.gap_count=0 AND s.is_ready=1',
+  ')',
+].join(String.fromCharCode(10));
+
+async function backfillFullTenArchive(issueNos) {
+  let rowsRead = 0;
+  let rowsWritten = 0;
+  const issues = [];
+  for (const issueNo of issueNos) {
+    const before = await queryD1('SELECT COUNT(*) AS count FROM article_organizer_full_ten_archive WHERE issue_no=?', [issueNo]);
+    const beforeCount = Number(before?.results?.[0]?.count ?? 0);
+    const upsert = await queryD1(fullTenArchiveUpsertSql, [new Date().toISOString(), issueNo]);
+    const remove = await queryD1(fullTenArchiveStaleDeleteSql, [issueNo]);
+    const after = await queryD1('SELECT COUNT(*) AS count FROM article_organizer_full_ten_archive WHERE issue_no=?', [issueNo]);
+    const afterCount = Number(after?.results?.[0]?.count ?? 0);
+    for (const result of [before, upsert, remove, after]) {
+      rowsRead += Number(result?.meta?.rows_read ?? 0);
+      rowsWritten += Number(result?.meta?.rows_written ?? 0);
+    }
+    issues.push({ issueNo, before: beforeCount, after: afterCount });
+  }
+  return { issues, rowsRead, rowsWritten };
+}
+
 function backupPath() {
-  const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\\..+$/u, '').replace('T', '-');
+  const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\..+$/u, '').replace('T', '-');
   const directory = join(repositoryRoot, 'backups', `preview-d1-before-0044-full-ten-${stamp}`);
   mkdirSync(directory, { recursive: true });
   return { directory, sql: join(directory, 'preview-d1.sql') };
@@ -167,6 +243,12 @@ async function main() {
     await verifyD1Identity();
     const backup = backupD1();
     console.log(`Preview D1 备份完成：${backup.directory}；SHA-256 ${backup.hash}。`);
+  } else if (command.startsWith('--backfill-full-ten=')) {
+    const issueNos = command.slice('--backfill-full-ten='.length).split(',').map((value) => Number(value.trim()))
+      .filter((value) => Number.isSafeInteger(value) && value > 0);
+    if (!issueNos.length || issueNos.length > 10) throw new Error('满十期回填必须提供 1-10 个有效期号。');
+    const result = await backfillFullTenArchive([...new Set(issueNos)]);
+    console.log('满十期归档定向回填完成：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '；rows_written=' + result.rowsWritten + '。');
   } else if (command === '--apply') {
     const result = await applyMigration();
     console.log(`0044 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
@@ -182,4 +264,4 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }).finally(() => { d1Token = undefined; });
 }
 
-export { appliedMigrations, migrationPath, verifyD1Identity };
+export { appliedMigrations, backfillFullTenArchive, migrationPath, verifyD1Identity };
