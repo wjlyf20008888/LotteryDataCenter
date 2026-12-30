@@ -116,6 +116,14 @@ export async function readAdminVisibility(env: Database, hasClosure: boolean): P
   }
 }
 
+/**
+ * Links copied from an older titles/frequency page can still contain a
+ * series ID that was subsequently hidden by a confirmed closure merge.  The
+ * normal list queries correctly hide that ID, but applying it as a strict
+ * `s.id=?` filter makes the history page look empty.  Resolve only this
+ * explicit navigation case to the durable merge target; never resurrect or
+ * expose the hidden series in list queries.
+ */
 function numeric(search: URLSearchParams, key: string): number | undefined {
   const value = search.get(key);
   if (!value) return undefined;
@@ -244,7 +252,12 @@ export async function readAdminSeriesPage(env: Database, search: URLSearchParams
 }
 
 export async function readAdminRecordPage(env: Database, search: URLSearchParams, hasClosure: Visibility, page: OrganizerPage, tab: string): Promise<Row[]> {
-  const where = [adminSeriesVisibility(hasClosure)];
+  // A historical link can outlive a closure merge. Keep ordinary records,
+  // titles and statistics hidden according to the current closure projection,
+  // but allow an explicit history drill-down to read the requested series so
+  // stale records remain reviewable instead of rendering an empty page.
+  const directHistorySeries = tab === 'history' && search.get('seriesId') !== null;
+  const where = [directHistorySeries ? '1=1' : adminSeriesVisibility(hasClosure)];
   const ruleReady = organizerRuleImpactReadySql();
   const statusSql = `CASE WHEN r.verification_status IN ('verified_hit','verified_miss')
     AND (r.mark<>'observed' OR NOT (${ruleReady}) OR s.recognition_status<>'recognized') THEN 'unverified' ELSE r.verification_status END`;
@@ -309,7 +322,7 @@ export async function readAdminEvidencePage(env: Database, search: URLSearchPara
   const where = [adminSeriesVisibility(hasClosure)];
   const binds: unknown[] = [];
   seriesFilters(search, where, binds);
-  for (const [key, field] of [['recordId', 'e.record_id'], ['snapshotId', 'e.id'], ['issueNo', 'e.issue_no'], ['issueYear', 'e.issue_year']] as const) {
+  for (const [key, field] of [['recordId', 'e.record_id'], ['snapshotId', 'e.id'], ['articleId', 'e.article_id'], ['issueNo', 'e.issue_no'], ['issueYear', 'e.issue_year']] as const) {
     const value = numeric(search, key);
     if (value !== undefined) { where.push(`${field}=?`); binds.push(value); }
   }

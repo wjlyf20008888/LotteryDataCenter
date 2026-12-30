@@ -38,6 +38,18 @@ export interface DrawSourceAttributes {
   波色?: DrawSourceAttributeSeries;
 }
 
+/** The minimum positional payload needed by the shared attribute projection. */
+export interface DrawAttributeInputRecord {
+  issueYear: number;
+  issueNo: number;
+  issueKey: string;
+  orderedNumbers: number[];
+  positioned: boolean;
+  frontSix?: number[];
+  specialNumber?: number;
+  sourceAttributes?: DrawSourceAttributes;
+}
+
 export interface DrawAttributeCell {
   value: string | null;
   status: RuleCatalogStatus;
@@ -149,6 +161,11 @@ function readSourceAttributes(row: Record<string, unknown>): DrawSourceAttribute
   return result.生肖 === undefined && result.波色 === undefined ? undefined : result;
 }
 
+/** Validate JSON read from 0046 before it is attached to a draw projection. */
+export function sanitizePersistedDrawSourceAttributes(value: unknown): DrawSourceAttributes | undefined {
+  return readSourceAttributes({ sourceAttributes: value });
+}
+
 function sourceAttributeValue(series: DrawSourceAttributeSeries | undefined, number: number, index: number): string | undefined {
   if (Array.isArray(series)) {
     const value = series[index];
@@ -180,7 +197,7 @@ function ruleCell(row: NumberAttributeRow | undefined, category: string): DrawAt
  * writes D1, and it never supplies a fallback number-to-attribute mapping.
  */
 export function parseDrawAttributes(
-  records: readonly DrawFeedRecord[],
+  records: readonly DrawAttributeInputRecord[],
   rows: readonly NumberAttributeRow[],
   options: DrawAttributeBatchOptions = {},
 ): DrawAttributeBatch {
@@ -243,6 +260,33 @@ export function parseDrawAttributes(
 /** Descriptive alias for callers that treat the result as a batch builder. */
 export const buildDrawAttributeBatch = parseDrawAttributes;
 export const parseDrawAttributeBatch = parseDrawAttributes;
+
+/**
+ * Project one D1 `issues.numbers_json` value through the same path as a live
+ * feed record.  No date, position, or number-to-attribute fallback is added:
+ * the stored payload must itself be a positioned seven-number draw.
+ */
+export function parsePersistedDrawAttributes(
+  input: { issueYear: number; issueNo: number; issueKey: string; numbersJson: unknown; sourceAttributes?: DrawSourceAttributes },
+  rows: readonly NumberAttributeRow[],
+  options: DrawAttributeBatchOptions = {},
+): DrawAttributeRecord {
+  const parsed = parseDrawNumbersJson(input.numbersJson);
+  if (parsed.status !== 'confirmed' || !parsed.positioned || parsed.orderedNumbers.length !== 7
+    || !parsed.frontSix || parsed.frontSix.length !== 6 || parsed.specialNumber === undefined) {
+    throw new Error('draw_feed_invalid_attribute_record');
+  }
+  return parseDrawAttributes([{
+    issueYear: input.issueYear,
+    issueNo: input.issueNo,
+    issueKey: input.issueKey,
+    orderedNumbers: parsed.orderedNumbers,
+    positioned: true,
+    frontSix: parsed.frontSix,
+    specialNumber: parsed.specialNumber,
+    ...(input.sourceAttributes ? { sourceAttributes: input.sourceAttributes } : {}),
+  }], rows, options).records[0];
+}
 
 function parseMacauTime(value: unknown): { openTime: string; drawDate: string; year: number } {
   if (typeof value !== 'string') throw new Error('draw_feed_invalid_time');

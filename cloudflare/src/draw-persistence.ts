@@ -1,4 +1,12 @@
 import type { D1Database } from '@cloudflare/workers-types';
+import { parseDrawNumbersJson } from './lottery-verification';
+import {
+  parsePersistedDrawAttributes,
+  sanitizePersistedDrawSourceAttributes,
+  type DrawAttributeRecord,
+  type DrawSourceAttributes,
+} from './draw-feed';
+import { resolvePersistedDrawRuleContext } from './lottery-verification-rules';
 
 export interface DrawPersistenceInput {
   lotteryId: string;
@@ -24,6 +32,134 @@ export interface DrawPersistenceInput {
 export interface DrawPersistenceResult {
   status: 'inserted' | 'unchanged' | 'conflict';
   issueKey: string;
+}
+
+export interface PersistedDrawAttributeReadInput {
+  lotteryId: string;
+  issueYear: number;
+  issueNo: number;
+}
+
+export interface PersistedDrawAttributeRead {
+  status: 'ready' | 'pending_review';
+  issueKey: string;
+  issueYear: number;
+  issueNo: number;
+  orderedNumbers: number[];
+  record?: DrawAttributeRecord;
+  ruleYear?: number;
+  ruleVersion?: string;
+  sourceAttributes?: DrawSourceAttributes;
+  reason: string;
+}
+
+interface StoredIssueRow {
+  issue_year: number;
+  issue_no: number;
+  numbers_json: unknown;
+  source_ref: string | null;
+}
+
+interface StoredRuleContextRow {
+  rule_year: number;
+  rule_version: string;
+}
+
+interface StoredSourceAttributeRow {
+  category: string;
+  values_json: string;
+  source_ref: string;
+  captured_at: string;
+}
+
+function missingOptionalDrawAttributeTable(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /no such table|does not exist/iu.test(message);
+}
+
+async function optionalRows<T>(db: D1Database, sql: string, ...values: (string | number)[]): Promise<T[]> {
+  try {
+    const result = await db.prepare(sql).bind(...values).all<T>();
+    return result.results ?? [];
+  } catch (error) {
+    if (missingOptionalDrawAttributeTable(error)) return [];
+    throw error;
+  }
+}
+
+function readSourceAttributes(rows: readonly StoredSourceAttributeRow[], sourceRef: string | null): DrawSourceAttributes | undefined {
+  const result: DrawSourceAttributes = {};
+  for (const category of ['生肖', '波色'] as const) {
+    const categoryRows = rows.filter((row) => row.category === category);
+    const exactRows = sourceRef ? categoryRows.filter((row) => row.source_ref === sourceRef) : [];
+    const candidates = exactRows.length ? exactRows : categoryRows;
+    const parsed = candidates.map((row) => {
+      try {
+        const value = JSON.parse(row.values_json) as unknown;
+        return sanitizePersistedDrawSourceAttributes({ [category]: value })?.[category];
+      } catch {
+        return undefined;
+      }
+    }).filter((value): value is NonNullable<DrawSourceAttributes[typeof category]> => value !== undefined);
+    const distinct = new Map(parsed.map((value) => [JSON.stringify(value), value]));
+    // Multiple different source claims are a conflict, not a reason to pick a value.
+    if (distinct.size === 1) result[category] = distinct.values().next().value;
+  }
+  return result.生肖 === undefined && result.波色 === undefined ? undefined : result;
+}
+
+/**
+ * Read a stored draw and its optional 0046 rule/source context without using
+ * the 0045 article archive.  Missing 0046 tables or incomplete context leave
+ * the attribute cells pending instead of guessing from the issue year.
+ */
+export async function readPersistedDrawAttributes(
+  db: D1Database,
+  input: PersistedDrawAttributeReadInput,
+): Promise<PersistedDrawAttributeRead | undefined> {
+  if (!input || typeof input.lotteryId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/u.test(input.lotteryId)
+    || !Number.isSafeInteger(input.issueYear) || input.issueYear < 2000 || input.issueYear > 2100
+    || !Number.isSafeInteger(input.issueNo) || input.issueNo < 1 || input.issueNo > 9999) {
+    throw new Error('invalid_draw_attribute_read');
+  }
+  const issue = await db.prepare(`SELECT issue_year,issue_no,numbers_json,source_ref
+    FROM issues WHERE lottery_id=? AND issue_year=? AND issue_no=?`)
+    .bind(input.lotteryId, input.issueYear, input.issueNo).first<StoredIssueRow>();
+  if (!issue) return undefined;
+
+  const contextRows = await optionalRows<StoredRuleContextRow>(db, `SELECT rule_year,rule_version
+    FROM draw_rule_contexts WHERE lottery_id=? AND issue_year=? AND issue_no=?`, input.lotteryId, input.issueYear, input.issueNo);
+  const sourceRows = await optionalRows<StoredSourceAttributeRow>(db, `SELECT category,values_json,source_ref,captured_at
+    FROM draw_source_attributes WHERE lottery_id=? AND issue_year=? AND issue_no=?
+    ORDER BY category ASC,captured_at DESC,source_ref ASC`, input.lotteryId, input.issueYear, input.issueNo);
+  const sourceAttributes = readSourceAttributes(sourceRows, issue.source_ref);
+  const context = contextRows[0] && {
+    ruleYear: Number(contextRows[0].rule_year),
+    ruleVersion: String(contextRows[0].rule_version),
+  };
+  const ruleResolution = resolvePersistedDrawRuleContext(context);
+  const parsed = parseDrawNumbersJson(issue.numbers_json);
+  const issueKey = `${input.lotteryId}:${input.issueYear}:${input.issueNo}`;
+  const base: PersistedDrawAttributeRead = {
+    status: 'pending_review', issueKey, issueYear: input.issueYear, issueNo: input.issueNo,
+    orderedNumbers: [...parsed.orderedNumbers],
+    ...(ruleResolution.ruleYear !== undefined ? { ruleYear: ruleResolution.ruleYear } : {}),
+    ...(ruleResolution.ruleVersion !== undefined ? { ruleVersion: ruleResolution.ruleVersion } : {}),
+    ...(sourceAttributes ? { sourceAttributes } : {}),
+    reason: parsed.reason,
+  };
+  if (parsed.status !== 'confirmed' || !parsed.positioned || parsed.orderedNumbers.length !== 7) return base;
+
+  const record = parsePersistedDrawAttributes({
+    issueYear: input.issueYear, issueNo: input.issueNo, issueKey, numbersJson: issue.numbers_json, sourceAttributes,
+  }, ruleResolution.rows, { ruleYear: ruleResolution.ruleYear, ruleVersion: ruleResolution.ruleVersion });
+  const hasConflict = record.conflicts.length > 0;
+  return {
+    ...base,
+    status: ruleResolution.status === 'resolved' && !hasConflict ? 'ready' : 'pending_review',
+    record,
+    reason: hasConflict ? '0046来源属性与01–49规则不一致' : ruleResolution.reason,
+  };
 }
 
 function validDate(value: string, year: number): boolean {

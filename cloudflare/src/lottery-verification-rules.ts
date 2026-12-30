@@ -1,10 +1,66 @@
-import { canonicalGameplayName, LOTTERY_MANAGER_2026_REFERENCE, type NumberAttributeRow, type RuleCatalogEntry, type RuleEffectiveContext } from './article-organizer-rule-library';
+import {
+  canonicalGameplayName,
+  lotteryManagerBaselineAttributes,
+  LOTTERY_MANAGER_2026_REFERENCE,
+  type NumberAttributeRow,
+  type RuleCatalogEntry,
+  type RuleEffectiveContext,
+} from './article-organizer-rule-library';
 import type { CollectionTiming, DrawScope, PredictionRecord, VerificationPlayRule, VerificationTimingEvidence } from './lottery-verification-model';
 import { ORGANIZER_PLAY_DEFINITIONS, ORGANIZER_COMBINATION_THRESHOLDS, organizerExplicitDrawScopes } from './organizer-play-policy';
 import { isOtherIdentifiedGameplay } from './organizer-rule-category';
 
 /** Bump when scope, timing, or verification policy changes. */
 export const VERIFICATION_POLICY_VERSION = 'verification-policy-v3';
+
+export interface PersistedDrawRuleContext {
+  ruleYear: number;
+  ruleVersion: string;
+}
+
+export interface PersistedDrawRuleResolution {
+  rows: readonly NumberAttributeRow[];
+  ruleYear?: number;
+  ruleVersion?: string;
+  status: 'resolved' | 'pending_review';
+  reason: string;
+}
+
+/**
+ * Resolve only the rule snapshot named by the persisted 0046 context.
+ *
+ * The issue year is deliberately not a fallback: a draw without a selected
+ * rule context must remain pending.  The baseline function is the same
+ * read-only 01–49 projection used by organizer/verifier code; it returns
+ * pending rows for years whose annual mapping is not confirmed.
+ */
+export function resolvePersistedDrawRuleContext(
+  context?: PersistedDrawRuleContext,
+): PersistedDrawRuleResolution {
+  if (!context || !Number.isSafeInteger(context.ruleYear) || context.ruleYear < 2000 || context.ruleYear > 2100
+    || typeof context.ruleVersion !== 'string' || !context.ruleVersion.trim() || context.ruleVersion.trim().length > 128) {
+    return { rows: [], status: 'pending_review', reason: '缺少已持久化的规则上下文' };
+  }
+  const ruleVersion = context.ruleVersion.trim();
+  const supportedVersion = `lotterymanager-${LOTTERY_MANAGER_2026_REFERENCE.year}-reference`;
+  if (context.ruleYear !== LOTTERY_MANAGER_2026_REFERENCE.year || ruleVersion !== supportedVersion) {
+    return {
+      rows: [], ruleYear: context.ruleYear, ruleVersion, status: 'pending_review',
+      reason: '规则版本未在本地01–49规则库登记',
+    };
+  }
+  const rows = lotteryManagerBaselineAttributes(context.ruleYear);
+  const complete = rows.length === 49 && rows.every((row) =>
+    row.statuses.生肖 === 'verified' && typeof row.values.生肖 === 'string' && row.values.生肖 !== '待核验'
+    && row.statuses.波色 === 'verified' && typeof row.values.波色 === 'string' && row.values.波色 !== '待核验');
+  return {
+    rows,
+    ruleYear: context.ruleYear,
+    ruleVersion,
+    status: complete ? 'resolved' : 'pending_review',
+    reason: complete ? '使用已选择的01–49规则上下文' : '规则上下文存在，但对应年度属性尚未完整核验',
+  };
+}
 
 export interface VerificationPlayInput {
   gameplay: string;

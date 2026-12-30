@@ -11,7 +11,8 @@ import type { CommentScheduleHealth } from './admin-schedule-status';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
 import type { CommentReconciliationStatus } from './jinniu-comment-sync';
 import type { OrganizerData } from './article-organizer';
-import { NUMBER_ATTRIBUTE_COLUMNS, RULE_LIBRARY_CATEGORIES } from './article-organizer-rule-library';
+import { NUMBER_ATTRIBUTE_COLUMNS, RULE_LIBRARY_CATEGORIES, type NumberAttributeRow, type NumberAttributeSnapshot } from './article-organizer-rule-library';
+import { parseDrawNumbersJson } from './lottery-verification';
 import { organizerRuleCategory } from './organizer-rule-category';
 import { getHistoricalNaYinCandidate } from './historical-nayin-candidates';
 import { historicalFiveElementsConfirmation, type HistoricalFiveElementsValue } from './historical-five-elements-import';
@@ -2217,12 +2218,63 @@ function drawRecheckPagePanel(rows: Array<Record<string, unknown>>, csrf: string
 }
 
 export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string, notice = ''): string {
+  type DrawAttributeTrace = NumberAttributeSnapshot['provenance'][number]['attributes'][string];
+
+  const safeYear = (value: unknown): number | undefined => {
+    const year = Number(value);
+    return Number.isSafeInteger(year) && year >= 2000 && year <= 2100 ? year : undefined;
+  };
+  const attributeRows = (value: unknown): NumberAttributeRow[] => Array.isArray(value) ? value as NumberAttributeRow[] : [];
+  const attributeTrace = (value: unknown, number: number, category: string): DrawAttributeTrace | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const row = value.find((item) => item && typeof item === 'object' && Number((item as Record<string, unknown>).number) === number) as
+      { attributes?: Record<string, DrawAttributeTrace> } | undefined;
+    return row?.attributes?.[category];
+  };
+  const attributeValue = (row: NumberAttributeRow | undefined, category: string, trace: DrawAttributeTrace | undefined): { value: string; trusted: boolean } => {
+    const raw = row?.values?.[category];
+    const status = row?.statuses?.[category];
+    if (trace?.reason && /冲突/u.test(trace.reason)) return { value: '待核验（属性冲突）', trusted: false };
+    if (status === 'verified' && typeof raw === 'string' && raw.trim() && raw !== '待核验') return { value: raw, trusted: true };
+    return { value: '待核验', trusted: false };
+  };
+  const waveClass = (value: string): string => value.startsWith('红') ? 'wave-red' : value.startsWith('蓝') ? 'wave-blue' : value.startsWith('绿') ? 'wave-green' : 'wave-unknown';
+  const drawRuleState = (row: Record<string, unknown>) => {
+    const issueYear = safeYear(row.issueYear);
+    const ruleYear = safeYear(row.ruleYear);
+    const rowsForRule = attributeRows(row.numberAttributes);
+    const hasCoreAttributes = rowsForRule.length === 49 && rowsForRule.every((item) =>
+      item.statuses?.['生肖'] === 'verified' && item.statuses?.['波色'] === 'verified');
+    const usable = issueYear !== undefined && ruleYear !== undefined && issueYear === ruleYear && hasCoreAttributes;
+    const note = issueYear === undefined ? '开奖年度未确认，号码属性待核验。'
+      : ruleYear === undefined ? '当前手动规则年度未确认，号码属性待核验。'
+      : issueYear !== ruleYear ? `开奖年度 ${issueYear} 与当前手动规则年度 ${ruleYear} 不一致，号码属性待核验。`
+      : !hasCoreAttributes ? `规则库年度 ${ruleYear} 尚未提供完整生肖/波色属性，待核验。` : '';
+    return { issueYear, ruleYear, rowsForRule, usable, note };
+  };
+  const renderNumber = (number: number, position: number, total: number, state: ReturnType<typeof drawRuleState>, row: Record<string, unknown>): string => {
+    const attribute = state.usable ? state.rowsForRule.find((item) => Number(item.number) === number) : undefined;
+    const wave = attributeValue(attribute, '波色', attributeTrace(row.numberAttributeProvenance, number, '波色'));
+    const zodiac = attributeValue(attribute, '生肖', attributeTrace(row.numberAttributeProvenance, number, '生肖'));
+    const displayNumber = Number.isSafeInteger(number) && number >= 1 && number <= 49 ? String(number).padStart(2, '0') : String(number);
+    const detailRows = NUMBER_ATTRIBUTE_COLUMNS.map((category) => {
+      const value = attributeValue(attribute, category, attributeTrace(row.numberAttributeProvenance, number, category));
+      return `<dt>${escapeHtml(category)}</dt><dd${value.trusted ? '' : ' class="pending-attribute"'}>${escapeHtml(value.value)}</dd>`;
+    }).join('');
+    const role = total === 7 && position === 6 ? '特码' : total === 7 ? `平码${position + 1}` : `第${position + 1}位`;
+    return `<details class="draw-number-ball" data-number="${escapeHtml(displayNumber)}"><summary title="点击查看 ${escapeHtml(displayNumber)} 号已配置属性"><span class="number-ball ${wave.trusted ? waveClass(wave.value) : 'wave-unknown'}">${escapeHtml(displayNumber)}</span><span class="number-ball-caption">${escapeHtml(wave.value)} · ${escapeHtml(zodiac.value)}</span></summary><div class="draw-number-detail"><strong>${escapeHtml(role)} ${escapeHtml(displayNumber)} 号</strong><dl class="draw-attribute-list">${detailRows}</dl></div></details>`;
+  };
+  const renderNumbers = (row: Record<string, unknown>, state: ReturnType<typeof drawRuleState>): string => {
+    const parsed = parseDrawNumbersJson(row.numbersJson);
+    if (!parsed.orderedNumbers.length) return `<span class="draw-number-unavailable">待核验（${escapeHtml(parsed.reason)}）</span>`;
+    const balls = parsed.orderedNumbers.map((number, index) => renderNumber(number, index, parsed.orderedNumbers.length, state, row));
+    const sequence = parsed.positioned && parsed.orderedNumbers.length === 7
+      ? `<div class="draw-number-sequence" aria-label="前六位平码加第七位特码"><span class="draw-number-label">平码</span><span class="draw-number-front">${balls.slice(0, 6).join('')}</span><span class="draw-number-plus" aria-hidden="true">+</span><span class="draw-number-label draw-number-label-special">特码</span><span class="draw-number-special">${balls[6]}</span></div>`
+      : `<div class="draw-number-sequence" aria-label="开奖原始顺序">${balls.join('')}</div><small class="draw-number-warning">${escapeHtml(parsed.reason)}；未确认平码/特码位置。</small>`;
+    return `${sequence}${state.note ? `<small class="draw-attribute-note">${escapeHtml(state.note)}</small>` : ''}`;
+  };
   const tableRows = rows.map((row) => {
-    let numbers = '—';
-    try {
-      const parsed = JSON.parse(String(row.numbersJson ?? '')) as unknown;
-      numbers = Array.isArray(parsed) ? parsed.map((value) => String(value).padStart(2, '0')).join('、') : '—';
-    } catch { /* keep malformed source data visible as an audit row */ }
+    const state = drawRuleState(row);
     const sourceStatus = row.sourceVerified == null ? '来源未提供核验标记'
       : row.sourceVerified === 1 || row.sourceVerified === '1' ? '来源标记已核验（官方身份未单独确认）'
       : row.sourceVerified === 0 || row.sourceVerified === '0' ? '来源标记未核验' : '来源核验标记未确认';
@@ -2242,10 +2294,10 @@ export function issuesContent(rows: Array<Record<string, unknown>>, csrf: string
       const publicLabel = row.publicEvidenceStatus === 'corroborated' ? '公开网页交叉核对一致'
         : row.publicEvidenceStatus === 'conflict' ? '公开网页交叉核对冲突' : '公开网页交叉核对未确认';
       const publicStatus = Number(row.publicEvidenceAvailable ?? 0) !== 1 ? '交叉核对记录未提供'
-        : `${publicLabel}${row.publicEvidenceStatus === 'corroborated' ? '（非官方认证）' : ''}${evidence ? `<ul>${evidence}</ul>` : ''}`;
-      return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}${row.drawTime ? `<br><small>${escapeHtml(adminDate(String(row.drawTime)))}</small>` : ''}</td><td>${escapeHtml(numbers)}</td><td>${sourceStatus}</td><td>${publicStatus}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
+        : `${publicLabel}${row.publicEvidenceStatus === 'corroborated' ? '（非官方认证）' : ''}${row.publicEvidenceStatus === 'conflict' ? '；来源数据冲突，保留待核验提示' : ''}${evidence ? `<ul>${evidence}</ul>` : ''}`;
+      return `<tr><td>${escapeHtml(row.issueNo ?? '—')}</td><td>${escapeHtml(row.drawDate ?? '—')}${row.drawTime ? `<br><small>${escapeHtml(adminDate(String(row.drawTime)))}</small>` : ''}</td><td>${renderNumbers(row, state)}</td><td>${sourceStatus}</td><td>${publicStatus}</td><td>${escapeHtml(row.updatedAt ?? '—')}</td></tr>`;
   }).join('');
-    return `${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝。来源核验标记由来源提供；公开网页交叉核对仅表示所核对号码一致，不代表官方认证。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>来源核验标记</th><th>公开网页交叉核对</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="6">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;
+    return `${notice ? `<p class="notice" role="status">${escapeHtml(notice)}</p>` : ''}<section class="panel"><h2>开奖数据</h2><p class="muted">备用人工导入只接受严格的7位号码，无法确认期号、日期或号码位置的数据会被拒绝。号码按来源原始顺序展示，前六位为平码、第七位为特码；点击号码可查看当前手动规则年度已配置属性。来源核验标记由来源提供；公开网页交叉核对仅表示所核对号码一致，不代表官方认证。</p><form class="config-form" method="post" action="/admin/issues/import"><input type="hidden" name="csrf" value="${escapeHtml(csrf)}"><label>JSON 或 CSV 数据<textarea name="payload" rows="8" required placeholder='JSON: [{"issueNo":361,"issueYear":2026,"drawDate":"2026-12-27","numbersJson":[1,2,3,4,5,6,49],"status":"confirmed"}]'></textarea></label><button type="submit">导入并更新开奖资料</button></form></section><section class="panel table-wrap"><h2>最近开奖记录</h2><table><thead><tr><th>期号</th><th>开奖日期</th><th>七位号码（原始顺序）</th><th>来源核验标记</th><th>公开网页交叉核对</th><th>更新时间</th></tr></thead><tbody>${tableRows || '<tr><td colspan="6">暂无开奖资料；请先通过受控来源或人工导入补充。</td></tr>'}</tbody></table></section>`;
 }
 
 export function adminStylesheet(): Response {
@@ -2272,6 +2324,27 @@ export function adminStylesheet(): Response {
     details.number-count summary { cursor: pointer; color: var(--primary); text-decoration: underline; }
     details.number-count[open] { display: block; }
     details.number-count ul { margin: .35rem 0; padding-left: 1.4rem; }
+    .draw-number-sequence { display: flex; align-items: center; gap: .4rem; flex-wrap: wrap; min-width: 27rem; }
+    .draw-number-front, .draw-number-special { display: inline-flex; align-items: center; gap: .35rem; flex-wrap: wrap; }
+    .draw-number-label { color: var(--muted); font-size: .78rem; font-weight: 700; }
+    .draw-number-label-special { margin-left: .05rem; }
+    .draw-number-plus { color: var(--primary); font-size: 1.25rem; font-weight: 800; line-height: 1; }
+    .draw-number-ball { display: inline-flex; align-items: center; vertical-align: middle; }
+    .draw-number-ball summary { display: inline-flex; align-items: center; gap: .22rem; cursor: pointer; list-style: none; }
+    .draw-number-ball summary::-webkit-details-marker { display: none; }
+    .number-ball { display: inline-grid; place-items: center; width: 2.25rem; height: 2.25rem; border: 2px solid #b6c1ca; border-radius: 50%; background: #f3f6f8; color: #263643; font-weight: 800; font-variant-numeric: tabular-nums; }
+    .number-ball.wave-red { border-color: #d95757; background: #fff0f0; color: #a42f2f; }
+    .number-ball.wave-blue { border-color: #4f8ac4; background: #eef5ff; color: #245c91; }
+    .number-ball.wave-green { border-color: #50a06b; background: #edf9f0; color: #267040; }
+    .number-ball-caption { color: var(--muted); font-size: .76rem; white-space: nowrap; }
+    .draw-number-detail { width: min(30rem, 80vw); margin: .4rem 0 .25rem; padding: .65rem .75rem; border: 1px solid var(--line); border-radius: .45rem; background: #f8fafb; }
+    .draw-attribute-list { display: grid; grid-template-columns: minmax(5rem, 7rem) minmax(0, 1fr); gap: .15rem .65rem; margin-top: .35rem; }
+    .draw-attribute-list dt { color: var(--muted); font-size: .82rem; }
+    .draw-attribute-list dd { margin: 0; font-size: .82rem; }
+    .pending-attribute, .draw-attribute-note, .draw-number-warning, .draw-number-unavailable { color: #8b5712; }
+    .draw-attribute-note, .draw-number-warning { display: block; margin-top: .35rem; font-size: .82rem; }
+    .draw-number-unavailable { display: inline-block; padding: .25rem .4rem; border: 1px dashed #d6a551; border-radius: .35rem; }
+    .draw-number-ball:focus-within .number-ball, .draw-number-ball[open] .number-ball { box-shadow: 0 0 0 3px #34978055; }
     .muted { color: var(--muted); }
     .brand { font-weight: 750; letter-spacing: -.025em; }
     .login { min-height: 100vh; display: grid; place-items: center; padding: 1.25rem;

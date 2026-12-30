@@ -106,6 +106,8 @@ describe('organizer admin read model', () => {
     expect(rows[0].id).toBe(102);
     const filtered = await readAdminSeriesPage(env, new URLSearchParams('seriesId=7'), [7], organizerPage(new URLSearchParams()));
     expect(filtered).toHaveLength(0);
+    const staleHistory = await readAdminRecordPage(env, new URLSearchParams('seriesId=7'), [7], organizerPage(new URLSearchParams()), 'history');
+    expect(staleHistory.some(row => Number(row.seriesId) === 7)).toBe(true);
     const found = await readAdminSeriesPage(env, new URLSearchParams('q=系列127'), [], organizerPage(new URLSearchParams()));
     expect(found.map(row => row.id)).toEqual([127]);
   });
