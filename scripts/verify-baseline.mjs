@@ -410,7 +410,10 @@ function currentFileDiffersFromOrigin(path, item) {
 // This exact Preview-only workflow was reviewed for its restricted triggers,
 // read-only permissions and standard runner. Any byte change requires review.
 const reviewedCommentWorkflow = '.github/workflows/collector-comments-preview.yml';
-const reviewedCommentWorkflowSha256 = 'f51bab5a1bb8c00b6e9d7342b37c89ae4c15549079c6ab8d4fd8f956219a084a';
+// Reviewed 2026-12-30: the comment workflow remains Preview-only, read-only
+// and standard-runner-only; this revision only removes the shared concurrency
+// group so a delayed schedule cannot replace a pending run.
+const reviewedCommentWorkflowSha256 = '60f0d6b3b8c2173d5c555e1213c4e718cea1bfabb74f17d33beaa2d589749400';
 
 for (const [path, item] of changeMap) {
   if (!/^\.github\/workflows\/(?!baseline-guard\.yml$)/i.test(path)) continue;

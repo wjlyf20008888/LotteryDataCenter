@@ -29,7 +29,10 @@ permissions:
 # GitHub may delay or drop events. Scheduled runs use the immutable GitHub run
 # creation time as their slot anchor, so queue delay across a 20/10/5 minute
 # boundary does not change the slot key. The TypeScript planner enforces a
-# bounded, auditable 25-minute delay tolerance.
+# bounded, auditable 25-minute delay tolerance. A later slot is allowed to
+# catch up work left by a delayed or dropped event through the persisted
+# Worker cursor; exact slot execution is not used as the data-completeness
+# guarantee.
 # To activate after Preview acceptance, set the repository variable
 # COMMENT_RUNNER_SCHEDULE_ENABLED=true and the Worker gate
 # COMMENT_RUNNER_ACTIVE=true. The existing comment scheduler must be effective.
@@ -48,10 +51,13 @@ jobs:
       ${{ github.ref == 'refs/heads/main' &&
           (github.event_name == 'workflow_dispatch' ||
            (github.event_name == 'schedule' && vars.COMMENT_RUNNER_SCHEDULE_ENABLED == 'true')) }}
-    # GitHub keeps at most one pending run in this group and may replace it.
-    # Retry a replaced manual dispatch with the same requestId.
+    # Do not use one shared group here. GitHub keeps at most one pending run in
+    # a group and replaces the older pending run when a newer scheduled event
+    # arrives. Each run therefore gets its own group. The D1/Worker claim and
+    # lease remain the authoritative idempotency guard for duplicate or
+    # overlapping slots.
     concurrency:
-      group: collector-comments-preview
+      group: collector-comments-preview-${{ github.run_id }}
       cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 15

@@ -7,6 +7,7 @@ import { commentRunnerScheduleStatus } from './comment-runner-schedule';
 import { commentRunnerAdminScript } from './comment-runner-admin-script';
 import type { AdminImageListResult, ImageListQuery } from './image-admin';
 import type { CollectionControlSetting, CommentSchedulerControlSetting } from './collection-control';
+import type { CommentScheduleHealth } from './admin-schedule-status';
 import type { CommentAdminColumn, CommentCleanupResult, CommentListQuery, CommentRetentionSettings } from './comment-admin';
 import type { CommentReconciliationStatus } from './jinniu-comment-sync';
 import type { OrganizerData } from './article-organizer';
@@ -763,7 +764,7 @@ export function collectionContent(rows: Array<Record<string, unknown>>, csrf: st
   <script src="/admin/app.js" defer></script>`;
 }
 
-export function collectionControlContent(settings: CollectionControlSetting[], commentScheduler: CommentSchedulerControlSetting, csrf: string): string {
+export function collectionControlContent(settings: CollectionControlSetting[], commentScheduler: CommentSchedulerControlSetting, csrf: string, scheduleHealth?: CommentScheduleHealth): string {
   const names: Record<string, string> = {
     auto_scheduler: '文章/图片自动调度', github_dispatch: 'GitHub 自动分发',
     preview_collector: 'Preview Collector 执行授权', auto_retry: '自动失败重试', fixture: 'Fixture 测试',
@@ -776,6 +777,25 @@ export function collectionControlContent(settings: CollectionControlSetting[], c
     <td><form class="inline-form" action="/admin/schedule/control" method="post">${csrfField(csrf)}<input type="hidden" name="key" value="${escapeHtml(setting.key)}"><input type="hidden" name="enabled" value="${setting.enabled ? '0' : '1'}"><button type="submit">${setting.enabled ? '关闭' : '开启'}</button></form></td>
   </tr>`).join('');
   const commentResult = commentScheduler.lastError ? `${escapeHtml(commentScheduler.lastResult)}<br><small>${escapeHtml(commentScheduler.lastError)}</small>` : escapeHtml(commentScheduler.lastResult);
+  const health = scheduleHealth;
+  const healthState = health?.state === 'unavailable' ? `读取失败：${escapeHtml(health.stateError ?? '未知错误')}` : health ? '已读取持久化状态' : '未读取';
+  const healthLastRun = health?.lastObservedRunAt ? `${adminDate(health.lastObservedRunAt)}（${escapeHtml(health.lastObservedRunStatus ?? '未知')}）` : '暂无可观测运行';
+  const healthLastSuccess = health?.lastSuccessAt ? adminDate(health.lastSuccessAt) : '暂无成功记录';
+  const healthDuration = health?.recentRunDurationMs == null ? '未记录' : `${Math.max(0, Math.round(health.recentRunDurationMs / 1000))} 秒`;
+  const healthMissedClass = health?.missedSchedule === 'possible' ? 'error' : health?.missedSchedule === 'unknown' ? 'notice' : 'success';
+  const healthLeaseText = health ? (health.activeLeaseCount ? `${health.activeLeaseCount} 个执行中` : '无活动租约') : '未读取';
+  const healthPartialText = health ? (health.partialContinuationCount ? `${health.partialContinuationCount} 个栏目等待续采` : '无待续采栏目') : '未读取';
+  const healthFailure = health?.failureReason ? `<p class="error"><strong>最近失败原因：</strong>${escapeHtml(health.failureReason)}</p>` : '<p class="muted">最近失败原因：无</p>';
+  const healthPanel = health ? `<section class="panel" data-comment-schedule-health><h2>评论调度健康状态</h2>
+      <p class="muted">状态：${healthState}；计划间隔：${health.intervalMinutes} 分钟；下一计划：${adminDate(health.nextPlannedAt)}（北京时间）</p>
+      <div class="stats-grid"><div class="metric panel"><span>最近可观测运行</span><strong>${escapeHtml(healthLastRun)}</strong></div><div class="metric panel"><span>最近成功</span><strong>${escapeHtml(healthLastSuccess)}</strong></div><div class="metric panel"><span>最近运行耗时</span><strong>${escapeHtml(healthDuration)}</strong></div><div class="metric panel"><span>租约 / 续采</span><strong>${escapeHtml(`${healthLeaseText}；${healthPartialText}`)}</strong></div></div>
+      <p class="muted"><strong>Worker 看门狗：</strong>${health.watchdogStatus ? `${escapeHtml(health.watchdogStatus)}；${escapeHtml(adminDate(health.watchdogUpdatedAt))}` : '尚未有记录（迁移未完成或尚未到计划槽）'}${health.watchdogSlotKey ? `；槽位 ${escapeHtml(health.watchdogSlotKey)}` : ''}${health.watchdogError ? `；错误 ${escapeHtml(health.watchdogError)}` : ''}</p>
+      <p class="muted"><strong>最近 schedule Run：</strong>${health.lastScheduleRunAt ? `${adminDate(health.lastScheduleRunAt)}（${escapeHtml(health.lastScheduleRunStatus ?? '未知')}）` : '未单独持久化'}。${escapeHtml(health.lastScheduleRunNote)}</p>
+      <p class="muted"><strong>GitHub 排队延迟：</strong>${health.scheduleDelayMs == null ? '未持久化，不能从评论运行时间推断' : `${Math.round(health.scheduleDelayMs / 1000)} 秒`}；<strong>最近运行耗时：</strong>${escapeHtml(healthDuration)}。</p>
+      <p class="${healthMissedClass}"><strong>漏调度提示：</strong>${escapeHtml(health.missedScheduleMessage)}</p>${healthFailure}
+      ${health.partialColumns.length ? `<details><summary>查看待续采栏目（${health.partialColumns.length}）</summary><ul>${health.partialColumns.map((column) => `<li>${escapeHtml(`${column.sourceName} / ${column.columnName}`)}：${escapeHtml(column.status)}；下次 ${escapeHtml(adminDate(column.nextRunAt))}</li>`).join('')}</ul></details>` : ''}
+      ${health.leaseColumns.length ? `<details><summary>查看当前租约（${health.leaseColumns.length}）</summary><ul>${health.leaseColumns.map((column) => `<li>${escapeHtml(`${column.sourceName} / ${column.columnName}`)}：更新时间 ${escapeHtml(adminDate(column.stateUpdatedAt))}</li>`).join('')}</ul></details>` : ''}
+    </section>` : '';
   return `<section class="panel"><h2>文章 / 图片总调度</h2>
     <p class="muted">这里的“文章/图片自动调度”只控制普通图文采集及其任务分发链路。设置持久化到 Preview D1；部署环境变量是安全上限，开启意图被环境阻断时不会伪造已生效。</p>
     <table><thead><tr><th>控制项</th><th>当前生效状态</th><th>管理员设置</th><th>更新时间/修改人</th><th>结果</th><th>操作</th></tr></thead><tbody>${rows}</tbody></table></section>
@@ -788,9 +808,9 @@ export function collectionControlContent(settings: CollectionControlSetting[], c
         <td>${commentResult}</td>
         <td><form class="inline-form" action="/admin/schedule/comment-control" method="post">${csrfField(csrf)}<input type="hidden" name="enabled" value="${commentScheduler.enabled ? '0' : '1'}"><button type="submit">${commentScheduler.enabled ? '关闭' : '开启'}</button></form></td>
       </tr></tbody></table>
-      <p class="muted">总调度开关、GitHub 自动分发和 Preview Collector 执行授权不会控制评论；评论也不经过 GitHub Actions。</p>
+      <p class="muted">总调度开关、GitHub 自动分发和 Preview Collector 执行授权不会控制评论；评论自动调度与手动采集由 GitHub Actions Runner 执行，Preview 只负责持久化租约、游标和结果。</p>
     </section>
-    <section class="panel"><h2>执行关系</h2><ol><li>文章 / 图片：文章/图片自动调度 → GitHub 自动分发 → Preview Collector 执行授权</li><li>评论：评论自动调度独立运行；手动采集使用评论管理页面的独立入口</li></ol><p class="muted">暂停文章/图片总调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
+    ${healthPanel}<section class="panel"><h2>执行关系</h2><ol><li>文章 / 图片：文章/图片自动调度 → GitHub 自动分发 → Preview Collector 执行授权</li><li>评论：评论自动调度独立运行；手动采集使用评论管理页面的独立入口</li></ol><p class="muted">暂停文章/图片总调度不会删除已创建任务，也不会中断已运行 Collector。</p></section>`;
 }
 
 export function dispatchDetailContent(detail: Record<string, unknown>): string {

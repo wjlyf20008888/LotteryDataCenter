@@ -27,6 +27,7 @@ import { createD1UsageTracker, getResourceUsageSnapshot, recordResourceUsage, su
 import { trackOrganizerPageUsage } from './organizer-page-usage';
 import { importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValues, type HistoricalFiveElementsYear, type HistoricalFiveElementsValue } from './historical-five-elements-import';
 import { enableOrganizerFiveElementsForYear, readOrganizerFiveElementsYear } from './organizer-five-elements-activation';
+import { readCommentScheduleHealth } from './admin-schedule-status';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
@@ -1061,7 +1062,11 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       cleanupId: url.searchParams.get('cleanupId') ?? undefined,
     } : undefined); break;
     case '/admin/sources': content = sourcesContent(await listSourceOverviews(env), csrf, Number(url.searchParams.get('bulkCreated') ?? 0)); break;
-    case '/admin/schedule': content = collectionControlContent(await getCollectionControls(env), await getCommentSchedulerControl(env), csrf); break;
+    case '/admin/schedule': {
+      const commentScheduler = await getCommentSchedulerControl(env);
+      content = collectionControlContent(await getCollectionControls(env), commentScheduler, csrf, await readCommentScheduleHealth(env, commentScheduler));
+      break;
+    }
     case '/admin/collection': {
       const rows = await env.DB.prepare(`SELECT t.id,t.task_key AS taskKey,t.task_type AS taskType,t.status,t.progress,t.retry_count AS retryCount,
         t.retry_after AS retryAfter,t.last_error AS lastError,t.resume_state_json AS resumeState,t.created_at AS createdAt,t.updated_at AS updatedAt,

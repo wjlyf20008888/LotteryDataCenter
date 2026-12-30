@@ -12,6 +12,7 @@ import { cleanupExpiredComments } from './comment-admin';
 import { runAutomaticOrganizerIfDue } from './article-organizer';
 import { RESOURCE_MONITOR_CRON, runOfficialResourceMonitor } from './resource-monitor-scheduler';
 import { syncLotteryDraws, shouldSyncLotteryDraws } from './draw-sync';
+import { COMMENT_RUNNER_WATCHDOG_CRON, runCommentRunnerWatchdog } from './comment-runner-watchdog';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -140,6 +141,10 @@ export default {
     }
     if (controller.cron === RESOURCE_MONITOR_CRON) {
       await runOfficialResourceMonitor(env, now);
+      return;
+    }
+    if (controller.cron === COMMENT_RUNNER_WATCHDOG_CRON) {
+      await runCommentRunnerWatchdog(env, now);
       return;
     }
     if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);

@@ -41,6 +41,9 @@ export interface Env {
   GITHUB_REPO?: string;
   GITHUB_WORKFLOW_ID?: string;
   GITHUB_WORKFLOW_REF?: string;
+  /** Independent workflow used by the comment Runner watchdog. */
+  COMMENT_RUNNER_WORKFLOW_ID?: string;
+  COMMENT_RUNNER_WORKFLOW_REF?: string;
   GITHUB_APP_ID?: string;
   GITHUB_APP_INSTALLATION_ID?: string;
   GITHUB_APP_PRIVATE_KEY?: string;
