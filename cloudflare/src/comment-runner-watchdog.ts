@@ -3,8 +3,10 @@ import { isCommentSchedulerEffective } from './collection-control';
 import { commentRunnerScheduleStatus } from './comment-runner-schedule';
 import type { Env } from './domain';
 
-/** Existing Preview heartbeat used as a low-frequency fallback for GitHub Actions. */
-export const COMMENT_RUNNER_WATCHDOG_CRON = '*/30 * * * *';
+/** Preview heartbeat used for the Cloudflare-primary comment dispatch path. */
+export const COMMENT_RUNNER_WATCHDOG_CRON = '*/5 * * * *';
+/** Business-slot resolution remains independent from the GitHub schedule. */
+export const COMMENT_RUNNER_HEARTBEAT_INTERVAL_MINUTES = 5;
 const ACTIVE_STATUSES = new Set(['queued', 'dispatching', 'running', 'partial']);
 const DISPATCH_LEASE_MS = 20 * 60_000;
 const RETRY_DELAY_MS = 5 * 60_000;
@@ -38,16 +40,24 @@ function validWorkflow(value: string): string {
 }
 
 function safeError(error: unknown): string {
-  if (error instanceof GitHubApiError) return `github_${error.category}${error.status ? `_${error.status}` : ''}`;
+  if (error instanceof GitHubApiError) {
+    const stage = error.diagnostic()?.stage ?? 'unknown';
+    return `comment_runner_github_${stage}_${error.category}${error.status ? `_${error.status}` : ''}`;
+  }
+  if (error instanceof Error && error.message === 'comment_runner_github_network') {
+    return 'comment_runner_github_workflow_dispatch_network';
+  }
   if (error instanceof Error && /^comment_runner_[a-z0-9_]+$/u.test(error.message)) return error.message;
   return 'comment_runner_dispatch_failed';
 }
 
 function iso(ms: number): string { return new Date(ms).toISOString(); }
 
-function currentSlot(now: Date): { slotKey: string; intervalMinutes: number } | null {
+export function resolveCurrentCommentSlot(now: Date): { slotKey: string; intervalMinutes: number } | null {
+  if (!Number.isFinite(now.getTime())) return null;
   const status = commentRunnerScheduleStatus(now);
   const beijingMinute = (now.getUTCHours() * 60 + now.getUTCMinutes() + 480) % 1440;
+  if (beijingMinute % COMMENT_RUNNER_HEARTBEAT_INTERVAL_MINUTES !== 0) return null;
   if (beijingMinute % status.intervalMinutes !== 0) return null;
   const intervalMs = status.intervalMinutes * 60_000;
   return { slotKey: `comments:slot:${new Date(Math.floor(now.getTime() / intervalMs) * intervalMs).toISOString()}`, intervalMinutes: status.intervalMinutes };
@@ -136,7 +146,7 @@ export async function runCommentRunnerWatchdog(env: Env, now = new Date(), fetch
   if (env.WORKER_ENVIRONMENT !== 'preview' || env.COMMENT_RUNNER_ACTIVE !== 'true' || !(await isCommentSchedulerEffective(env))) {
     return { ...base, status: 'disabled', durationMs: Date.now() - started };
   }
-  const slot = currentSlot(now);
+  const slot = resolveCurrentCommentSlot(now);
   if (!slot) return { ...base, status: 'not_due', durationMs: Date.now() - started };
   const targets = await readTargets(env, now);
   base.targets = targets.length;

@@ -8,13 +8,14 @@ preview_urls = true
 [triggers]
 # Cloudflare cron expressions are evaluated in UTC; the Worker converts
 # scheduledTime to Asia/Shanghai before applying the business windows.
-# Existing business crons remain unchanged. The independent monitor cron is
-# exact-match gated in src/index.ts and never enters collection/maintenance.
+# Existing business crons remain unchanged. The shared five-minute heartbeat
+# is exact-match gated in src/index.ts and never enters collection/maintenance.
 # 08:00-20:30 Beijing, every 30 minutes; 02:00/03:00 maintenance; 21:36 draw check;
-# resource monitor, every 30 minutes UTC (08:00-08:00 Beijing quota window).
-# The comment Runner watchdog shares this existing heartbeat; the GitHub
-# Actions schedules remain the 20/10/5-minute primary dispatch source.
-crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *", "*/30 * * * *"]
+# resource monitor, every 30 minutes on the Beijing clock (08:00-08:00
+# Beijing quota window), through the shared five-minute comment heartbeat.
+# The heartbeat itself only calls the watchdog; the watchdog and shared
+# scheduler decide whether the current 20/10/5-minute slot is due.
+crons = ["0,30 0-12 * * *", "0 18 * * *", "0 19 * * *", "36 13 * * *", "*/5 * * * *"]
 
 # Both entries target the dedicated preview D1.
 [[d1_databases]]
