@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseRunnerCommentPage, runnerCommentHash, runnerCommentKey, type RunnerComment } from '../src/comment-runner-parser.js';
 import { scanRunnerComments, type CommentCursor } from '../src/comment-runner-scan.js';
-import { commentRecordUrl, commentServiceCandidates, validateCommentListUrl } from '../src/comment-runner-source.js';
+import { CommentSource, commentRecordUrl, commentServiceCandidates, validateCommentListUrl } from '../src/comment-runner-source.js';
 import { executeCommentRunner, parseCommentClaim, type CommentClaim } from '../src/comment-runner.js';
 import { JINNIU_BASE_URL } from '../src/parsing/jinniu-rules.js';
 import type { CommentRunnerConfig } from '../src/comment-runner-preflight.mjs';
@@ -82,6 +82,28 @@ test('source discovery restricts endpoints and pagination uses the source anchor
   assert.equal(url.searchParams.get('last_top'), '9');
 });
 
+test('source discovery validates record JSONP instead of trusting an HTTP-200 service root', async () => {
+  const configured = Buffer.from(encodeURIComponent('https://bad.example/,https://good.example/')).toString('base64');
+  const listPayload = 'configUrls: decodeURIComponent(atob("' + configured + '"))';
+  const recordPayload = 'codexCommentResponse(' + JSON.stringify({ page: 1, page_total: 1, data: [] }) + ');';
+  const requests: string[] = [];
+  const fakeHttp = {
+    request: async (url: string) => {
+      requests.push(url);
+      const body = url === listUrl ? listPayload : url.includes('bad.example') ? '<html>temporarily unavailable</html>' : recordPayload;
+      return { response: new Response(body, { headers: { 'content-type': 'application/javascript; charset=utf-8' } }), finalUrl: url, release: () => undefined };
+    },
+    close: async () => undefined,
+  };
+  const source = Object.assign(Object.create(CommentSource.prototype) as object, {
+    http: fakeHttp, listUrl, currentIssue: 349, allowedHosts: [], deadline: Date.now() + 10000,
+  }) as unknown as CommentSource;
+  const page = await source.readPage(1);
+  assert.equal(page.comments.length, 0);
+  assert.equal(page.hasNext, false);
+  assert.ok(requests.some((url) => url.includes('bad.example/com/record.html')));
+  assert.ok(requests.some((url) => url.includes('good.example/com/record.html')));
+});
 test('real multi-page scan resumes without promoting the old watermark until complete', async () => {
   const pages = [[comment(9), comment(8), comment(8), comment(7)], [comment(6), comment(5), comment(4)]];
   const old: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:4' };
