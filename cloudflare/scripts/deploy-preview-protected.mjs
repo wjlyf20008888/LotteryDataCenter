@@ -10,6 +10,7 @@ const configPath = join(cloudflareRoot, configFile);
 const workerName = 'lottery-data-center-preview';
 const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
 const resourceMonitorCron = '*/30 * * * *';
+const commentWatchdogCron = '*/5 * * * *';
 const dpapiTokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'deploy-token.dpapi');
 const requiredBindings = [
   ['CLIENT_READ_TOKEN', 'secret_text'],
@@ -67,12 +68,22 @@ export function assertPreservedBindings(before, after) {
 }
 
 export function assertPreservedCronSchedules(before, after) {
-  const missing = before.filter((cron) => !after.includes(cron));
-  const unexpected = after.filter((cron) => !before.includes(cron) && cron !== resourceMonitorCron);
+  const allowedHeartbeatReplacement = before.includes(resourceMonitorCron)
+    && !after.includes(resourceMonitorCron)
+    && after.includes(commentWatchdogCron);
+  const missing = before.filter((cron) => !after.includes(cron)
+    && !(allowedHeartbeatReplacement && cron === resourceMonitorCron));
+  const unexpected = after.filter((cron) => !before.includes(cron)
+    && !(allowedHeartbeatReplacement && cron === commentWatchdogCron)
+    && cron !== resourceMonitorCron);
   const monitorWasAdded = !before.includes(resourceMonitorCron) && after.includes(resourceMonitorCron);
   const monitorWasRemoved = before.includes(resourceMonitorCron) && !after.includes(resourceMonitorCron);
-  if (missing.length || unexpected.length || monitorWasRemoved || (monitorWasAdded && after.filter((cron) => cron === resourceMonitorCron).length !== 1)) {
-    throw new Error(`部署后 Cron 规则不符合保护策略：原有规则必须保留，只允许新增一次 ${resourceMonitorCron}；${before.join(',')} -> ${after.join(',')}`);
+  const heartbeatCountChanged = after.filter((cron) => cron === commentWatchdogCron).length
+    !== before.filter((cron) => cron === commentWatchdogCron).length
+    && !allowedHeartbeatReplacement;
+  if (missing.length || unexpected.length || monitorWasRemoved && !allowedHeartbeatReplacement
+    || heartbeatCountChanged || (monitorWasAdded && after.filter((cron) => cron === resourceMonitorCron).length !== 1)) {
+    throw new Error(`部署后 Cron 规则不符合保护策略：原有规则必须保留；只允许新增一次 ${resourceMonitorCron}，或将既有 ${resourceMonitorCron} 明确替换为 ${commentWatchdogCron}；${before.join(',')} -> ${after.join(',')}`);
   }
 }
 

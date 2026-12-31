@@ -132,11 +132,25 @@ async function dispatchCommentWorkflow(env: Env, target: CommentTarget, requestI
   let response: Response;
   try {
     response = await fetchImpl(endpoint, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
-      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': 'LotteryDataCenter-Preview' },
+      method: 'POST',
+      // Keep redirects visible as an endpoint/configuration diagnostic; do
+      // not follow a redirect for a workflow-dispatch write request.
+      redirect: 'manual',
+      signal: AbortSignal.timeout(15_000),
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'application/vnd.github+json',
+        'content-type': 'application/json',
+        'user-agent': 'LotteryDataCenter-Preview',
+        'x-github-api-version': '2022-11-28',
+      },
       body: JSON.stringify({ ref, inputs: { sourceId: String(target.sourceId), columnId: String(target.columnId), requestId } }),
     });
-  } catch { throw new Error('comment_runner_github_network'); }
+  } catch (error) {
+    const timedOut = error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
+    throw new Error(`comment_runner_github_workflow_dispatch_${timedOut ? 'timeout' : 'network'}`);
+  }
+  if (response.status >= 300 && response.status < 400) throw new Error(`comment_runner_github_workflow_dispatch_redirect_${response.status}`);
   if (!response.ok) throw new Error(`comment_runner_github_http_${response.status}`);
 }
 
