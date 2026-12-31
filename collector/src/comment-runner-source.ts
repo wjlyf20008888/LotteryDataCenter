@@ -89,14 +89,27 @@ export class CommentSource {
     if (!this.server) {
       const html = await this.get(this.listUrl, 2 * 1024 * 1024);
       const candidates = commentServiceCandidates(html);
+      let lastProtocolError: Error | undefined;
       for (const candidate of candidates) {
         try {
-          await this.get(candidate, 256 * 1024);
+          // A service root can return HTTP 200 with an empty body while its
+          // record endpoint is unavailable or returns an error page. Probe
+          // the actual JSONP contract and keep the parsed first page so a
+          // transient/invalid candidate cannot become the selected server.
+          const firstPayload = await this.get(commentRecordUrl(candidate, 1), MAX_COMMENT_RESPONSE_BYTES);
+          const firstPage = parseRunnerCommentPage(firstPayload, this.listUrl, this.currentIssue, this.allowedHosts, 1);
           this.server = candidate;
+          if (page === 1 && lastId === undefined && lastTop === undefined) return firstPage;
           break;
-        } catch { /* Try only the next source-provided candidate. */ }
+        } catch (error) {
+          if (error instanceof Error && /^(?:invalid_comment_|comment_response_empty|comment_flat_page_limit_exceeded|missing_comment_page_anchor)/u.test(error.message)) {
+            lastProtocolError = error;
+          }
+          // Try only the next source-provided candidate. Network and protocol
+          // errors are deliberately not returned with source response data.
+        }
       }
-      if (!this.server) throw new Error('comment_server_unavailable');
+      if (!this.server) throw lastProtocolError ?? new Error('comment_server_unavailable');
     }
     if (page > 1 && !lastId) throw new Error('missing_comment_page_anchor');
     // The source applies both lastid and the page offset. Advancing both
