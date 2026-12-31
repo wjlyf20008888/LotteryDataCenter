@@ -42,10 +42,10 @@ it('preserves checkpoints and historical evidence across a failed large rollover
           const result = execute(s.sql, s.params);
           if (checkpointBeforeFailure && !injected && index === checkpoint) {
             injected = true;
-            // A constraint failure after the checkpoint write must roll back
-            // the entire transaction, including preceding history writes.
-            sqlite.exec("UPDATE article_organizer_runs SET status='invalid' WHERE status='running'");
-            throw new Error('missing running run for injection');
+            // Simulate a D1 write failure after the checkpoint write.  The
+            // organizer owns failure-state cleanup; mutating the run row here
+            // would make the retry look like a concurrent writer.
+            throw new Error('SQLITE_CONSTRAINT: injected failure');
           }
           return result;
         });
