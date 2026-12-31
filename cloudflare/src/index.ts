@@ -10,7 +10,7 @@ import { handleCommentRunnerApi, isCommentRunnerActive } from './comment-runner-
 import { handleClientApi } from './client-api';
 import { cleanupExpiredComments } from './comment-admin';
 import { runAutomaticOrganizerIfDue } from './article-organizer';
-import { RESOURCE_MONITOR_CRON, runOfficialResourceMonitor } from './resource-monitor-scheduler';
+import { RESOURCE_MONITOR_CRON, runOfficialResourceMonitor, shouldRunOfficialResourceMonitor } from './resource-monitor-scheduler';
 import { syncLotteryDraws, shouldSyncLotteryDraws } from './draw-sync';
 import { COMMENT_RUNNER_WATCHDOG_CRON, runCommentRunnerWatchdog } from './comment-runner-watchdog';
 
@@ -139,12 +139,20 @@ export default {
       try { await syncLotteryDraws(env, now); }
       catch (error) { console.error('lottery.draw.sync.failed', error instanceof Error ? error.message : 'unknown'); }
     }
-    if (controller.cron === RESOURCE_MONITOR_CRON || controller.cron === COMMENT_RUNNER_WATCHDOG_CRON) {
-      // Both services share the already registered 30-minute heartbeat. A
-      // watchdog failure must not prevent the resource cache from updating.
-      try { await runCommentRunnerWatchdog(env, now); }
-      catch (error) { console.error('comment.runner.watchdog.failed', error instanceof Error ? error.message : 'unknown'); }
-      if (controller.cron === RESOURCE_MONITOR_CRON) await runOfficialResourceMonitor(env, now);
+    const isCommentHeartbeat = controller.cron === RESOURCE_MONITOR_CRON
+      || controller.cron === COMMENT_RUNNER_WATCHDOG_CRON;
+    if (isCommentHeartbeat) {
+      // The five-minute heartbeat runs the watchdog on every tick. The
+      // watchdog exits immediately when the Beijing slot is not due. Resource
+      // monitoring remains on its original Beijing half-hour cadence.
+      if (controller.cron === COMMENT_RUNNER_WATCHDOG_CRON) {
+        try { await runCommentRunnerWatchdog(env, now); }
+        catch (error) { console.error('comment.runner.watchdog.failed', error instanceof Error ? error.message : 'unknown'); }
+      }
+      if (controller.cron === RESOURCE_MONITOR_CRON || shouldRunOfficialResourceMonitor(now)) {
+        try { await runOfficialResourceMonitor(env, now); }
+        catch (error) { console.error('resource.monitor.failed', error instanceof Error ? error.message : 'unknown'); }
+      }
       return;
     }
     if (env.SCHEDULED_JOBS_ENABLED === 'true' && await isControlEffective(env, 'auto_scheduler')) await runScheduled(env, now);
