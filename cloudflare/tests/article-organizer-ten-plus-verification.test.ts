@@ -113,6 +113,37 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(db.queries.some((sql) => /article_organizer_(?:records|series)/u.test(sql))).toBe(false);
   });
 
+  it('prefers the current body block over a legacy title projection and keeps title scope evidence', async () => {
+    const db = new FakeDb([archiveRow({
+      currentIssueNo: 364,
+      title: '364期：独家内幕【特码一号】已公开',
+      gameplay: '号码',
+      subPlay: '号码',
+      direction: '正选',
+      currentPredictionText: '364期：独家内幕【特码一号】已公开',
+      recordsJson: '[]',
+      bodyText: '364期：独家内幕【特码一号】已公开\n364期 特码 : 【25】开 ?? 准\n363期 特码 : 【05】开 07 准',
+      archiveDate: '2026-12-30',
+      collectedAt: '2026-12-30T20:00:00+08:00',
+      drawDate: '2026-12-30',
+      drawTime: '2026-12-30T21:36:00+08:00',
+      drawNumbers: JSON.stringify([25, 41, 14, 45, 5, 17, 42]),
+      sourceVerified: 1,
+    })]);
+
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
+
+    expect(summary).toMatchObject({ scanned: 1, checked: 1, hits: 0, misses: 1, pending: 0, updated: 1 });
+    expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^verified_miss\|pre_draw\|/u);
+  });
+
+  it('recognizes the common 平特 spelling only when it names a concrete special play', () => {
+    expect(resolveVerificationPlayDetailed({
+      gameplay: '尾数', subPlay: '尾数', direction: '正选', sourceLabel: '平特两尾',
+      title: '364期 平特两尾', pickText: '3尾、2尾',
+    }).rule).toMatchObject({ scope: 'seventh' });
+  });
+
   it('is idempotent and does not duplicate result counts on a repeat run', async () => {
     const db = new FakeDb([archiveRow()]);
 

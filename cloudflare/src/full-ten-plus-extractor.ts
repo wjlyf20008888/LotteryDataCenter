@@ -177,7 +177,14 @@ function parseBlocks(article: FullTenPlusArticleInput): { blocks: ParsedBlock[];
 
 function candidateScore(value: string): number {
   const compact = value.replace(/[\s\u3000]+/gu, '');
-  return compact.length + Math.min(20, value.split('\n').length * 2);
+  // Articles commonly repeat their title as a second header for the current
+  // issue.  That title can be longer than the actual prediction line, but it
+  // is not the prediction block.  Prefer a block with an explicit prediction
+  // result marker and a label/value separator, while retaining length as the
+  // tie-breaker for real duplicate content.
+  const resultMarker = /(?:开|開)\s*(?:\?{1,2}|？{1,2}|\d{1,2}|准|準|对|對)/u.test(value) ? 10000 : 0;
+  const labeledValue = /[：:]\s*[【\[][^】\]]+[】\]]/u.test(value) ? 2000 : 0;
+  return resultMarker + labeledValue + compact.length + Math.min(20, value.split('\n').length * 2);
 }
 
 /**

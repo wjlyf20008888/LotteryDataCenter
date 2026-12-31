@@ -99,6 +99,12 @@ interface ArchivedCurrentRecord {
 }
 
 function archiveRecordText(row: ArchiveRow): string {
+  // Older archive rows sometimes copied the article title into
+  // current_prediction_text. The original body is authoritative for this
+  // issue-specific pass, so prefer its selected current block whenever it is
+  // available.
+  const bodyCurrent = articleCurrentPrediction(row);
+  if (bodyCurrent) return bodyCurrent;
   const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
   const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === row.currentIssueNo);
   return row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
@@ -109,7 +115,7 @@ function stripArchivedGameplayPrefix(value: string, gameplay: string, subPlay: s
   if (gameplay === '生肖' || /肖/u.test(subPlay)) {
     result = result.replace(/^(?:[一二三四五六七八九十两\d]+)?肖\s*[：:，,、]?\s*/u, '');
   }
-  return result.replace(/^(?:正选|正選|推荐|推薦|预测|預測|平码|平碼|特码|特碼|波色|单双|單雙|大小|合数|合數|半波|半半波|家禽野兽|家禽野獸|杀肖|殺肖|杀尾|殺尾|杀头|殺頭|杀码|殺碼|不中|不出|绝杀|絶殺)\s*[：:，,、]?\s*/u, '').trim();
+  return result.replace(/^(?:正选|正選|推荐|推薦|预测|預測|平码|平碼|特码|特碼|平特|波色|单双|單雙|大小|合数|合數|半波|半半波|家禽野兽|家禽野獸|杀肖|殺肖|杀尾|殺尾|杀头|殺頭|杀码|殺碼|不中|不出|绝杀|絶殺)\s*[：:，,、]?\s*/u, '').trim();
 }
 
 function archivePrediction(row: ArchiveRow): { label: string; pickText: string } {
@@ -195,7 +201,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       // the article title carries the actual scope (“平特一尾/平特一肖”).
       // Keep both as auditable evidence; using only the compact label made
       // otherwise parseable current predictions fail with missing_scope.
-      const classificationLabel = archived.label || row.sourceLabel || row.subPlay || row.gameplay;
+      let classificationLabel = archived.label || row.sourceLabel || row.subPlay || row.gameplay;
       let ruleSourceLabel = [classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]
         .map(value => value.trim()).filter(Boolean).join(' / ');
       let classificationReason = '';
@@ -209,8 +215,10 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
           const bodyLabel = bodyExtracted.label || classificationLabel;
           const bodyPickText = stripArchivedGameplayPrefix(bodyExtracted.pickText || bodyPrediction, row.gameplay, row.subPlay);
           pickText = bodyPickText;
-          ruleSourceLabel = bodyLabel;
-          classification = classifyOrganizerPrediction(pickText, ruleSourceLabel, row.title, context.rules, attributes);
+          classificationLabel = [bodyLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]
+            .map(value => value.trim()).filter(Boolean).join(' / ');
+          ruleSourceLabel = classificationLabel;
+          classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
           predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
         }
       }
