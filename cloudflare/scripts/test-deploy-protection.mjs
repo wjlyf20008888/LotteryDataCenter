@@ -26,6 +26,16 @@ assert.doesNotThrow(() => assertPreservedCronSchedules([
 ], [
   '0,30 0-12 * * *', '0 18 * * *', '0 19 * * *', '36 13 * * *', '*/30 * * * *',
 ]));
+assert.doesNotThrow(() => assertPreservedCronSchedules([
+  '0,30 0-12 * * *', '0 18 * * *', '0 19 * * *', '36 13 * * *', '*/30 * * * *',
+], [
+  '0,30 0-12 * * *', '0 18 * * *', '0 19 * * *', '36 13 * * *', '*/5 * * * *',
+]));
+assert.throws(() => assertPreservedCronSchedules([
+  '0,30 0-12 * * *', '0 18 * * *', '0 19 * * *', '36 13 * * *',
+], [
+  '0,30 0-12 * * *', '0 18 * * *', '0 19 * * *', '36 13 * * *', '*/5 * * * *',
+]), /只允许新增一次/);
 assert.throws(() => assertPreservedCronSchedules([
   '0,30 0-12 * * *', '0 18 * * *', '0 19 * * *', '36 13 * * *',
 ], [

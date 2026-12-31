@@ -241,4 +241,18 @@ describe('comment Runner watchdog', () => {
     expect(missedHeartbeat.status).toBe('not_due');
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
+
+  it('distinguishes dispatch timeout from a generic network failure', async () => {
+    const db = dbHarness();
+    const fetchImpl = vi.fn(async () => { throw Object.assign(new Error('timeout'), { name: 'TimeoutError' }); });
+    const result = await runCommentRunnerWatchdog(env(db.DB), beijing(18, 0), fetchImpl);
+    expect(result.errors).toEqual(['comment_runner_github_workflow_dispatch_timeout']);
+  });
+
+  it('records a GitHub redirect as a redirect diagnostic, not a network failure', async () => {
+    const db = dbHarness();
+    const fetchImpl = vi.fn(async () => new Response(null, { status: 301, headers: { location: 'https://api.github.com/' } }));
+    const result = await runCommentRunnerWatchdog(env(db.DB), beijing(18, 0), fetchImpl);
+    expect(result.errors).toEqual(['comment_runner_github_workflow_dispatch_redirect_301']);
+  });
 });
