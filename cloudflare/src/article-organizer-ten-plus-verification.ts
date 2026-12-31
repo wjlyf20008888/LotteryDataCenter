@@ -4,6 +4,7 @@ import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
 import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
+import { encodeTenPlusVerificationStatus, parseTenPlusVerificationStatus } from './ten-plus-verification-state';
 import { extractFullTenPlusRecords } from './full-ten-plus-extractor';
 
 type Db = Pick<D1Database, 'prepare' | 'batch'>;
@@ -28,7 +29,7 @@ interface ArchiveRow {
   drawTime: string | null;
   drawNumbers: string | null;
   sourceVerified: number | null;
-  oldStatus: string;
+  oldStatus: string | null;
 }
 
 export interface TenPlusVerificationSummary {
@@ -75,13 +76,6 @@ function timingFor(collectedAt: string | null, archiveDate: string | null, drawD
   if (capturedDate > drawDate) return 'post_draw';
   // A date-only timestamp cannot prove whether the article preceded the draw.
   return 'unknown';
-}
-
-function encodeStatus(status: string, timing: string, reason: string, sourceVerified: number | null): string {
-  const token = status === 'verified_hit' || status === 'verified_miss'
-    ? (sourceVerified === 1 && timing === 'pre_draw' ? status : `provisional_${status === 'verified_hit' ? 'hit' : 'miss'}`)
-    : status;
-  return [token, timing, reason.replace(/[|]/gu, '／').slice(0, 240)].join('|');
 }
 
 interface ArchivedCurrentRecord {
@@ -167,7 +161,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       archiveDate: row.archiveDate == null ? null : String(row.archiveDate), collectedAt: row.collectedAt == null ? null : String(row.collectedAt),
       drawYear: row.drawYear == null ? null : Number(row.drawYear), drawDate: row.drawDate == null ? null : String(row.drawDate),
       drawTime: row.drawTime == null ? null : String(row.drawTime), drawNumbers: row.drawNumbers == null ? null : String(row.drawNumbers),
-      sourceVerified: row.sourceVerified == null ? null : Number(row.sourceVerified), oldStatus: safeString(row.oldStatus),
+      sourceVerified: row.sourceVerified == null ? null : Number(row.sourceVerified), oldStatus: row.oldStatus == null ? null : String(row.oldStatus),
     }));
     summary.scanned = rows.length;
     if (!rows.length) return summary;
@@ -228,17 +222,15 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         const result = verifyPrediction(prediction, draw);
         status = result.checkStatus;
         reason = result.verificationReason;
-        if (result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss') {
-          // Objective comparison and evidence quality are separate counters;
-          // provisional does not duplicate the hit/miss result.
-          summary.checked++;
-          if (result.checkStatus === 'verified_hit') summary.hits++;
-          else summary.misses++;
-          if (row.sourceVerified !== 1 || timing === 'unknown' || timing === 'post_draw') summary.provisional++;
-        }
       }
-      if (status === 'pending_verification' || status === 'conflict') summary.pending++;
-      const encoded = encodeStatus(status, timing, reason, row.sourceVerified);
+      const encoded = encodeTenPlusVerificationStatus({ status, timing, reason, sourceVerified: row.sourceVerified });
+      const bucket = parseTenPlusVerificationStatus(encoded);
+      // Each persisted row contributes to one bucket only. Provisional is an
+      // evidence-quality annotation on the same objective comparison.
+      if (bucket.bucket === 'formal_hit' || bucket.bucket === 'provisional_hit') { summary.checked++; summary.hits++; }
+      else if (bucket.bucket === 'formal_miss' || bucket.bucket === 'provisional_miss') { summary.checked++; summary.misses++; }
+      if (bucket.provisional) summary.provisional++;
+      if (bucket.pending || bucket.bucket === 'unknown') summary.pending++;
       if (encoded === row.oldStatus) { summary.unchanged++; continue; }
       writes.push(db.prepare(`UPDATE article_organizer_ten_plus_archive SET verification_status=?,updated_at=? WHERE id=? AND verification_status IS ?`).bind(encoded, now, row.id, row.oldStatus));
       summary.updated++;

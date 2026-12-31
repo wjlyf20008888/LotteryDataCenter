@@ -120,4 +120,15 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(second).toMatchObject({ provisional: 1, updated: 0, unchanged: 1 });
     expect(db.writes).toHaveLength(writesAfterFirst);
   });
+
+  it('persists the first result when the D1 status is NULL', async () => {
+    const db = new FakeDb([archiveRow({ oldStatus: null, verificationStatus: null })]);
+
+    const result = await verifyTenPlusArchiveForIssue(db as never, 363);
+
+    expect(result).toMatchObject({ scanned: 1, checked: 1, hits: 1, provisional: 1, pending: 0, updated: 1 });
+    expect(db.writes).toHaveLength(1);
+    expect(db.writes[0][3]).toBeNull();
+    expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
+  });
 });
