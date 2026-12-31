@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
-import { CommentSource, validateCommentListUrl } from './comment-runner-source.js';
+import { CommentSource, validateCommentListUrl, type CommentResponseDiagnostic, type CommentResponseDiagnosticSink } from './comment-runner-source.js';
 import { scanRunnerHeadComments, scanRunnerReconciliation, type CommentCursor, type CommentReconciliation } from './comment-runner-scan.js';
 import { runnerCommentKey, type RunnerCommentPage } from './comment-runner-parser.js';
 import type { KnownComment } from './comment-runner-scan.js';
@@ -82,6 +82,8 @@ export interface RunnerDependencies {
   phase?: 'head' | 'reconcile';
   onHeadCommitted?: (target: CommentTarget, cursor: CommentCursor) => void;
   onReconciliationState?: (state: CommentReconciliation['state']) => void;
+  /** Safe source-response diagnostics; never includes response bodies or URLs. */
+  onResponseDiagnostic?: (event: CommentResponseDiagnostic & { sourceId: number; columnId: number }) => void;
 }
 
 const diagnosticCodes = new Set([
@@ -205,8 +207,14 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
           throw new Error('comment_cursor_changed');
         }
         validateCommentListUrl(claim.listUrl);
+        const responseDiagnostic: CommentResponseDiagnosticSink = (event) => {
+          if (event.outcome !== 'failure' && !deps.onResponseDiagnostic) return;
+          const safeEvent = { sourceId: claim!.sourceId, columnId: claim!.columnId, ...event };
+          if (deps.onResponseDiagnostic) deps.onResponseDiagnostic(safeEvent);
+          else console.error('comment_response_diagnostic ' + JSON.stringify(safeEvent));
+        };
         source = deps.sourceFactory?.(claim, deadline)
-          ?? new CommentSource(claim.listUrl, claim.currentIssue, claim.imageAllowedHosts, deadline);
+          ?? new CommentSource(claim.listUrl, claim.currentIssue, claim.imageAllowedHosts, deadline, deps.fetchImpl, responseDiagnostic);
         const scan = deps.phase === 'reconcile' ? scanRunnerReconciliation : scanRunnerHeadComments;
         resultBatch = await scan({
           cursor: claim.cursor, listUrl: claim.listUrl, maxPages: claim.maxPages, maxComments: claim.maxComments, deadline,

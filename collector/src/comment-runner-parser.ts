@@ -7,6 +7,33 @@ export const MAX_COMMENT_RESPONSE_BYTES = 8 * 1024 * 1024;
 // Cursor offsets support 10,000 flattened parents and replies per source page.
 export const MAX_FLAT_COMMENT_PAGE = 10_000;
 
+/**
+ * Safe diagnostics for the response envelope.  The message remains one of the
+ * existing allow-listed runner error codes; the extra fields are numeric or
+ * fixed classifications and never contain source data, URLs or credentials.
+ */
+export type CommentResponseParseFailure =
+  | 'empty'
+  | 'html'
+  | 'callback'
+  | 'truncated'
+  | 'malformed'
+  | 'trailing';
+
+export class CommentResponseParseError extends Error {
+  readonly code: string;
+  readonly failure: CommentResponseParseFailure;
+  readonly position?: number;
+
+  constructor(code: string, failure: CommentResponseParseFailure, position?: number) {
+    super(code);
+    this.name = 'CommentResponseParseError';
+    this.code = code;
+    this.failure = failure;
+    this.position = position;
+  }
+}
+
 export interface RunnerComment {
   sourceCommentId?: string;
   replyToSourceCommentId?: string;
@@ -56,12 +83,39 @@ export interface RunnerCommentPage {
   nextLastTop?: number;
 }
 
-function stripCommentResponsePrefix(payload: string): string {
-  let value = payload.replace(/^\uFEFF/u, '').trim();
-  // Some JSON endpoints use an anti-hijacking prefix before the JSON object.
-  value = value.replace(/^(?:\)\]\}',?|while\s*\(\s*1\s*\)\s*;|for\s*\(\s*;;\s*\)\s*;)\s*/u, '').trim();
-  // Allow a harmless leading block comment, but never execute JavaScript.
-  return value.replace(/^(?:\/\*[\s\S]*?\*\/\s*)+/u, '').trim();
+interface NormalizedCommentResponse {
+  value: string;
+  offset: number;
+}
+
+function stripCommentResponsePrefix(payload: string): NormalizedCommentResponse {
+  let offset = 0;
+  const skipWhitespace = (): void => {
+    const match = /^[\s\uFEFF]*/u.exec(payload.slice(offset));
+    offset += match?.[0].length ?? 0;
+  };
+  skipWhitespace();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const prefix = /^(?:\)\]\}',?|while\s*\(\s*1\s*\)\s*;|for\s*\(\s*;;\s*\)\s*;)/u.exec(payload.slice(offset));
+    if (prefix) {
+      offset += prefix[0].length;
+      skipWhitespace();
+      changed = true;
+      continue;
+    }
+    // A block comment has no executable semantics and is common in JSONP
+    // anti-hijacking wrappers.  It is deliberately the only comment syntax
+    // accepted by this parser.
+    const comment = /^\/\*[\s\S]*?\*\//u.exec(payload.slice(offset));
+    if (comment) {
+      offset += comment[0].length;
+      skipWhitespace();
+      changed = true;
+    }
+  }
+  return { value: payload.slice(offset), offset };
 }
 
 function extractJsonpBody(payload: string, openParen: number): { body: string; end: number } {
@@ -83,29 +137,102 @@ function extractJsonpBody(payload: string, openParen: number): { body: string; e
     if (character === '(') depth += 1;
     else if (character === ')' && --depth === 0) return { body: payload.slice(openParen + 1, index), end: index + 1 };
   }
-  throw new Error(inString ? 'invalid_comment_jsonp' : 'invalid_comment_jsonp_truncated');
+  throw new CommentResponseParseError('invalid_comment_jsonp_truncated', 'truncated', payload.length);
+}
+
+function extractJsonValue(payload: string): { body: string; end: number } {
+  const stack: string[] = [payload[0]];
+  let inString = false;
+  let escaped = false;
+  for (let index = 1; index < payload.length; index += 1) {
+    const character = payload[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      continue;
+    }
+    if (character === '{' || character === '[') {
+      stack.push(character);
+      continue;
+    }
+    if (character !== '}' && character !== ']') continue;
+    const expected = character === '}' ? '{' : '[';
+    if (stack.at(-1) !== expected) {
+      throw new CommentResponseParseError('invalid_comment_json', 'malformed', index);
+    }
+    stack.pop();
+    if (!stack.length) return { body: payload.slice(0, index + 1), end: index + 1 };
+  }
+  throw new CommentResponseParseError('invalid_comment_json_truncated', 'truncated', payload.length);
+}
+
+function trailingResponsePosition(value: string, start: number): number | undefined {
+  let offset = start;
+  while (offset < value.length) {
+    const whitespace = /^[\s\uFEFF]*/u.exec(value.slice(offset));
+    offset += whitespace?.[0].length ?? 0;
+    if (offset >= value.length) return undefined;
+    if (value[offset] === ';') {
+      offset += 1;
+      continue;
+    }
+    if (value.startsWith('/*', offset)) {
+      const end = value.indexOf('*/', offset + 2);
+      if (end < 0) return value.length;
+      offset = end + 2;
+      continue;
+    }
+    return offset;
+  }
+  return undefined;
 }
 
 function decodeCommentResponse(payload: string): Record<string, unknown> {
-  const value = stripCommentResponsePrefix(payload);
-  if (!value) throw new Error('comment_response_empty');
-  if (/^</u.test(value)) throw new Error('invalid_comment_html');
+  const normalized = stripCommentResponsePrefix(payload);
+  const value = normalized.value;
+  if (!value) throw new CommentResponseParseError('comment_response_empty', 'empty', normalized.offset);
+  if (/^</u.test(value)) throw new CommentResponseParseError('invalid_comment_html', 'html', normalized.offset);
 
+  const looksLikeJson = /^(?:\{|\[|["0-9tfn-])/u.test(value);
   let json = value;
-  if (!value.startsWith('{')) {
+  if (value.startsWith('{') || value.startsWith('[')) {
+    const extracted = extractJsonValue(value);
+    const trailing = value.slice(extracted.end).search(/\S/u);
+    if (trailing >= 0) {
+      throw new CommentResponseParseError('invalid_comment_json', 'trailing',
+        normalized.offset + extracted.end + trailing);
+    }
+    json = extracted.body;
+  } else if (!looksLikeJson) {
     const callback = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(/u.exec(value);
     // The collector requests codexCommentResponse. A different callback is a
     // protocol mismatch, not an empty page, and must not advance the cursor.
-    if (!callback || callback[1] !== 'codexCommentResponse') throw new Error('invalid_comment_jsonp');
+    if (!callback || callback[1] !== 'codexCommentResponse') {
+      throw new CommentResponseParseError('invalid_comment_jsonp', 'callback', normalized.offset);
+    }
     const openParen = callback[0].lastIndexOf('(');
     const extracted = extractJsonpBody(value, openParen);
-    if (value.slice(extracted.end).trim().replace(/^;+|;+$/gu, '').trim()) throw new Error('invalid_comment_jsonp');
+    const trailing = trailingResponsePosition(value, extracted.end);
+    if (trailing !== undefined) {
+      if (trailing === value.length && value.slice(extracted.end).includes('/*')) {
+        throw new CommentResponseParseError('invalid_comment_jsonp_truncated', 'truncated', normalized.offset + trailing);
+      }
+      throw new CommentResponseParseError('invalid_comment_jsonp', 'trailing', normalized.offset + trailing);
+    }
     json = extracted.body;
   }
 
   let parsed: unknown;
   try { parsed = JSON.parse(json); } catch {
-    throw new Error(value.startsWith('{') ? 'invalid_comment_json' : 'invalid_comment_jsonp');
+    throw new CommentResponseParseError(
+      looksLikeJson ? 'invalid_comment_json' : 'invalid_comment_jsonp',
+      'malformed', normalized.offset + value.length,
+    );
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_comment_data');
   return parsed as Record<string, unknown>;

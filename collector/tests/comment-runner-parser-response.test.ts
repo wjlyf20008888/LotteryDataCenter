@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { parseRunnerCommentPage } from '../src/comment-runner-parser.js';
+import { CommentResponseParseError, parseRunnerCommentPage } from '../src/comment-runner-parser.js';
 import { JINNIU_BASE_URL } from '../src/parsing/jinniu-rules.js';
 
 const listUrl = `${JINNIU_BASE_URL}pinglun.html`;
@@ -45,10 +45,17 @@ test('accepts harmless whitespace and a single trailing semicolon only', () => {
   assert.equal(page.hasNext, false);
 });
 
+test('accepts only non-executable trailing comments and repeated semicolons', () => {
+  const page = parse(`codexCommentResponse(${jsonPayload({ page: 1, page_total: 1, data: [] })});/**/;;/*transport marker*/`);
+  assert.deepEqual(page.comments, []);
+});
+
 test('does not accept an unexpected JSONP callback name', () => {
-  assert.throws(
-    () => parse(`otherCallback(${jsonPayload({ page: 1, page_total: 1, data: [] })})`),
-    /invalid_comment_jsonp/,
+  assert.throws(() => parse(`otherCallback(${jsonPayload({ page: 1, page_total: 1, data: [] })})`),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_jsonp'
+      && error.failure === 'callback'
+      && error.position === 0,
   );
 });
 
@@ -59,7 +66,17 @@ test('classifies malformed and truncated JSONP without exposing response data', 
   );
   assert.throws(
     () => parse('codexCommentResponse({"page":1,"page_total":1,"data":[]}garbage)'),
-    (error: unknown) => error instanceof Error && error.message === 'invalid_comment_jsonp',
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_jsonp'
+      && error.failure === 'malformed'
+      && typeof error.position === 'number',
+  );
+  assert.throws(
+    () => parse('codexCommentResponse({"page":1,"page_total":1,"data":[]})garbage'),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_jsonp'
+      && error.failure === 'trailing'
+      && typeof error.position === 'number',
   );
   assert.throws(
     () => parse('codexCommentResponse({not-json})'),
@@ -76,6 +93,12 @@ test('rejects empty responses and HTML error pages instead of returning no comme
     () => parse('<html><head><title>502 Bad Gateway</title></head><body>temporary error</body></html>'),
     (error: unknown) => error instanceof Error && error.message === 'invalid_comment_html',
   );
+  assert.throws(
+    () => parse('\uFEFF\n<!-- gateway -->\n<html><body>temporary error</body></html>'),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_html'
+      && error.failure === 'html',
+  );
 });
 
 test('rejects HTML/JavaScript injection outside the JSONP envelope', () => {
@@ -86,8 +109,46 @@ test('rejects HTML/JavaScript injection outside the JSONP envelope', () => {
   );
 });
 
+test('classifies an unterminated callback envelope as truncated with a stable offset', () => {
+  const payload = 'codexCommentResponse({"page":1,"page_total":1,"data":[{"content":"unterminated';
+  assert.throws(
+    () => parse(payload),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_jsonp_truncated'
+      && error.failure === 'truncated'
+      && error.position === payload.length,
+  );
+});
+
+test('distinguishes truncated and trailing plain JSON without evaluating it', () => {
+  assert.throws(
+    () => parse('{"page":1,"page_total":1,"data":['),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_json_truncated'
+      && error.failure === 'truncated'
+      && typeof error.position === 'number',
+  );
+  assert.throws(
+    () => parse('{"page":1,"page_total":1,"data":[]}window.alert(1)'),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_json'
+      && error.failure === 'trailing'
+      && typeof error.position === 'number',
+  );
+  assert.throws(
+    () => parse('{"page":1,"page_total":1,"data":[]}/*unterminated'),
+    (error: unknown) => error instanceof CommentResponseParseError
+      && error.message === 'invalid_comment_json'
+      && error.failure === 'trailing',
+  );
+});
+
 test('accepts a valid empty JSON page but malformed data is not treated as no update', () => {
   assert.deepEqual(parse(jsonPayload({ page: 1, page_total: 1, data: [] })).comments, []);
+  assert.throws(
+    () => parse('null'),
+    (error: unknown) => error instanceof Error && error.message === 'invalid_comment_data',
+  );
   assert.throws(
     () => parse(jsonPayload({ page: 1, page_total: 1, data: {} })),
     (error: unknown) => error instanceof Error && error.message === 'invalid_comment_data',
