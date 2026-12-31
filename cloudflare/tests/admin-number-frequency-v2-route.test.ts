@@ -1,0 +1,132 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { handleAdminPage } from '../src/admin';
+import type { Env } from '../src/domain';
+
+const routeMocks = vi.hoisted(() => ({
+  session: { adminId: 1, username: 'admin', expiresAt: 9999999999, tokenHash: 'a'.repeat(64) } as object | null,
+  verify: vi.fn(async (_env: unknown, _origin: string, _hash: string, token: string) => token === 'valid'),
+  readData: vi.fn(),
+  readYear: vi.fn(),
+  readCatalog: vi.fn(),
+  readCatchUp: vi.fn(),
+  readVerification: vi.fn(),
+  readNumberModel: vi.fn(),
+  calculate: vi.fn(),
+  createPersistence: vi.fn(),
+  persistResult: vi.fn(),
+  createTracker: vi.fn(),
+  recordUsage: vi.fn(async () => undefined),
+}));
+
+vi.mock('../src/admin-auth', async original => ({
+  ...await original<typeof import('../src/admin-auth')>(),
+  getAdminSession: vi.fn(async () => routeMocks.session),
+}));
+vi.mock('../src/admin-csrf', async original => ({
+  ...await original<typeof import('../src/admin-csrf')>(),
+  verifySessionCsrf: routeMocks.verify,
+  sessionCsrfToken: vi.fn(async () => 'valid'),
+}));
+vi.mock('../src/article-organizer', async original => ({
+  ...await original<typeof import('../src/article-organizer')>(),
+  getArticleOrganizerData: routeMocks.readData,
+  readOrganizerRuleYearControl: routeMocks.readYear,
+  readOrganizerRuleCatalog: routeMocks.readCatalog,
+  readOrganizerCatchUpTarget: routeMocks.readCatchUp,
+  readOrganizerVerificationContext: routeMocks.readVerification,
+}));
+vi.mock('../src/article-organizer-number-frequency', async original => ({
+  ...await original<typeof import('../src/article-organizer-number-frequency')>(),
+  readNumberFrequencyReadModel: routeMocks.readNumberModel,
+  readNumberFrequencyArchiveRows: vi.fn(async () => ({ period: { archiveDate: '2026-12-30', issueNo: 364 }, rows: [] })),
+  calculateNumberFrequency: routeMocks.calculate,
+  createD1NumberFrequencyPersistence: routeMocks.createPersistence,
+  persistNumberFrequencyResult: routeMocks.persistResult,
+}));
+vi.mock('../src/resource-monitor', async original => ({
+  ...await original<typeof import('../src/resource-monitor')>(),
+  createD1UsageTracker: routeMocks.createTracker,
+  recordResourceUsage: routeMocks.recordUsage,
+}));
+
+const origin = 'https://admin.test';
+const env = { ADMIN_ALLOWED_ORIGINS: origin, DB: {} } as unknown as Env;
+const baseData = {
+  currentIssue: 365, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
+  automaticEnabled: false,
+  scopeStats: { rawMaterials: 0, validTextMaterials: 0, excludedImageMaterials: 0, excludedCommentMaterials: 0,
+    recognizedGameplayCount: 0, seriesCount: 0, readySeriesCount: 0, insufficientSeriesCount: 0, pendingRecognitionSeriesCount: 0 },
+};
+
+function pageRequest(url: URL, method: 'GET' | 'POST', fields?: Record<string, string>): Request {
+  return new Request(url, {
+    method,
+    headers: { origin, ...(method === 'POST' ? { 'content-type': 'application/x-www-form-urlencoded' } : {}) },
+    ...(method === 'POST' ? { body: new URLSearchParams(fields) } : {}),
+  });
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  routeMocks.session = { adminId: 1, username: 'admin', expiresAt: 9999999999, tokenHash: 'a'.repeat(64) };
+  routeMocks.readData.mockResolvedValue(baseData);
+  routeMocks.readYear.mockResolvedValue({ currentYear: 2026 });
+  routeMocks.readCatalog.mockResolvedValue({ numberAttributes: [], provenance: {} });
+  routeMocks.readCatchUp.mockResolvedValue(undefined);
+  routeMocks.readVerification.mockResolvedValue({ activeYear: 2026, rules: [], numberAttributes: [] });
+  routeMocks.readNumberModel.mockResolvedValue({ available: true, status: 'empty', scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [] });
+  routeMocks.calculate.mockReturnValue({
+    period: { archiveDate: '2026-12-30', issueNo: 364 }, archiveArticleCount: 0, participatingArticleCount: 0,
+    positiveArticleCount: 0, exclusionArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [],
+    scopes: {
+      front_six: { scope: 'front_six', participatingArticleCount: 0, positiveArticleCount: 0, exclusionArticleCount: 0, rankings: [] },
+      seventh: { scope: 'seventh', participatingArticleCount: 0, positiveArticleCount: 0, exclusionArticleCount: 0, rankings: [] },
+      all_7: { scope: 'all_7', participatingArticleCount: 0, positiveArticleCount: 0, exclusionArticleCount: 0, rankings: [] },
+    },
+  });
+  routeMocks.createPersistence.mockReturnValue({ save: vi.fn(), read: vi.fn() });
+  routeMocks.createTracker.mockReturnValue({ db: {}, results: [], calls: 0, querySamples: [] });
+});
+
+describe('numberFrequencyV2 admin GET/POST contract', () => {
+  it('loads the frequency page with the selected date, issue and scope without the legacy frequency query', async () => {
+    routeMocks.readData.mockResolvedValueOnce(baseData);
+    const url = new URL('/admin/article-organizer?tab=frequency&archiveDate=2026-12-30&issueNo=364&frequencyScope=all_7', origin);
+    const response = await handleAdminPage(pageRequest(url, 'GET'), env, url);
+    expect(response.status).toBe(200);
+    expect(routeMocks.readData).toHaveBeenCalledOnce();
+    const readParams = routeMocks.readData.mock.calls[0]?.[1] as URLSearchParams;
+    expect(readParams.get('tab')).toBe('settings');
+    const html = await response.text();
+    expect(html).toContain('6个正码＋1个特码');
+    expect(html).toContain('value="2026-12-30"');
+    expect(html).toContain('value="364"');
+    expect(html).toContain('name="frequencyScope" value="all_7"');
+    expect(html).toContain('action="/admin/article-organizer/number-frequency-v2"');
+    expect(html).toContain('立即统计');
+    expect(html).toContain('重新统计本期');
+  });
+
+  it('validates CSRF, date, issue, scope and idempotency before recording a request', async () => {
+    const url = new URL('/admin/article-organizer/number-frequency-v2', origin);
+    const fields = { csrf: 'valid', action: 'run', archiveDate: '2026-12-30', issueNo: '364', frequencyScope: 'all_7', idempotencyKey: '2026-12-30:364:all_7' };
+    const response = await handleAdminPage(pageRequest(url, 'POST', fields), env, url);
+    expect(response.status).toBe(303);
+    const next = new URL(response.headers.get('location')!, origin);
+    expect(Object.fromEntries(next.searchParams)).toMatchObject({ tab: 'frequency', archiveDate: '2026-12-30', issueNo: '364', frequencyScope: 'all_7', numberFrequencyV2: 'completed' });
+    expect(routeMocks.recordUsage).toHaveBeenCalledExactlyOnceWith(env, 'article.organizer.number_frequency_v2', [], expect.any(String), 'completed', expect.objectContaining({
+      archiveDate: '2026-12-30', issueNo: 364, scope: 'all_7', action: 'run', idempotencyKey: '2026-12-30:364:all_7', provider: 'ten_plus_archive_v2',
+    }));
+    expect(routeMocks.readData).not.toHaveBeenCalled();
+
+    routeMocks.verify.mockResolvedValueOnce(false);
+    expect((await handleAdminPage(pageRequest(url, 'POST', { ...fields, csrf: 'bad' }), env, url)).status).toBe(403);
+    expect(routeMocks.createTracker).toHaveBeenCalledOnce();
+
+    const beforeInvalid = routeMocks.createTracker.mock.calls.length;
+    const invalidKey = await handleAdminPage(pageRequest(url, 'POST', { ...fields, idempotencyKey: 'wrong' }), env, url);
+    expect(invalidKey.status).toBe(303);
+    expect(new URL(invalidKey.headers.get('location')!, origin).searchParams.get('numberFrequencyV2')).toBe('invalid');
+    expect(routeMocks.createTracker).toHaveBeenCalledTimes(beforeInvalid);
+  });
+});

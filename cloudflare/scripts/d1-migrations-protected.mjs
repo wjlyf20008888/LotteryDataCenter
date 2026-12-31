@@ -15,12 +15,14 @@ const databaseName = 'lottery-data-admin-cpu-preview';
 const legacyFullTenMigrationName = '0044_article_organizer_full_ten_archive.sql';
 const tenPlusMigrationName = '0045_article_organizer_ten_plus_archive.sql';
 const drawAttributeMigrationName = '0046_draw_attribute_context.sql';
-const migrationName = '0047_comment_runner_watchdog.sql';
+const commentWatchdogMigrationName = '0047_comment_runner_watchdog.sql';
+const migrationName = '0048_article_organizer_number_frequency.sql';
 const migrationManifest = [
   { name: legacyFullTenMigrationName, sha256: 'aa6b15d2a80c49f36db797f72473a24f1ce05cf37aaae3b4d70dea33d7265b23' },
   { name: tenPlusMigrationName, sha256: '40dfc22066b11b7c071043289447f6af33a8ddc41e39c1614462904a915e196d' },
   { name: drawAttributeMigrationName, sha256: 'e1da647fd58dd894ba9e213d517f684c5ecbfe9b48582c873a9b39925688f068' },
-  { name: migrationName, sha256: 'a10cff2cb9883ea60e4b0238d6e10658b0a4e1ae2ce98d0fdddaa13cde9b9089' },
+  { name: commentWatchdogMigrationName, sha256: 'a10cff2cb9883ea60e4b0238d6e10658b0a4e1ae2ce98d0fdddaa13cde9b9089' },
+  { name: migrationName, sha256: '41aaDE04C7A00D8B8C1B83081A158459E0F24871C33E711B4AE7F4E4C7D588C0'.toLowerCase() },
 ];
 const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
 const d1TokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'd1-migrate-token.dpapi');
@@ -344,7 +346,7 @@ async function reportTenPlusArchive(issueNos) {
 
 function backupPath() {
   const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\..+$/u, '').replace('T', '-');
-  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0047-comment-watchdog-${stamp}`);
+  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0048-number-frequency-${stamp}`);
   mkdirSync(directory, { recursive: true });
   return { directory, sql: join(directory, 'preview-d1.sql') };
 }
@@ -414,7 +416,7 @@ async function main() {
     console.log('十期及以上资料统计：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '。');
   } else if (command === '--apply') {
     const result = await applyMigration();
-    console.log(`0047 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
+    console.log(`0048 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
   } else {
     throw new Error('用法：--verify-auth | --backup | --apply | --backfill-ten-plus=360,361,362,363');
   }

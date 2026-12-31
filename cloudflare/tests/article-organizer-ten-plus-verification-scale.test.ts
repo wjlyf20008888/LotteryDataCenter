@@ -109,10 +109,19 @@ class ReplayDb {
   async batch(statements: ReplayStatement[]) {
     this.batchSizes.push(statements.length);
     for (const statement of statements) {
-      const [status, _updatedAt, id, previous] = statement.args;
+      const [gameplay, subPlay, direction, currentPredictionText, status, _updatedAt, id,
+        oldGameplay, oldSubPlay, oldDirection, oldPredictionText, previous] = statement.args;
       const row = this.archiveRows.find((item) => item.id === Number(id));
-      if (row && row.verificationStatus === String(previous ?? '')) {
+      if (row && row.gameplay === String(oldGameplay ?? '')
+        && row.subPlay === String(oldSubPlay ?? '')
+        && row.direction === String(oldDirection ?? '')
+        && row.currentPredictionText === String(oldPredictionText ?? '')
+        && row.verificationStatus === String(previous ?? '')) {
         this.updates.push({ id: row.id, status: String(status), previous: row.verificationStatus });
+        row.gameplay = String(gameplay);
+        row.subPlay = String(subPlay);
+        row.direction = String(direction);
+        row.currentPredictionText = String(currentPredictionText);
         row.verificationStatus = String(status);
       }
     }

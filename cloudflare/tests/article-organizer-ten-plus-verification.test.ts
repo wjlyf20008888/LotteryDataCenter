@@ -39,9 +39,17 @@ class FakeDb {
   run(sql: string, args: unknown[]) {
     this.writes.push(args);
     if (sql.includes('UPDATE article_organizer_ten_plus_archive')) {
-      const [status, _updatedAt, id, oldStatus] = args;
+      const [gameplay, subPlay, direction, currentPredictionText, status, _updatedAt, id, oldGameplay, oldSubPlay, oldDirection, oldPredictionText, oldStatus] = args;
       const row = this.archiveRows.find((item) => Number(item.id) === Number(id));
-      if (row && String(row.oldStatus ?? '') === String(oldStatus ?? '')) {
+      if (row && String(row.gameplay ?? '') === String(oldGameplay ?? '')
+        && String(row.subPlay ?? '') === String(oldSubPlay ?? '')
+        && String(row.direction ?? '') === String(oldDirection ?? '')
+        && String(row.currentPredictionText ?? '') === String(oldPredictionText ?? '')
+        && String(row.oldStatus ?? '') === String(oldStatus ?? '')) {
+        row.gameplay = gameplay;
+        row.subPlay = subPlay;
+        row.direction = direction;
+        row.currentPredictionText = currentPredictionText;
         row.oldStatus = status;
         row.verificationStatus = status;
       }
@@ -181,7 +189,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
 
     expect(result).toMatchObject({ scanned: 1, checked: 1, hits: 1, provisional: 1, pending: 0, updated: 1 });
     expect(db.writes).toHaveLength(1);
-    expect(db.writes[0][3]).toBeNull();
+    expect(db.writes[0][11]).toBeNull();
     expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
   });
 
@@ -207,6 +215,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
 
     const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
 
+
     expect(summary).toMatchObject({ scanned: 3, checked: 3, hits: 1, misses: 2, provisional: 1, pending: 0, updated: 3 });
     expect(String(db.archiveRows[1].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
     expect(String(db.archiveRows[2].verificationStatus)).toMatch(/^verified_miss\|pre_draw\|/u);
@@ -225,5 +234,56 @@ describe('ten-plus archive verification uses archived current prediction', () =>
 
     expect(summary).toMatchObject({ scanned: 1, checked: 1, hits: 1, misses: 0, provisional: 1, pending: 0 });
     expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|post_draw\|/u);
+  });
+
+  it('persists classification and current prediction changes even when the status is unchanged', async () => {
+    const db = new FakeDb([archiveRow({
+      id: 44059,
+      currentIssueNo: 364,
+      title: '364期 44059测试资料',
+      gameplay: '号码',
+      subPlay: '待识别',
+      direction: '待核',
+      currentPredictionText: '待识别：364期 44059测试资料',
+      recordsJson: '[]',
+      bodyText: '364期 44059测试资料\n号码：【42】 开 ?? 准',
+      archiveDate: '2026-12-30',
+      collectedAt: '2026-12-30T20:00:00+08:00',
+      drawDate: '2026-12-30',
+      drawTime: '2026-12-30T21:36:00+08:00',
+      drawNumbers: JSON.stringify([25, 41, 14, 45, 5, 17, 42]),
+      sourceVerified: 1,
+      oldStatus: 'pending_verification|unknown|原文仍包含待识别或未确认的玩法标记',
+      verificationStatus: 'pending_verification|unknown|原文仍包含待识别或未确认的玩法标记',
+    })]);
+
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
+
+    expect(summary).toMatchObject({ scanned: 1, checked: 1, hits: 1, misses: 0, pending: 0, updated: 1, unchanged: 0 });
+    expect(db.archiveRows[0]).toMatchObject({
+      gameplay: '号码',
+      subPlay: '一码',
+      direction: '正选',
+      currentPredictionText: '号码：【42】 开 ?? 准',
+    });
+    expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^verified_hit\|pre_draw\|/u);
+    expect(db.writes[0]).toHaveLength(12);
+  });
+
+  it('does not use an internal pending marker as the source prediction', async () => {
+    const db = new FakeDb([archiveRow({
+      currentIssueNo: 364,
+      gameplay: '号码', subPlay: '号码', direction: '正选',
+      currentPredictionText: '待核验：01',
+      recordsJson: JSON.stringify([{ issueNo: 364, isCurrentPrediction: true, text: '待识别：01' }]),
+      bodyText: '',
+      oldStatus: 'unverified',
+    })]);
+
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
+
+    expect(summary).toMatchObject({ scanned: 1, checked: 0, pending: 1, updated: 1 });
+    expect(db.archiveRows[0].currentPredictionText).toBe('');
+    expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^pending_verification\|/u);
   });
 });

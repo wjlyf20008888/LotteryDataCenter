@@ -42,9 +42,18 @@ class FakeDb {
   run(sql: string, args: unknown[]) {
     this.writes.push(args);
     if (sql.includes('UPDATE article_organizer_ten_plus_archive')) {
-      const [status, _updatedAt, id, oldStatus] = args;
+      const [gameplay, subPlay, direction, currentPredictionText, status, _updatedAt, id,
+        oldGameplay, oldSubPlay, oldDirection, oldPredictionText, oldStatus] = args;
       const row = this.archiveRows.find(item => Number(item.id) === Number(id));
-      if (row && String(row.oldStatus ?? '') === String(oldStatus ?? '')) {
+      if (row && String(row.gameplay ?? '') === String(oldGameplay ?? '')
+        && String(row.subPlay ?? '') === String(oldSubPlay ?? '')
+        && String(row.direction ?? '') === String(oldDirection ?? '')
+        && String(row.currentPredictionText ?? '') === String(oldPredictionText ?? '')
+        && String(row.oldStatus ?? '') === String(oldStatus ?? '')) {
+        row.gameplay = gameplay;
+        row.subPlay = subPlay;
+        row.direction = direction;
+        row.currentPredictionText = currentPredictionText;
         row.oldStatus = status;
         row.verificationStatus = status;
       }

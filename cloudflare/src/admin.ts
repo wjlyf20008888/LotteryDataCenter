@@ -17,7 +17,7 @@ import { dispatchCommentRunner, getCommentRunnerStatus, parseCommentRunnerTarget
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, readOrganizerCatchUpTarget, readOrganizerRuleCatalog, readOrganizerRuleYearControl, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerData } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, readOrganizerCatchUpTarget, readOrganizerRuleCatalog, readOrganizerRuleYearControl, readOrganizerVerificationContext, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerRule } from './article-organizer';
 import { buildNumberAttributeSnapshot } from './article-organizer-rule-library';
 import { readOrganizerRuleImpactGate, type OrganizerRuleImpactGate } from './organizer-rule-impact';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
@@ -30,6 +30,7 @@ import { importHistoricalFiveElementsCandidates, readHistoricalFiveElementsValue
 import { enableOrganizerFiveElementsForYear, readOrganizerFiveElementsYear } from './organizer-five-elements-activation';
 import { syncTenPlusArchiveForIssue } from './article-organizer-ten-plus';
 import { verifyTenPlusArchiveForIssue } from './article-organizer-ten-plus-verification';
+import { calculateNumberFrequency, createD1NumberFrequencyPersistence, persistNumberFrequencyResults, readNumberFrequencyArchiveRows, readNumberFrequencyReadModel, type NumberFrequencyEvidence, type NumberFrequencyPeriod, type NumberFrequencyReadModel } from './article-organizer-number-frequency';
 import { readCommentScheduleHealth } from './admin-schedule-status';
 import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
@@ -42,7 +43,7 @@ import { consumeDrawRecheckQueue } from './draw-recheck-queue';
 import { runDrawRecheckResumeBatch } from './draw-recheck-resume';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent, type SafeGitHubPreflight,
+  articleOrganizerContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent, type NumberFrequencyV2Data, type OrganizerDataWithNumberFrequencyV2, type SafeGitHubPreflight,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -149,6 +150,99 @@ async function readAdminDrawRuleSnapshot(env: Pick<Env, 'DB'>): Promise<{
     console.error('draw_rule_attributes_unavailable', error instanceof Error ? error.name : 'unknown');
     return undefined;
   }
+}
+
+function numberFrequencyEvidenceForView(item: NumberFrequencyEvidence) {
+  return {
+    articleId: item.articleId,
+    archiveDate: item.archiveDate ?? undefined,
+    issueNo: item.issueNo,
+    sourceName: item.sourceName,
+    columnName: item.columnName,
+    title: item.title,
+    gameplay: item.gameplay,
+    subPlay: item.subPlay,
+    direction: item.direction,
+    pickText: item.originalPrediction,
+    excludedNumbers: item.direction === '正选' ? undefined : item.sourceNumbers,
+    convertedNumbers: item.convertedNumbers,
+    reason: item.conversionReason,
+  };
+}
+
+function numberFrequencyViewModel(model: NumberFrequencyReadModel, ruleYear: number): NumberFrequencyV2Data {
+  const scopes: NumberFrequencyV2Data['scopes'] = {};
+  for (const [rawScope, value] of Object.entries(model.scopes)) {
+    if (!value) continue;
+    const scope = rawScope === 'front_six' || rawScope === 'seventh' || rawScope === 'all_7' ? rawScope : undefined;
+    if (!scope) continue;
+    scopes[scope] = {
+      archiveArticleCount: model.archiveArticleCount,
+      participatingArticleCount: value.participatingArticleCount,
+      directArticleCount: value.positiveArticleCount,
+      excludedArticleCount: value.exclusionArticleCount,
+      skippedArticleCount: model.skippedArticleCount,
+      entries: value.rankings.map((row) => ({
+        number: row.number,
+        directPositiveCount: row.directPositiveCount,
+        excludeConvertedCount: row.exclusionConversionCount,
+        totalCount: row.totalCount,
+        directEvidence: row.directPositiveEvidence.map(numberFrequencyEvidenceForView),
+        excludeEvidence: row.exclusionConversionEvidence.map(numberFrequencyEvidenceForView),
+      })),
+    };
+  }
+  return {
+    status: model.status,
+    issueNo: model.period?.issueNo,
+    issueKey: model.period ? `${model.period.archiveDate}:${model.period.issueNo}` : undefined,
+    archiveDate: model.period?.archiveDate,
+    ruleYear,
+    generatedAt: model.generatedAt,
+    archiveArticleCount: model.archiveArticleCount,
+    participatingArticleCount: model.participatingArticleCount,
+    directArticleCount: Math.max(...Object.values(model.scopes).filter(Boolean).map((value) => value!.positiveArticleCount), 0),
+    excludedArticleCount: Math.max(...Object.values(model.scopes).filter(Boolean).map((value) => value!.exclusionArticleCount), 0),
+    skippedArticleCount: model.skippedArticleCount,
+    skippedArticles: model.skippedArticles.map((item) => ({
+      articleId: item.articleId,
+      title: item.title, gameplay: item.gameplay, direction: item.direction, reason: item.reason,
+    })),
+    scopes,
+  };
+}
+
+function numberFrequencyPeriodFromForm(form: URLSearchParams): NumberFrequencyPeriod {
+  const archiveDate = String(form.get('archiveDate') ?? '').trim();
+  const issueNo = Number(form.get('issueNo') ?? 0);
+  const parsedDate = /^\d{4}-\d{2}-\d{2}$/u.test(archiveDate) ? new Date(`${archiveDate}T00:00:00Z`) : null;
+  if (!parsedDate || !Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== archiveDate) throw new Error('统计日期无效。');
+  if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) throw new Error('统计期号无效。');
+  return { archiveDate, issueNo };
+}
+
+async function runNumberFrequencyForPeriod(env: Pick<Env, 'DB'>, period: NumberFrequencyPeriod): Promise<{
+  result: ReturnType<typeof calculateNumberFrequency>;
+  ruleYear: number;
+}> {
+  const context = await readOrganizerVerificationContext(env);
+  const archive = await readNumberFrequencyArchiveRows(env.DB, period);
+  const result = calculateNumberFrequency(period, archive.rows, {
+    rules: context.rules as readonly OrganizerRule[], numberAttributes: context.numberAttributes,
+  });
+  const persistence = createD1NumberFrequencyPersistence(env.DB);
+  await persistNumberFrequencyResults(persistence, result);
+  return { result, ruleYear: context.activeYear };
+}
+
+async function readNumberFrequencyForPage(env: Pick<Env, 'DB'>, search: URLSearchParams): Promise<{
+  data: NumberFrequencyV2Data;
+  context: Awaited<ReturnType<typeof readOrganizerVerificationContext>>;
+}> {
+  const period = search.get('archiveDate') && search.get('issueNo')
+    ? numberFrequencyPeriodFromForm(search) : undefined;
+  const context = await readOrganizerVerificationContext(env);
+  return { data: numberFrequencyViewModel(await readNumberFrequencyReadModel(env.DB, period), context.activeYear), context };
 }
 
 /** Enrich only displayed supplemental checks with the existing draw evidence.
@@ -773,13 +867,41 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     if (errors.length) params.set('error', errors.slice(0, 3).join('；'));
     return redirect(`/admin/issues?${params.toString()}`);
   }
-  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify' || path === '/admin/article-organizer/rule-impact/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/five-elements-enable' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
+  if (path === '/admin/article-organizer/run' || path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify' || path === '/admin/article-organizer/number-frequency-v2' || path === '/admin/article-organizer/rule-impact/run' || path === '/admin/article-organizer/clear' || path === '/admin/article-organizer/delete' || path === '/admin/article-organizer/rules' || path === '/admin/article-organizer/rule-catalog' || path === '/admin/article-organizer/rule-value' || path === '/admin/article-organizer/rule-year' || path === '/admin/article-organizer/five-elements-import' || path === '/admin/article-organizer/five-elements-enable' || path === '/admin/article-organizer/automatic' || path === '/admin/article-organizer/snapshot-backfill' || path === '/admin/article-organizer/legacy-rule-review') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
     const body = await smallBody(request, 'application/x-www-form-urlencoded');
     const form = new URLSearchParams(body ?? '');
     if (!await verifySessionCsrf(env, origin, session.tokenHash, form.get('csrf') ?? '')) return errorResponse('CSRF 校验失败，请刷新后台页面。', 403);
     try {
+      if (path === '/admin/article-organizer/number-frequency-v2') {
+        const archiveDate = (form.get('archiveDate') ?? '').trim();
+        const issueNo = Number(form.get('issueNo') ?? 0);
+        const scope = form.get('frequencyScope') ?? '';
+        const action = form.get('action') ?? '';
+        const validScope = scope === 'front_six' || scope === 'seventh' || scope === 'all_7';
+        const validAction = action === 'run' || action === 'rerun';
+        const parsedDate = /^\d{4}-\d{2}-\d{2}$/u.test(archiveDate) ? new Date(`${archiveDate}T00:00:00Z`) : null;
+        const validDate = Boolean(parsedDate && Number.isFinite(parsedDate.getTime()) && parsedDate.toISOString().slice(0, 10) === archiveDate);
+        const validIssue = Number.isSafeInteger(issueNo) && issueNo >= 1 && issueNo <= 9999;
+        const idempotencyKey = `${archiveDate}:${issueNo}:${scope}`;
+        if (!validDate || !validIssue || !validScope || !validAction || (form.get('idempotencyKey') ?? '') !== idempotencyKey) {
+          return redirect(`/admin/article-organizer?tab=frequency&frequencyScope=${encodeURIComponent(validScope ? scope : 'front_six')}&numberFrequencyV2=invalid`);
+        }
+        const tracker = createD1UsageTracker(env.DB);
+        const started = new Date().toISOString();
+        let status = 'failed';
+        try {
+          const result = await runNumberFrequencyForPeriod({ DB: tracker.db }, { archiveDate, issueNo });
+          status = 'completed';
+          const params = new URLSearchParams({ tab: 'frequency', frequencyScope: scope, archiveDate, issueNo: String(issueNo), numberFrequencyV2: 'completed', archiveArticles: String(result.result.archiveArticleCount), participating: String(result.result.participatingArticleCount), skipped: String(result.result.skippedArticleCount) });
+          return redirect(`/admin/article-organizer?${params}`);
+        } finally {
+          await recordResourceUsage(env, 'article.organizer.number_frequency_v2', tracker.results, started, status, {
+            archiveDate, issueNo, scope, action, idempotencyKey, provider: 'ten_plus_archive_v2',
+          });
+        }
+      }
       if (path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify') {
         const issueNo = Number(form.get('issueNo') ?? 0);
         if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) return errorResponse('期号无效，请选择已采集期号。', 400);
@@ -1213,17 +1335,30 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       break;
     }
     case '/admin/article-organizer': {
-      let data: OrganizerData;
+      let data: OrganizerDataWithNumberFrequencyV2;
       let catchUpTargetIssue: number | undefined;
       let fiveValues: HistoricalFiveElementsValue[] = [];
       let impactGate: OrganizerRuleImpactGate | null = null;
       try {
         const tab = url.searchParams.get('tab') ?? 'overview';
         const readParams = new URLSearchParams(url.searchParams);
+        // The v2 page is a read-model shell owned by the new number-frequency
+        // engine. Do not load the legacy organizer frequency query or the
+        // overview's broad series aggregation for it.
+        if (tab === 'frequency') readParams.set('tab', 'settings');
         const tracker = trackOrganizerPageUsage(env.DB);
         organizerPageUsage = tracker.usage;
         const readEnv = { ...env, DB: tracker.db };
-        data = await getArticleOrganizerData(env, readParams, readEnv);
+        data = await getArticleOrganizerData(env, readParams, readEnv) as OrganizerDataWithNumberFrequencyV2;
+        if (tab === 'frequency') {
+          const numberFrequencyPage = await readNumberFrequencyForPage(readEnv, url.searchParams);
+          data.numberFrequencyV2 = numberFrequencyPage.data;
+          data.numberAttributes = numberFrequencyPage.context.numberAttributes;
+          // Reuse the active manual rule library for the zodiac and wave
+          // columns. The statistics engine remains the only producer of
+          // numberFrequencyV2; this page never derives counts from legacy data.
+          data.ruleYearControl = await readOrganizerRuleYearControl(readEnv);
+        }
         try { catchUpTargetIssue = await readOrganizerCatchUpTarget(readEnv, data.currentIssue); }
         catch (error) { console.error('organizer_catchup_preview_unavailable', error instanceof Error ? error.name : 'unknown'); }
         if (tab === 'rules') impactGate = await readOrganizerRuleImpactGate(readEnv.DB);

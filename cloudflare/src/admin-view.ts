@@ -18,9 +18,83 @@ import { getHistoricalNaYinCandidate } from './historical-nayin-candidates';
 import { historicalFiveElementsConfirmation, type HistoricalFiveElementsValue } from './historical-five-elements-import';
 import type { OrganizerRuleImpactGate } from './organizer-rule-impact';
 import { ORGANIZER_PLAY_DEFINITIONS } from './organizer-play-policy';
-import type { OrganizerProvenFrequencyRead } from './organizer-frequency-proven';
 import type { ResourceUsageSnapshot } from './resource-monitor';
+import type { CurrentNumberFrequency } from './current-number-frequency';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
+
+export type NumberFrequencyV2Scope = 'front_six' | 'seventh' | 'all_7';
+
+export interface NumberFrequencyV2Evidence {
+  articleId?: number | null;
+  archiveDate?: string;
+  issueNo?: number;
+  sourceName?: string;
+  columnName?: string;
+  title?: string;
+  gameplay?: string;
+  subPlay?: string;
+  direction?: string;
+  pickText?: string;
+  excludedNumbers?: number[];
+  convertedNumbers?: number[];
+  reason?: string;
+}
+
+export interface NumberFrequencyV2Entry {
+  number: number;
+  zodiac?: string;
+  wave?: string;
+  directPositiveCount: number;
+  excludeConvertedCount: number;
+  totalCount: number;
+  directEvidence?: NumberFrequencyV2Evidence[];
+  excludeEvidence?: NumberFrequencyV2Evidence[];
+}
+
+export interface NumberFrequencyV2SkippedArticle {
+  articleId?: number | null;
+  archiveDate?: string;
+  issueNo?: number;
+  sourceName?: string;
+  columnName?: string;
+  title?: string;
+  gameplay?: string;
+  direction?: string;
+  reason: string;
+}
+
+export interface NumberFrequencyV2ScopeData {
+  archiveArticleCount: number;
+  participatingArticleCount: number;
+  directArticleCount: number;
+  excludedArticleCount: number;
+  skippedArticleCount: number;
+  entries: NumberFrequencyV2Entry[];
+}
+
+/**
+ * Read-only UI contract supplied by the number-frequency engine. The page
+ * deliberately has no fallback to the legacy organizer frequency model.
+ */
+export interface NumberFrequencyV2Data {
+  status: 'ready' | 'empty' | 'unavailable';
+  issueNo?: number;
+  issueKey?: string;
+  archiveDate?: string;
+  ruleYear?: number;
+  generatedAt?: string;
+  archiveArticleCount?: number;
+  participatingArticleCount?: number;
+  directArticleCount?: number;
+  excludedArticleCount?: number;
+  skippedArticleCount?: number;
+  skippedArticles?: NumberFrequencyV2SkippedArticle[];
+  scopes: Partial<Record<NumberFrequencyV2Scope, NumberFrequencyV2ScopeData>>;
+}
+
+export type OrganizerDataWithNumberFrequencyV2 = OrganizerData & {
+  numberFrequencyV2?: NumberFrequencyV2Data;
+};
 import { formatTenPlusVerificationStatus } from './ten-plus-verification-state';
 
 export const adminModules = [
@@ -1775,7 +1849,246 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
     <section class="panel table-wrap"><h2>${archive?.selectedIssue == null ? '未确认期号' : `第${archive.selectedIssue}期`}${isTenPlus ? '十期及以上资料' : '满十期资料'}</h2><table><thead><tr><th>来源</th><th>栏目</th><th>${titleLabel}</th><th>玩法 / 细分</th><th>方向</th><th>${countLabel}</th><th>当期预测</th><th>开奖结果 / 核对</th><th>详情</th></tr></thead><tbody>${rows || `<tr><td colspan="9">该期没有符合条件的${heading}。</td></tr>`}</tbody></table>${pagination}</section>`;
 }
 
-export function articleOrganizerContent(data: OrganizerData, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null, catchUpTargetIssue?: number): string {
+function numberFrequencyV2ScopeLabel(scope: NumberFrequencyV2Scope): string {
+  return scope === 'front_six' ? '6个正码' : scope === 'seventh' ? '1个特码' : '6个正码＋1个特码';
+}
+
+function numberFrequencyV2SafeCount(value: unknown): number {
+  const count = Number(value);
+  return Number.isSafeInteger(count) && count >= 0 ? count : 0;
+}
+
+function numberFrequencyV2NumberList(values: unknown): string {
+  if (!Array.isArray(values)) return '未提供';
+  const numbers = values.map(value => Number(value)).filter(value => Number.isInteger(value) && value >= 1 && value <= 49);
+  return [...new Set(numbers)].sort((a, b) => a - b).map(value => String(value).padStart(2, '0')).join('、') || '空';
+}
+
+function numberFrequencyV2Evidence(evidence: NumberFrequencyV2Evidence[], label: string, number: number): string {
+  if (!evidence.length) return `<span class="muted">${escapeHtml(label)}：暂无证据</span>`;
+  const items = evidence.map(item => {
+    const articleId = Number(item.articleId);
+    const articleLink = Number.isSafeInteger(articleId) && articleId > 0
+      ? `<a href="/admin/articles/${articleId}">查看原文 #${articleId}</a>` : '原文未关联';
+    const scope = label === '排除转换'
+      ? `原始排除：${escapeHtml(numberFrequencyV2NumberList(item.excludedNumbers))}；补集：${escapeHtml(numberFrequencyV2NumberList(item.convertedNumbers))}`
+      : '直接正选号码集合已由统计引擎去重';
+    return `<li>${escapeHtml(item.archiveDate ?? '日期未确认')} · 第${escapeHtml(item.issueNo ?? '未确认')}期 · ${escapeHtml(item.sourceName ?? '来源未提供')} / ${escapeHtml(item.columnName ?? '栏目未提供')} · ${escapeHtml(item.title ?? '标题未提供')}<br>${escapeHtml(item.gameplay ?? '玩法未提供')} / ${escapeHtml(item.subPlay ?? '—')} / ${escapeHtml(item.direction ?? '方向未确认')} · ${escapeHtml(item.pickText ?? '当期预测未提供')}<br>${scope}；本号码 ${String(number).padStart(2, '0')} ${escapeHtml(item.reason ?? '计入本板块')}；${articleLink}</li>`;
+  }).join('');
+  return `<details class="number-frequency-v2-evidence"><summary>${escapeHtml(label)}证据（${evidence.length}篇）</summary><ul>${items}</ul></details>`;
+}
+
+function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, search: URLSearchParams, csrf: string): string {
+  const v2 = data.numberFrequencyV2;
+  const scopeValue = search.get('frequencyScope');
+  const scope: NumberFrequencyV2Scope = scopeValue === 'seventh' || scopeValue === 'all_7' ? scopeValue : 'front_six';
+  const scopeData = v2?.scopes?.[scope];
+  const requestedIssue = search.get('issueNo') ?? '';
+  const requestedDate = search.get('archiveDate') ?? '';
+  const visibleIssue = v2?.issueNo ?? (Number.isSafeInteger(Number(requestedIssue)) && Number(requestedIssue) > 0 ? Number(requestedIssue) : undefined);
+  const visibleDate = v2?.archiveDate ?? requestedDate;
+  const statusLabel = v2?.status === 'ready' ? '已生成' : v2?.status === 'empty' ? '暂无符合条件的统计资料' : '统计结果不可用（请先确认0048迁移已完成）';
+  const attributeByNumber = new Map((data.numberAttributes ?? []).map(row => [Number(row.number), row]));
+  const entryByNumber = new Map((scopeData?.entries ?? []).map(entry => [Number(entry.number), entry]));
+  const entries = Array.from({ length: 49 }, (_, index) => {
+    const number = index + 1;
+    const entry = entryByNumber.get(number);
+    const attribute = attributeByNumber.get(number);
+    const direct = numberFrequencyV2SafeCount(entry?.directPositiveCount);
+    const excluded = numberFrequencyV2SafeCount(entry?.excludeConvertedCount);
+    return {
+      number,
+      zodiac: entry?.zodiac ?? (attribute?.statuses['生肖'] === 'verified' ? attribute.values['生肖'] : '待核验'),
+      wave: entry?.wave ?? (attribute?.statuses['波色'] === 'verified' ? attribute.values['波色'] : '待核验'),
+      direct,
+      excluded,
+      total: direct + excluded,
+      directEvidence: entry?.directEvidence ?? [],
+      excludeEvidence: entry?.excludeEvidence ?? [],
+    };
+  });
+  const sorted = [...entries].sort((a, b) => b.total - a.total || a.number - b.number);
+  const rankByNumber = new Map<number, number>();
+  let previousTotal: number | undefined;
+  let previousRank = 0;
+  sorted.forEach((entry, index) => {
+    if (entry.total !== previousTotal) previousRank = index + 1;
+    rankByNumber.set(entry.number, entry.total > 0 ? previousRank : 0);
+    previousTotal = entry.total;
+  });
+  const waveClass = (wave: string): string => wave.includes('红') ? ' wave-red' : wave.includes('蓝') ? ' wave-blue' : wave.includes('绿') ? ' wave-green' : '';
+  const rows = sorted.map(entry => `<tr><td>${entry.total > 0 ? rankByNumber.get(entry.number) : '—'}</td><td><span class="number-frequency-v2-ball${waveClass(String(entry.wave))}">${String(entry.number).padStart(2, '0')}</span></td><td>${escapeHtml(entry.zodiac)}</td><td>${escapeHtml(entry.wave)}</td><td>${entry.direct}</td><td>${entry.excluded}</td><td><strong>${entry.total}</strong></td><td>${numberFrequencyV2Evidence(entry.directEvidence, '直接正选', entry.number)}${numberFrequencyV2Evidence(entry.excludeEvidence, '排除转换', entry.number)}</td></tr>`).join('');
+  const selectedScope = scopeData ?? { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] };
+  const skipped = v2?.skippedArticles ?? [];
+  const skippedRows = skipped.map(item => `<li>${escapeHtml(item.archiveDate ?? '日期未确认')} · 第${escapeHtml(item.issueNo ?? '未确认')}期 · ${escapeHtml(item.sourceName ?? '来源未提供')} / ${escapeHtml(item.columnName ?? '栏目未提供')} · ${escapeHtml(item.title ?? '标题未提供')} · ${escapeHtml(item.gameplay ?? '玩法未提供')} / ${escapeHtml(item.direction ?? '方向未确认')}：${escapeHtml(item.reason)}</li>`).join('');
+  const scopeLinks = (['front_six', 'seventh', 'all_7'] as NumberFrequencyV2Scope[]).map(value => {
+    const params = new URLSearchParams(search);
+    params.set('tab', 'frequency'); params.set('frequencyScope', value);
+    return `<a class="${value === scope ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${value === scope ? ' aria-current="page"' : ''}>${numberFrequencyV2ScopeLabel(value)}</a>`;
+  }).join('');
+  const issueText = visibleIssue ? `第${visibleIssue}期` : '未生成统计期号';
+  const dataNotice = v2?.status === 'ready'
+    ? `<p class="notice success" role="status">默认显示最近已完成统计的${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}；本页仅使用 numberFrequencyV2。</p>`
+    : '<p class="notice" role="status">当前没有可展示的 numberFrequencyV2 结果。页面不会回退读取旧版连续十期、历史补期或旧频次数据。</p>';
+  const runKey = visibleDate && visibleIssue ? `${visibleDate}:${visibleIssue}:${scope}` : '';
+  const numberFrequencyAction = (action: 'run' | 'rerun', label: string) => visibleDate && visibleIssue
+    ? `<form class="inline-form" method="post" action="/admin/article-organizer/number-frequency-v2">${csrfField(csrf)}<input type="hidden" name="action" value="${action}"><input type="hidden" name="archiveDate" value="${escapeHtml(visibleDate)}"><input type="hidden" name="issueNo" value="${escapeHtml(visibleIssue)}"><input type="hidden" name="frequencyScope" value="${scope}"><input type="hidden" name="idempotencyKey" value="${escapeHtml(runKey)}"><button type="submit">${label}</button></form>`
+    : `<button type="button" disabled title="请先选择统计日期和期号">${label}</button>`;
+  const actionNotice = search.get('numberFrequencyV2') === 'unavailable'
+    ? '<p class="notice" role="status">统计请求参数已校验，但统计结果未写入；请确认0048迁移已完成后重试。</p>'
+    : search.get('numberFrequencyV2') === 'invalid' ? '<p class="notice" role="alert">号码统计请求参数无效，未执行统计。</p>' : '';
+  const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计')}${numberFrequencyAction('rerun', '重新统计本期')}<span class="muted">${escapeHtml(statusLabel)}</span></div></section>`;
+  const summary = `<section class="panel"><h2>${numberFrequencyV2ScopeLabel(scope)} · ${issueText}</h2><p class="muted">归档文章 ${numberFrequencyV2SafeCount(selectedScope.archiveArticleCount)} 篇；参与统计 ${numberFrequencyV2SafeCount(selectedScope.participatingArticleCount)} 篇；正选 ${numberFrequencyV2SafeCount(selectedScope.directArticleCount)} 篇；排除（含不中） ${numberFrequencyV2SafeCount(selectedScope.excludedArticleCount)} 篇；未参与 ${numberFrequencyV2SafeCount(selectedScope.skippedArticleCount)} 篇。${v2?.generatedAt ? `生成时间：${escapeHtml(v2.generatedAt)}` : ''}</p>${skipped.length ? `<details><summary>查看未参与统计文章（${skipped.length}篇）</summary><ul>${skippedRows}</ul></details>` : '<p class="muted">暂无未参与统计文章。</p>'}</section>`;
+  const css = `<style>.number-frequency-v2-ball{display:inline-flex;align-items:center;justify-content:center;width:2.25rem;height:2.25rem;border:1px solid #52616b;border-radius:50%;font-weight:700}.number-frequency-v2-ball.wave-red{background:#fff1f0;border-color:#c0392b;color:#b42318}.number-frequency-v2-ball.wave-blue{background:#eef4ff;border-color:#2563eb;color:#1d4ed8}.number-frequency-v2-ball.wave-green{background:#effaf3;border-color:#15803d;color:#166534}.number-frequency-v2-evidence{min-width:18rem}.number-frequency-v2-evidence ul{margin:.4rem 0 .2rem 1rem;padding:0}.number-frequency-v2-evidence li{margin:.35rem 0}.organizer-tabs .active{background:#12675e;color:#fff}</style>`;
+  return `${css}${controls}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+}
+
+/**
+ * Compatibility renderer for direct callers that still construct the pre-v2
+ * fixture shape. The live admin route always supplies numberFrequencyV2, so
+ * this branch is not a production data source.
+ */
+function legacyFrequencyFixtureCompatibility(data: OrganizerData, search: URLSearchParams): string {
+  let body = '';
+    const checkedFrequency = data.currentFrequency as (CurrentNumberFrequency & { ruleGatePending?: boolean }) | undefined;
+    const ruleGatePending = checkedFrequency?.ruleGatePending ?? data.ruleStatisticsPending ?? false;
+    const frequencyIssue = Number(checkedFrequency?.issueNo ?? data.frequencyIssue
+      ?? (!checkedFrequency && data.frequency.length === 0 ? data.currentIssue : 0) ?? 0);
+    const currentIssue = Number(data.currentIssue ?? 0);
+    const requestedFrequencyIssue = String(data.query?.issueNo ?? '');
+    const frequencyControls = `<form method="get" action="/admin/article-organizer" class="actions">
+      <input type="hidden" name="tab" value="frequency">
+      <label>查看已整理期号 <input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(requestedFrequencyIssue)}" required></label>
+      <button type="submit">查看该期</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">当前期 / 最近整理期</a>
+    </form>`;
+    const frequencyIssueNotice = !ruleGatePending && !requestedFrequencyIssue && frequencyIssue > 0 && currentIssue > 0 && frequencyIssue !== currentIssue
+      ? `<p class="notice" role="status">当前有效期为第${currentIssue}期，但该期尚未完成文章整理；以下显示最近已完成整理的第${frequencyIssue}期号码次数，不将上一期冒充当前期。</p>`
+      : '';
+    const checkedSeries = new Map((checkedFrequency?.status === 'ok' ? checkedFrequency.series : []).map((row) => [row.seriesId, row]));
+    const readySeries = checkedFrequency
+      ? [...checkedSeries.values()].map((row) => {
+          const metadata = data.series.find((series) => Number(series.id) === row.seriesId);
+          return { ...metadata, id: row.seriesId, sourceName: metadata?.sourceName ?? `来源 ${row.sourceId}`,
+            columnName: metadata?.columnName ?? `栏目 ${row.columnId}`, title: row.seriesTitle,
+            gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction, realCount: 10 };
+        })
+      : data.series.filter((row) => Number(row.isReady ?? 0) === 1 && Number(row.realCount ?? 0) === 10
+        && Number(row.windowSpan ?? 0) === 10 && Number(row.gapCount ?? 0) === 0
+        && (row.recognitionStatus == null || row.recognitionStatus === 'recognized'));
+    const readyIds = new Set(readySeries.map((row) => Number(row.id ?? 0)));
+    type FrequencyEntry = { seriesId: number; gameplay: string; subPlay: string; direction: string; number: number; count: number };
+    const entryByKey = new Map<string, FrequencyEntry>();
+    const frequencyRows: Array<Record<string, unknown>> = checkedFrequency
+      ? checkedFrequency.status === 'ok' ? checkedFrequency.entries.map((row) => ({ ...row })) : []
+      : data.frequency;
+    const legacyPredictions = new Map(data.currentPredictions
+      .filter((row) => Number(row.issueNo) === frequencyIssue).map((row) => [Number(row.seriesId), row]));
+    for (const row of frequencyRows) {
+      if (row.issueNo != null && Number(row.issueNo) !== frequencyIssue) continue;
+      const entry = { seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) };
+      if (!readyIds.has(entry.seriesId) || !Number.isInteger(entry.number) || entry.number < 1 || entry.number > 49 || !Number.isInteger(entry.count) || entry.count <= 0) continue;
+      if (!checkedFrequency) {
+        const series = readySeries.find((item) => Number(item.id) === entry.seriesId);
+        if (!frequencyIssue || !organizerNumbers(legacyPredictions.get(entry.seriesId)?.numbersJson).includes(entry.number)
+          || (series?.gameplay != null && series.gameplay !== entry.gameplay)
+          || (series?.subPlay != null && series.subPlay !== entry.subPlay)
+          || (series?.direction != null && series.direction !== entry.direction)) continue;
+      }
+      const key = `${entry.seriesId}|${entry.gameplay}|${entry.subPlay}|${entry.direction}|${entry.number}`;
+      if (!entryByKey.has(key)) entryByKey.set(key, { ...entry, count: 1 });
+    }
+    const entries: FrequencyEntry[] = [...entryByKey.values()];
+    const numberLink = (number: number, seriesId?: number): string => {
+      const params = new URLSearchParams({ tab: 'records', number: String(number), mark: 'prediction' });
+      if (seriesId) params.set('seriesId', String(seriesId));
+      if (frequencyIssue) {
+        params.set('issueNo', String(frequencyIssue));
+        params.set('currentIssue', String(frequencyIssue));
+        params.set('completeness', 'complete');
+      }
+      const issueKey = seriesId ? checkedSeries.get(seriesId)?.issueKey : checkedFrequency?.issueKey;
+      if (issueKey) params.set('issueKey', issueKey);
+      return `<a href="/admin/article-organizer?${escapeHtml(params.toString())}" title="查看号码${number.toString().padStart(2, '0')}的整理记录">${number.toString().padStart(2, '0')}</a>`;
+    };
+    const frequencyNumbersBySeries = new Map<number, number[]>();
+    for (const entry of entries) {
+      const numbers = frequencyNumbersBySeries.get(entry.seriesId) ?? [];
+      if (!numbers.includes(entry.number)) numbers.push(entry.number);
+      frequencyNumbersBySeries.set(entry.seriesId, numbers);
+    }
+    const currentBySeries = new Map((checkedFrequency ? [...checkedSeries.values()].map((row) => ({
+      seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
+    })) : data.currentPredictions)
+      .filter((row) => !frequencyIssue || Number(row.issueNo) === frequencyIssue)
+      .map((row) => [Number(row.seriesId), row]));
+    const seriesById = new Map<number, Record<string, unknown>>(readySeries.map((row) => [Number(row.id), row]));
+    const numberEvidence = (number: number, seriesIds: Iterable<number>): string => {
+      const ids = [...seriesIds].sort((a, b) => a - b);
+      const items = ids.map((id) => {
+        const series = seriesById.get(id);
+        const current = currentBySeries.get(id);
+        const evidenceIds = checkedSeries.get(id)?.evidenceIds ?? [];
+        return `<li>${escapeHtml(series?.sourceName ?? '来源未提供')} / ${escapeHtml(series?.columnName ?? '栏目未提供')} · ${escapeHtml(series?.title ?? '标题未提供')} · ${escapeHtml(current?.pickText ?? '内容未提供')}${evidenceIds.length ? ` · 证据 ID ${evidenceIds.join('、')}` : ''} · ${numberLink(number, id)} <a href="/admin/article-organizer?tab=records&amp;seriesId=${id}">十期记录</a></li>`;
+      }).join('');
+      return `<details class="number-count"><summary>${number.toString().padStart(2, '0')}（${ids.length}个系列）</summary><ul>${items}</ul></details>`;
+    };
+    const seriesRows = readySeries.flatMap((series) => {
+      const seriesId = Number(series.id);
+      const current = currentBySeries.get(seriesId);
+      const numbers = organizerNumbers(current?.numbersJson);
+      const fallbackNumbers = frequencyNumbersBySeries.get(seriesId) ?? [];
+      const displayNumbers = numbers.length ? numbers : fallbackNumbers;
+      if (!displayNumbers.length) return [];
+      const groupedNumbers = `${frequencyIssue ? `第${frequencyIssue}期` : '已整理期'}：${displayNumbers.map((number) => numberLink(number, seriesId)).join('、')}`;
+      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&amp;seriesId=${seriesId}">查看十期记录</a></td></tr>`];
+    }).join('');
+    const aggregate = new Map<string, { gameplay: string; direction: string; subPlays: Set<string>; numbers: Map<number, number>; seriesIds: Map<number, Set<number>> }>();
+    for (const entry of entries) {
+      const key = JSON.stringify([entry.gameplay, entry.subPlay, entry.direction]);
+      const group = aggregate.get(key) ?? { gameplay: entry.gameplay, direction: entry.direction, subPlays: new Set<string>(), numbers: new Map<number, number>(), seriesIds: new Map<number, Set<number>>() };
+      if (entry.subPlay) group.subPlays.add(entry.subPlay);
+      (group.seriesIds.get(entry.number) ?? (group.seriesIds.set(entry.number, new Set<number>()), group.seriesIds.get(entry.number)!)).add(entry.seriesId);
+      group.numbers.set(entry.number, group.seriesIds.get(entry.number)?.size ?? 0);
+      aggregate.set(key, group);
+    }
+    const aggregateRows = [...aggregate.values()].sort((a, b) =>
+      `${a.gameplay}|${a.direction}`.localeCompare(`${b.gameplay}|${b.direction}`, 'zh-Hans')
+    ).map((group) => {
+      const byCount = new Map<number, number[]>();
+      for (const [number, count] of group.numbers) (byCount.get(count) ?? (byCount.set(count, []), byCount.get(count)!)).push(number);
+      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => numberEvidence(number, group.seriesIds.get(number) ?? [])).join(' ')}`).join('<br>');
+      const subPlays = [...group.subPlays].sort((a, b) => a.localeCompare(b, 'zh-Hans')).join('、') || '—';
+      return `<tr><td>${escapeHtml(group.gameplay)}</td><td>${escapeHtml(subPlays)}</td><td>${escapeHtml(group.direction)}</td><td>${groupedNumbers}</td></tr>`;
+    }).join('');
+    const allCurrentSeries = new Map<number, Set<number>>();
+    for (const entry of entries) {
+      if (!allCurrentSeries.has(entry.number)) allCurrentSeries.set(entry.number, new Set());
+      allCurrentSeries.get(entry.number)!.add(entry.seriesId);
+    }
+    const allNumberCells = Array.from({ length: 49 }, (_, index) => {
+      const number = index + 1;
+      const count = allCurrentSeries.get(number)?.size ?? 0;
+      return `<span class="number-count">${count ? numberLink(number) : number.toString().padStart(2, '0')}：${count}</span>`;
+    }).join('　');
+    const frequencyWarning = ruleGatePending ? '<p class="notice" role="status">规则待更新，暂不统计号码次数。请完成规则影响处理后查看。</p>'
+      : !frequencyIssue ? '<p class="notice" role="status">期号待确认，暂不统计号码次数。</p>'
+      : frequencyIssue > 0 && entries.length === 0
+      && (!checkedFrequency || checkedFrequency.status === 'no_data' || checkedFrequency.status === 'ok')
+      ? '<p class="notice" role="status">暂无合格系列，以下号码均为0次。</p>'
+      : !checkedFrequency && entries.length
+      ? '<p class="notice" role="status">当前仅提供整理记录，原文证据尚未核验。</p>'
+      : checkedFrequency && checkedFrequency.status !== 'ok'
+      ? '<p class="notice" role="status">当期期号未确认或存在冲突，暂不统计号码次数。</p>'
+      : checkedFrequency?.rejected.length ? `<p class="notice" role="status">有 ${checkedFrequency.rejected.length} 个系列的当期证据不匹配或不完整，已排除。</p>` : '';
+    const grid = !ruleGatePending && frequencyIssue > 0 && (!checkedFrequency || checkedFrequency.status === 'ok' || checkedFrequency.status === 'no_data')
+      ? `<h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p>` : '';
+    body = ruleGatePending ? `${frequencyWarning}<section class="panel"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2></section>`
+      : `${frequencyIssueNotice}${frequencyWarning}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>所选期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的该期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>所选期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同系列数量；展开号码可查看系列和整理记录。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的该期十期资料。</td></tr>'}</tbody></table>${grid}</section>`;
+    return frequencyControls + body;
+
+}
+
+export function articleOrganizerContent(data: OrganizerDataWithNumberFrequencyV2, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null, catchUpTargetIssue?: number): string {
   if (!search.toString() && data.query) {
     search = new URLSearchParams(Object.entries(data.query).filter(([, value]) => value != null && value !== '')
       .map(([key, value]) => [key, String(value)]));
@@ -1973,141 +2286,9 @@ export function articleOrganizerContent(data: OrganizerData, csrf: string, tab =
       <tbody>${rows || '<tr><td colspan="6">暂无符合条件的证据。</td></tr>'}</tbody></table>
       ${organizerPagination(data, search, 'evidence')}</section>`;
   } else if (tab === 'frequency') {
-    const checkedFrequency = data.currentFrequency as OrganizerProvenFrequencyRead['currentFrequency'] | undefined;
-    const ruleGatePending = checkedFrequency?.ruleGatePending ?? data.ruleStatisticsPending ?? false;
-    const frequencyIssue = Number(checkedFrequency?.issueNo ?? data.frequencyIssue
-      ?? (!checkedFrequency && data.frequency.length === 0 ? data.currentIssue : 0) ?? 0);
-    const currentIssue = Number(data.currentIssue ?? 0);
-    const requestedFrequencyIssue = String(data.query?.issueNo ?? '');
-    const frequencyControls = `<form method="get" action="/admin/article-organizer" class="actions">
-      <input type="hidden" name="tab" value="frequency">
-      <label>查看已整理期号 <input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(requestedFrequencyIssue)}" required></label>
-      <button type="submit">查看该期</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">当前期 / 最近整理期</a>
-    </form>`;
-    const frequencyIssueNotice = !ruleGatePending && !requestedFrequencyIssue && frequencyIssue > 0 && currentIssue > 0 && frequencyIssue !== currentIssue
-      ? `<p class="notice" role="status">当前有效期为第${currentIssue}期，但该期尚未完成文章整理；以下显示最近已完成整理的第${frequencyIssue}期号码次数，不将上一期冒充当前期。</p>`
-      : '';
-    const checkedSeries = new Map((checkedFrequency?.status === 'ok' ? checkedFrequency.series : []).map((row) => [row.seriesId, row]));
-    const readySeries = checkedFrequency
-      ? [...checkedSeries.values()].map((row) => {
-          const metadata = data.series.find((series) => Number(series.id) === row.seriesId);
-          return { ...metadata, id: row.seriesId, sourceName: metadata?.sourceName ?? `来源 ${row.sourceId}`,
-            columnName: metadata?.columnName ?? `栏目 ${row.columnId}`, title: row.seriesTitle,
-            gameplay: row.gameplay, subPlay: row.subPlay, direction: row.direction, realCount: 10 };
-        })
-      : data.series.filter((row) => Number(row.isReady ?? 0) === 1 && Number(row.realCount ?? 0) === 10
-        && Number(row.windowSpan ?? 0) === 10 && Number(row.gapCount ?? 0) === 0
-        && (row.recognitionStatus == null || row.recognitionStatus === 'recognized'));
-    const readyIds = new Set(readySeries.map((row) => Number(row.id ?? 0)));
-    type FrequencyEntry = { seriesId: number; gameplay: string; subPlay: string; direction: string; number: number; count: number };
-    const entryByKey = new Map<string, FrequencyEntry>();
-    const frequencyRows: Array<Record<string, unknown>> = checkedFrequency
-      ? checkedFrequency.status === 'ok' ? checkedFrequency.entries.map((row) => ({ ...row })) : []
-      : data.frequency;
-    const legacyPredictions = new Map(data.currentPredictions
-      .filter((row) => Number(row.issueNo) === frequencyIssue).map((row) => [Number(row.seriesId), row]));
-    for (const row of frequencyRows) {
-      if (row.issueNo != null && Number(row.issueNo) !== frequencyIssue) continue;
-      const entry = { seriesId: Number(row.seriesId ?? 0), gameplay: String(row.gameplay ?? ''), subPlay: String(row.subPlay ?? ''), direction: String(row.direction ?? ''), number: Number(row.number), count: Number(row.count) };
-      if (!readyIds.has(entry.seriesId) || !Number.isInteger(entry.number) || entry.number < 1 || entry.number > 49 || !Number.isInteger(entry.count) || entry.count <= 0) continue;
-      if (!checkedFrequency) {
-        const series = readySeries.find((item) => Number(item.id) === entry.seriesId);
-        if (!frequencyIssue || !organizerNumbers(legacyPredictions.get(entry.seriesId)?.numbersJson).includes(entry.number)
-          || (series?.gameplay != null && series.gameplay !== entry.gameplay)
-          || (series?.subPlay != null && series.subPlay !== entry.subPlay)
-          || (series?.direction != null && series.direction !== entry.direction)) continue;
-      }
-      const key = `${entry.seriesId}|${entry.gameplay}|${entry.subPlay}|${entry.direction}|${entry.number}`;
-      if (!entryByKey.has(key)) entryByKey.set(key, { ...entry, count: 1 });
-    }
-    const entries: FrequencyEntry[] = [...entryByKey.values()];
-    const numberLink = (number: number, seriesId?: number): string => {
-      const params = new URLSearchParams({ tab: 'records', number: String(number), mark: 'prediction' });
-      if (seriesId) params.set('seriesId', String(seriesId));
-      if (frequencyIssue) {
-        params.set('issueNo', String(frequencyIssue));
-        params.set('currentIssue', String(frequencyIssue));
-        params.set('completeness', 'complete');
-      }
-      const issueKey = seriesId ? checkedSeries.get(seriesId)?.issueKey : checkedFrequency?.issueKey;
-      if (issueKey) params.set('issueKey', issueKey);
-      return `<a href="/admin/article-organizer?${escapeHtml(params.toString())}" title="查看号码${number.toString().padStart(2, '0')}的整理记录">${number.toString().padStart(2, '0')}</a>`;
-    };
-    const frequencyNumbersBySeries = new Map<number, number[]>();
-    for (const entry of entries) {
-      const numbers = frequencyNumbersBySeries.get(entry.seriesId) ?? [];
-      if (!numbers.includes(entry.number)) numbers.push(entry.number);
-      frequencyNumbersBySeries.set(entry.seriesId, numbers);
-    }
-    const currentBySeries = new Map((checkedFrequency ? [...checkedSeries.values()].map((row) => ({
-      seriesId: row.seriesId, issueNo: row.issueNo, pickText: row.pickText, numbersJson: JSON.stringify(row.numbers),
-    })) : data.currentPredictions)
-      .filter((row) => !frequencyIssue || Number(row.issueNo) === frequencyIssue)
-      .map((row) => [Number(row.seriesId), row]));
-    const seriesById = new Map<number, Record<string, unknown>>(readySeries.map((row) => [Number(row.id), row]));
-    const numberEvidence = (number: number, seriesIds: Iterable<number>): string => {
-      const ids = [...seriesIds].sort((a, b) => a - b);
-      const items = ids.map((id) => {
-        const series = seriesById.get(id);
-        const current = currentBySeries.get(id);
-        const evidenceIds = checkedSeries.get(id)?.evidenceIds ?? [];
-        return `<li>${escapeHtml(series?.sourceName ?? '来源未提供')} / ${escapeHtml(series?.columnName ?? '栏目未提供')} · ${escapeHtml(series?.title ?? '标题未提供')} · ${escapeHtml(current?.pickText ?? '内容未提供')}${evidenceIds.length ? ` · 证据 ID ${evidenceIds.join('、')}` : ''} · ${numberLink(number, id)} <a href="/admin/article-organizer?tab=records&amp;seriesId=${id}">十期记录</a></li>`;
-      }).join('');
-      return `<details class="number-count"><summary>${number.toString().padStart(2, '0')}（${ids.length}个系列）</summary><ul>${items}</ul></details>`;
-    };
-    const seriesRows = readySeries.flatMap((series) => {
-      const seriesId = Number(series.id);
-      const current = currentBySeries.get(seriesId);
-      const numbers = organizerNumbers(current?.numbersJson);
-      const fallbackNumbers = frequencyNumbersBySeries.get(seriesId) ?? [];
-      const displayNumbers = numbers.length ? numbers : fallbackNumbers;
-      if (!displayNumbers.length) return [];
-      const groupedNumbers = `${frequencyIssue ? `第${frequencyIssue}期` : '已整理期'}：${displayNumbers.map((number) => numberLink(number, seriesId)).join('、')}`;
-      return [`<tr><td>${escapeHtml(series.sourceName)}</td><td>${escapeHtml(series.columnName)}</td><td>${escapeHtml(series.title)}</td><td>${escapeHtml(series.gameplay)} / ${escapeHtml(series.subPlay)} / ${escapeHtml(series.direction)}</td><td>${escapeHtml(String(current?.pickText ?? '—'))}<br>${groupedNumbers}</td><td>${series.realCount ?? 0}/10；<a href="/admin/article-organizer?tab=records&amp;seriesId=${seriesId}">查看十期记录</a></td></tr>`];
-    }).join('');
-    const aggregate = new Map<string, { gameplay: string; direction: string; subPlays: Set<string>; numbers: Map<number, number>; seriesIds: Map<number, Set<number>> }>();
-    for (const entry of entries) {
-      const key = JSON.stringify([entry.gameplay, entry.subPlay, entry.direction]);
-      const group = aggregate.get(key) ?? { gameplay: entry.gameplay, direction: entry.direction, subPlays: new Set<string>(), numbers: new Map<number, number>(), seriesIds: new Map<number, Set<number>>() };
-      if (entry.subPlay) group.subPlays.add(entry.subPlay);
-      (group.seriesIds.get(entry.number) ?? (group.seriesIds.set(entry.number, new Set<number>()), group.seriesIds.get(entry.number)!)).add(entry.seriesId);
-      group.numbers.set(entry.number, group.seriesIds.get(entry.number)?.size ?? 0);
-      aggregate.set(key, group);
-    }
-    const aggregateRows = [...aggregate.values()].sort((a, b) =>
-      `${a.gameplay}|${a.direction}`.localeCompare(`${b.gameplay}|${b.direction}`, 'zh-Hans')
-    ).map((group) => {
-      const byCount = new Map<number, number[]>();
-      for (const [number, count] of group.numbers) (byCount.get(count) ?? (byCount.set(count, []), byCount.get(count)!)).push(number);
-      const groupedNumbers = [...byCount.entries()].sort((a, b) => b[0] - a[0]).map(([count, numbers]) => `${count}次：${numbers.sort((a, b) => a - b).map((number) => numberEvidence(number, group.seriesIds.get(number) ?? [])).join(' ')}`).join('<br>');
-      const subPlays = [...group.subPlays].sort((a, b) => a.localeCompare(b, 'zh-Hans')).join('、') || '—';
-      return `<tr><td>${escapeHtml(group.gameplay)}</td><td>${escapeHtml(subPlays)}</td><td>${escapeHtml(group.direction)}</td><td>${groupedNumbers}</td></tr>`;
-    }).join('');
-    const allCurrentSeries = new Map<number, Set<number>>();
-    for (const entry of entries) {
-      if (!allCurrentSeries.has(entry.number)) allCurrentSeries.set(entry.number, new Set());
-      allCurrentSeries.get(entry.number)!.add(entry.seriesId);
-    }
-    const allNumberCells = Array.from({ length: 49 }, (_, index) => {
-      const number = index + 1;
-      const count = allCurrentSeries.get(number)?.size ?? 0;
-      return `<span class="number-count">${count ? numberLink(number) : number.toString().padStart(2, '0')}：${count}</span>`;
-    }).join('　');
-    const frequencyWarning = ruleGatePending ? '<p class="notice" role="status">规则待更新，暂不统计号码次数。请完成规则影响处理后查看。</p>'
-      : !frequencyIssue ? '<p class="notice" role="status">期号待确认，暂不统计号码次数。</p>'
-      : frequencyIssue > 0 && entries.length === 0
-      && (!checkedFrequency || checkedFrequency.status === 'no_data' || checkedFrequency.status === 'ok')
-      ? '<p class="notice" role="status">暂无合格系列，以下号码均为0次。</p>'
-      : !checkedFrequency && entries.length
-      ? '<p class="notice" role="status">当前仅提供整理记录，原文证据尚未核验。</p>'
-      : checkedFrequency && checkedFrequency.status !== 'ok'
-      ? '<p class="notice" role="status">当期期号未确认或存在冲突，暂不统计号码次数。</p>'
-      : checkedFrequency?.rejected.length ? `<p class="notice" role="status">有 ${checkedFrequency.rejected.length} 个系列的当期证据不匹配或不完整，已排除。</p>` : '';
-    const grid = !ruleGatePending && frequencyIssue > 0 && (!checkedFrequency || checkedFrequency.status === 'ok' || checkedFrequency.status === 'no_data')
-      ? `<h3>01–49完整次数表</h3><p class="number-count-grid">${allNumberCells}</p>` : '';
-    body = ruleGatePending ? `${frequencyWarning}<section class="panel"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2></section>`
-      : `${frequencyIssueNotice}${frequencyWarning}<section class="panel table-wrap"><h2>号码次数（第${frequencyIssue || '未确认'}期）</h2><p class="muted">仅统计该整理期、实际完整十期且已启用的系列；同一系列/玩法/号码只贡献1次。历史预测、开奖数字、漏期和采集失败不会进入本表。</p><table><thead><tr><th>来源</th><th>栏目</th><th>标题归集</th><th>玩法 / 方向</th><th>所选期内容 / 号码集合</th><th>历史完整度 / 依据</th></tr></thead><tbody>${seriesRows || '<tr><td colspan="6">暂无满足条件的该期十期资料。</td></tr>'}</tbody></table></section><section class="panel table-wrap"><h2>所选期玩法号码汇总</h2><p class="muted">按玩法、细分说明和方向独立汇总，次数等于贡献的不同系列数量；展开号码可查看系列和整理记录。</p><table><thead><tr><th>玩法</th><th>涉及内容</th><th>方向</th><th>号码次数分组</th></tr></thead><tbody>${aggregateRows || '<tr><td colspan="4">暂无可汇总的该期十期资料。</td></tr>'}</tbody></table>${grid}</section>`;
-    body = frequencyControls + body;
+    body = data.numberFrequencyV2
+      ? numberFrequencyV2Content(data, search, csrf)
+      : legacyFrequencyFixtureCompatibility(data, search);
   } else {
     const query = data.query?.q ?? '';
     const selectionHeader = tab === 'titles' ? '<th>选择</th>' : '';

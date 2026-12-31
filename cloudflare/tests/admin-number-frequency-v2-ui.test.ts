@@ -1,0 +1,66 @@
+import { describe, expect, it } from 'vitest';
+import { articleOrganizerContent, type OrganizerDataWithNumberFrequencyV2 } from '../src/admin-view';
+
+function base(): OrganizerDataWithNumberFrequencyV2 {
+  return {
+    currentIssue: 365, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
+    automaticEnabled: false,
+    scopeStats: { rawMaterials: 0, validTextMaterials: 0, excludedImageMaterials: 0, excludedCommentMaterials: 0,
+      recognizedGameplayCount: 0, seriesCount: 0, readySeriesCount: 0, insufficientSeriesCount: 0, pendingRecognitionSeriesCount: 0 },
+  };
+}
+
+describe('numberFrequencyV2 admin page', () => {
+  it('renders three independent scopes, 49 ranked rows and traceable direct/exclude evidence', () => {
+    const data = base();
+    data.numberAttributes = [{
+      number: 1, values: { 生肖: '鼠', 波色: '红波' }, statuses: { 生肖: 'verified', 波色: 'verified' },
+    } as never];
+    data.numberFrequencyV2 = {
+      status: 'ready', issueNo: 364, archiveDate: '2026-12-30', ruleYear: 2026, generatedAt: '2026-12-30T12:00:00Z',
+      skippedArticles: [{ articleId: 8, archiveDate: '2026-12-30', issueNo: 364, title: '方向不明', reason: '方向待核，未参与统计' }],
+      scopes: {
+        front_six: {
+          archiveArticleCount: 287, participatingArticleCount: 2, directArticleCount: 1, excludedArticleCount: 1, skippedArticleCount: 1,
+          entries: [{ number: 1, zodiac: '鼠', wave: '红波', directPositiveCount: 1, excludeConvertedCount: 1, totalCount: 2,
+            directEvidence: [{ articleId: 7, archiveDate: '2026-12-30', issueNo: 364, sourceName: '来源甲', columnName: '栏目甲', title: '正选资料', gameplay: '号码', direction: '正选', pickText: '01' }],
+            excludeEvidence: [{ articleId: 9, archiveDate: '2026-12-30', issueNo: 364, sourceName: '来源乙', columnName: '栏目乙', title: '排除资料', gameplay: '不中', direction: '排除', pickText: '排除01', excludedNumbers: [1], convertedNumbers: [2, 3], reason: '排除集合取补集' }] }],
+        },
+        seventh: { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] },
+        all_7: { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] },
+      },
+    };
+    data.currentFrequency = { status: 'ok', issueNo: 111, series: [], entries: [], groups: [], totals: [], rejected: [] };
+
+    const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&frequencyScope=front_six'));
+    expect(html).toContain('6个正码');
+    expect(html).toContain('1个特码');
+    expect(html).toContain('6个正码＋1个特码');
+    expect(html).toContain('value="2026-12-30"');
+    expect(html).toContain('value="364"');
+    expect(html).toContain('立即统计');
+    expect(html).toContain('重新统计本期');
+    expect(html).toContain('action="/admin/article-organizer/number-frequency-v2"');
+    expect(html).toContain('name="frequencyScope" value="front_six"');
+    expect(html).toContain('name="idempotencyKey" value="2026-12-30:364:front_six"');
+    expect(html).not.toContain('立即统计</button><button type="button" disabled');
+    expect(html).toContain('方向不明');
+    expect(html).toContain('排除转换证据');
+    expect(html).toContain('原始排除：01；补集：02、03');
+    expect(html).toContain('/admin/articles/9');
+    expect(html).toContain('鼠');
+    expect(html).toContain('红波');
+    expect(html).not.toContain('第111期');
+    expect((html.match(/class="number-frequency-v2-ball/g) ?? []).length).toBe(49);
+  });
+
+  it('does not fall back to the legacy model when the v2 field is absent', () => {
+    const data = base();
+    data.numberFrequencyV2 = { status: 'unavailable', scopes: {} };
+    const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
+    expect(html).toContain('numberFrequencyV2');
+    expect(html).toContain('页面不会回退读取旧版连续十期、历史补期或旧频次数据');
+    expect(html).toContain('未生成统计期号');
+    expect(html).toContain('请先选择统计日期和期号');
+  });
+});

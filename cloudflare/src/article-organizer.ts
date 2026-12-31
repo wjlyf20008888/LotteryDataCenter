@@ -276,6 +276,30 @@ function clean(value: string): string {
     .replace(/\s+/g, '');
 }
 
+/** Internal archive states are metadata, never source evidence. */
+function isInternalOrganizerStateText(value: string): boolean {
+  const normalized = clean(value).replace(/[：:]/gu, '');
+  return /^(?:待识别|待核|待核验|未识别|pending_review|unverified|unknown|conflict)$/iu.test(normalized);
+}
+
+/**
+ * Arithmetic attributes are stored as canonical values (for example `7`),
+ * while source text commonly pads them (`07合`).  Keep the source token for
+ * display, but compare the numeric part in its canonical form.
+ */
+function normalizeNumericAttributeToken(token: string, suffix: '头' | '尾' | '合'): string | undefined {
+  const match = clean(token).match(new RegExp(`^0*(\\d{1,2})${suffix}$`, 'u'));
+  if (!match) return undefined;
+  const number = Number(match[1]);
+  return Number.isSafeInteger(number) ? String(number) : undefined;
+}
+
+function normalizeFixedAttributeValue(value: string | undefined): string {
+  if (value === undefined) return '';
+  const trimmed = clean(value);
+  return /^0*\d+$/u.test(trimmed) ? String(Number(trimmed)) : trimmed;
+}
+
 function flat(value: string): string {
   return clean(value).replace(/[\p{P}\p{S}㊣]/gu, '');
 }
@@ -401,7 +425,10 @@ function getIssueBlocks(article: OrganizerArticle): BodyBlock[] {
   const lines = article.bodyText.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
   for (const line of lines) {
     if (/^(上一篇|下一篇|上篇|下篇)\s*[：:]/u.test(line)) break;
-    if (line === article.title.trim()) continue;
+    // A duplicated page title is navigation metadata, not a second evidence
+    // block.  Compare normalized text too because sources often vary only in
+    // full-width punctuation or spacing between the title and body copy.
+    if (line === article.title.trim() || clean(line) === clean(article.title)) continue;
     const match = line.match(/^(?:(20\d{2})\s*年)?(?:第\s*)?(\d{1,4})\s*期/u);
     if (match) {
       const parsedIssue = Number(match[2]);
@@ -423,7 +450,7 @@ function predictionLabelLikely(label: string): boolean {
 
 function pairedBodyEvidence(label: string, pick: string) {
   // An uncertain component cannot establish a set of independent series.
-  if (/[?？]/u.test(pick)) return [];
+  if (/[?？]/u.test(pick) || isInternalOrganizerStateText(label) || isInternalOrganizerStateText(pick)) return [];
   const localLabel = label.replace(/^(?:(?:20\d{2})\s*年)?(?:第\s*)?\d{1,4}\s*期[：:\s]*/u, '').trim();
   return recognizeOrganizerRuleEvidence(localLabel, pick);
 }
@@ -451,6 +478,7 @@ function extractPredictions(block: BodyBlock | undefined): PredictionCandidate[]
     const bracket = line.match(/【([^【】]+)】\s*[=＝]*\s*[开開](.*)$/u);
     if (bracket) {
       const label = line.slice(0, bracket.index ?? 0).trim();
+      if (isInternalOrganizerStateText(label) || isInternalOrganizerStateText(bracket[1])) continue;
       if (paired(label, bracket[1].trim(), /[?？]/u.test(bracket[2]) ? 'unverified' : 'observed')) continue;
       const labels = label.split(/[\/／|｜]/u).filter(predictionLabelLikely);
       const ambiguous = labels.length > 1 || /[；;]/u.test(bracket[1]) || /【[^【】]+】/u.test(bracket[2]);
@@ -462,7 +490,8 @@ function extractPredictions(block: BodyBlock | undefined): PredictionCandidate[]
     const colon = line.match(/^(.{1,100}?)[：:]\s*(.{1,100})$/u);
     if (!colon || !predictionLabelLikely(colon[1])) continue;
     const pickText = colon[2].replace(/\s*(?:开|開|准|命中|预测|預測)\s*[?？0-9，,、-]*.*$/u, '').trim();
-    if (!pickText || /^(?:说明|說明|解释|解釋|拼音|出处|出處|示例|示範)/u.test(colon[1])) continue;
+    if (!pickText || isInternalOrganizerStateText(colon[1]) || isInternalOrganizerStateText(pickText)
+      || /^(?:说明|說明|解释|解釋|拼音|出处|出處|示例|示範)/u.test(colon[1])) continue;
     if (paired(colon[1], pickText, /[?？]|(?:开|開)\s*$/.test(colon[2]) ? 'unverified' : 'observed')) continue;
     const ambiguous = colon[1].split(/[\/／|｜]/u).filter(predictionLabelLikely).length > 1 || /[；;]/u.test(pickText);
     output.push({ ...block, pickText: ambiguous ? '' : pickText, label: colon[1],
@@ -574,33 +603,36 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     gameplay = '波色'; subPlay = tokens.join('/');
     const selected = tokens.flatMap((token) => numbersForVerifiedAttribute(numberAttributes, '波色', token) ?? []);
     if (!selected.length) reason = '波色规则未核验'; else numbers = [...new Set(selected)].sort((a, b) => a - b);
-  } else if (tokens.length > 0 && tokens.every((token) => /^\d头$/u.test(token))) {
+  } else if (tokens.length > 0 && tokens.every((token) => normalizeNumericAttributeToken(token, '头') !== undefined)) {
     gameplay = '头数'; subPlay = tokens.join('/');
-    const heads = new Set(tokens.map((token) => Number(token.slice(0, -1))));
-    numbers = NUMBERS.filter((number) => heads.has(Number(resolveFixedAttribute('头数', number))));
+    const heads = new Set(tokens.map((token) => normalizeNumericAttributeToken(token, '头')));
+    numbers = NUMBERS.filter((number) => heads.has(normalizeFixedAttributeValue(resolveFixedAttribute('头数', number))));
   } else if (tokens.length > 0 && /头数|头/u.test(text)
     && tokens.every((token) => /^0?[0-4]$/u.test(token))) {
     // Keep a unit-bearing label authoritative when the source omits "头"
     // from each value (e.g. "头数：3、4").
     gameplay = '头数'; subPlay = '头数';
-    const heads = new Set(tokens.map(Number));
-    numbers = NUMBERS.filter((number) => heads.has(Number(resolveFixedAttribute('头数', number))));
+    const heads = new Set(tokens.map((token) => String(Number(token))));
+    numbers = NUMBERS.filter((number) => heads.has(normalizeFixedAttributeValue(resolveFixedAttribute('头数', number))));
   } else if (tokens.length > 0 && /尾数|特尾|平尾|尾/u.test(text)
-    && tokens.every((token) => /^0?[0-9]$/u.test(token))) {
+    && tokens.every((token) => /^0?\d$/u.test(token))) {
     // Likewise, "尾数：3、8" means the two tail attributes, not exact
     // numbers 03 and 08.  The shared resolver will still require the
     // complete enabled fixed-rule table before materializing the result.
     gameplay = '尾数'; subPlay = '尾数';
-    const tails = new Set(tokens.map(Number));
-    numbers = NUMBERS.filter((number) => tails.has(Number(resolveFixedAttribute('尾数', number))));
+    const tails = new Set(tokens.map((token) => String(Number(token))));
+    numbers = NUMBERS.filter((number) => tails.has(normalizeFixedAttributeValue(resolveFixedAttribute('尾数', number))));
   } else if (tokens.length > 0 && tokens.every((token) => /^\d{1,2}(?:至|-|~|—)\d{1,2}段$/u.test(token) || /^\d段$/u.test(token))) {
     gameplay = '号码段'; subPlay = tokens.join('/'); reason = '号码段映射规则未核验';
   } else if (tokens.length > 0 && tokens.every((token) => /^[金木水火土]$/u.test(token))) {
     gameplay = '五行'; subPlay = tokens.join('/'); reason = '年度五行映射规则未核验';
-  } else if (/^\d+合$/u.test(value)) {
-    gameplay = '合数'; subPlay = value;
-    const target = value.slice(0, -1);
-    numbers = NUMBERS.filter((number) => resolveFixedAttribute('合数', number) === target);
+  } else if (tokens.length > 0 && tokens.every((token) => normalizeNumericAttributeToken(token, '合') !== undefined)) {
+    gameplay = '合数';
+    // Keep `07合`/`01合` in subPlay for the source-facing display while
+    // matching against the canonical arithmetic value (`7`/`1`).
+    subPlay = tokens.join('/');
+    const targets = new Set(tokens.map((token) => normalizeNumericAttributeToken(token, '合')));
+    numbers = NUMBERS.filter((number) => targets.has(normalizeFixedAttributeValue(resolveFixedAttribute('合数', number))));
   } else if (/^合[单双]$/u.test(value)) {
     gameplay = '合数单双'; subPlay = value;
     numbers = NUMBERS.filter((number) => resolveFixedAttribute('合数单双', number) === value.slice(1));
@@ -613,7 +645,9 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     const match = value.match(/^(\d+)(头|尾)(单|双)$/u);
     if (match) {
       const attribute = match[2] === '头' ? '头数' : '尾数';
-      numbers = NUMBERS.filter((number) => resolveFixedAttribute(attribute, number) === match[1] && resolveFixedAttribute('单双', number) === match[3]);
+      const target = String(Number(match[1]));
+      numbers = NUMBERS.filter((number) => normalizeFixedAttributeValue(resolveFixedAttribute(attribute, number)) === target
+        && resolveFixedAttribute('单双', number) === match[3]);
     }
   } else if (/^\d+$/.test(value)) {
     numbers = digitNumbers;
@@ -953,7 +987,10 @@ export function organizeArticleRecords(articles: ReadonlyArray<OrganizerArticle>
     }
     const predictions: PredictionCandidate[] = parsed.length || article.issueNo !== currentIssue
       ? parsed
-      : [{ ...articleIssueIdentity(article, currentIssue), pickText: '', label: article.title, mark: 'unverified' }];
+      // Do not leak the article title as a prediction/source label.  The title
+      // may still be used as an auxiliary gameplay hint by the classifier when
+      // a real body label is present, but it is never evidence by itself.
+      : [{ ...articleIssueIdentity(article, currentIssue), pickText: '', label: '', mark: 'unverified' }];
     for (const prediction of predictions) {
       const identity = articleIssueIdentity(article, prediction.issueNo, prediction.issueKey, prediction.issueYear);
       const year = identity.issueYear;

@@ -55,13 +55,24 @@ function safeString(value: unknown): string { return value == null ? '' : String
  * 平码 remain available to the shared verification policy.
  */
 export function extractTenPlusPredictionParts(text: string): { label: string; pickText: string } {
-  const line = text.split(/[\n；;]/u).map((item) => item.trim()).find(Boolean) ?? text.trim();
+  const lines = text.split(/[\n；;]/u).map((item) => item.trim()).filter(Boolean);
+  const line = lines
+    .map((value, index) => ({ value, index }))
+    .sort((left, right) => predictionLineScore(right.value, right.index) - predictionLineScore(left.value, left.index))[0]?.value ?? text.trim();
   const colon = Math.max(line.lastIndexOf(':'), line.lastIndexOf('：'));
   const label = (colon >= 0 ? line.slice(0, colon) : '').trim();
   const rawPick = (colon >= 0 ? line.slice(colon + 1) : line).trim();
   const bracket = rawPick.match(/[【\[]([^】\]]+)[】\]]/u);
   if (bracket?.[1]?.trim()) return { label, pickText: bracket[1].trim() };
   return { label, pickText: rawPick.replace(/\s+(?:开|開|准|準|不准|不準|命中)(?:\s|$).*/u, '').trim() };
+}
+
+function predictionLineScore(value: string, index: number): number {
+  let score = -index;
+  if (/[开開]\s*(?:\?{1,2}|？{1,2}|准|準|命中|不准|不準)/u.test(value)) score += 10000;
+  if (/[：:]\s*[【\[][^】\]]+[】\]]/u.test(value)) score += 2000;
+  if (/[合数合數肖尾码碼波单双單雙大小头頭家禽野兽野獸五行杀殺禁绝絶不出不中]/u.test(value)) score += 500;
+  return score;
 }
 
 function parseJson<T>(value: unknown, fallback: T): T {
@@ -107,7 +118,38 @@ function archiveRecordText(row: ArchiveRow): string {
   if (bodyCurrent) return bodyCurrent;
   const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
   const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === row.currentIssueNo);
-  return row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
+  const archived = row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
+  return isInternalArchiveText(archived) ? '' : archived;
+}
+
+function isInternalArchiveText(value: string): boolean {
+  const text = value.trim();
+  return /^(?:待识别|待核|待核验|未知玩法)(?:\s*[：:，,、]|$)/u.test(text);
+}
+
+function usableVerificationEvidence(value: string): boolean {
+  const text = value.trim();
+  return Boolean(text) && !isInternalArchiveText(text);
+}
+
+function joinVerificationEvidence(values: readonly string[]): string {
+  return values.map(value => value.trim()).filter(usableVerificationEvidence).join(' / ');
+}
+
+function currentPredictionTextForPersistence(row: ArchiveRow, bodyCurrent: string): string {
+  if (bodyCurrent.trim()) return extractPredictionSourceLine(bodyCurrent);
+  const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
+  const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === row.currentIssueNo);
+  const archived = row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
+  return isInternalArchiveText(archived) ? '' : archived;
+}
+
+function extractPredictionSourceLine(value: string): string {
+  const lines = value.split(/[\n；;]/u).map((item) => item.trim()).filter(Boolean);
+  if (!lines.length) return '';
+  return lines
+    .map((text, index) => ({ text, index }))
+    .sort((left, right) => predictionLineScore(right.text, right.index) - predictionLineScore(left.text, left.index))[0]?.text ?? '';
 }
 
 function stripArchivedGameplayPrefix(value: string, gameplay: string, subPlay: string): string {
@@ -203,6 +245,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       let status: string;
       let timing: 'pre_draw' | 'post_draw' | 'unknown' = 'unknown';
       let reason = '';
+      const bodyCurrent = articleCurrentPrediction(row);
       const archived = archivePrediction(row);
       let gameplay = row.gameplay;
       let subPlay = row.subPlay;
@@ -212,9 +255,9 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       // the article title carries the actual scope (“平特一尾/平特一肖”).
       // Keep both as auditable evidence; using only the compact label made
       // otherwise parseable current predictions fail with missing_scope.
-      let classificationLabel = archived.label || row.sourceLabel || row.subPlay || row.gameplay;
-      let ruleSourceLabel = [classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]
-        .map(value => value.trim()).filter(Boolean).join(' / ');
+      let classificationLabel = [archived.label, row.sourceLabel, row.subPlay, row.gameplay]
+        .find(usableVerificationEvidence) ?? '';
+      let ruleSourceLabel = joinVerificationEvidence([classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]);
       let classificationReason = '';
       const attributes = row.drawYear === context.activeYear || row.drawYear == null ? context.attributes : [];
       let classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
@@ -226,9 +269,9 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
           const bodyLabel = bodyExtracted.label || classificationLabel;
           const bodyPickText = stripArchivedGameplayPrefix(bodyExtracted.pickText || bodyPrediction, row.gameplay, row.subPlay);
           pickText = bodyPickText;
-          classificationLabel = [bodyLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]
-            .map(value => value.trim()).filter(Boolean).join(' / ');
-          ruleSourceLabel = classificationLabel;
+          classificationLabel = [bodyLabel, row.sourceLabel, row.subPlay, row.gameplay]
+            .find(usableVerificationEvidence) ?? '';
+          ruleSourceLabel = joinVerificationEvidence([classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]);
           classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
           predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
         }
@@ -256,6 +299,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         reason = result.verificationReason;
       }
       const encoded = encodeTenPlusVerificationStatus({ status, timing, reason, sourceVerified: row.sourceVerified });
+      const currentPredictionText = currentPredictionTextForPersistence(row, bodyCurrent);
       const bucket = parseTenPlusVerificationStatus(encoded);
       // Each persisted row contributes to one bucket only. Provisional is an
       // evidence-quality annotation on the same objective comparison.
@@ -263,8 +307,16 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       else if (bucket.bucket === 'formal_miss' || bucket.bucket === 'provisional_miss') { summary.checked++; summary.misses++; }
       if (bucket.provisional) summary.provisional++;
       if (bucket.pending || bucket.bucket === 'unknown') summary.pending++;
-      if (encoded === row.oldStatus) { summary.unchanged++; continue; }
-      writes.push(db.prepare(`UPDATE article_organizer_ten_plus_archive SET verification_status=?,updated_at=? WHERE id=? AND verification_status IS ?`).bind(encoded, now, row.id, row.oldStatus));
+      const classificationChanged = gameplay !== row.gameplay || subPlay !== row.subPlay || direction !== row.direction;
+      const predictionChanged = currentPredictionText !== row.currentPredictionText;
+      const verificationChanged = encoded !== row.oldStatus;
+      if (!classificationChanged && !predictionChanged && !verificationChanged) { summary.unchanged++; continue; }
+      writes.push(db.prepare(`UPDATE article_organizer_ten_plus_archive
+        SET gameplay=?,sub_play=?,direction=?,current_prediction_text=?,verification_status=?,updated_at=?
+        WHERE id=? AND gameplay IS ? AND sub_play IS ? AND direction IS ?
+          AND current_prediction_text IS ? AND verification_status IS ?`)
+        .bind(gameplay, subPlay, direction, currentPredictionText, encoded, now, row.id,
+          row.gameplay, row.subPlay, row.direction, row.currentPredictionText, row.oldStatus));
       summary.updated++;
     }
     for (let offset = 0; offset < writes.length; offset += 40) {
