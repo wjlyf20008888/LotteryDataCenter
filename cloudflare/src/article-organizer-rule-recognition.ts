@@ -242,8 +242,12 @@ function predictionValuesMatchGameplay(gameplay: string, pickText: string): bool
       return !!match && Number(match[1]) >= 1 && Number(match[1]) <= 13;
     });
     case '合数单双': return values.every((value) => /^(?:合(?:数)?)?[单双]$/u.test(value));
-    case '头数': return values.every((value) => /^(?:[0-4](?:头)?(?:[单双])?)$/u.test(value));
-    case '尾数': return values.every((value) => /^(?:[0-9](?:尾)?(?:[单双])?)$/u.test(value));
+    // Sources commonly write "头数：3、4" / "尾数：3、8" without
+    // repeating the unit after every value.  The label already owns the
+    // attribute semantics, so accept the bare digit here; conversion still
+    // goes through the verified fixed-attribute table below.
+    case '头数': return values.every((value) => /^(?:0?[0-4](?:头)?(?:[单双])?)$/u.test(value));
+    case '尾数': return values.every((value) => /^(?:0?[0-9](?:尾)?(?:[单双])?)$/u.test(value));
     case '号码': return parseNumberValues(values).length === values.length;
     case '波色': return values.every((value) => /^[红蓝绿]波?$/u.test(value));
     case '半波': return values.every((value) => /^[红蓝绿]波?[单双]$/u.test(value));
@@ -479,7 +483,7 @@ function resolveFixedValues(category: string, values: readonly string[]): number
       continue;
     }
     const unit = category === '头数' ? '头' : '尾';
-    const match = value.match(new RegExp(`^(\\d)(?:${unit})?([单双])?$`, 'u'));
+    const match = value.match(new RegExp(`^0?(\\d)(?:${unit})?([单双])?$`, 'u'));
     if (!match || Number(match[1]) > (category === '头数' ? 4 : 9)) return [];
     predicates.push((number) => resolveFixedAttribute(category, number) === match[1]
       && (!match[2] || resolveFixedAttribute('单双', number) === match[2]));

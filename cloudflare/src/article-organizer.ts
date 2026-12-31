@@ -512,18 +512,22 @@ function unverifiedFixedRule(gameplay: string, pick: string, rows: readonly Numb
 export function classifyOrganizerPrediction(pickText: string, label: string, title: string, rules: ReadonlyArray<OrganizerRule> = [], numberAttributes: readonly NumberAttributeRow[] = []): ClassifiedPrediction {
   // The segment label owns its direction and gameplay. A composite article
   // title must never turn a positive segment into an exclusion.
-  const localLabel = predictionLabelLikely(label) || /正选|推荐|不中/u.test(label);
+  // Apply only enabled + verified aliases before this gate.  A source-defined
+  // label may be opaque to the built-in keyword detector; filtering it first
+  // would make the configured alias rule unreachable.
+  const verifiedAliasRules = rules.filter((item: OrganizerRule) => item.ruleType === 'gameplay_alias' && isVerifiedRule(item));
+  const applyVerifiedAliases = (value: string): string => verifiedAliasRules.reduce((current, rule) => {
+    if (!rule.pattern) return current;
+    try { return current.replace(new RegExp(rule.pattern, 'giu'), rule.replacement); }
+    catch { return current; }
+  }, value);
+  const effectiveLabel = applyVerifiedAliases(label);
+  const localLabel = predictionLabelLikely(effectiveLabel) || /正选|推荐|不中/u.test(effectiveLabel);
   const fallbackTitle = /[\/／|｜]/u.test(title) ? '' : title;
-  const sourceText = flat(localLabel ? label : fallbackTitle);
-  let text = sourceText;
-  let sharedLabel = clean(localLabel ? label : fallbackTitle);
-  for (const rule of rules.filter((item: OrganizerRule) => item.ruleType === 'gameplay_alias' && isVerifiedRule(item))) {
-    if (!rule.pattern) continue;
-    try {
-      text = text.replace(new RegExp(rule.pattern, 'giu'), rule.replacement);
-      sharedLabel = sharedLabel.replace(new RegExp(rule.pattern, 'giu'), rule.replacement);
-    } catch { /* keep invalid rule pending */ }
-  }
+  const effectiveTitle = applyVerifiedAliases(fallbackTitle);
+  const sourceText = flat(localLabel ? effectiveLabel : effectiveTitle);
+  const text = sourceText;
+  const sharedLabel = clean(localLabel ? effectiveLabel : effectiveTitle);
   const rawValue = clean(pickText);
   const tokens = rawValue.split(/[，,、/+\/]+/).map((item) => item.trim()).filter(Boolean);
   const value = rawValue.replace(/[，,、.·\-\/+]/g, '');
@@ -564,6 +568,21 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     gameplay = '头数'; subPlay = tokens.join('/');
     const heads = new Set(tokens.map((token) => Number(token.slice(0, -1))));
     numbers = NUMBERS.filter((number) => heads.has(Number(resolveFixedAttribute('头数', number))));
+  } else if (tokens.length > 0 && /头数|头/u.test(text)
+    && tokens.every((token) => /^0?[0-4]$/u.test(token))) {
+    // Keep a unit-bearing label authoritative when the source omits "头"
+    // from each value (e.g. "头数：3、4").
+    gameplay = '头数'; subPlay = '头数';
+    const heads = new Set(tokens.map(Number));
+    numbers = NUMBERS.filter((number) => heads.has(Number(resolveFixedAttribute('头数', number))));
+  } else if (tokens.length > 0 && /尾数|特尾|平尾|尾/u.test(text)
+    && tokens.every((token) => /^0?[0-9]$/u.test(token))) {
+    // Likewise, "尾数：3、8" means the two tail attributes, not exact
+    // numbers 03 and 08.  The shared resolver will still require the
+    // complete enabled fixed-rule table before materializing the result.
+    gameplay = '尾数'; subPlay = '尾数';
+    const tails = new Set(tokens.map(Number));
+    numbers = NUMBERS.filter((number) => tails.has(Number(resolveFixedAttribute('尾数', number))));
   } else if (tokens.length > 0 && tokens.every((token) => /^\d{1,2}(?:至|-|~|—)\d{1,2}段$/u.test(token) || /^\d段$/u.test(token))) {
     gameplay = '号码段'; subPlay = tokens.join('/'); reason = '号码段映射规则未核验';
   } else if (tokens.length > 0 && tokens.every((token) => /^[金木水火土]$/u.test(token))) {
@@ -667,7 +686,7 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
 
   // These mappings need a complete, scoped table. Never let the legacy
   // classifier's partial or hard-coded interpretation override a pending rule.
-  const labelShape = recognizeOrganizerRuleShape(label, rawValue);
+  const labelShape = recognizeOrganizerRuleShape(effectiveLabel, rawValue);
   const scopedCategories = ['五行', '前后肖', '号码段', '生肖号码组合'];
   const scopedGameplay = scopedCategories.includes(labelShape.gameplay) ? labelShape.gameplay
     : scopedCategories.includes(legacyClassification.gameplay) ? legacyClassification.gameplay : undefined;
@@ -677,7 +696,7 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
       numbers: [], reason: '其他已识别玩法，号码转换待确认' };
   }
   if (scopedGameplay) {
-    const group = rawValue.match(/^(前肖|后肖)/u)?.[1] ?? label.match(/前肖|后肖/u)?.[0];
+    const group = rawValue.match(/^(前肖|后肖)/u)?.[1] ?? effectiveLabel.match(/前肖|后肖/u)?.[0];
     const value = scopedGameplay === '前后肖' && group
       ? rawValue.replace(/^(?:前肖|后肖)[+，,、/\s]*/u, '') || group : rawValue;
     const shape = recognizeOrganizerRuleShape(scopedGameplay === '前后肖' ? group ?? '前后肖' : scopedGameplay, value);
