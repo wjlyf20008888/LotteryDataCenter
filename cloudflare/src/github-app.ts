@@ -382,6 +382,7 @@ async function requestInstallationToken(config: GitHubAppConfig, fetchImpl: type
       method: 'POST',
       headers: { authorization: `Bearer ${jwt}`, accept: 'application/vnd.github+json', 'content-type': 'application/json', 'user-agent': githubUserAgent },
       body: JSON.stringify({ repositories: [config.repo] }),
+      signal: AbortSignal.timeout(15_000),
     });
   } catch (error) {
     throw networkError('create_installation_token', 'installation_token', error, startedAt);

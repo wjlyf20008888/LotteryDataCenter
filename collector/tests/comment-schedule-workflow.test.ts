@@ -1,11 +1,26 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { access, readFile } from 'node:fs/promises';
 import test from 'node:test';
 
-const workflowPath = new URL('../../.github/workflows/collector-comments-preview.yml', import.meta.url);
+const workflowCandidates = [
+  new URL('../../.github/workflows/collector-comments-preview.yml', import.meta.url),
+  new URL('../../../.github/workflows/collector-comments-preview.yml', import.meta.url),
+];
+
+async function resolveWorkflowPath(): Promise<URL> {
+  const existing: URL[] = [];
+  for (const candidate of workflowCandidates) {
+    try {
+      await access(candidate);
+      existing.push(candidate);
+    } catch { /* The source and built layouts have different relative roots. */ }
+  }
+  if (existing.length !== 1) throw new Error(`Expected exactly one workflow path, found ${existing.length}`);
+  return existing[0];
+}
 
 test('comment schedule keeps scheduled runs independent and leaves dedupe to the control plane', async () => {
-  const workflow = await readFile(workflowPath, 'utf8');
+  const workflow = await readFile(await resolveWorkflowPath(), 'utf8');
 
   assert.deepEqual(
     [...workflow.matchAll(/^    - cron: '([^']+)'$/gm)].map((match) => match[1]),

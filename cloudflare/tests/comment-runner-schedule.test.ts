@@ -23,8 +23,8 @@ describe('independent comment runner schedule', () => {
       const plans = COMMENT_RUNNER_CRONS.map(schedule =>
         planCommentRunner({ event: 'schedule', schedule, runAttempt: '1', createdAt: now, now })
       ).filter(plan => plan.run);
-      expect(plans).toHaveLength(1);
-      const plan = plans[0];
+      expect(plans.length).toBeGreaterThanOrEqual(1);
+      const plan = planCommentRunner({ event: 'schedule', schedule: COMMENT_RUNNER_CRONS[band], runAttempt: '1', createdAt: now, now });
       if (!plan.run) throw new Error('Expected a slot');
       if (minute % interval === 0) {
         expect(keys.has(plan.key)).toBe(false);
@@ -58,7 +58,9 @@ describe('independent comment runner schedule', () => {
     expect(scheduled('2026-12-30T10:09:59.999Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual(first);
     expect(scheduled('2026-12-30T10:20:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual(first);
     expect(scheduled('2026-12-30T10:31:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual({ run: false, reason: 'scheduled-delay-expired' });
-    expect(scheduled('2026-12-30T10:00:00Z', COMMENT_RUNNER_CRONS[1])).toEqual({ run: false, reason: 'outside-window' });
+    expect(scheduled('2026-12-30T10:00:00Z', COMMENT_RUNNER_CRONS[1]))
+      .toMatchObject({ run: true, key: 'comments:slot:2026-12-30T09:50:00.000Z' });
+    expect(scheduled('2026-12-30T16:00:00Z', COMMENT_RUNNER_CRONS[1])).toEqual({ run: false, reason: 'outside-window' });
     expect(scheduled('2026-12-30T10:00:00Z', '* * * * *')).toEqual({ run: false, reason: 'unknown-schedule' });
     expect(scheduled('2026-12-30T10:05:00Z', COMMENT_RUNNER_CRONS[2], '2')).toEqual({ run: false, reason: 'scheduled-rerun' });
     expect(scheduled('2026-12-30T10:05:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T10:05:00Z')).toEqual(first);
@@ -74,6 +76,15 @@ describe('independent comment runner schedule', () => {
     expect(tenToFive).toEqual({ run: true, key: 'comments:slot:2026-12-30T09:50:00.000Z', slot: '2026-12-30T09:50:00.000Z', trigger: 'schedule' });
     const fiveToTwenty = scheduled('2026-12-30T16:01:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T15:55:00Z');
     expect(fiveToTwenty).toEqual({ run: true, key: 'comments:slot:2026-12-30T15:55:00.000Z', slot: '2026-12-30T15:55:00.000Z', trigger: 'schedule' });
+  });
+
+  it('accepts a run created just after a cron band boundary by recovering the prior slot', () => {
+    expect(scheduled('2026-12-30T00:01:00Z', COMMENT_RUNNER_CRONS[0], '1', '2026-12-30T00:01:00Z'))
+      .toMatchObject({ run: true, key: 'comments:slot:2026-12-29T23:40:00.000Z' });
+    expect(scheduled('2026-12-30T10:01:00Z', COMMENT_RUNNER_CRONS[1], '1', '2026-12-30T10:01:00Z'))
+      .toMatchObject({ run: true, key: 'comments:slot:2026-12-30T09:50:00.000Z' });
+    expect(scheduled('2026-12-30T16:01:00Z', COMMENT_RUNNER_CRONS[2], '1', '2026-12-30T16:01:00Z'))
+      .toMatchObject({ run: true, key: 'comments:slot:2026-12-30T15:55:00.000Z' });
   });
 
   it('validates manual targets and supports stable request correlation across dispatches', () => {
@@ -101,6 +112,7 @@ describe('independent comment runner schedule', () => {
     expect(workflow).toContain("github.event_name == 'workflow_dispatch' ||");
     expect(workflow).toContain("github.event_name == 'schedule' && vars.COMMENT_RUNNER_SCHEDULE_ENABLED == 'true'");
     expect(workflow).toContain("github.ref == 'refs/heads/main'");
+    expect(workflow).toContain('group: collector-comments-preview-${{ github.run_id }}');
     expect(workflow).toContain('cancel-in-progress: false');
     expect(workflow).toContain('timeout-minutes: 15');
     expect(workflow).toContain('node collector/src/comment-runner-preflight.mjs');
