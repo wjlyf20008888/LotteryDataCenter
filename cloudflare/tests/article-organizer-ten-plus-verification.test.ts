@@ -21,8 +21,12 @@ class FakeDb {
 
   prepare(sql: string) { this.queries.push(sql); return new Statement(this, sql); }
 
-  all<T>(sql: string, _args: unknown[]) {
-    if (sql.includes('FROM article_organizer_ten_plus_archive')) return { results: this.archiveRows as T[] };
+  all<T>(sql: string, args: unknown[]) {
+    if (sql.includes('FROM article_organizer_ten_plus_archive')) {
+      const issueNo = sql.includes('WHERE ar.current_issue_no=?') ? Number(args[1]) : undefined;
+      const rows = issueNo ? this.archiveRows.filter(row => Number(row.currentIssueNo) === issueNo) : this.archiveRows;
+      return { results: rows as T[] };
+    }
     if (sql.includes('FROM article_organizer_rules')) return { results: [] as T[] };
     if (sql.includes('PRAGMA table_info')) return { results: [] as T[] };
     if (sql.includes('FROM article_organizer_rule_values')) return { results: [] as T[] };
@@ -130,5 +134,47 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(db.writes).toHaveLength(1);
     expect(db.writes[0][3]).toBeNull();
     expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
+  });
+
+  it('limits the 364 run to that issue and keeps unknown scope pending with a reason', async () => {
+    const db = new FakeDb([
+      archiveRow({ id: 10, currentIssueNo: 363 }),
+      archiveRow({ id: 11, currentIssueNo: 364, title: '364期平码资料', gameplay: '号码', subPlay: '平码', currentPredictionText: '平码：01',
+        recordsJson: JSON.stringify([{ issueNo: 364, isCurrentPrediction: true, text: '平码：01' }]),
+        archiveDate: '2026-12-30', collectedAt: '2026-12-30T20:00:00+08:00', drawDate: '2026-12-30',
+        drawTime: '2026-12-30T21:36:00+08:00', drawNumbers: JSON.stringify([1, 3, 8, 9, 10, 11, 44]), sourceVerified: 0,
+      }),
+      archiveRow({ id: 12, currentIssueNo: 364, title: '364期特码资料', gameplay: '号码', subPlay: '特码', currentPredictionText: '特码：01',
+        recordsJson: JSON.stringify([{ issueNo: 364, isCurrentPrediction: true, text: '特码：01' }]),
+        archiveDate: '2026-12-30', collectedAt: '2026-12-30T20:00:00+08:00', drawDate: '2026-12-30',
+        drawTime: '2026-12-30T21:36:00+08:00', drawNumbers: JSON.stringify([1, 3, 8, 9, 10, 11, 44]), sourceVerified: 1,
+      }),
+      archiveRow({ id: 14, currentIssueNo: 364, title: '364期号码资料', gameplay: '号码', subPlay: '号码', currentPredictionText: '号码：01',
+        recordsJson: JSON.stringify([{ issueNo: 364, isCurrentPrediction: true, text: '号码：01' }]),
+        archiveDate: '2026-12-30', collectedAt: '2026-12-30T20:00:00+08:00', drawDate: '2026-12-30',
+        drawTime: '2026-12-30T21:36:00+08:00', drawNumbers: JSON.stringify([1, 3, 8, 9, 10, 11, 44]), sourceVerified: 1,
+      }),
+    ]);
+
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
+
+    expect(summary).toMatchObject({ scanned: 3, checked: 2, hits: 1, misses: 1, provisional: 1, pending: 1, updated: 3 });
+    expect(String(db.archiveRows[1].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
+    expect(String(db.archiveRows[2].verificationStatus)).toMatch(/^verified_miss\|pre_draw\|/u);
+    expect(String(db.archiveRows[3].verificationStatus)).toContain('原文标签没有明确写出平码、特码或全部七位开奖范围');
+    expect(db.archiveRows[0].oldStatus).toBe('unverified');
+  });
+
+  it('compares a post-draw prediction objectively but keeps it provisional', async () => {
+    const db = new FakeDb([archiveRow({ id: 13, currentIssueNo: 364, currentPredictionText: '平码：01',
+      recordsJson: JSON.stringify([{ issueNo: 364, isCurrentPrediction: true, text: '平码：01' }]),
+      archiveDate: '2026-12-30', collectedAt: '2026-12-30T22:00:00+08:00', drawDate: '2026-12-30',
+      drawTime: '2026-12-30T21:36:00+08:00', drawNumbers: JSON.stringify([1, 3, 8, 9, 10, 11, 44]), sourceVerified: 1,
+    })]);
+
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
+
+    expect(summary).toMatchObject({ scanned: 1, checked: 1, hits: 1, misses: 0, provisional: 1, pending: 0 });
+    expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|post_draw\|/u);
   });
 });

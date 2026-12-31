@@ -69,7 +69,20 @@ function parseJson<T>(value: unknown, fallback: T): T {
   try { return JSON.parse(value) as T; } catch { return fallback; }
 }
 
-function timingFor(collectedAt: string | null, archiveDate: string | null, drawDate: string): 'pre_draw' | 'post_draw' | 'unknown' {
+function instant(value: string | null): number | undefined {
+  if (!value || !/T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function timingFor(collectedAt: string | null, archiveDate: string | null, drawDate: string, drawTime: string | null): 'pre_draw' | 'post_draw' | 'unknown' {
+  const capturedInstant = instant(collectedAt);
+  const drawInstant = instant(drawTime);
+  if (capturedInstant !== undefined && drawInstant !== undefined) {
+    if (capturedInstant < drawInstant) return 'pre_draw';
+    if (capturedInstant > drawInstant) return 'post_draw';
+    return 'unknown';
+  }
   const capturedDate = (collectedAt || archiveDate || '').slice(0, 10);
   if (!/^\d{4}-\d{2}-\d{2}$/u.test(capturedDate)) return 'unknown';
   if (capturedDate < drawDate) return 'pre_draw';
@@ -216,7 +229,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       } else if (!predictionNumbers.length) {
         status = 'pending_verification'; reason = '当期预测未解析出有效号码，待核验';
       } else {
-        timing = timingFor(row.collectedAt, row.archiveDate, row.drawDate);
+        timing = timingFor(row.collectedAt, row.archiveDate, row.drawDate, row.drawTime);
         const draw = toDrawRecord({ issueKey: `${row.drawYear}:${issueNo}`, issueNo, issueYear: row.drawYear, drawDate: row.drawDate, status: 'confirmed', numbersJson: row.drawNumbers, identityReliable: true });
         const prediction: PredictionRecord = { issueKey: `${row.drawYear}:${issueNo}`, issueNo, issueYear: row.drawYear, numbers: predictionNumbers, direction: direction as PredictionRecord['direction'], drawScope: rule.scope, requiredHitCount: rule.requiredHitCount, selectionCount: rule.selectionCount, recordStatus: 'observed', collectionTiming: timing };
         const result = verifyPrediction(prediction, draw);
