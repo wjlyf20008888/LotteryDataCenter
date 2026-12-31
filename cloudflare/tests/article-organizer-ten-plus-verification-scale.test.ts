@@ -264,7 +264,9 @@ describe('ten-plus verification four-issue scale replay', () => {
     expect(archiveQueries).toHaveLength(1);
     expect(archiveQueries[0].sql).toContain('WHERE ar.current_issue_no=?');
     expect(archiveQueries[0].args).toContain(360);
-    expect(db.queries.length).toBeLessThanOrEqual(8);
+    // One bounded archive query plus the six rule/annual-attribute context
+    // reads. No query in this path is allowed to expand to old organizer data.
+    expect(db.queries.length).toBe(7);
     expect(db.queries.some(({ sql }) => /article_organizer_(?:records|series)/iu.test(sql))).toBe(false);
     expect(db.queries.some(({ sql }) => /SELECT\s+\*/iu.test(sql))).toBe(false);
     expect(db.batchSizes.every((size) => size <= 40)).toBe(true);
