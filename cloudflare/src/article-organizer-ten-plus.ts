@@ -66,6 +66,14 @@ export interface TenPlusArchiveDate {
   count: number;
 }
 
+export interface TenPlusArchiveSummary {
+  total: number;
+  checked: number;
+  hits: number;
+  misses: number;
+  pending: number;
+}
+
 export interface TenPlusArchiveQuery {
   archiveDate?: string;
   issueNo?: number;
@@ -75,6 +83,9 @@ export interface TenPlusArchiveQuery {
   articleId?: number;
   gameplay?: string;
   columnId?: number;
+  verificationFilter?: 'checked' | 'unchecked';
+  directionFilter?: 'positive' | 'exclude' | 'pending';
+  resultFilter?: 'hit' | 'miss';
   page?: number;
   pageSize?: number;
 }
@@ -87,6 +98,8 @@ export interface TenPlusArchivePage {
   page: number;
   pageSize: number;
   hasNext: boolean;
+  filteredSummary: TenPlusArchiveSummary;
+  periodSummary: TenPlusArchiveSummary;
 }
 
 function normaliseText(value: string): string {
@@ -247,6 +260,16 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
   if (Number.isSafeInteger(query.articleId) && Number(query.articleId) > 0) { where.push('article_id=?'); binds.push(query.articleId); }
   if (query.gameplay) { where.push('gameplay=?'); binds.push(query.gameplay); }
   if (Number.isSafeInteger(query.columnId) && Number(query.columnId) > 0) { where.push('column_id=?'); binds.push(query.columnId); }
+  const checkedSql = `(verification_status IN ('verified_hit','verified_miss','provisional_hit','provisional_miss') OR verification_status LIKE 'verified_hit|%' OR verification_status LIKE 'verified_miss|%' OR verification_status LIKE 'provisional_hit|%' OR verification_status LIKE 'provisional_miss|%')`;
+  const hitSql = `(verification_status='verified_hit' OR verification_status LIKE 'verified_hit|%' OR verification_status='provisional_hit' OR verification_status LIKE 'provisional_hit|%')`;
+  const missSql = `(verification_status='verified_miss' OR verification_status LIKE 'verified_miss|%' OR verification_status='provisional_miss' OR verification_status LIKE 'provisional_miss|%')`;
+  if (query.verificationFilter === 'checked') where.push(checkedSql);
+  if (query.verificationFilter === 'unchecked') where.push(`NOT ${checkedSql}`);
+  if (query.directionFilter === 'positive') where.push(`direction='正选'`);
+  if (query.directionFilter === 'exclude') where.push(`direction IN ('排除','不中')`);
+  if (query.directionFilter === 'pending') where.push(`(direction IS NULL OR TRIM(direction)='' OR direction NOT IN ('正选','排除','不中'))`);
+  if (query.resultFilter === 'hit') where.push(hitSql);
+  if (query.resultFilter === 'miss') where.push(missSql);
   try {
     const hasExplicitScope = Boolean(query.archiveDate || (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0)
       || (Number.isSafeInteger(query.articleId) && Number(query.articleId) > 0));
@@ -278,6 +301,36 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
       && (!query.issueNo || row.issueNo === query.issueNo)) ?? groups[0];
     const rowWhere = [...where]; const rowBinds = [...binds];
     if (selected) { rowWhere.push('archive_date IS ?'); rowBinds.push(selected.archiveDate); rowWhere.push('current_issue_no IS ?'); rowBinds.push(selected.issueNo); }
+    // A filter can legitimately have zero matches. Resolve the period summary
+    // from the requested or newest archive node independently of the row
+    // filter, so "整期汇总" does not collapse to zero just because the
+    // current filter has no matching articles.
+    let selectedScope = selected
+      ? { archiveDate: selected.archiveDate, issueNo: selected.issueNo }
+      : undefined;
+    if (!selectedScope && (query.issueNo || query.archiveDate || query.gameplay || query.columnId || query.verificationFilter || query.directionFilter || query.resultFilter)) {
+      const fallback = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo
+        FROM article_organizer_ten_plus_archive
+        WHERE (? IS NULL OR archive_date=?) AND (? IS NULL OR current_issue_no=?) AND archive_date IS NOT NULL
+        ORDER BY archive_date DESC,current_issue_no DESC,id DESC LIMIT 1`).bind(query.archiveDate ?? null, query.archiveDate ?? null, query.issueNo ?? null, query.issueNo ?? null).first<Row>();
+      if (fallback) selectedScope = { archiveDate: fallback.archiveDate == null ? null : String(fallback.archiveDate), issueNo: fallback.issueNo == null ? null : Number(fallback.issueNo) };
+    }
+    const summary = (row: Row | null | undefined): TenPlusArchiveSummary => ({
+      total: Number(row?.total ?? 0), checked: Number(row?.checked ?? 0), hits: Number(row?.hits ?? 0),
+      misses: Number(row?.misses ?? 0), pending: Number(row?.pending ?? 0),
+    });
+    const summarySelect = `COUNT(*) AS total,
+      SUM(CASE WHEN ${checkedSql} THEN 1 ELSE 0 END) AS checked,
+      SUM(CASE WHEN ${hitSql} THEN 1 ELSE 0 END) AS hits,
+      SUM(CASE WHEN ${missSql} THEN 1 ELSE 0 END) AS misses,
+      SUM(CASE WHEN NOT ${checkedSql} THEN 1 ELSE 0 END) AS pending`;
+    const filteredSummary = await db.prepare(`SELECT ${summarySelect} FROM article_organizer_ten_plus_archive WHERE ${rowWhere.join(' AND ')}`).bind(...rowBinds).first<Row>();
+    const periodWhere: string[] = [];
+    const periodBinds: unknown[] = [];
+    if (selectedScope?.archiveDate != null) { periodWhere.push('archive_date IS ?'); periodBinds.push(selectedScope.archiveDate); }
+    if (selectedScope?.issueNo != null) { periodWhere.push('current_issue_no IS ?'); periodBinds.push(selectedScope.issueNo); }
+    if (!periodWhere.length) periodWhere.push('0=1');
+    const periodSummary = await db.prepare(`SELECT ${summarySelect} FROM article_organizer_ten_plus_archive WHERE ${periodWhere.join(' AND ')}`).bind(...periodBinds).first<Row>();
     const rows = await db.prepare(`SELECT a.id,a.article_key AS articleKey,a.article_id AS articleId,a.source_id AS sourceId,a.column_id AS columnId,a.source_article_id AS sourceArticleId,
       archive_date AS archiveDate,current_issue_no AS currentIssueNo,current_issue_key AS currentIssueKey,source_name AS sourceName,column_name AS columnName,title,
       gameplay,sub_play AS subPlay,direction,record_count AS recordCount,issue_numbers_json AS issueNumbersJson,records_json AS recordsJson,current_prediction_text AS currentPredictionText,
@@ -286,11 +339,13 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
       FROM article_organizer_ten_plus_archive a
       LEFT JOIN draw_results d ON d.lottery_id=? AND d.issue_no=a.current_issue_no
         AND d.issue_year=CAST(substr(COALESCE(a.archive_date,''),1,4) AS INTEGER)
-      WHERE ${rowWhere.map((part) => part.replace(/\barchive_date\b/gu, 'a.archive_date').replace(/\bcurrent_issue_no\b/gu, 'a.current_issue_no').replace(/\barticle_id\b/gu, 'a.article_id').replace(/\bgameplay\b/gu, 'a.gameplay').replace(/\bcolumn_id\b/gu, 'a.column_id')).join(' AND ')} ORDER BY a.archive_date DESC,a.current_issue_no DESC,a.title,a.id LIMIT ? OFFSET ?`).bind(LOTTERY_ID, ...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
+      WHERE ${rowWhere.map((part) => part.replace(/\barchive_date\b/gu, 'a.archive_date').replace(/\bcurrent_issue_no\b/gu, 'a.current_issue_no').replace(/\barticle_id\b/gu, 'a.article_id').replace(/\bgameplay\b/gu, 'a.gameplay').replace(/\bcolumn_id\b/gu, 'a.column_id').replace(/\bverification_status\b/gu, 'a.verification_status').replace(/\bdirection\b/gu, 'a.direction')).join(' AND ')} ORDER BY a.archive_date DESC,a.current_issue_no DESC,a.title,a.id LIMIT ? OFFSET ?`).bind(LOTTERY_ID, ...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
     const resultRows = (rows.results ?? []).map(toArchiveRow);
-    return { dates: groups, rows: resultRows.slice(0, pageSize), selectedDate: selected?.archiveDate ?? null, selectedIssue: selected?.issueNo ?? null, page, pageSize, hasNext: resultRows.length > pageSize };
+    return { dates: groups, rows: resultRows.slice(0, pageSize), selectedDate: selected?.archiveDate ?? selectedScope?.archiveDate ?? null, selectedIssue: selected?.issueNo ?? selectedScope?.issueNo ?? null, page, pageSize, hasNext: resultRows.length > pageSize,
+      filteredSummary: summary(filteredSummary), periodSummary: summary(periodSummary) };
   } catch (error) {
-    if (/no such table: article_organizer_ten_plus_archive|does not exist/iu.test(error instanceof Error ? error.message : String(error))) return { dates: [], rows: [], selectedDate: null, selectedIssue: null, page, pageSize, hasNext: false };
+    if (/no such table: article_organizer_ten_plus_archive|does not exist/iu.test(error instanceof Error ? error.message : String(error))) return { dates: [], rows: [], selectedDate: null, selectedIssue: null, page, pageSize, hasNext: false,
+      filteredSummary: { total: 0, checked: 0, hits: 0, misses: 0, pending: 0 }, periodSummary: { total: 0, checked: 0, hits: 0, misses: 0, pending: 0 } };
     throw error;
   }
 }

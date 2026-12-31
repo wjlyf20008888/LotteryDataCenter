@@ -9,6 +9,7 @@ function data(): OrganizerData {
     availableColumns: [],
     tenPlusArchive: {
       dates: [{ archiveDate: '2026-12-29', issueNo: 363, count: 3 }], selectedDate: '2026-12-29', selectedIssue: 363, page: 1, pageSize: 50, hasNext: false,
+      periodSummary: { total: 3, checked: 2, hits: 1, misses: 1, pending: 1 }, filteredSummary: { total: 3, checked: 2, hits: 1, misses: 1, pending: 1 },
       rows: [
         { id: 1, articleKey: 'a1', articleId: 1, sourceId: 1, columnId: 1, sourceArticleId: 'a1', archiveDate: '2026-12-29', currentIssueNo: 363, currentIssueKey: '2026:363', sourceName: '来源', columnName: '栏目', title: '正式命中', gameplay: '号码', subPlay: '号码', direction: '正选', recordCount: 10, issueNumbers: [363], records: [], currentPredictionText: '特码：01', contentHash: 'h1', verificationStatus: 'verified_hit|pre_draw|1/1 命中' },
         { id: 2, articleKey: 'a2', articleId: 2, sourceId: 1, columnId: 1, sourceArticleId: 'a2', archiveDate: '2026-12-29', currentIssueNo: 363, currentIssueKey: '2026:363', sourceName: '来源', columnName: '栏目', title: '暂核未中', gameplay: '号码', subPlay: '号码', direction: '正选', recordCount: 10, issueNumbers: [363], records: [], currentPredictionText: '特码：02', contentHash: 'h2', verificationStatus: 'provisional_miss|unknown|采集时点未确认' },
@@ -34,11 +35,8 @@ describe('ten-plus verification page state', () => {
     expect(html).toContain('正式核验·命中');
     expect(html).toContain('暂核·未中');
     expect(html).toContain('玩法范围缺失');
-    expect(html).toContain('本期核对统计：总数 3，已核对 2，命中 1，未中 1，待核验 1，完成率 66.7%');
-    expect(html).toContain('正式 1（命中 1、未中 0）');
-    expect(html).toContain('暂核 1（命中 0、未中 1）');
-    expect(html).toContain('待核验 1');
-    expect(html).toContain('分桶互斥：是');
+    expect(html).toContain('整期汇总：3篇；已核对 2，命中 1，未命中 1，未核对 1');
+    expect(html).toContain('当前筛选结果：3篇；已核对 2，命中 1，未命中 1，未核对 1');
   });
 
   it('keeps the verification summary visible for an empty selected issue', () => {
@@ -46,7 +44,6 @@ describe('ten-plus verification page state', () => {
     empty.tenPlusArchive = { ...empty.tenPlusArchive!, rows: [] };
     const html = articleOrganizerContent(empty, 'csrf', 'full-ten', '', new URLSearchParams('tab=full-ten&issueNo=364'));
 
-    expect(html).toContain('本期核对统计：总数 0，已核对 0，命中 0，未中 0，待核验 0，完成率 未确认');
-    expect(html).toContain('分桶互斥：是');
+    expect(html).toContain('整期汇总：3篇；已核对 2，命中 1，未命中 1，未核对 1');
   });
 });

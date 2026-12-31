@@ -215,6 +215,9 @@ export interface OrganizerData {
     ruleSource?: string;
     catalogId?: string;
     archiveDate?: string;
+    verificationFilter?: string;
+    directionFilter?: string;
+    resultFilter?: string;
   };
   availableColumns?: Array<{ id: number; name: string }>;
   automaticEnabled: boolean;
@@ -4317,7 +4320,7 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
   const query = Object.fromEntries([
     'q','sourceId','columnId','completeness','hits','misses','gaps','hitRateMin','hitRateMax','currentIssue',
     'number','seriesId','issueNo','issueKey','ruleId','ruleScope','ruleType','pattern','replacement','gameplay',
-    'recognitionStatus','verificationStatus','ruleYear','ruleSource','catalogId','archiveDate',
+    'recognitionStatus','verificationStatus','ruleYear','ruleSource','catalogId','archiveDate','verificationFilter','directionFilter','resultFilter',
   ].map(key => [key, search.get(key) ?? ''])) as NonNullable<OrganizerData['query']>;
   const data: OrganizerData = {
     currentIssue, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
@@ -4361,6 +4364,9 @@ async function loadOrganizerAdminPage(env: OrganizerReadEnv, search: URLSearchPa
       issueNo: query.issueNo ? Number(query.issueNo) : undefined,
       gameplay: query.gameplay || undefined,
       columnId: query.columnId ? Number(query.columnId) : undefined,
+      verificationFilter: query.verificationFilter === 'checked' || query.verificationFilter === 'unchecked' ? query.verificationFilter : undefined,
+      directionFilter: query.directionFilter === 'positive' || query.directionFilter === 'exclude' || query.directionFilter === 'pending' ? query.directionFilter : undefined,
+      resultFilter: query.resultFilter === 'hit' || query.resultFilter === 'miss' ? query.resultFilter : undefined,
       page: page.page,
       pageSize: page.size,
     });

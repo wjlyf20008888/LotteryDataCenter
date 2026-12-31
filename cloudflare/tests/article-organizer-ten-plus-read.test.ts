@@ -18,6 +18,7 @@ class FakeDb {
   first<T>(sql: string, args: unknown[]) {
     this.args.push(args);
     const issueNo = this.issueFromArgs(args);
+    if (sql.includes('COUNT(*) AS total')) return { total: 2, checked: 1, hits: 1, misses: 0, pending: 1 } as T;
     if (sql.includes('COUNT(*) AS count')) return { archiveDate: '2026-12-29', issueNo, count: 1 } as T;
     if (sql.includes('ORDER BY archive_date DESC,current_issue_no DESC,id DESC')) return { archiveDate: '2026-12-29', issueNo } as T;
     return null as T | null;
@@ -56,9 +57,22 @@ describe('ten-plus archive landing read', () => {
 
     expect(page.selectedIssue).toBe(364);
     expect(page.rows[0].currentIssueNo).toBe(364);
-    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(2);
+    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(4);
     const flattenedArgs = db.args.flat().map(String);
     expect(flattenedArgs).toContain('364');
     expect(flattenedArgs).not.toEqual(expect.arrayContaining(['360', '361', '362', '363']));
+  });
+
+  it('pushes verification, direction and result filters into the D1 page query and returns database totals', async () => {
+    const db = new FakeDb();
+    const page = await readTenPlusArchivePage(db as never, {
+      issueNo: 364, verificationFilter: 'checked', directionFilter: 'exclude', resultFilter: 'miss', page: 1, pageSize: 50,
+    });
+    const rowQuery = db.queries.find((sql) => sql.includes('SELECT a.id,a.article_key')) ?? '';
+    expect(rowQuery).toContain('a.verification_status');
+    expect(rowQuery).toContain("a.direction IN ('排除','不中')");
+    expect(rowQuery).toContain('a.verification_status LIKE');
+    expect(page.filteredSummary).toMatchObject({ total: 2, checked: 1, hits: 1, pending: 1 });
+    expect(page.periodSummary).toMatchObject({ total: 2, checked: 1 });
   });
 });

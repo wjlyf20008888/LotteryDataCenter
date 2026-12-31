@@ -21,7 +21,7 @@ import { ORGANIZER_PLAY_DEFINITIONS } from './organizer-play-policy';
 import type { OrganizerProvenFrequencyRead } from './organizer-frequency-proven';
 import type { ResourceUsageSnapshot } from './resource-monitor';
 import { adminLabel, collectionProgressLabels, collectionTaskStatusLabels, collectionTaskTypeLabels, commentCategoryLabels, commentFilterStateLabels, resumeProgressLabel, sourceLicenseLabels } from './admin-labels';
-import { formatTenPlusVerificationStatus, summarizeTenPlusVerificationStatuses } from './ten-plus-verification-state';
+import { formatTenPlusVerificationStatus } from './ten-plus-verification-state';
 
 export const adminModules = [
   { path: '/admin', title: '控制台', group: '总览', description: '查看采集开关及云端资料统计。' },
@@ -1747,12 +1747,14 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
       <td><a href="/admin/article-organizer?tab=records&amp;seriesId=${legacy.seriesId}">查看十期</a> · <a href="/admin/article-organizer?tab=evidence&amp;recordId=${legacy.recordId}">历史证据</a></td>
     </tr>`;
   }).join('');
-  const verificationSummary = isTenPlus && archive
+  const verificationSummary = data.tenPlusArchive
     ? (() => {
-      const summary = summarizeTenPlusVerificationStatuses(archive.rows.map((row) => row.verificationStatus));
-      const boundary = archive.hasNext ? '当前页' : '本期';
-      const completion = summary.completionRate == null ? '未确认' : `${summary.completionRate}%`;
-      return `<p class="muted" data-verification-summary="ten-plus">${boundary}核对统计：总数 ${summary.scanned}，已核对 ${summary.checked}，命中 ${summary.hits}，未中 ${summary.misses}，待核验 ${summary.pending}${summary.unknown ? `，状态未确认 ${summary.unknown}` : ''}，完成率 ${completion}。正式 ${summary.formal}（命中 ${summary.formalHits}、未中 ${summary.formalMisses}），暂核 ${summary.provisional}（命中 ${summary.provisionalHits}、未中 ${summary.provisionalMisses}），分桶互斥：${summary.partitionComplete ? '是' : '否'}。</p>`;
+      const period = data.tenPlusArchive.periodSummary;
+      const filtered = data.tenPlusArchive.filteredSummary;
+      return `<div class="organizer-verification-summary" data-verification-summary="ten-plus">
+        <p class="muted">整期汇总：${period.total}篇；已核对 ${period.checked}，命中 ${period.hits}，未命中 ${period.misses}，未核对 ${period.pending}。</p>
+        <p class="muted">当前筛选结果：${filtered.total}篇；已核对 ${filtered.checked}，命中 ${filtered.hits}，未命中 ${filtered.misses}，未核对 ${filtered.pending}。</p>
+      </div>`;
     })()
     : '';
   const pagination = data.pagination ? organizerPagination(data, search, 'full-ten') : '';
@@ -1764,8 +1766,12 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
     : '兼容旧版本归档索引。新归档使用“十期及以上资料”按单篇文章统计。';
   const countLabel = isTenPlus ? '实际记录数 / 全部期号' : '完整度';
   const titleLabel = isTenPlus ? '原始文章标题' : '系列标题';
+  const option = (value: string, label: string, selected: string | null) => `<option value="${value}"${selected === value ? ' selected' : ''}>${label}</option>`;
+  const verificationFilter = search.get('verificationFilter') ?? '';
+  const directionFilter = search.get('directionFilter') ?? '';
+  const resultFilter = search.get('resultFilter') ?? '';
   return `${operationNotice}<section class="panel"><h2>${heading}</h2><p class="muted">${description}</p>${verificationSummary}<div class="actions"><strong>按日期 / 期号</strong>${dateNav}</div></section>
-    <section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="full-ten"><div class="form-grid"><label>归档日期<input type="date" name="archiveDate" value="${q('archiveDate')}"></label><label>期号<input type="number" min="1" name="issueNo" value="${q('issueNo')}" placeholder="选择期号"></label><label>玩法<input name="gameplay" value="${q('gameplay')}" placeholder="例如：生肖"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columns}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="${queryLink({ archiveDate: undefined, issueNo: undefined, gameplay: undefined, columnId: undefined })}">最近一期</a></div></form></section>
+    <section class="panel"><form class="config-form" method="get" action="/admin/article-organizer"><input type="hidden" name="tab" value="full-ten"><div class="form-grid"><label>归档日期<input type="date" name="archiveDate" value="${q('archiveDate')}"></label><label>期号<input type="number" min="1" name="issueNo" value="${q('issueNo')}" placeholder="选择期号"></label><label>玩法<input name="gameplay" value="${q('gameplay')}" placeholder="例如：生肖"></label><label>栏目<select name="columnId"><option value="">全部栏目</option>${columns}</select></label><label>核对状态<select name="verificationFilter">${option('', '全部', verificationFilter)}${option('checked', '已核对', verificationFilter)}${option('unchecked', '未核对', verificationFilter)}</select></label><label>玩法方向<select name="directionFilter">${option('', '全部', directionFilter)}${option('positive', '正选', directionFilter)}${option('exclude', '排除（含不中）', directionFilter)}${option('pending', '待核', directionFilter)}</select></label><label>核对结果<select name="resultFilter">${option('', '全部', resultFilter)}${option('hit', '命中', resultFilter)}${option('miss', '未命中', resultFilter)}</select></label></div><div class="actions"><button type="submit">筛选</button><a class="secondary button-link" href="${queryLink({ archiveDate: undefined, issueNo: undefined, gameplay: undefined, columnId: undefined, verificationFilter: undefined, directionFilter: undefined, resultFilter: undefined })}">重置筛选</a></div></form></section>
     <section class="panel table-wrap"><h2>${archive?.selectedIssue == null ? '未确认期号' : `第${archive.selectedIssue}期`}${isTenPlus ? '十期及以上资料' : '满十期资料'}</h2><table><thead><tr><th>来源</th><th>栏目</th><th>${titleLabel}</th><th>玩法 / 细分</th><th>方向</th><th>${countLabel}</th><th>当期预测</th><th>开奖结果 / 核对</th><th>详情</th></tr></thead><tbody>${rows || `<tr><td colspan="9">该期没有符合条件的${heading}。</td></tr>`}</tbody></table>${pagination}</section>`;
 }
 
