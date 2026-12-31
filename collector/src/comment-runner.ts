@@ -92,7 +92,7 @@ const diagnosticCodes = new Set([
   'comment_lease_expired', 'unsupported_comment_source', 'invalid_comment_list_url',
   'invalid_comment_server_config', 'comment_server_config_missing', 'comment_server_config_encoding',
   'comment_server_config_no_https', 'comment_server_config_too_many', 'comment_server_unavailable',
-  'invalid_comment_jsonp', 'invalid_comment_json', 'invalid_comment_data', 'invalid_comment_pagination',
+  'invalid_comment_jsonp', 'invalid_comment_jsonp_truncated', 'invalid_comment_json', 'invalid_comment_html', 'comment_response_empty', 'invalid_comment_data', 'invalid_comment_pagination',
   'invalid_comment_pagination_total_missing', 'invalid_comment_pagination_page_invalid',
   'invalid_comment_pagination_page_missing', 'invalid_comment_pagination_page_behind', 'invalid_comment_pagination_page_ahead',
   'invalid_comment_pagination_total_invalid', 'invalid_comment_pagination_total_range',
