@@ -21,14 +21,14 @@ const prediction = { issueYear: 2026, issueNo: 361, numbers: [49], direction: '�
   drawScope: 'seventh' as const, recordStatus: 'observed' as const };
 
 describe('verification scope and timing evidence', () => {
-  it('does not promote a derived 平码 label over ambiguous backup source text', () => {
+  it('defaults ordinary source text to special scope instead of using derived 平码 labels', () => {
     // Records 48181, 48184 and 48186 in the 2026-12-29 local sample audit.
     // Their source lines say 仲平特 and 开1个准, without defining the draw positions.
     for (const issue of [357, 354, 352]) {
       expect(resolveVerificationPlay({
         sourceLabel: `${issue}期 提供《高级4碼仲平特》 : `,
         subPlay: '平码·四码', gameplay: '平码直列', direction: '正选',
-      })).toBeUndefined();
+      })).toMatchObject({ scope: 'seventh', requiredHitCount: 1 });
     }
   });
 
@@ -36,9 +36,9 @@ describe('verification scope and timing evidence', () => {
     expect(play('特码出肖令', '生肖')).toEqual({ scope: 'seventh', requiredHitCount: 1 });
     expect(play('平码三中二', '号码')).toEqual({ scope: 'front_six', requiredHitCount: 2, selectionCount: 3 });
     expect(play('全七位杀码', '号码', '排除')).toEqual({ scope: 'all_7', requiredHitCount: 1 });
-    for (const label of ['七码', '平码/特码', '平特肖', '特码号码组合', '平码四中二', '全七位特码']) {
-      expect(play(label)).toBeUndefined();
-    }
+    expect(play('七码')).toEqual({ scope: 'seventh', requiredHitCount: 1 });
+    expect(play('平特肖', '生肖')).toEqual({ scope: 'all_7', requiredHitCount: 1 });
+    for (const label of ['平码/特码', '特码号码组合', '平码四中二', '全七位特码']) expect(play(label)).toBeUndefined();
     expect(play('平码三中二', '号码', '排除')).toBeUndefined();
     expect(play('全七位', '待识别')).toBeUndefined();
   });
@@ -48,19 +48,44 @@ describe('verification scope and timing evidence', () => {
     expect(play('359期 澳门賽馬會【特碼范围】', '号码直列'))
       .toEqual({ scope: 'seventh', requiredHitCount: 1 });
     expect(play('平碼三中二', '号码')).toEqual({ scope: 'front_six', selectionCount: 3, requiredHitCount: 2 });
-    for (const label of ['三十碼', '平碼／特碼', '全七位特碼', '特碼生肖號碼組合', '待識別特碼']) {
-      expect(play(label)).toBeUndefined();
-    }
+    expect(play('三十碼')).toEqual({ scope: 'seventh', requiredHitCount: 1 });
+    for (const label of ['平碼／特碼', '全七位特碼', '特碼生肖號碼組合', '待識別特碼']) expect(play(label)).toBeUndefined();
   });
 
-  it('does not infer a scope from gameplay, selection count, or prediction values', () => {
-    for (const input of [
-      { gameplay: '号码', subPlay: '八码', sourceLabel: '独平', direction: '正选' },
-      { gameplay: '生肖', subPlay: '一肖', sourceLabel: '一肖', direction: '正选' },
-      { gameplay: '号码', subPlay: '三中二', sourceLabel: '三中二', direction: '正选' },
-    ]) {
-      expect(resolveVerificationPlayDetailed(input)).toMatchObject({ reasonCode: 'missing_scope', rule: undefined });
+  it('defaults ordinary recognized plays to seventh while preserving configured combinations', () => {
+    expect(resolveVerificationPlayDetailed({ gameplay: '号码', subPlay: '八码', sourceLabel: '独平', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh' } });
+    expect(resolveVerificationPlayDetailed({ gameplay: '生肖', subPlay: '一肖', sourceLabel: '一肖', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh' } });
+    expect(resolveVerificationPlayDetailed({ gameplay: '号码', subPlay: '三中二', sourceLabel: '三中二', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'valid', scopeEvidence: 'combination_label', rule: { scope: 'front_six', selectionCount: 3, requiredHitCount: 2 } });
+  });
+
+  it('keeps special all-seven defaults and lets explicit front-six scope win', () => {
+    for (const gameplay of ['平特肖', '平特尾', '连肖']) {
+      expect(resolveVerificationPlayDetailed({ gameplay, subPlay: '', sourceLabel: gameplay, direction: '正选' }))
+        .toMatchObject({ reasonCode: 'valid', rule: { scope: 'all_7' } });
     }
+    expect(resolveVerificationPlayDetailed({ gameplay: '生肖', subPlay: '', sourceLabel: '平码平特肖', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'valid', rule: { scope: 'front_six' } });
+    expect(resolveVerificationPlayDetailed({ gameplay: '号码', subPlay: '平码·八码', sourceLabel: '独平', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh' } });
+  });
+
+  it('normalizes kill and forbidden direction markers without hiding conflicts', () => {
+    for (const marker of ['杀', '绝杀', '禁', '绝禁']) {
+      expect(resolveVerificationPlayDetailed({ gameplay: '尾数', subPlay: '', sourceLabel: `特码${marker}尾`, direction: marker }))
+        .toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh' } });
+    }
+    expect(resolveVerificationPlayDetailed({ gameplay: '尾数', subPlay: '', sourceLabel: '特码绝禁尾', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'direction_conflict', rule: undefined });
+  });
+
+  it('keeps unknown and ambiguous combinations pending', () => {
+    expect(resolveVerificationPlayDetailed({ gameplay: '不存在玩法', subPlay: '', sourceLabel: '八码', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'unknown_gameplay', rule: undefined });
+    expect(resolveVerificationPlayDetailed({ gameplay: '号码', subPlay: '', sourceLabel: '平码/特码', direction: '正选' }))
+      .toMatchObject({ reasonCode: 'ambiguous_scope', rule: undefined });
   });
 
   it('returns an auditable reason for unresolved and unsupported plays', () => {
@@ -72,13 +97,13 @@ describe('verification scope and timing evidence', () => {
       .toMatchObject({ reasonCode: 'unsupported_direction' });
   });
 
-  it('does not use a derived organizer scope when the source label does not establish it', () => {
+  it('uses the default special scope when classifier fields only provide derived 平码 text', () => {
     // Archived labels include 独平 and 八码中平, with 平码 supplied by the classifier.
     for (const label of ['359期【赵大叔】独平', '359期 赛马会提供:《八码中平》']) {
-      expect(play(label, '平码直列', '正选', '平码·八码')).toBeUndefined();
+      expect(play(label, '平码直列', '正选', '平码·八码')).toMatchObject({ scope: 'seventh', requiredHitCount: 1 });
     }
-    expect(play('359期 特码范围', '号码', '正选', '平码·八码')).toBeUndefined();
-    expect(play('', '平码直列', '正选', '平码·八码')).toBeUndefined();
+    expect(play('359期 特码范围', '号码', '正选', '平码·八码')).toMatchObject({ scope: 'seventh', requiredHitCount: 1 });
+    expect(play('', '平码直列', '正选', '平码·八码')).toMatchObject({ scope: 'seventh', requiredHitCount: 1 });
   });
 
   it('compares timezone-aware instants and treats the cutoff as post-draw', () => {
