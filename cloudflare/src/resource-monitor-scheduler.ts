@@ -1,7 +1,7 @@
-import { nowIso, type Env } from './domain';
+import { beijingHourMinute, nowIso, type Env } from './domain';
 import { createD1UsageTracker, recordOfficialResourceSnapshot, recordResourceUsage, type OfficialResourceSnapshotInput } from './resource-monitor';
 
-/** This is deliberately exact-match gated so the existing business crons are untouched. */
+/** Kept for compatibility with the previously registered monitor heartbeat. */
 export const RESOURCE_MONITOR_CRON = '*/30 * * * *';
 const API_BASE = 'https://api.cloudflare.com/client/v4';
 const RUN_STALE_MS = 10 * 60 * 1000;
@@ -21,6 +21,17 @@ type DatabaseUsage = {
   rowsWritten: number;
   databaseSizeBytes?: number;
 };
+
+/**
+ * The monitor keeps its original Beijing half-hour cadence even though it is
+ * invoked by the shared five-minute heartbeat.  The watchdog itself performs
+ * the slot/lease checks on every heartbeat and exits immediately off-slot.
+ */
+export function shouldRunOfficialResourceMonitor(now = new Date()): boolean {
+  const [, minuteText] = beijingHourMinute(now).split(':');
+  const minute = Number(minuteText);
+  return Number.isInteger(minute) && minute % 30 === 0;
+}
 
 function integer(value: unknown): number {
   const number = Number(value);

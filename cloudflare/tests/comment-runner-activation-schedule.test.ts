@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { COMMENT_RUNNER_ORIGIN, commentPreflight, readCommentRunnerConfig } from '../../collector/src/comment-runner-preflight.mjs';
+import { shouldRunOfficialResourceMonitor } from '../src/resource-monitor-scheduler';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const workflow = readFileSync(new URL('../../.github/workflows/collector-comments-preview.yml', import.meta.url), 'utf8');
@@ -39,6 +40,13 @@ function runPlan(now: string, created: string, extra: Record<string, string> = {
 }
 
 describe('comment runner activation and queue boundaries', () => {
+  it('uses one five-minute heartbeat while keeping resource monitoring on Beijing half-hours', () => {
+    expect(shouldRunOfficialResourceMonitor(new Date('2026-12-31T00:00:00.000Z'))).toBe(true); // 08:00
+    expect(shouldRunOfficialResourceMonitor(new Date('2026-12-31T00:05:00.000Z'))).toBe(false); // 08:05
+    expect(shouldRunOfficialResourceMonitor(new Date('2026-12-31T00:30:00.000Z'))).toBe(true); // 08:30
+    expect(shouldRunOfficialResourceMonitor(new Date('2026-12-31T15:00:00.000Z'))).toBe(true); // 23:00
+  });
+
   it('uses the run creation anchor when the job starts after a slot boundary', () => {
     const within = runPlan('2026-12-30T10:09:59Z', '2026-12-30T10:05:01Z');
     expect(within.status).toBe(0);
