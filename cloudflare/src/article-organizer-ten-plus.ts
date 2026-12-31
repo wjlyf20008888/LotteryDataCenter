@@ -270,7 +270,7 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
         const selectedWhere = [...where, 'archive_date IS ?', 'current_issue_no IS ?'];
         const selectedBinds = [...binds, latest.archiveDate ?? null, latest.issueNo ?? null];
         const count = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count
-          FROM article_organizer_ten_plus_archive WHERE ${selectedWhere.join(' ')}`).bind(...selectedBinds).first<Row>();
+          FROM article_organizer_ten_plus_archive WHERE ${selectedWhere.join(' AND ')}`).bind(...selectedBinds).first<Row>();
         groups = [{ archiveDate: count?.archiveDate == null ? null : String(count.archiveDate), issueNo: count?.issueNo == null ? null : Number(count.issueNo), count: Number(count?.count ?? 0) }];
       }
     }
