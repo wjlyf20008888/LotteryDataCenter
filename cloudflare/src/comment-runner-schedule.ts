@@ -14,6 +14,30 @@ export const COMMENT_RUNNER_CRONS = [
 export const COMMENT_RUNNER_DELAY_TOLERANCE_MINUTES = 25;
 export const COMMENT_RUNNER_DELAY_TOLERANCE_MS = COMMENT_RUNNER_DELAY_TOLERANCE_MINUTES * 60_000;
 
+function scheduleWindow(index: number, date: Date): boolean {
+  const hour = date.getUTCHours();
+  return index === 0 ? hour >= 16 : index === 1 ? hour < 10 : hour >= 10 && hour < 16;
+}
+
+/**
+ * Resolve the slot from the schedule that GitHub says fired. GitHub can create
+ * a run just after a Beijing schedule band changes (for example 00:01 UTC for
+ * the 23:40 UTC 20-minute slot). In that case the first rounded boundary is
+ * outside the cron's band, so use the immediately preceding boundary instead
+ * of dropping a valid delayed run.
+ */
+function scheduledSlot(index: number, createdTime: number): Date | null {
+  const intervalMs = [20, 10, 5][index] * 60_000;
+  let slotTime = Math.floor(createdTime / intervalMs) * intervalMs;
+  let slot = new Date(slotTime);
+  if (!scheduleWindow(index, slot)) {
+    slotTime -= intervalMs;
+    slot = new Date(slotTime);
+    if (createdTime - slotTime > COMMENT_RUNNER_DELAY_TOLERANCE_MS) return null;
+  }
+  return scheduleWindow(index, slot) ? slot : null;
+}
+
 export interface CommentRunnerScheduleStatus {
   intervalMinutes: number;
   nextPlannedUtc: string;
@@ -83,12 +107,8 @@ export function planCommentRunner(event: CommentRunnerEvent): CommentRunnerPlan 
     return { run: false, reason: 'scheduled-delay-expired' };
   }
 
-  const hour = createdAt.getUTCHours();
-  const inWindow = index === 0 ? hour >= 16 : index === 1 ? hour < 10 : hour >= 10 && hour < 16;
-  if (!inWindow) return { run: false, reason: 'outside-window' };
-
-  const intervalMinutes = commentRunnerScheduleStatus(createdAt).intervalMinutes;
-  const intervalMs = intervalMinutes * 60_000;
-  const slot = new Date(Math.floor(createdTime / intervalMs) * intervalMs).toISOString();
+  const slotDate = scheduledSlot(index, createdTime);
+  if (!slotDate) return { run: false, reason: 'outside-window' };
+  const slot = slotDate.toISOString();
   return { run: true, key: `comments:slot:${slot}`, slot, trigger: 'schedule' };
 }

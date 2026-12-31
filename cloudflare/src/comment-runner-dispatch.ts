@@ -10,7 +10,8 @@ export function parseCommentRunnerTarget(value: unknown): { sourceId: number; co
 }
 
 /** Dispatch only the Preview comment workflow. No token is returned to the caller. */
-export async function dispatchCommentRunner(env: Env, sourceId: number, columnId: number, fetchImpl: typeof fetch = fetch): Promise<{ workflowUrl: string; requestId: string }> {
+export async function dispatchCommentRunner(env: Env, sourceId: number, columnId: number, fetchImpl: typeof fetch = fetch,
+  requestedRequestId?: string): Promise<{ workflowUrl: string; requestId: string }> {
   if (env.WORKER_ENVIRONMENT !== 'preview') throw new Error('comment_runner_preview_only');
   if (!Number.isSafeInteger(sourceId) || sourceId < 1 || !Number.isSafeInteger(columnId) || columnId < 1) throw new Error('invalid_comment_target');
   const target = await env.DB.prepare(`SELECT c.id FROM source_columns c JOIN sources s ON s.id=c.source_id
@@ -25,7 +26,7 @@ export async function dispatchCommentRunner(env: Env, sourceId: number, columnId
     throw new Error('comment_runner_github_configuration');
   }
   const token = await getGitHubInstallationToken(appEnv, fetchImpl);
-  const requestId = crypto.randomUUID();
+  const requestId = requestedRequestId ?? crypto.randomUUID();
   let response: Response;
   try {
     response = await fetchImpl(`${config.apiUrl}/repos/${config.owner}/${config.repo}/actions/workflows/${workflow}/dispatches`, {

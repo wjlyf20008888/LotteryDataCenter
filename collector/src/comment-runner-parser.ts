@@ -56,14 +56,66 @@ export interface RunnerCommentPage {
   nextLastTop?: number;
 }
 
-/** Parse the same record.html JSONP shape used by the Worker, including replies. */
+function stripCommentResponsePrefix(payload: string): string {
+  let value = payload.replace(/^\uFEFF/u, '').trim();
+  // Some JSON endpoints use an anti-hijacking prefix before the JSON object.
+  value = value.replace(/^(?:\)\]\}',?|while\s*\(\s*1\s*\)\s*;|for\s*\(\s*;;\s*\)\s*;)\s*/u, '').trim();
+  // Allow a harmless leading block comment, but never execute JavaScript.
+  return value.replace(/^(?:\/\*[\s\S]*?\*\/\s*)+/u, '').trim();
+}
+
+function extractJsonpBody(payload: string, openParen: number): { body: string; end: number } {
+  let depth = 1;
+  let inString = false;
+  let escaped = false;
+  for (let index = openParen + 1; index < payload.length; index += 1) {
+    const character = payload[index];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (character === '\\') escaped = true;
+      else if (character === '"') inString = false;
+      continue;
+    }
+    if (character === '"') {
+      inString = true;
+      continue;
+    }
+    if (character === '(') depth += 1;
+    else if (character === ')' && --depth === 0) return { body: payload.slice(openParen + 1, index), end: index + 1 };
+  }
+  throw new Error(inString ? 'invalid_comment_jsonp' : 'invalid_comment_jsonp_truncated');
+}
+
+function decodeCommentResponse(payload: string): Record<string, unknown> {
+  const value = stripCommentResponsePrefix(payload);
+  if (!value) throw new Error('comment_response_empty');
+  if (/^</u.test(value)) throw new Error('invalid_comment_html');
+
+  let json = value;
+  if (!value.startsWith('{')) {
+    const callback = /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(/u.exec(value);
+    // The collector requests codexCommentResponse. A different callback is a
+    // protocol mismatch, not an empty page, and must not advance the cursor.
+    if (!callback || callback[1] !== 'codexCommentResponse') throw new Error('invalid_comment_jsonp');
+    const openParen = callback[0].lastIndexOf('(');
+    const extracted = extractJsonpBody(value, openParen);
+    if (value.slice(extracted.end).trim().replace(/^;+|;+$/gu, '').trim()) throw new Error('invalid_comment_jsonp');
+    json = extracted.body;
+  }
+
+  let parsed: unknown;
+  try { parsed = JSON.parse(json); } catch {
+    throw new Error(value.startsWith('{') ? 'invalid_comment_json' : 'invalid_comment_jsonp');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('invalid_comment_data');
+  return parsed as Record<string, unknown>;
+}
+
+/** Parse the record.html JSON/JSONP shape used by the source, including replies. */
 export function parseRunnerCommentPage(payload: string, listUrl: string, currentIssue: number,
   allowedHosts: readonly string[], expectedPage: number, lastId?: string): RunnerCommentPage {
   if (Buffer.byteLength(payload, 'utf8') > MAX_COMMENT_RESPONSE_BYTES) throw new Error('comment_response_limit_exceeded');
-  const match = /^\s*codexCommentResponse\s*\(([\s\S]*)\)\s*;?\s*$/.exec(payload);
-  if (!match) throw new Error('invalid_comment_jsonp');
-  let value: Record<string, unknown>;
-  try { value = JSON.parse(match[1]) as Record<string, unknown>; } catch { throw new Error('invalid_comment_json'); }
+  const value = decodeCommentResponse(payload);
   if (!value || !Array.isArray(value.data)) throw new Error('invalid_comment_data');
   const page = Number(value.page ?? 1);
   if (value.page_total == null) throw new Error('invalid_comment_pagination_total_missing');
