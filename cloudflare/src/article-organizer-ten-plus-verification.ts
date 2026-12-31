@@ -2,7 +2,7 @@ import { classifyOrganizerPrediction, readOrganizerVerificationContext, type Org
 import { LOTTERY_ID, nowIso } from './domain';
 import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
-import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
+import { resolveVerificationPlayDetailed, type VerificationPlayInput, type VerificationPlayResolution } from './lottery-verification-rules';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
 import { encodeTenPlusVerificationStatus, parseTenPlusVerificationStatus } from './ten-plus-verification-state';
 import { extractFullTenPlusRecords } from './full-ten-plus-extractor';
@@ -146,6 +146,27 @@ interface VerificationContext {
   activeYear: number;
 }
 
+const TEN_PLUS_364_DEFAULT_SPECIAL_RULE = { scope: 'seventh' as const, requiredHitCount: 1 };
+
+/**
+ * The 364 archive is the designated current ten-plus pass.  Its ordinary,
+ * already-identified plays share the archive's default special-number rule
+ * when the source omitted a scope word.  This is deliberately narrower than
+ * changing the global scope resolver: unknown, conflicting, combination, and
+ * source-required plays must remain pending.
+ */
+export function resolveTenPlusVerificationPlay(issueNo: number, input: VerificationPlayInput): VerificationPlayResolution {
+  const resolution = resolveVerificationPlayDetailed(input);
+  if (issueNo !== 364 || resolution.rule || resolution.reasonCode !== 'missing_scope'
+    || !resolution.definition || resolution.definition.scopePolicy !== 'explicit') return resolution;
+  return {
+    ...resolution,
+    rule: { ...TEN_PLUS_364_DEFAULT_SPECIAL_RULE },
+    reasonCode: 'valid',
+    reason: '364期已识别普通玩法使用统一默认特码规则',
+  };
+}
+
 async function readVerificationContext(db: Db): Promise<VerificationContext> {
   const context = await readOrganizerVerificationContext({ DB: db as D1Database });
   return { rules: context.rules, attributes: context.numberAttributes, activeYear: context.activeYear };
@@ -226,7 +247,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       subPlay = classification.subPlay || subPlay;
       if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
       classificationReason = classification.reason ?? '';
-      const playResolution = resolveVerificationPlayDetailed({
+      const playResolution = resolveTenPlusVerificationPlay(issueNo, {
         gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText,
       });
       const rule = playResolution.rule;
