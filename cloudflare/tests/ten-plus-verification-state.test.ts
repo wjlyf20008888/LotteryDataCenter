@@ -20,7 +20,7 @@ describe('ten-plus verification state persistence contract', () => {
       scanned: 5, formal: 2, formalHits: 1, formalMisses: 1,
       provisional: 2, provisionalHits: 1, provisionalMisses: 1,
       checked: 4, hits: 2, misses: 2, pending: 1, unknown: 0,
-      accounted: 5, partitionComplete: true,
+      accounted: 5, completionRate: 80, partitionComplete: true,
     });
     expect(summary.checked + summary.pending).toBe(summary.scanned);
     expect(summary.hits + summary.misses).toBe(summary.checked);

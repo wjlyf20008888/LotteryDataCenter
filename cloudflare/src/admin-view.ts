@@ -1747,10 +1747,12 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
       <td><a href="/admin/article-organizer?tab=records&amp;seriesId=${legacy.seriesId}">查看十期</a> · <a href="/admin/article-organizer?tab=evidence&amp;recordId=${legacy.recordId}">历史证据</a></td>
     </tr>`;
   }).join('');
-  const verificationSummary = isTenPlus && archive?.rows?.length
+  const verificationSummary = isTenPlus && archive
     ? (() => {
       const summary = summarizeTenPlusVerificationStatuses(archive.rows.map((row) => row.verificationStatus));
-      return `<p class="muted" data-verification-summary="ten-plus">当前页核对统计：正式 ${summary.formal}（命中 ${summary.formalHits}、未中 ${summary.formalMisses}），暂核 ${summary.provisional}（命中 ${summary.provisionalHits}、未中 ${summary.provisionalMisses}），待核验 ${summary.pending}${summary.unknown ? `，状态未确认 ${summary.unknown}` : ''}。客观比较 ${summary.checked}，分桶互斥：${summary.partitionComplete ? '是' : '否'}。</p>`;
+      const boundary = archive.hasNext ? '当前页' : '本期';
+      const completion = summary.completionRate == null ? '未确认' : `${summary.completionRate}%`;
+      return `<p class="muted" data-verification-summary="ten-plus">${boundary}核对统计：总数 ${summary.scanned}，已核对 ${summary.checked}，命中 ${summary.hits}，未中 ${summary.misses}，待核验 ${summary.pending}${summary.unknown ? `，状态未确认 ${summary.unknown}` : ''}，完成率 ${completion}。正式 ${summary.formal}（命中 ${summary.formalHits}、未中 ${summary.formalMisses}），暂核 ${summary.provisional}（命中 ${summary.provisionalHits}、未中 ${summary.provisionalMisses}），分桶互斥：${summary.partitionComplete ? '是' : '否'}。</p>`;
     })()
     : '';
   const pagination = data.pagination ? organizerPagination(data, search, 'full-ten') : '';

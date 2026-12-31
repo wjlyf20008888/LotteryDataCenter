@@ -31,6 +31,7 @@ export interface TenPlusVerificationSummary {
   pending: number;
   unknown: number;
   accounted: number;
+  completionRate: number | null;
   partitionComplete: boolean;
 }
 
@@ -82,7 +83,7 @@ export function summarizeTenPlusVerificationStatuses(values: readonly unknown[])
   const summary: TenPlusVerificationSummary = {
     scanned: values.length, formal: 0, formalHits: 0, formalMisses: 0,
     provisional: 0, provisionalHits: 0, provisionalMisses: 0,
-    checked: 0, hits: 0, misses: 0, pending: 0, unknown: 0, accounted: 0, partitionComplete: false,
+    checked: 0, hits: 0, misses: 0, pending: 0, unknown: 0, accounted: 0, completionRate: null, partitionComplete: false,
   };
   for (const value of values) {
     const state = parseTenPlusVerificationStatus(value);
@@ -96,6 +97,7 @@ export function summarizeTenPlusVerificationStatuses(values: readonly unknown[])
     }
     summary.accounted++;
   }
+  summary.completionRate = summary.scanned === 0 ? null : Math.round((summary.checked / summary.scanned) * 1000) / 10;
   summary.partitionComplete = summary.accounted === summary.scanned
     && summary.checked === summary.hits + summary.misses
     && summary.formal === summary.formalHits + summary.formalMisses

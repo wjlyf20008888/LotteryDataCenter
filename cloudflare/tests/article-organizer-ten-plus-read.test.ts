@@ -10,16 +10,27 @@ class Statement {
 
 class FakeDb {
   readonly queries: string[] = [];
+  readonly args: unknown[][] = [];
+  private issueFromArgs(args: unknown[]): number {
+    return args.map((value) => Number(value)).find((value) => Number.isSafeInteger(value) && value > 0) ?? 363;
+  }
   prepare(sql: string) { this.queries.push(sql); return new Statement(this, sql); }
-  first<T>(sql: string, _args: unknown[]) {
-    if (sql.includes('COUNT(*) AS count')) return { archiveDate: '2026-12-29', issueNo: 363, count: 1 } as T;
-    if (sql.includes('ORDER BY archive_date DESC,current_issue_no DESC,id DESC')) return { archiveDate: '2026-12-29', issueNo: 363 } as T;
+  first<T>(sql: string, args: unknown[]) {
+    this.args.push(args);
+    const issueNo = this.issueFromArgs(args);
+    if (sql.includes('COUNT(*) AS count')) return { archiveDate: '2026-12-29', issueNo, count: 1 } as T;
+    if (sql.includes('ORDER BY archive_date DESC,current_issue_no DESC,id DESC')) return { archiveDate: '2026-12-29', issueNo } as T;
     return null as T | null;
   }
-  all<T>(sql: string, _args: unknown[]) {
+  all<T>(sql: string, args: unknown[]) {
+    this.args.push(args);
+    if (sql.includes('GROUP BY archive_date,current_issue_no')) {
+      return { results: [{ archiveDate: '2026-12-29', issueNo: this.issueFromArgs(args), count: 1 }] } as { results: T[] };
+    }
     if (sql.includes('SELECT a.id,a.article_key')) {
+      const issueNo = this.issueFromArgs(args);
       return { results: [{ id: 1, articleKey: 'a:1', articleId: 1, sourceId: 1, columnId: 1, sourceArticleId: '1',
-        archiveDate: '2026-12-29', currentIssueNo: 363, currentIssueKey: '2026:363', sourceName: '来源', columnName: '栏目',
+        archiveDate: '2026-12-29', currentIssueNo: issueNo, currentIssueKey: `2026:${issueNo}`, sourceName: '来源', columnName: '栏目',
         title: '测试资料', gameplay: '生肖', subPlay: '一肖', direction: '正选', recordCount: 10,
         issueNumbersJson: '[363,362,361,360,359,358,357,356,355,354]', recordsJson: '[]',
         currentPredictionText: '鼠', contentHash: 'hash', verificationStatus: 'unverified',
@@ -37,5 +48,17 @@ describe('ten-plus archive landing read', () => {
     expect(page.rows).toHaveLength(1);
     const countQuery = db.queries.find((sql) => sql.includes('COUNT(*) AS count')) ?? '';
     expect(countQuery).toContain('WHERE 1=1 AND archive_date IS ? AND current_issue_no IS ?');
+  });
+
+  it('keeps an explicit 364th-issue page bounded to 364 and never scans prior issue nodes', async () => {
+    const db = new FakeDb();
+    const page = await readTenPlusArchivePage(db as never, { issueNo: 364, page: 1, pageSize: 50 });
+
+    expect(page.selectedIssue).toBe(364);
+    expect(page.rows[0].currentIssueNo).toBe(364);
+    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(2);
+    const flattenedArgs = db.args.flat().map(String);
+    expect(flattenedArgs).toContain('364');
+    expect(flattenedArgs).not.toEqual(expect.arrayContaining(['360', '361', '362', '363']));
   });
 });

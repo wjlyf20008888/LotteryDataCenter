@@ -34,9 +34,19 @@ describe('ten-plus verification page state', () => {
     expect(html).toContain('正式核验·命中');
     expect(html).toContain('暂核·未中');
     expect(html).toContain('玩法范围缺失');
+    expect(html).toContain('本期核对统计：总数 3，已核对 2，命中 1，未中 1，待核验 1，完成率 66.7%');
     expect(html).toContain('正式 1（命中 1、未中 0）');
     expect(html).toContain('暂核 1（命中 0、未中 1）');
     expect(html).toContain('待核验 1');
+    expect(html).toContain('分桶互斥：是');
+  });
+
+  it('keeps the verification summary visible for an empty selected issue', () => {
+    const empty = data();
+    empty.tenPlusArchive = { ...empty.tenPlusArchive!, rows: [] };
+    const html = articleOrganizerContent(empty, 'csrf', 'full-ten', '', new URLSearchParams('tab=full-ten&issueNo=364'));
+
+    expect(html).toContain('本期核对统计：总数 0，已核对 0，命中 0，未中 0，待核验 0，完成率 未确认');
     expect(html).toContain('分桶互斥：是');
   });
 });
