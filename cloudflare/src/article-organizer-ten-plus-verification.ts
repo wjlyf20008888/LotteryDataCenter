@@ -146,25 +146,15 @@ interface VerificationContext {
   activeYear: number;
 }
 
-const TEN_PLUS_364_DEFAULT_SPECIAL_RULE = { scope: 'seventh' as const, requiredHitCount: 1 };
-
 /**
- * The 364 archive is the designated current ten-plus pass.  Its ordinary,
- * already-identified plays share the archive's default special-number rule
- * when the source omitted a scope word.  This is deliberately narrower than
- * changing the global scope resolver: unknown, conflicting, combination, and
- * source-required plays must remain pending.
+ * Keep the ten-plus entry point explicit while delegating scope policy to the
+ * shared resolver. Ordinary registered plays use the global default seventh
+ * scope; unknown, conflicting, combination, and source-required plays remain
+ * pending. The issue number is intentionally not a policy switch.
  */
 export function resolveTenPlusVerificationPlay(issueNo: number, input: VerificationPlayInput): VerificationPlayResolution {
-  const resolution = resolveVerificationPlayDetailed(input);
-  if (issueNo !== 364 || resolution.rule || resolution.reasonCode !== 'missing_scope'
-    || !resolution.definition || resolution.definition.scopePolicy !== 'explicit') return resolution;
-  return {
-    ...resolution,
-    rule: { ...TEN_PLUS_364_DEFAULT_SPECIAL_RULE },
-    reasonCode: 'valid',
-    reason: '364期已识别普通玩法使用统一默认特码规则',
-  };
+  void issueNo;
+  return resolveVerificationPlayDetailed(input);
 }
 
 async function readVerificationContext(db: Db): Promise<VerificationContext> {

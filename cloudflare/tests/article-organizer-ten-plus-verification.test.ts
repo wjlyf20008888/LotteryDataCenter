@@ -73,7 +73,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     const attrs = lotteryManagerBaselineAttributes(2026);
     const classification = classifyOrganizerPrediction('6尾', '平特一尾', '363期: {天顺}必中平特尾已公开!', [], attrs);
     const resolution = resolveVerificationPlayDetailed({ gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, sourceLabel: '平特一尾', title: '363期: {天顺}必中平特尾已公开!', pickText: '6尾' });
-    expect({ classification, resolution }).toMatchObject({ classification: { gameplay: '尾数', direction: '正选', numbers: expect.any(Array) }, resolution: { rule: { scope: 'seventh' } } });
+    expect({ classification, resolution }).toMatchObject({ classification: { gameplay: '尾数', direction: '正选', numbers: expect.any(Array) }, resolution: { rule: { scope: 'all_7' } } });
   });
 
   it('parses records_json when numbers are empty and keeps provisional separate from formal counts', async () => {
@@ -141,7 +141,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(resolveVerificationPlayDetailed({
       gameplay: '尾数', subPlay: '尾数', direction: '正选', sourceLabel: '平特两尾',
       title: '364期 平特两尾', pickText: '3尾、2尾',
-    }).rule).toMatchObject({ scope: 'seventh' });
+    }).rule).toMatchObject({ scope: 'all_7' });
   });
 
   it('uses the 364 default special rule only for identified ordinary plays', () => {
@@ -151,7 +151,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
 
     expect(resolveTenPlusVerificationPlay(363, {
       gameplay: '号码', subPlay: '号码', sourceLabel: '号码', direction: '正选', pickText: '01',
-    })).toMatchObject({ reasonCode: 'missing_scope', rule: undefined });
+    })).toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh' } });
 
     expect(resolveTenPlusVerificationPlay(364, {
       gameplay: '不存在玩法', subPlay: '', sourceLabel: '不存在玩法', direction: '正选', pickText: '01',
