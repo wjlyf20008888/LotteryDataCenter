@@ -594,7 +594,7 @@ describe('affected draw reverification', () => {
     expect(play('平码三中二')).toEqual({ scope: 'front_six', requiredHitCount: 2, selectionCount: 3 });
     expect(play('三肖', '生肖', '排除')).toBeUndefined();
     expect(play('全七位杀码', '号码', '排除')).toEqual({ scope: 'all_7', requiredHitCount: 1 });
-    expect(play('单双', '单双')).toBeUndefined();
+    expect(play('单双', '单双')).toEqual({ scope: 'seventh', requiredHitCount: 1 });
     expect(play('平特肖', '生肖')).toBeUndefined();
     expect(play('生肖号码组合', '生肖号码组合')).toBeUndefined();
     expect(play('未知', '待识别')).toBeUndefined();

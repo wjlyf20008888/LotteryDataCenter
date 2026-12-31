@@ -17,7 +17,7 @@ import {
 import { isOtherIdentifiedGameplay } from './organizer-rule-category';
 
 /** Bump when scope, timing, or verification policy changes. */
-export const VERIFICATION_POLICY_VERSION = 'verification-policy-v3';
+export const VERIFICATION_POLICY_VERSION = 'verification-policy-v4';
 
 export interface PersistedDrawRuleContext {
   ruleYear: number;
@@ -84,7 +84,50 @@ const KNOWN_PLAY_NAMES = new Set(ORGANIZER_PLAY_DEFINITIONS
 /** Source labels may use traditional characters for the same explicit scope. */
 function normalizeVerificationLabel(value: string): string {
   return value.trim().replace(/特碼/gu, '特码').replace(/平碼/gu, '平码')
-    .replace(/號碼/gu, '号码').replace(/組合/gu, '组合').replace(/待識別/gu, '待识别');
+    .replace(/號碼/gu, '号码').replace(/組合/gu, '组合').replace(/待識別/gu, '待识别').replace(/殺/gu, '杀');
+}
+
+function normalizeVerificationDirection(value: string): '正选' | '排除' | '不中' | undefined {
+  const normalized = normalizeVerificationLabel(value);
+  if (normalized === '正选' || normalized === '选取' || normalized === '取') return '正选';
+  if (normalized === '不中') return '不中';
+  if (/^(?:排除|杀|绝杀|杀号|禁|绝禁|不出|不取|不选|不入|不要|避开|剔除|干掉|砍)$/u.test(normalized)) return '排除';
+  return undefined;
+}
+
+function directionMarker(text: string): '排除' | '不中' | undefined {
+  const normalized = normalizeVerificationLabel(text);
+  if (/不中/u.test(normalized)) return '不中';
+  if (/(?:绝杀|杀|杀号|绝禁|禁|不出|不取|不选|不入|不要|避开|剔除|干掉|砍|排除)/u.test(normalized)) return '排除';
+  return undefined;
+}
+
+function literalVerificationScopes(text: string): DrawScope[] {
+  const normalized = normalizeVerificationLabel(text);
+  const scopes: DrawScope[] = [];
+  if (/特码/u.test(normalized)) scopes.push('seventh');
+  if (/平码/u.test(normalized)) scopes.push('front_six');
+  if (/全七位|七位开奖号码|七个开奖号码|all_7/iu.test(normalized)) scopes.push('all_7');
+  return [...new Set(scopes)];
+}
+
+/**
+ * Resolve scope evidence without letting the generic special-number helper
+ * turn 平特肖/平特尾 into seventh. Explicit literal scopes always win over
+ * a play-name default; a source label without scope remains distinct from a
+ * scope inferred only by the classifier's sub-play field.
+ */
+function verificationScopes(text: string): DrawScope[] {
+  const normalized = normalizeVerificationLabel(text);
+  const literal = literalVerificationScopes(normalized);
+  if (literal.length) return literal;
+  if (/(?:平特[一二三四五六七八九十两\d]*肖|平特[一二三四五六七八九十两\d]*尾|连肖)/u.test(normalized)) return ['all_7'];
+  return organizerExplicitDrawScopes(normalized);
+}
+
+function normalizedGameplay(input: VerificationPlayInput): string {
+  const gameplay = normalizeVerificationLabel(input.gameplay ?? '');
+  return /连肖/u.test(gameplay) ? '生肖' : canonicalGameplayName(gameplay);
 }
 
 export type VerificationPlayReasonCode =
@@ -115,9 +158,9 @@ export interface VerificationPlayResolution {
 function findDefinition(input: VerificationPlayInput, canonical: string, text: string): OrganizerPlayDefinition | undefined {
   const exact = ORGANIZER_PLAY_DEFINITIONS.filter(rule => rule.name === input.gameplay);
   const canonicalMatches = ORGANIZER_PLAY_DEFINITIONS.filter(rule => rule.canonical === canonical);
-  const candidates = exact.length ? exact : canonicalMatches;
+  const candidates = exact.some(rule => rule.direction === input.direction) ? exact : canonicalMatches.length ? canonicalMatches : exact;
   if (!candidates.length) return undefined;
-  const marker = /不中/u.test(text) ? '不中' : /(?:杀|排除)/u.test(text) ? '排除' : undefined;
+  const marker = directionMarker(text);
   return candidates.find(rule => rule.direction === input.direction && (!marker || rule.direction === marker))
     ?? candidates.find(rule => !marker || rule.direction === marker)
     ?? candidates[0];
@@ -144,17 +187,23 @@ function unresolved(reasonCode: VerificationPlayReasonCode, reason: string, inpu
  */
 export function resolveVerificationPlayDetailed(input: VerificationPlayInput): VerificationPlayResolution {
   const sourceLabel = normalizeVerificationLabel(input.sourceLabel ?? '');
-  const canonical = canonicalGameplayName(input.gameplay ?? '');
+  const canonical = normalizedGameplay(input);
+  const direction = normalizeVerificationDirection(input.direction);
   const evidenceText = [sourceLabel, input.subPlay, input.gameplay, input.title, input.pickText]
     .map(value => normalizeVerificationLabel(value ?? '')).filter(Boolean).join(' / ');
-  const sourceScopes = organizerExplicitDrawScopes(sourceLabel);
-  const evidenceScopes = organizerExplicitDrawScopes(evidenceText);
+  // subPlay/gameplay are normalized classifier fields, not independent source
+  // evidence. A derived “平码” label must not override an ordinary source
+  // label that is otherwise covered by the default seventh-number policy.
+  const scopeEvidenceText = [sourceLabel, input.title, input.pickText]
+    .map(value => normalizeVerificationLabel(value ?? '')).filter(Boolean).join(' / ');
+  const sourceScopes = verificationScopes(sourceLabel);
+  const evidenceScopes = verificationScopes(scopeEvidenceText);
 
   if (/待识别|待核|生肖号码|肖码组合/u.test(evidenceText)) {
     return unresolved('unresolved_play', '原文仍包含待识别或未确认的玩法标记', input, canonical, sourceScopes, evidenceScopes);
   }
 
-  if (!['正选', '排除', '不中'].includes(input.direction)) {
+  if (!direction) {
     return unresolved('unsupported_direction', '玩法方向不是正选、排除或不中', input, canonical, sourceScopes, evidenceScopes);
   }
   if (isOtherIdentifiedGameplay(canonical) || input.gameplay === '其他') {
@@ -163,7 +212,7 @@ export function resolveVerificationPlayDetailed(input: VerificationPlayInput): V
   if (!KNOWN_PLAY_NAMES.has(input.gameplay) && !KNOWN_PLAY_NAMES.has(canonical)) {
     return unresolved('unknown_gameplay', '玩法名称不在已登记规则目录中', input, canonical, sourceScopes, evidenceScopes);
   }
-  const definition = findDefinition(input, canonical, evidenceText);
+  const definition = findDefinition({ ...input, gameplay: normalizeVerificationLabel(input.gameplay ?? ''), direction }, canonical, evidenceText);
   if (!definition || definition.direction === '待核') {
     return unresolved('unresolved_play', '玩法定义存在，但方向或规则仍待核验', input, canonical, sourceScopes, evidenceScopes, definition);
   }
@@ -179,34 +228,50 @@ export function resolveVerificationPlayDetailed(input: VerificationPlayInput): V
   if (evidenceScopes.length > 1) {
     return resolved('ambiguous_scope', '原文同时出现多个开奖范围，无法安全确定平码、特码或全部七位', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
   }
-  if (sourceScopes.length === 0) {
-    return resolved('missing_scope', '原文标签没有明确写出平码、特码或全部七位开奖范围', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
-  }
-  if (sourceScopes.length !== 1 || evidenceScopes.length !== 1 || sourceScopes[0] !== evidenceScopes[0]) {
-    return resolved('scope_conflict', '原文标签与玩法证据的开奖范围不一致', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
-  }
-  const markerDirection = /不中/u.test(evidenceText) ? '不中' : /(?:杀|排除)/u.test(evidenceText) ? '排除' : undefined;
-  if (markerDirection && markerDirection !== input.direction) {
+  const markerDirection = directionMarker(evidenceText);
+  if (markerDirection && markerDirection !== direction) {
     return resolved('direction_conflict', `原文方向为${markerDirection}，但整理结果标记为${input.direction}`, input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
   }
-
   const groups = organizerCombinationGroups(evidenceText);
   if (groups.length > 1) {
     return resolved('unsupported_combination', '原文包含多个不同组合阈值，无法确定唯一核对条件', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
   }
   if (groups.length === 1) {
     const threshold = ORGANIZER_COMBINATION_THRESHOLDS[groups[0]];
-    if (!threshold || sourceScopes[0] !== 'front_six') {
-      return resolved('combination_scope', '组合玩法必须有明确的平码范围且使用已登记的命中阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
+    if (!threshold) {
+      return resolved('unsupported_combination', '组合玩法缺少已登记的选数和命中阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
     }
-    if (input.direction !== '正选') {
+    if (direction !== '正选') {
       return resolved('combination_direction', '组合阈值仅支持正选，排除或不中不能复用组合命中规则', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
+    }
+    if (sourceScopes.length === 0 && evidenceScopes.length === 0) {
+      return resolved('valid', '使用已登记组合玩法的默认平码范围和命中阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label',
+        { scope: 'front_six', selectionCount: threshold[0], requiredHitCount: threshold[1] });
+    }
+    if (sourceScopes.length !== 1 || evidenceScopes.length !== 1 || sourceScopes[0] !== evidenceScopes[0]) {
+      return resolved('combination_scope', '组合玩法必须有明确且一致的平码范围', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
+    }
+    if (sourceScopes[0] !== 'front_six') {
+      return resolved('combination_scope', '组合玩法必须使用明确的平码范围', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label');
     }
     return resolved('valid', '使用原文明确的平码组合阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'combination_label',
       { scope: 'front_six', selectionCount: threshold[0], requiredHitCount: threshold[1] });
   }
   if (/组合/u.test(evidenceText) || /中[一二三四五六七八九十\d]+/u.test(evidenceText)) {
     return resolved('unsupported_combination', '组合玩法缺少已登记的选数和命中阈值', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');
+  }
+  if (sourceScopes.length === 0) {
+    const specialDefault = /(?:平特[一二三四五六七八九十两\d]*肖|平特[一二三四五六七八九十两\d]*尾|连肖)/u.test(evidenceText)
+      && literalVerificationScopes(evidenceText).length === 0;
+    if (evidenceScopes.length > 0 && !specialDefault) {
+      return resolved('missing_scope', '原文标签没有明确开奖范围，辅助字段的范围不能单独作为来源证据', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
+    }
+    const defaultScope: DrawScope = specialDefault ? 'all_7' : 'seventh';
+    return resolved('valid', `原文未明确范围，已识别玩法按${defaultScope === 'all_7' ? '全部七位' : '第七特码'}默认核对`, input, canonical, definition, sourceScopes, evidenceScopes, 'none',
+      { scope: defaultScope, requiredHitCount: 1 });
+  }
+  if (sourceScopes.length !== 1 || evidenceScopes.length !== 1 || sourceScopes[0] !== evidenceScopes[0]) {
+    return resolved('scope_conflict', '原文标签与玩法证据的开奖范围不一致', input, canonical, definition, sourceScopes, evidenceScopes, 'none');
   }
   if (sourceScopes[0] === 'all_7' && definition.scopePolicy === 'combination') {
     return resolved('combination_scope', '该组合玩法不能按全部七位直接核对', input, canonical, definition, sourceScopes, evidenceScopes, 'source_label');

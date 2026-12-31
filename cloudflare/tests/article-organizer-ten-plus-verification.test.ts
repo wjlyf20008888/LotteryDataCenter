@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { verifyTenPlusArchiveForIssue } from '../src/article-organizer-ten-plus-verification';
+import { resolveTenPlusVerificationPlay, verifyTenPlusArchiveForIssue } from '../src/article-organizer-ten-plus-verification';
 import { classifyOrganizerPrediction } from '../src/article-organizer';
 import { lotteryManagerBaselineAttributes } from '../src/article-organizer-rule-library';
 import { resolveVerificationPlayDetailed } from '../src/lottery-verification-rules';
@@ -73,7 +73,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     const attrs = lotteryManagerBaselineAttributes(2026);
     const classification = classifyOrganizerPrediction('6尾', '平特一尾', '363期: {天顺}必中平特尾已公开!', [], attrs);
     const resolution = resolveVerificationPlayDetailed({ gameplay: classification.gameplay, subPlay: classification.subPlay, direction: classification.direction, sourceLabel: '平特一尾', title: '363期: {天顺}必中平特尾已公开!', pickText: '6尾' });
-    expect({ classification, resolution }).toMatchObject({ classification: { gameplay: '尾数', direction: '正选', numbers: expect.any(Array) }, resolution: { rule: { scope: 'seventh' } } });
+    expect({ classification, resolution }).toMatchObject({ classification: { gameplay: '尾数', direction: '正选', numbers: expect.any(Array) }, resolution: { rule: { scope: 'all_7' } } });
   });
 
   it('parses records_json when numbers are empty and keeps provisional separate from formal counts', async () => {
@@ -141,7 +141,25 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(resolveVerificationPlayDetailed({
       gameplay: '尾数', subPlay: '尾数', direction: '正选', sourceLabel: '平特两尾',
       title: '364期 平特两尾', pickText: '3尾、2尾',
-    }).rule).toMatchObject({ scope: 'seventh' });
+    }).rule).toMatchObject({ scope: 'all_7' });
+  });
+
+  it('uses the 364 default special rule only for identified ordinary plays', () => {
+    expect(resolveTenPlusVerificationPlay(364, {
+      gameplay: '号码', subPlay: '号码', sourceLabel: '号码', direction: '正选', pickText: '01',
+    })).toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh', requiredHitCount: 1 } });
+
+    expect(resolveTenPlusVerificationPlay(363, {
+      gameplay: '号码', subPlay: '号码', sourceLabel: '号码', direction: '正选', pickText: '01',
+    })).toMatchObject({ reasonCode: 'valid', rule: { scope: 'seventh' } });
+
+    expect(resolveTenPlusVerificationPlay(364, {
+      gameplay: '不存在玩法', subPlay: '', sourceLabel: '不存在玩法', direction: '正选', pickText: '01',
+    })).toMatchObject({ reasonCode: 'unknown_gameplay', rule: undefined });
+
+    expect(resolveTenPlusVerificationPlay(364, {
+      gameplay: '号码', subPlay: '号码', sourceLabel: '平码/特码', direction: '正选', pickText: '01',
+    })).toMatchObject({ reasonCode: 'ambiguous_scope', rule: undefined });
   });
 
   it('is idempotent and does not duplicate result counts on a repeat run', async () => {
@@ -167,7 +185,7 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
   });
 
-  it('limits the 364 run to that issue and keeps unknown scope pending with a reason', async () => {
+  it('limits the 364 run to that issue and applies the ordinary-play default scope', async () => {
     const db = new FakeDb([
       archiveRow({ id: 10, currentIssueNo: 363 }),
       archiveRow({ id: 11, currentIssueNo: 364, title: '364期平码资料', gameplay: '号码', subPlay: '平码', currentPredictionText: '平码：01',
@@ -189,10 +207,10 @@ describe('ten-plus archive verification uses archived current prediction', () =>
 
     const summary = await verifyTenPlusArchiveForIssue(db as never, 364);
 
-    expect(summary).toMatchObject({ scanned: 3, checked: 2, hits: 1, misses: 1, provisional: 1, pending: 1, updated: 3 });
+    expect(summary).toMatchObject({ scanned: 3, checked: 3, hits: 1, misses: 2, provisional: 1, pending: 0, updated: 3 });
     expect(String(db.archiveRows[1].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
     expect(String(db.archiveRows[2].verificationStatus)).toMatch(/^verified_miss\|pre_draw\|/u);
-    expect(String(db.archiveRows[3].verificationStatus)).toContain('原文标签没有明确写出平码、特码或全部七位开奖范围');
+    expect(String(db.archiveRows[3].verificationStatus)).toMatch(/^verified_miss\|pre_draw\|/u);
     expect(db.archiveRows[0].oldStatus).toBe('unverified');
   });
 

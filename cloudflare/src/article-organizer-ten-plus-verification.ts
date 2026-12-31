@@ -2,7 +2,7 @@ import { classifyOrganizerPrediction, readOrganizerVerificationContext, type Org
 import { LOTTERY_ID, nowIso } from './domain';
 import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
-import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
+import { resolveVerificationPlayDetailed, type VerificationPlayInput, type VerificationPlayResolution } from './lottery-verification-rules';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
 import { encodeTenPlusVerificationStatus, parseTenPlusVerificationStatus } from './ten-plus-verification-state';
 import { extractFullTenPlusRecords } from './full-ten-plus-extractor';
@@ -146,6 +146,17 @@ interface VerificationContext {
   activeYear: number;
 }
 
+/**
+ * Keep the ten-plus entry point explicit while delegating scope policy to the
+ * shared resolver. Ordinary registered plays use the global default seventh
+ * scope; unknown, conflicting, combination, and source-required plays remain
+ * pending. The issue number is intentionally not a policy switch.
+ */
+export function resolveTenPlusVerificationPlay(issueNo: number, input: VerificationPlayInput): VerificationPlayResolution {
+  void issueNo;
+  return resolveVerificationPlayDetailed(input);
+}
+
 async function readVerificationContext(db: Db): Promise<VerificationContext> {
   const context = await readOrganizerVerificationContext({ DB: db as D1Database });
   return { rules: context.rules, attributes: context.numberAttributes, activeYear: context.activeYear };
@@ -226,7 +237,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       subPlay = classification.subPlay || subPlay;
       if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
       classificationReason = classification.reason ?? '';
-      const playResolution = resolveVerificationPlayDetailed({
+      const playResolution = resolveTenPlusVerificationPlay(issueNo, {
         gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText,
       });
       const rule = playResolution.rule;

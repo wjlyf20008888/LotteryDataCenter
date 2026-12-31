@@ -104,7 +104,6 @@ test('source discovery validates record JSONP instead of trusting an HTTP-200 se
   assert.ok(requests.some((url) => url.includes('bad.example/com/record.html')));
   assert.ok(requests.some((url) => url.includes('good.example/com/record.html')));
 });
-
 test('real multi-page scan resumes without promoting the old watermark until complete', async () => {
   const pages = [[comment(9), comment(8), comment(8), comment(7)], [comment(6), comment(5), comment(4)]];
   const old: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:4' };
