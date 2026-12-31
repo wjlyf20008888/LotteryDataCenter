@@ -318,6 +318,17 @@ export function hasCompleteVerifiedAttribute(rows: readonly NumberAttributeRow[]
   return values.size === 49;
 }
 
+/**
+ * Return the number-attribute categories that are actually usable by article
+ * conversion.  A category is active only when every 01–49 row has one
+ * non-placeholder, verified value.  Keeping this decision in the rule
+ * library prevents recognizers from silently treating an empty or partial
+ * rule set as an enabled mapping.
+ */
+export function verifiedOrganizerRuleCategories(rows: readonly NumberAttributeRow[]): ReadonlySet<string> {
+  return new Set(NUMBER_ATTRIBUTE_COLUMNS.filter((category) => hasCompleteVerifiedAttribute(rows, category)));
+}
+
 export function isVerifiedRule(rule: { verificationStatus?: string; isEnabled?: boolean }): boolean {
   return rule.isEnabled !== false && rule.verificationStatus === 'verified';
 }

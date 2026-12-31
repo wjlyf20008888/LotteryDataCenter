@@ -117,7 +117,7 @@ function frontBackGroup(text: string): { group: string; animals: string[] } | un
   return { group: match[1], animals: [...match[2]] };
 }
 
-function directionForText(text: string): RuleRecognitionDirection {
+export function recognizeOrganizerRuleDirection(text: string): RuleRecognitionDirection {
   if (/不中/u.test(text)) return '不中';
   if (/杀|绝杀|杀号|不出|不取|不选|不入|不要|避开|禁|剔除|排除|干掉|砍/u.test(text)) return '排除';
   return '正选';
@@ -322,7 +322,7 @@ export function recognizeOrganizerRuleShape(
     ? pickGameplay
     : labelOwnsPrediction || labelGameplay !== '待识别' ? labelGameplayCanonical : pickGameplay;
   const gameplay = canonicalGameplayName(detected);
-  const direction = mixedLabels || seoLabel ? '待核' : directionForText(normalizedLabel);
+  const direction = mixedLabels || seoLabel ? '待核' : recognizeOrganizerRuleDirection(normalizedLabel);
   const subPlay = stableSubPlay(gameplay, labelGameplay === '待识别' ? '' : normalizedLabel, normalizedPick);
   const values = extractValues(pickText, gameplay);
   const shapeStatus = statusForGameplay(gameplay, verifiedCategories);

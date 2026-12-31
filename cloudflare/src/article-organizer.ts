@@ -39,6 +39,7 @@ import {
   numbersForVerifiedAttribute,
   resolveOrganizerAnnualIdentity,
   resolveFixedAttribute,
+  verifiedOrganizerRuleCategories,
   RULE_LIBRARY_CATEGORIES,
   isOrganizerRuleYear,
   parseManualRuleYearSnapshot,
@@ -49,6 +50,7 @@ import {
   type RuleEvaluationContext,
 } from './article-organizer-rule-library';
 import {
+  recognizeOrganizerRuleDirection,
   recognizeOrganizerRuleEvidence,
   recognizeOrganizerRuleShape,
   resolveOrganizerSizeParityValues,
@@ -522,7 +524,10 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     catch { return current; }
   }, value);
   const effectiveLabel = applyVerifiedAliases(label);
-  const localLabel = predictionLabelLikely(effectiveLabel) || /正选|推荐|不中/u.test(effectiveLabel);
+  const localDirection = recognizeOrganizerRuleDirection(effectiveLabel);
+  const localLabel = predictionLabelLikely(effectiveLabel)
+    || /正选|推荐/u.test(effectiveLabel)
+    || localDirection !== '正选';
   const fallbackTitle = /[\/／|｜]/u.test(title) ? '' : title;
   const effectiveTitle = applyVerifiedAliases(fallbackTitle);
   const sourceText = flat(localLabel ? effectiveLabel : effectiveTitle);
@@ -531,8 +536,10 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
   const rawValue = clean(pickText);
   const tokens = rawValue.split(/[，,、/+\/]+/).map((item) => item.trim()).filter(Boolean);
   const value = rawValue.replace(/[，,、.·\-\/+]/g, '');
-  const excluded = /杀|不出|绝灭|禁|剔除|排除|干掉|只砍/u.test(text);
-  let direction: OrganizerDirection = excluded ? '排除' : '正选';
+  const excluded = localDirection === '排除' || /杀|不出|绝灭|禁|剔除|排除|干掉|只砍/u.test(text);
+  let direction: OrganizerDirection = recognizeOrganizerRuleDirection(text) === '不中'
+    ? '不中' : excluded ? '排除' : '正选';
+  const verifiedCategories = verifiedOrganizerRuleCategories(numberAttributes);
   let gameplay = '';
   let subPlay = '';
   let numbers: number[] = [];
@@ -672,7 +679,7 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     reason,
   };
   if (reason === '生肖数量与标签不一致') return legacyClassification;
-  const sharedShape = recognizeOrganizerRuleShape(sharedLabel, rawValue);
+  const sharedShape = recognizeOrganizerRuleShape(sharedLabel, rawValue, '', verifiedCategories);
   if (sharedShape.evidenceUncertain) {
     return { ...legacyClassification, direction: sharedShape.direction, numbers: [],
       reason: sharedShape.reason ?? '预测证据尚未确认' };
@@ -686,7 +693,7 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
 
   // These mappings need a complete, scoped table. Never let the legacy
   // classifier's partial or hard-coded interpretation override a pending rule.
-  const labelShape = recognizeOrganizerRuleShape(effectiveLabel, rawValue);
+  const labelShape = recognizeOrganizerRuleShape(effectiveLabel, rawValue, '', verifiedCategories);
   const scopedCategories = ['五行', '前后肖', '号码段', '生肖号码组合'];
   const scopedGameplay = scopedCategories.includes(labelShape.gameplay) ? labelShape.gameplay
     : scopedCategories.includes(legacyClassification.gameplay) ? legacyClassification.gameplay : undefined;
@@ -699,7 +706,7 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     const group = rawValue.match(/^(前肖|后肖)/u)?.[1] ?? effectiveLabel.match(/前肖|后肖/u)?.[0];
     const value = scopedGameplay === '前后肖' && group
       ? rawValue.replace(/^(?:前肖|后肖)[+，,、/\s]*/u, '') || group : rawValue;
-    const shape = recognizeOrganizerRuleShape(scopedGameplay === '前后肖' ? group ?? '前后肖' : scopedGameplay, value);
+    const shape = recognizeOrganizerRuleShape(scopedGameplay === '前后肖' ? group ?? '前后肖' : scopedGameplay, value, '', verifiedCategories);
     const resolution = resolveOrganizerRuleShape(shape, numberAttributes);
     return { ...legacyClassification, gameplay: scopedGameplay,
       subPlay: legacyClassification.gameplay === scopedGameplay ? legacyClassification.subPlay : group ?? shape.subPlay,
