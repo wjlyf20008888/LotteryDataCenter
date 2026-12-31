@@ -264,7 +264,19 @@ export function createD1NumberFrequencyPersistence(db: Pick<D1Database, 'prepare
     },
     async read(period, scope) {
       const key = runKey(period, scope);
-      const run = await db.prepare('SELECT * FROM article_organizer_number_frequency_runs WHERE run_key=?').bind(key).first<Record<string, unknown>>();
+      // D1 returns column names exactly as declared. Keep the read model's
+      // camel-case contract explicit instead of relying on `SELECT *` and
+      // silently turning the snake-case counters into zeroes.
+      const run = await db.prepare(`SELECT
+          archive_article_count AS archiveArticleCount,
+          participating_article_count AS participatingArticleCount,
+          positive_article_count AS positiveArticleCount,
+          exclusion_article_count AS exclusionArticleCount,
+          skipped_article_count AS skippedArticleCount,
+          skipped_by_reason_json AS skippedByReasonJson,
+          skipped_articles_json AS skippedArticlesJson,
+          updated_at AS updatedAt
+        FROM article_organizer_number_frequency_runs WHERE run_key=?`).bind(key).first<Record<string, unknown>>();
       if (!run) return null;
       const rows = await db.prepare(`SELECT number,rank,direct_positive_count AS directPositiveCount,
         exclusion_conversion_count AS exclusionConversionCount,total_count AS totalCount,

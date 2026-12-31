@@ -50,6 +50,8 @@ describe('article-level number frequency engine', () => {
     const saved = await adapter.read?.(period, 'front_six');
     const savedSeventh = await adapter.read?.(period, 'seventh');
     const savedAll = await adapter.read?.(period, 'all_7');
+    expect(saved).toMatchObject({ archiveArticleCount: 1, skippedArticleCount: 0 });
+    expect(saved?.scope).toMatchObject({ participatingArticleCount: 1, positiveArticleCount: 1, exclusionArticleCount: 0 });
     expect(saved?.scope.rankings).toHaveLength(49);
     expect(saved?.scope.rankings.find((item) => item.number === 1)).toMatchObject({ totalCount: 1, directPositiveCount: 1 });
     expect(saved?.scope.rankings.find((item) => item.number === 49)?.totalCount).toBe(0);
