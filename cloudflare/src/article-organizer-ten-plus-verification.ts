@@ -4,6 +4,7 @@ import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
 import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
+import { extractFullTenPlusRecords } from './full-ten-plus-extractor';
 
 type Db = Pick<D1Database, 'prepare' | 'batch'>;
 type Row = Record<string, unknown>;
@@ -19,6 +20,7 @@ interface ArchiveRow {
   direction: string;
   currentPredictionText: string;
   recordsJson: string;
+  bodyText: string;
   archiveDate: string | null;
   collectedAt: string | null;
   drawYear: number | null;
@@ -110,6 +112,21 @@ function archivePrediction(row: ArchiveRow): { label: string; pickText: string }
   return { label, pickText: stripArchivedGameplayPrefix(extracted.pickText || text, row.gameplay, row.subPlay) };
 }
 
+/** Read the selected issue block from the original ten-plus article. The
+ * archive fields are a compact projection and may have an empty number list;
+ * the article body is the authoritative fallback for this verification pass. */
+function articleCurrentPrediction(row: ArchiveRow): string {
+  const bodyText = row.bodyText.trim();
+  if (!bodyText) return '';
+  const extracted = extractFullTenPlusRecords({ issueNo: row.currentIssueNo, title: row.title, bodyText });
+  const current = extracted.records.find(record => record.issueNo === row.currentIssueNo && record.mark === 'prediction');
+  if (current) return current.bodyText.trim();
+  // Some archived rows contain only the already-selected current block rather
+  // than issue headers. Do not mistake a multi-issue body without the target
+  // block for the current prediction.
+  return extracted.records.length === 0 ? bodyText : '';
+}
+
 interface VerificationContext {
   rules: OrganizerRule[];
   attributes: NumberAttributeRow[];
@@ -133,7 +150,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
     const archiveResult = await db.prepare(`SELECT ar.id,ar.article_id AS articleId,ar.current_issue_no AS currentIssueNo,ar.title,ar.source_name AS sourceName,
       ar.gameplay,ar.sub_play AS subPlay,ar.direction,ar.current_prediction_text AS currentPredictionText,
       ar.records_json AS recordsJson,ar.archive_date AS archiveDate,ar.verification_status AS oldStatus,
-      a.collected_at AS collectedAt,
+      a.collected_at AS collectedAt,a.body_text AS bodyText,
       d.issue_year AS drawYear,d.draw_date AS drawDate,d.draw_time AS drawTime,d.numbers_json AS drawNumbers,
       d.source_verified AS sourceVerified
       FROM article_organizer_ten_plus_archive ar
@@ -146,6 +163,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       id: Number(row.id), articleId: row.articleId == null ? null : Number(row.articleId), currentIssueNo: Number(row.currentIssueNo ?? issueNo), title: safeString(row.title),
       sourceLabel: safeString(row.sourceName), gameplay: safeString(row.gameplay), subPlay: safeString(row.subPlay),
       direction: safeString(row.direction), currentPredictionText: safeString(row.currentPredictionText), recordsJson: safeString(row.recordsJson),
+      bodyText: safeString(row.bodyText),
       archiveDate: row.archiveDate == null ? null : String(row.archiveDate), collectedAt: row.collectedAt == null ? null : String(row.collectedAt),
       drawYear: row.drawYear == null ? null : Number(row.drawYear), drawDate: row.drawDate == null ? null : String(row.drawDate),
       drawTime: row.drawTime == null ? null : String(row.drawTime), drawNumbers: row.drawNumbers == null ? null : String(row.drawNumbers),
@@ -175,13 +193,24 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         .map(value => value.trim()).filter(Boolean).join(' / ');
       let classificationReason = '';
       const attributes = row.drawYear === context.activeYear || row.drawYear == null ? context.attributes : [];
-      const classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
+      let classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
+      let predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
+      if (!predictionNumbers.length) {
+        const bodyPrediction = articleCurrentPrediction(row);
+        if (bodyPrediction) {
+          const bodyExtracted = extractTenPlusPredictionParts(bodyPrediction);
+          const bodyLabel = bodyExtracted.label || classificationLabel;
+          const bodyPickText = stripArchivedGameplayPrefix(bodyExtracted.pickText || bodyPrediction, row.gameplay, row.subPlay);
+          pickText = bodyPickText;
+          ruleSourceLabel = bodyLabel;
+          classification = classifyOrganizerPrediction(pickText, ruleSourceLabel, row.title, context.rules, attributes);
+          predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
+        }
+      }
       gameplay = classification.gameplay || gameplay;
       subPlay = classification.subPlay || subPlay;
       if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
-      const numbers = classification.numbers;
       classificationReason = classification.reason ?? '';
-      const predictionNumbers = (Array.isArray(numbers) ? numbers : []).map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
       const playResolution = resolveVerificationPlayDetailed({
         gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText,
       });
@@ -200,10 +229,8 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         status = result.checkStatus;
         reason = result.verificationReason;
         if (result.checkStatus === 'verified_hit' || result.checkStatus === 'verified_miss') {
-          // `checked`, `hits`, and `misses` describe the objective comparison
-          // and are mutually exclusive outcomes. `provisional` is an
-          // evidence-quality annotation on that same comparison, not another
-          // result bucket; unknown timing/source therefore never blocks it.
+          // Objective comparison and evidence quality are separate counters;
+          // provisional does not duplicate the hit/miss result.
           summary.checked++;
           if (result.checkStatus === 'verified_hit') summary.hits++;
           else summary.misses++;

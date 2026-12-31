@@ -94,6 +94,21 @@ describe('ten-plus archive verification uses archived current prediction', () =>
     expect(db.queries.some((sql) => sql.includes('article_organizer_series'))).toBe(false);
   });
 
+  it('falls back to the selected current block in the archived article body when archive text has no numbers', async () => {
+    const db = new FakeDb([archiveRow({
+      currentPredictionText: '',
+      recordsJson: '[]',
+      bodyText: '363期\n平码：01、02\n362期\n平码：03、04',
+    })]);
+
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 363);
+
+    expect(summary).toMatchObject({ scanned: 1, checked: 1, hits: 1, misses: 0, provisional: 1, pending: 0, updated: 1 });
+    expect(String(db.archiveRows[0].verificationStatus)).toMatch(/^provisional_hit\|pre_draw\|/u);
+    expect(db.queries[0]).toContain('a.body_text AS bodyText');
+    expect(db.queries.some((sql) => /article_organizer_(?:records|series)/u.test(sql))).toBe(false);
+  });
+
   it('is idempotent and does not duplicate result counts on a repeat run', async () => {
     const db = new FakeDb([archiveRow()]);
 
