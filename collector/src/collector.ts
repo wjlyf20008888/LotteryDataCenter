@@ -768,9 +768,13 @@ export class Collector {
       requireCurrentIssue: task.requireCurrentIssue,
     });
     if (issueDecision.accepted && task.historicalTarget) {
-      const publishedYear = parsed.publishedAt ? Number(parsed.publishedAt.slice(0, 4)) : NaN;
-      if (parsed.issueNo !== task.historicalTarget.issueNo || publishedYear !== task.historicalTarget.issueYear) {
+      const publishedYear = parsed.publishedAt ? Number(parsed.publishedAt.slice(0, 4)) : undefined;
+      const missingPublishedAtAllowed = task.archiveDate === '2027-01-01' && parsed.publishedAt === undefined;
+      if (parsed.issueNo !== task.historicalTarget.issueNo
+        || (publishedYear !== undefined && publishedYear !== task.historicalTarget.issueYear)
+        || (publishedYear === undefined && !missingPublishedAtAllowed)) {
         local.issueMismatchCount += 1;
+        local.detectedIssueCounts[String(parsed.issueNo)] = (local.detectedIssueCounts[String(parsed.issueNo)] ?? 0) + 1;
         return undefined;
       }
     }

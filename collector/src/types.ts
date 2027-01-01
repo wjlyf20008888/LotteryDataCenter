@@ -36,6 +36,8 @@ export interface CollectorTask {
   sourceId: string;
   columnId: string;
   listUrl: string;
+  /** Control-plane archive date for this task; historical runs use this as the explicit evidence date. */
+  archiveDate?: string;
   parsingRules: ParsingRules;
   incrementalCursor?: string;
   concurrencyLimit?: number;

@@ -98,6 +98,7 @@ interface ClaimRow {
 
 interface LeaseRow {
   id: number;
+  date: string;
   taskId: number;
   sourceId: number;
   columnId: number | null;
@@ -204,7 +205,7 @@ function leaseSeconds(env: Env): number {
 }
 
 async function findLease(env: Env, taskId: number, token: string, now = nowIso()): Promise<LeaseRow | null> {
-  return env.DB.prepare(`SELECT t.id,t.id AS taskId,t.source_id AS sourceId,t.column_id AS columnId,t.lease_token AS leaseToken,t.lease_generation AS leaseGeneration,
+  return env.DB.prepare(`SELECT t.id,t.id AS taskId,t.archive_date AS date,t.source_id AS sourceId,t.column_id AS columnId,t.lease_token AS leaseToken,t.lease_generation AS leaseGeneration,
     t.issue_epoch AS issueEpoch,t.lease_expires_at AS leaseExpiresAt,t.retry_count AS retryCount,t.cancel_requested AS cancelRequested,
     t.execution_mode AS executionMode,t.fixture_id AS fixtureId,t.payload_json AS payload,s.source_key AS sourceKey,s.base_url AS baseUrl,c.column_key AS columnKey
     FROM collection_tasks t JOIN sources s ON s.id=t.source_id JOIN source_columns c ON c.id=t.column_id
@@ -293,6 +294,7 @@ function taskJson(task: ClaimedTask, row: ClaimRow): Record<string, unknown> {
     sourceId: row.sourceKey,
     columnId: row.columnKey,
     listUrl: normalizeCollectorListUrl(row.columnKey, row.listUrl),
+    archiveDate: row.date,
     parsingRules: normalizeCollectorRules(row.columnKey, parseRules(row.rulesJson)),
     incrementalCursor: row.resumeState ?? undefined,
     concurrencyLimit: row.concurrencyLimit,
@@ -686,7 +688,11 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
   if (historicalTarget && !isHistorical001) throw new Error('Historical target is not supported');
   if (requiresIssue && (currentIssue === undefined || article.issueNo !== currentIssue || task.issueEpoch === null)) throw new Error('Article issue is not bound to the current issue epoch');
   if (isHistorical001) {
-    if (article.issueNo !== 1 || !article.publishedAt || !/^2027-\d{2}-\d{2}/u.test(article.publishedAt)) throw new Error('Historical article is not verified as 2027-001');
+    const missingPublishedAtAllowed = task.date === '2027-01-01' && article.publishedAt === undefined;
+    if (task.date !== '2027-01-01' || article.issueNo !== 1
+      || (!missingPublishedAtAllowed && (!article.publishedAt || !/^2027-\d{2}-\d{2}/u.test(article.publishedAt)))) {
+      throw new Error('Historical article is not verified as 2027-001');
+    }
     if (!article.articleKey.endsWith('#issue-2027-1')) throw new Error('Historical article identity is not year-scoped');
   }
   if (images.some((image) => image.storageStatus !== 'uploaded' || !image.r2ObjectKey || !supportedImages.has(image.contentType))) throw new Error('Article contains images that are not confirmed uploaded');
@@ -757,7 +763,9 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
   if (normalizedArticleKey !== article.articleKey) {
     article = { ...article, articleKey: normalizedArticleKey, ingestIdempotencyKey: expectedIngestKey };
   }
-  const archiveDate = article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null;
+  const archiveDate = isHistorical001 && task.date === '2027-01-01'
+    ? '2027-01-01'
+    : (article.publishedAt && /^\d{4}-\d{2}-\d{2}/.test(article.publishedAt) ? article.publishedAt.slice(0, 10) : null);
   const ledgerExisting = await env.DB.prepare('SELECT status FROM collector_ingest_ledger WHERE ingest_idempotency_key=?').bind(article.ingestIdempotencyKey).first<{ status: string }>();
   if (ledgerExisting?.status === 'committed') return null;
 
