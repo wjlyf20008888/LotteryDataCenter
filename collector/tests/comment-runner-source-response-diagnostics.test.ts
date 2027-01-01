@@ -168,6 +168,21 @@ test('rejects a repeated raw empty array on a continuation without advancing the
   assert.equal(failedEvents.at(-1)?.retryAttempt, 1);
 });
 
+test('classifies a charset-tagged repeated empty placeholder before parser errors', async () => {
+  const diagnostics: CommentResponseDiagnostic[] = [];
+  const source = sourceFor([
+    response(pageJsonp(1, 2, [comment(10)]), 'application/javascript'),
+    response('[]', 'application/json; charset=utf-8'),
+    response('[]', 'application/json; charset=utf-8'),
+    response(pageJsonp(2, 2, []), 'application/javascript'),
+  ], diagnostics);
+  const result = await source.readPage(2, '10', 0);
+  assert.deepEqual(result.comments, []);
+  const failures = diagnostics.filter((event) => event.stage === 'record' && event.outcome === 'failure');
+  assert.equal(failures.at(-1)?.failureCode, 'comment_cursor_source_empty');
+  assert.equal(failures.at(-1)?.retryAttempt, 1);
+});
+
 test('treats an explicit empty page after page_total as normal completion', async () => {
   const diagnostics: CommentResponseDiagnostic[] = [];
   const source = sourceFor([
