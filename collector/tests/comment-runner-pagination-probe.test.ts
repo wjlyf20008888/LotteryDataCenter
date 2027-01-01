@@ -48,6 +48,23 @@ test('a normal second page needs no control request', async () => {
   assert.equal(result.control, undefined);
 });
 
+test('skips an unavailable configured service and probes the next candidate', async () => {
+  const multiEntry = 'configUrls: decodeURIComponent(atob("'
+    + Buffer.from('https://offline.example/,https://service.example/').toString('base64') + '"))';
+  const calls: URL[] = [];
+  const read = async (url: string, limit: number) => {
+    calls.push(new URL(url));
+    assert.ok(limit > 0 && limit <= 8 * 1024 * 1024);
+    if (calls.length === 1) return multiEntry;
+    if (calls.at(-1)?.host === 'offline.example') throw new Error('ECONNRESET');
+    return calls.length === 3 ? jsonp(1, ['a', 'b']) : jsonp(2, ['c', 'd']);
+  };
+  const result = await probeCommentPagination(read);
+  assert.equal(calls[1].host, 'offline.example');
+  assert.equal(calls[2].host, 'service.example');
+  assert.equal(result.cursor?.actualPage, 2);
+});
+
 test('a single page or missing tail does not trigger more requests', async () => {
   const single = fixture([jsonp(1, ['a'], 1)]);
   assert.equal((await probeCommentPagination(single.read)).cursor, undefined);

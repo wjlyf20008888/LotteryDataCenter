@@ -208,6 +208,23 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
     let page: RunnerCommentPage;
     try { page = await readPage(scan.page, scan.lastId, scan.lastTop); }
     catch (error) {
+      // A raw [] on a continuation is not an end marker. CommentSource has
+      // already made a bounded no-cursor probe and only emits this code when
+      // that probe proves the saved cursor is stale. Restart from the saved
+      // high-water boundary; lookupKnown makes replay idempotent and the
+      // restart counter prevents an endless loop on a broken source.
+      if (error instanceof Error && error.message === 'comment_cursor_source_empty'
+        && scan.page > 1 && options.lookupKnown && (scan.restartCount ?? 0) < MAX_ANCHOR_RESTARTS) {
+        scan = {
+          page: 1, offset: 0,
+          ...(legacy ? { legacy: true as const } : {}),
+          ...(scan.searchingBoundary ? { searchingBoundary: true as const } : {}),
+          boundaryPage: scan.boundaryPage, retentionCutoff: scan.retentionCutoff,
+          restartCount: (scan.restartCount ?? 0) + 1,
+        };
+        progress = true;
+        continue;
+      }
       if (progress && now() >= deadline - 100) return finish('partial');
       throw error;
     }

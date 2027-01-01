@@ -314,6 +314,34 @@ test('source failure releases the lease with a safe code; no commit or raw error
   assert.throws(() => parseCommentClaim({ ...claim(), columnId: 99 }, { sourceId: 1, columnId: 2 }));
 });
 
+test('one target placeholder failure does not prevent the next target from committing', async () => {
+  const target = { sourceId: 1, columnId: 2 };
+  const target2 = { sourceId: 2, columnId: 3 };
+  const claim2: CommentClaim = { ...claim(), ...target2, runId: 'run-2' };
+  const calls: Array<{ endpoint: string; body: Record<string, unknown> }> = [];
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const endpoint = new URL(String(input)).pathname.split('/').at(-1)!;
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    calls.push({ endpoint, body });
+    if (body.mode === 'preflight') return json({ ok: true, enabled: true, hasWork: true, targets: [target, target2] });
+    if (body.mode === 'claim') return json({ ok: true, enabled: true,
+      claims: [body.sourceId === 1 ? claim() : claim2] });
+    if (endpoint === 'fail') return json({ ok: true, status: 'failed' });
+    if (endpoint === 'commit') return json({ ok: true, status: 'completed' });
+    throw new Error('unexpected request');
+  };
+  const result = await executeCommentRunner(config, {
+    fetchImpl,
+    sourceFactory: (targetClaim) => targetClaim.sourceId === 1
+      ? { readPage: async () => { throw new Error('comment_cursor_source_empty'); }, close: async () => undefined }
+      : { readPage: async () => ({ page: 1, comments: [], hasNext: false }), close: async () => undefined },
+  });
+  assert.equal(result.failed, 1);
+  assert.equal(result.completed, 1);
+  assert.equal(calls.filter((call) => call.endpoint === 'fail').length, 1);
+  assert.equal(calls.filter((call) => call.endpoint === 'commit').length, 1);
+});
+
 test('unsupported claimed source explicitly fails and releases without requesting source data', async () => {
   const failures: Array<Record<string, unknown>> = [];
   const fetchImpl: typeof fetch = async (input, init) => {
