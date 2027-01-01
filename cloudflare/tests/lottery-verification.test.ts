@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseDrawNumbersJson, summarizeHistory, toDrawRecord, verifyPrediction } from '../src/lottery-verification';
+import { parseDrawNumbersJson, parseIssueIdentity, summarizeHistory, toDrawRecord, verifyPrediction } from '../src/lottery-verification';
 
 const draw = (numbersJson: unknown = [1, 2, 3, 4, 5, 6, 49]) => toDrawRecord({ issueKey: '2026:361', issueNo: 361, issueYear: 2026, drawDate: '2026-12-27', status: 'confirmed', numbersJson });
 
@@ -32,6 +32,30 @@ describe('lottery verification draw parsing', () => {
   });
 });
 describe('lottery verification rules', () => {
+  it('resolves a missing prediction year from the year-scoped archive key', () => {
+    const draw365 = toDrawRecord({
+      issueKey: 'new_macau_mark_six:2026:365', issueNo: 365, issueYear: 2026,
+      drawDate: '2026-12-31T13:30:00.000Z', status: 'confirmed', numbersJson: [1, 2, 3, 4, 5, 6, 49],
+    });
+    const result = verifyPrediction({ issueKey: '2026:365', issueNo: 365, numbers: [49], direction: '正选', drawScope: 'seventh', recordStatus: 'observed', collectionTiming: 'pre_draw' }, draw365);
+    expect(draw365).toMatchObject({ issueYear: 2026, identityReliable: true });
+    expect(result).toMatchObject({ issueYear: 2026, checkStatus: 'verified_hit' });
+  });
+
+  it('supports the next-year issue reset without mixing the previous year', () => {
+    expect(parseIssueIdentity('new_macau_mark_six:2027:001')).toEqual({ issueYear: 2027, issueNo: 1 });
+    const draw2027 = toDrawRecord({
+      issueKey: 'new_macau_mark_six:2027:001', issueNo: 1,
+      drawDate: '2027-01-02', status: 'confirmed', numbersJson: [1, 2, 3, 4, 5, 6, 49],
+    });
+    const nextYear = verifyPrediction({ issueKey: '2027-001', issueNo: 1, numbers: [49], direction: '正选', drawScope: 'seventh', recordStatus: 'observed', collectionTiming: 'pre_draw' }, draw2027);
+    const previousYear = verifyPrediction({ issueKey: '2026-001', issueNo: 1, issueYear: 2026, numbers: [49], direction: '正选', drawScope: 'seventh', recordStatus: 'observed', collectionTiming: 'pre_draw' }, draw2027);
+    expect(draw2027).toMatchObject({ issueYear: 2027, identityReliable: true });
+    expect(nextYear).toMatchObject({ issueYear: 2027, checkStatus: 'verified_hit' });
+    expect(previousYear).toMatchObject({ checkStatus: 'pending_verification' });
+    expect(previousYear.verificationReason).toContain('不是同一期');
+  });
+
   it('requires a matching year and a valid dated draw even when a key is supplied', () => {
     const prediction = { issueNo: 361, numbers: [49], direction: '正选' as const,
       drawScope: 'seventh' as const, recordStatus: 'observed' as const, collectionTiming: 'pre_draw' as const };
