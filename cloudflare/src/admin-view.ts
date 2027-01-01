@@ -78,6 +78,7 @@ export interface NumberFrequencyV2ScopeData {
  */
 export interface NumberFrequencyV2Data {
   status: 'ready' | 'empty' | 'unavailable';
+  periods?: Array<{ archiveDate: string; issueNo: number; count: number }>;
   issueNo?: number;
   issueKey?: string;
   archiveDate?: string;
@@ -1833,7 +1834,7 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
     : '';
   const pagination = data.pagination ? organizerPagination(data, search, 'full-ten') : '';
   const heading = isTenPlus ? '十期及以上资料' : '满十期资料';
-  const operationNotice = search.get('tenPlusVerify') ? `<div class="notice" role="status">本期核对：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，客观比较 ${escapeHtml(search.get('checked') ?? '未确认')} 篇（命中 ${escapeHtml(search.get('hits') ?? '未确认')}，未中 ${escapeHtml(search.get('misses') ?? '未确认')}；其中证据暂核 ${escapeHtml(search.get('provisional') ?? '未确认')} 篇），待核验 ${escapeHtml(search.get('pending') ?? '未确认')} 篇，更新 ${escapeHtml(search.get('updated') ?? '未确认')}，未变化 ${escapeHtml(search.get('unchanged') ?? '未确认')}。</div>`
+  const operationNotice = search.get('tenPlusVerify') ? `<div class="notice${search.get('tenPlusVerify') === 'failed' ? ' error' : ''}" role="${search.get('tenPlusVerify') === 'failed' ? 'alert' : 'status'}">${search.get('tenPlusVerify') === 'failed' ? `本期核对未执行：${escapeHtml(search.get('tenPlusVerifyReason') === 'ten_plus_archive_not_found' ? '没有找到匹配年度、期号和归档日期的十期及以上资料。' : '指定归档没有可核对记录。')}` : `本期核对：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，客观比较 ${escapeHtml(search.get('checked') ?? '未确认')} 篇（命中 ${escapeHtml(search.get('hits') ?? '未确认')}，未中 ${escapeHtml(search.get('misses') ?? '未确认')}；其中证据暂核 ${escapeHtml(search.get('provisional') ?? '未确认')} 篇），待核验 ${escapeHtml(search.get('pending') ?? '未确认')} 篇，更新 ${escapeHtml(search.get('updated') ?? '未确认')}，未变化 ${escapeHtml(search.get('unchanged') ?? '未确认')}。`}</div>`
     : search.get('tenPlusRun') ? `<div class="notice" role="status">本期归档：扫描 ${escapeHtml(search.get('scanned') ?? '未确认')} 篇，符合资格 ${escapeHtml(search.get('archived') ?? '未确认')} 篇，新增或更新 ${escapeHtml(search.get('changed') ?? '未确认')} 篇，跳过 ${escapeHtml(search.get('skipped') ?? '未确认')} 篇。</div>` : '';
   const description = isTenPlus
     ? '按单篇原始采集文章统计正文中实际存在的不同期号有效记录；不要求连续、最近十期或已经完成开奖核对。每篇文章独立归档，不会把多篇文章拼接计数。'
@@ -1927,6 +1928,17 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
     return `<a class="${value === scope ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${value === scope ? ' aria-current="page"' : ''}>${numberFrequencyV2ScopeLabel(value)}</a>`;
   }).join('');
   const issueText = visibleIssue ? `第${visibleIssue}期` : '未生成统计期号';
+  const periodLinks = (v2?.periods ?? []).map((node) => {
+    const params = new URLSearchParams({
+      tab: 'frequency', frequencyScope: scope,
+      archiveDate: node.archiveDate, issueNo: String(node.issueNo),
+    });
+    const active = visibleDate === node.archiveDate && visibleIssue === node.issueNo;
+    return `<a class="${active ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${active ? ' aria-current="page"' : ''}>${escapeHtml(node.archiveDate)} · 第${node.issueNo}期 · ${numberFrequencyV2SafeCount(node.count)}篇</a>`;
+  }).join('');
+  const periodNavigation = periodLinks
+    ? `<section class="panel"><h2>按日期 / 期号</h2><div class="actions" aria-label="号码统计历史期号">${periodLinks}</div></section>`
+    : '';
   const dataNotice = v2?.status === 'ready'
     ? `<p class="notice success" role="status">默认显示最近已完成统计的${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}；本页仅使用 numberFrequencyV2。</p>`
     : '<p class="notice" role="status">当前没有可展示的 numberFrequencyV2 结果。页面不会回退读取旧版连续十期、历史补期或旧频次数据。</p>';
@@ -1940,7 +1952,7 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
   const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计')}${numberFrequencyAction('rerun', '重新统计本期')}<span class="muted">${escapeHtml(statusLabel)}</span></div></section>`;
   const summary = `<section class="panel"><h2>${numberFrequencyV2ScopeLabel(scope)} · ${issueText}</h2><p class="muted">归档文章 ${numberFrequencyV2SafeCount(selectedScope.archiveArticleCount)} 篇；参与统计 ${numberFrequencyV2SafeCount(selectedScope.participatingArticleCount)} 篇；正选 ${numberFrequencyV2SafeCount(selectedScope.directArticleCount)} 篇；排除（含不中） ${numberFrequencyV2SafeCount(selectedScope.excludedArticleCount)} 篇；未参与 ${numberFrequencyV2SafeCount(selectedScope.skippedArticleCount)} 篇。${v2?.generatedAt ? `生成时间：${escapeHtml(v2.generatedAt)}` : ''}</p>${skipped.length ? `<details><summary>查看未参与统计文章（${skipped.length}篇）</summary><ul>${skippedRows}</ul></details>` : '<p class="muted">暂无未参与统计文章。</p>'}</section>`;
   const css = `<style>.number-frequency-v2-ball{display:inline-flex;align-items:center;justify-content:center;width:2.25rem;height:2.25rem;border:1px solid #52616b;border-radius:50%;font-weight:700}.number-frequency-v2-ball.wave-red{background:#fff1f0;border-color:#c0392b;color:#b42318}.number-frequency-v2-ball.wave-blue{background:#eef4ff;border-color:#2563eb;color:#1d4ed8}.number-frequency-v2-ball.wave-green{background:#effaf3;border-color:#15803d;color:#166534}.number-frequency-v2-evidence{min-width:18rem}.number-frequency-v2-evidence ul{margin:.4rem 0 .2rem 1rem;padding:0}.number-frequency-v2-evidence li{margin:.35rem 0}.organizer-tabs .active{background:#12675e;color:#fff}</style>`;
-  return `${css}${controls}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+  return `${css}${periodNavigation}${controls}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
 /**
@@ -2122,19 +2134,26 @@ export function articleOrganizerContent(data: OrganizerDataWithNumberFrequencyV2
   // list.  `data.currentIssue` may already have advanced to the next issue,
   // so using it as the default here can show issue 364 while every action
   // silently submits issue 365.
-  const archiveSelectedIssue = tab === 'full-ten'
-    ? (data.tenPlusArchive?.selectedIssue ?? data.fullTenArchive?.selectedIssue)
-    : undefined;
+  const archive = data.tenPlusArchive ?? data.fullTenArchive;
+  const archiveSelectedIssue = archive?.selectedIssue;
   const requestedIssue = search.get('issueNo');
   const selectedIssue = Number(requestedIssue || archiveSelectedIssue || data.currentIssue || 0);
   const issueValue = Number.isSafeInteger(selectedIssue) && selectedIssue > 0 ? String(selectedIssue) : '';
+  const selectedArchiveRow = archive?.rows.find((row) => Number((row as { currentIssueNo?: unknown }).currentIssueNo) === selectedIssue) as { currentIssueKey?: unknown; archiveDate?: unknown } | undefined;
+  const issueKeyYear = typeof selectedArchiveRow?.currentIssueKey === 'string'
+    ? /^(20\d{2}|2100)(?:[:-])/u.exec(selectedArchiveRow.currentIssueKey)?.[1] : undefined;
+  const archiveDateValue = search.get('archiveDate') || (selectedArchiveRow?.archiveDate == null ? '' : String(selectedArchiveRow.archiveDate)) || archive?.selectedDate || '';
+  const issueYearValue = search.get('issueYear') || issueKeyYear || (/^\d{4}-\d{2}-\d{2}$/u.test(archiveDateValue) ? archiveDateValue.slice(0, 4) : '');
+  const hiddenSelection = `${csrfField(csrf)}<input type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><input type="hidden" name="issueYear" value="${escapeHtml(issueYearValue)}"><input type="hidden" name="archiveDate" value="${escapeHtml(archiveDateValue)}">`;
   const actions = `<section class="panel"><h2>本期操作</h2><div class="actions">
+    <label>年份<input form="ten-plus-run-form" type="number" name="issueYear" min="2000" max="2100" required value="${escapeHtml(issueYearValue)}" id="organizer-ten-plus-year"></label>
     <label>期号<input form="ten-plus-run-form" type="number" name="issueNo" min="1" required value="${escapeHtml(issueValue)}" id="organizer-ten-plus-issue"></label>
+    <label>归档日期<input form="ten-plus-run-form" type="date" name="archiveDate" required value="${escapeHtml(archiveDateValue)}" id="organizer-ten-plus-date"></label>
     <form id="ten-plus-run-form" class="inline-form" method="post" action="/admin/article-organizer/ten-plus/run">${csrfField(csrf)}<input type="hidden" name="mode" value="run"><button type="submit">整理本期</button></form>
-    <form class="inline-form" method="post" action="/admin/article-organizer/ten-plus/run">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><input id="organizer-ten-plus-reprocess-issue" type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><button class="secondary" type="submit">重新整理本期</button></form>
+    <form class="inline-form" method="post" action="/admin/article-organizer/ten-plus/run">${csrfField(csrf)}<input type="hidden" name="mode" value="reprocess"><input id="organizer-ten-plus-reprocess-issue" type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><input id="organizer-ten-plus-reprocess-year" type="hidden" name="issueYear" value="${escapeHtml(issueYearValue)}"><input id="organizer-ten-plus-reprocess-date" type="hidden" name="archiveDate" value="${escapeHtml(archiveDateValue)}"><button class="secondary" type="submit">重新整理本期</button></form>
     <button class="secondary" type="button" disabled title="本期整理采用单次有界请求；刷新页面即可停止等待">停止整理</button>
-    <form class="inline-form" method="post" action="/admin/article-organizer/ten-plus/verify">${csrfField(csrf)}<input id="organizer-ten-plus-verify-issue" type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><button class="secondary" type="submit">核对本期</button></form>
-    </div><div hidden aria-hidden="true"><form id="organizer-manual-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="checkbox" name="catchUp" value="1"${search.get('run') === 'pending' && search.get('catchUp') === '1' ? ' checked' : ''}><span>当前期 ${data.currentIssue == null ? '未确认' : `第${escapeHtml(data.currentIssue)}期`}；最近已采集候选目标 ${catchUpTargetIssue == null ? '未确认' : `第${escapeHtml(catchUpTargetIssue)}期`}</span></form></div><p class="muted">新流程只处理指定期号的单篇“十期及以上资料”归档及对应当期预测核对，不执行跨文章补期，不扫描其他期。重复执行按文章内容幂等更新；停止整理按钮仅用于提示当前请求是有界操作。</p><script>document.addEventListener('DOMContentLoaded',function(){var source=document.getElementById('organizer-ten-plus-issue');var targets=[document.getElementById('organizer-ten-plus-reprocess-issue'),document.getElementById('organizer-ten-plus-verify-issue')].filter(Boolean);var sync=function(){if(source)targets.forEach(function(target){target.value=source.value;});};if(source){source.addEventListener('input',sync);source.addEventListener('change',sync);}document.querySelectorAll('form[action="/admin/article-organizer/ten-plus/run"],form[action="/admin/article-organizer/ten-plus/verify"]').forEach(function(form){form.addEventListener('submit',sync);});sync();});</script></section>`;
+    <form class="inline-form" method="post" action="/admin/article-organizer/ten-plus/verify">${csrfField(csrf)}<input id="organizer-ten-plus-verify-issue" type="hidden" name="issueNo" value="${escapeHtml(issueValue)}"><input id="organizer-ten-plus-verify-year" type="hidden" name="issueYear" value="${escapeHtml(issueYearValue)}"><input id="organizer-ten-plus-verify-date" type="hidden" name="archiveDate" value="${escapeHtml(archiveDateValue)}"><button class="secondary" type="submit">核对本期</button></form>
+    </div><div hidden aria-hidden="true"><form id="organizer-manual-form" method="post" action="/admin/article-organizer/run">${csrfField(csrf)}<input type="checkbox" name="catchUp" value="1"${search.get('run') === 'pending' && search.get('catchUp') === '1' ? ' checked' : ''}><span>当前期 ${data.currentIssue == null ? '未确认' : `第${escapeHtml(data.currentIssue)}期`}；最近已采集候选目标 ${catchUpTargetIssue == null ? '未确认' : `第${escapeHtml(catchUpTargetIssue)}期`}</span></form></div><p class="muted">新流程只处理指定年度、期号和归档日期的单篇“十期及以上资料”归档及对应当期预测核对，不执行跨文章补期，不扫描其他期。重复执行按文章内容幂等更新；停止整理按钮仅用于提示当前请求是有界操作。</p><script>document.addEventListener('DOMContentLoaded',function(){var source=document.getElementById('organizer-ten-plus-issue');var year=document.getElementById('organizer-ten-plus-year');var date=document.getElementById('organizer-ten-plus-date');var targets=[['organizer-ten-plus-reprocess-issue','organizer-ten-plus-reprocess-year','organizer-ten-plus-reprocess-date'],['organizer-ten-plus-verify-issue','organizer-ten-plus-verify-year','organizer-ten-plus-verify-date']];var sync=function(){targets.forEach(function(ids){var issue=document.getElementById(ids[0]);var targetYear=document.getElementById(ids[1]);var targetDate=document.getElementById(ids[2]);if(source&&issue)issue.value=source.value;if(year&&targetYear)targetYear.value=year.value;if(date&&targetDate)targetDate.value=date.value;});};[source,year,date].filter(Boolean).forEach(function(input){input.addEventListener('input',sync);input.addEventListener('change',sync);});document.querySelectorAll('form[action="/admin/article-organizer/ten-plus/run"],form[action="/admin/article-organizer/ten-plus/verify"]').forEach(function(form){form.addEventListener('submit',sync);});sync();});</script></section>`;
   let body = '';
   if (tab === 'full-ten') {
     body = fullTenArchiveContent(data, search);

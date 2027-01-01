@@ -4,6 +4,7 @@ import type {
   DrawScope,
   DrawStatus,
   HistoryStats,
+  IssueIdentity,
   PredictionRecord,
   VerificationResult,
 } from './lottery-verification-model';
@@ -99,15 +100,61 @@ export function parseDrawNumbersJson(raw: unknown): ParsedDrawNumbers {
   return { orderedNumbers: numbers, positioned: false, status: 'unknown', reason: '仅有numbers字段，未声明前六位与特码位置' };
 }
 
-function hasReliableDrawIdentity(input: { issueKey: string; issueNo: number; issueYear?: number; drawDate?: string }): boolean {
+/**
+ * Parse the year-scoped key formats currently stored by the organizer and
+ * draw tables, including `2027:001`, `2027-001`, and
+ * `lottery_id:2027:001`.  Leading zeroes are presentation only.
+ */
+export function parseIssueIdentity(issueKey: unknown): IssueIdentity | undefined {
+  if (typeof issueKey !== 'string' || !issueKey.trim()) return undefined;
+  const match = /^(?:[A-Za-z0-9_-]+[:/])?(\d{4})[-:/](\d{1,4})$/u.exec(issueKey.trim());
+  if (!match) return undefined;
+  const issueYear = Number(match[1]);
+  const issueNo = Number(match[2]);
+  if (!Number.isSafeInteger(issueYear) || issueYear < 2000 || issueYear > 2100
+    || !Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) return undefined;
+  return { issueYear, issueNo };
+}
+
+function dateOnly(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const match = /^(\d{4}-\d{2}-\d{2})(?:T|\s|$)/u.exec(value.trim());
+  return match?.[1];
+}
+
+function resolveDrawIdentity(input: { issueKey: string; issueNo: number; issueYear?: number; drawDate?: string }): { identity?: IssueIdentity; reliable: boolean } {
+  const keyIdentity = parseIssueIdentity(input.issueKey);
+  if (keyIdentity && keyIdentity.issueNo !== input.issueNo) return { reliable: false };
+  if (keyIdentity && input.issueYear !== undefined && keyIdentity.issueYear !== input.issueYear) return { reliable: false };
+  const issueYear = input.issueYear ?? keyIdentity?.issueYear;
+  const drawDate = dateOnly(input.drawDate);
   if (!Number.isSafeInteger(input.issueNo) || input.issueNo < 1 || input.issueNo > 9999
-    || !Number.isSafeInteger(input.issueYear) || input.issueYear! < 2000 || input.issueYear! > 2100
-    || !input.drawDate || !/^\d{4}-\d{2}-\d{2}$/u.test(input.drawDate)
-    || Number(input.drawDate.slice(0, 4)) !== input.issueYear) return false;
-  const date = new Date(`${input.drawDate}T00:00:00.000Z`);
-  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== input.drawDate) return false;
-  const key = /^(?:[A-Za-z0-9_-]+:)?(\d{4})[:-](\d{1,4})$/u.exec(input.issueKey);
-  return !key || (Number(key[1]) === input.issueYear && Number(key[2]) === input.issueNo);
+    || !Number.isSafeInteger(issueYear) || issueYear! < 2000 || issueYear! > 2100
+    || !drawDate || !/^\d{4}-\d{2}-\d{2}$/u.test(drawDate)
+    || Number(drawDate.slice(0, 4)) !== issueYear) return { identity: issueYear ? { issueYear, issueNo: input.issueNo } : undefined, reliable: false };
+  const date = new Date(`${drawDate}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== drawDate) return { identity: { issueYear, issueNo: input.issueNo }, reliable: false };
+  return { identity: { issueYear, issueNo: input.issueNo }, reliable: true };
+}
+
+function resolvePredictionIdentity(prediction: PredictionRecord): IssueIdentity | undefined {
+  const keyIdentity = parseIssueIdentity(prediction.issueKey);
+  if (keyIdentity && keyIdentity.issueNo !== prediction.issueNo) return undefined;
+  const issueYear = prediction.issueYear ?? keyIdentity?.issueYear;
+  if (!Number.isSafeInteger(issueYear) || issueYear! < 2000 || issueYear! > 2100
+    || !Number.isSafeInteger(prediction.issueNo) || prediction.issueNo < 1 || prediction.issueNo > 9999) return undefined;
+  const resolvedYear = issueYear as number;
+  if (keyIdentity && keyIdentity.issueYear !== resolvedYear) return undefined;
+  return { issueYear: resolvedYear, issueNo: prediction.issueNo };
+}
+
+function resultIdentity(prediction: PredictionRecord): Pick<VerificationResult, 'issueKey' | 'issueNo' | 'issueYear'> {
+  const identity = resolvePredictionIdentity(prediction);
+  return {
+    issueKey: prediction.issueKey,
+    issueNo: prediction.issueNo,
+    ...(identity ? { issueYear: identity.issueYear } : {}),
+  };
 }
 
 export function toDrawRecord(input: {
@@ -121,17 +168,18 @@ export function toDrawRecord(input: {
 }): DrawRecord {
   const parsed = parseDrawNumbersJson(input.numbersJson);
   const drawStatus = input.status === 'confirmed' && parsed.status === 'confirmed' ? 'confirmed' : input.status === 'confirmed' ? (parsed.status === 'invalid' ? 'invalid' : 'unknown') : input.status;
+  const resolved = resolveDrawIdentity(input);
   return {
     issueKey: input.issueKey,
     issueNo: input.issueNo,
-    issueYear: input.issueYear,
+    issueYear: resolved.identity?.issueYear,
     drawDate: input.drawDate,
     drawStatus,
     orderedNumbers: parsed.orderedNumbers,
     frontSix: parsed.frontSix,
     specialNumber: parsed.specialNumber,
     positioned: parsed.positioned,
-    identityReliable: input.identityReliable !== false && hasReliableDrawIdentity(input),
+    identityReliable: input.identityReliable !== false && resolved.reliable,
     verificationReason: parsed.reason,
   };
 }
@@ -155,8 +203,7 @@ function predictionTiming(prediction: PredictionRecord): CollectionTiming {
 function pendingResult(prediction: PredictionRecord, drawStatus: DrawStatus, reason: string): VerificationResult {
   const timing = predictionTiming(prediction);
   return {
-    issueKey: prediction.issueKey,
-    issueNo: prediction.issueNo,
+    ...resultIdentity(prediction),
     checkStatus: 'pending_verification',
     drawStatus,
     drawScope: prediction.drawScope,
@@ -181,16 +228,18 @@ function hasValidPredictionNumbers(numbers: readonly number[]): boolean {
 
 function sameIssue(prediction: PredictionRecord, draw: DrawRecord): boolean {
   if (prediction.issueNo !== draw.issueNo) return false;
-  if (!Number.isSafeInteger(prediction.issueYear) || prediction.issueYear !== draw.issueYear) return false;
-  const key = prediction.issueKey && /^(?:[A-Za-z0-9_-]+:)?(\d{4})[:-](\d{1,4})$/u.exec(prediction.issueKey);
-  return !key || (Number(key[1]) === prediction.issueYear && Number(key[2]) === prediction.issueNo);
+  const predictionIdentity = resolvePredictionIdentity(prediction);
+  if (!predictionIdentity || !Number.isSafeInteger(draw.issueYear)) return false;
+  if (predictionIdentity.issueYear !== draw.issueYear) return false;
+  const drawIdentity = parseIssueIdentity(draw.issueKey);
+  return !drawIdentity || (drawIdentity.issueYear === predictionIdentity.issueYear && drawIdentity.issueNo === predictionIdentity.issueNo);
 }
 
 export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord): VerificationResult {
   const timing = predictionTiming(prediction);
   const postDrawCollected = timing === 'post_draw';
   if (prediction.currentPrediction || prediction.recordStatus === 'prediction') return {
-    issueKey: prediction.issueKey, issueNo: prediction.issueNo, checkStatus: 'not_applicable', drawStatus: draw?.drawStatus ?? 'not_drawn', drawScope: prediction.drawScope,
+    ...resultIdentity(prediction), checkStatus: 'not_applicable', drawStatus: draw?.drawStatus ?? 'not_drawn', drawScope: prediction.drawScope,
     checkedNumbers: [], verificationReason: '当期预测不参与历史核对', collectionTiming: timing, postDrawCollected, eligibleForRate: false,
     ...(prediction.ruleFingerprint ? { ruleFingerprint: prediction.ruleFingerprint } : {}),
   };
@@ -218,8 +267,7 @@ export function verifyPrediction(prediction: PredictionRecord, draw?: DrawRecord
   }
   const hit = isExclusion ? hitCount === 0 : hitCount >= expectedHitCount;
   return {
-    issueKey: prediction.issueKey,
-    issueNo: prediction.issueNo,
+    ...resultIdentity(prediction),
     checkStatus: hit ? 'verified_hit' : 'verified_miss',
     drawStatus: draw.drawStatus,
     drawScope: prediction.drawScope,

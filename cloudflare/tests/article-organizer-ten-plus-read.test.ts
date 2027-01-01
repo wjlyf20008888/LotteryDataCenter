@@ -26,9 +26,11 @@ class FakeDb {
   all<T>(sql: string, args: unknown[]) {
     this.args.push(args);
     if (sql.includes('GROUP BY archive_date,current_issue_no')) {
-      return { results: [{ archiveDate: '2026-12-29', issueNo: this.issueFromArgs(args), count: 1 }] } as { results: T[] };
-    }
-    if (sql.includes('SELECT a.id,a.article_key')) {
+      return { results: [
+        { archiveDate: '2026-12-30', issueNo: 364, count: 2 },
+        { archiveDate: '2026-12-29', issueNo: 363, count: 1 },
+      ] } as { results: T[] };
+    }    if (sql.includes('SELECT a.id,a.article_key')) {
       const issueNo = this.issueFromArgs(args);
       return { results: [{ id: 1, articleKey: 'a:1', articleId: 1, sourceId: 1, columnId: 1, sourceArticleId: '1',
         archiveDate: '2026-12-29', currentIssueNo: issueNo, currentIssueKey: `2026:${issueNo}`, sourceName: '来源', columnName: '栏目',
@@ -42,13 +44,19 @@ class FakeDb {
 }
 
 describe('ten-plus archive landing read', () => {
-  it('joins the bounded latest-node predicates with AND', async () => {
+  it('keeps all archive nodes independent from article filters', async () => {
     const db = new FakeDb();
-    const page = await readTenPlusArchivePage(db as never);
-    expect(page.selectedIssue).toBe(363);
+    const page = await readTenPlusArchivePage(db as never, { gameplay: '生肖', verificationFilter: 'checked', page: 1, pageSize: 50 });
+    expect(page.selectedIssue).toBe(364);
     expect(page.rows).toHaveLength(1);
-    const countQuery = db.queries.find((sql) => sql.includes('COUNT(*) AS count')) ?? '';
-    expect(countQuery).toContain('WHERE 1=1 AND archive_date IS ? AND current_issue_no IS ?');
+    const navigationQuery = db.queries.find((sql) => sql.includes('GROUP BY archive_date,current_issue_no')) ?? '';
+    expect(navigationQuery).toContain('WHERE archive_date IS NOT NULL AND current_issue_no IS NOT NULL');
+    expect(navigationQuery).not.toContain('verification_status');
+    expect(navigationQuery).not.toContain('gameplay=?');
+    expect(page.dates).toEqual([
+      { archiveDate: '2026-12-30', issueNo: 364, count: 2 },
+      { archiveDate: '2026-12-29', issueNo: 363, count: 1 },
+    ]);
   });
 
   it('keeps an explicit 364th-issue page bounded to 364 and never scans prior issue nodes', async () => {

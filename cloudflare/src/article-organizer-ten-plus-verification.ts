@@ -14,6 +14,8 @@ interface ArchiveRow {
   id: number;
   articleId: number | null;
   currentIssueNo: number;
+  currentIssueKey: string | null;
+  currentIssueYear: number | null;
   title: string;
   sourceLabel: string;
   gameplay: string;
@@ -34,6 +36,7 @@ interface ArchiveRow {
 
 export interface TenPlusVerificationSummary {
   issueNo: number;
+  issueYear?: number;
   available: boolean;
   scanned: number;
   checked: number;
@@ -46,6 +49,34 @@ export interface TenPlusVerificationSummary {
 }
 
 function safeString(value: unknown): string { return value == null ? '' : String(value); }
+
+export interface TenPlusIssueIdentity {
+  issueNo: number;
+  issueYear?: number;
+  issueKey?: string;
+}
+
+function issueYearFromKey(value: string | null | undefined): number | undefined {
+  const match = value?.trim().match(/^(20\d{2})(?:-|:)(\d{1,4})$/u);
+  return match ? Number(match[1]) : undefined;
+}
+
+function normalizeIssueIdentity(input: number | TenPlusIssueIdentity, issueNo?: number): TenPlusIssueIdentity {
+  if (typeof input === 'object' && input !== null) return { ...input };
+  // Preserve the deployed two-argument contract. The three-argument form is
+  // year-first so a caller can explicitly request (2026, 365).
+  return issueNo == null ? { issueNo: input } : { issueYear: input, issueNo };
+}
+
+function validateIssueIdentity(identity: TenPlusIssueIdentity): TenPlusIssueIdentity {
+  if (!Number.isSafeInteger(identity.issueNo) || identity.issueNo < 1 || identity.issueNo > 9999) throw new Error('ten_plus_issue_invalid');
+  if (identity.issueYear != null && (!Number.isSafeInteger(identity.issueYear) || identity.issueYear < 1900 || identity.issueYear > 2200)) throw new Error('ten_plus_year_invalid');
+  const keyYear = issueYearFromKey(identity.issueKey);
+  const keyIssue = identity.issueKey?.trim().match(/^20\d{2}(?:-|:)(\d{1,4})$/u)?.[1];
+  if (keyYear != null && Number(keyIssue) !== identity.issueNo) throw new Error('ten_plus_issue_key_mismatch');
+  if (keyYear != null && identity.issueYear != null && keyYear !== identity.issueYear) throw new Error('ten_plus_year_key_mismatch');
+  return { ...identity, issueKey: identity.issueKey?.trim() || (identity.issueYear == null ? undefined : `${identity.issueYear}-${identity.issueNo}`) };
+}
 
 /**
  * The ten-plus archive stores the original current-prediction line so the
@@ -170,16 +201,58 @@ function archivePrediction(row: ArchiveRow): { label: string; pickText: string }
 /** Read the selected issue block from the original ten-plus article. The
  * archive fields are a compact projection and may have an empty number list;
  * the article body is the authoritative fallback for this verification pass. */
-function articleCurrentPrediction(row: ArchiveRow): string {
-  const bodyText = row.bodyText.trim();
-  if (!bodyText) return '';
-  const extracted = extractFullTenPlusRecords({ issueNo: row.currentIssueNo, title: row.title, bodyText });
-  const current = extracted.records.find(record => record.issueNo === row.currentIssueNo && record.mark === 'prediction');
+function explicitYearFromRecord(recordText: string): number | undefined {
+  const match = recordText.trim().match(/^\s*(20\d{2})\s*年\s*(?:第\s*)?\d{1,4}\s*期/u);
+  return match ? Number(match[1]) : undefined;
+}
+
+const ISSUE_HEADER_FOR_SELECTION = /^\s*(?:(20\d{2})\s*年\s*)?(?:第\s*)?(\d{1,4})\s*期(?:\s*[：:、,，|｜\-—]?\s*(.*))?\s*$/u;
+
+function selectExplicitYearIssueBlock(bodyText: string, issueNo: number, issueYear: number): string | undefined {
+  const lines = bodyText.replace(/\r\n?/gu, '\n').split('\n').map(line => line.trim()).filter(Boolean);
+  const issueYears = new Set<number>();
+  let start = -1;
+  for (let index = 0; index < lines.length; index++) {
+    const match = lines[index].match(ISSUE_HEADER_FOR_SELECTION);
+    if (!match || Number(match[2]) !== issueNo) continue;
+    if (match[1]) issueYears.add(Number(match[1]));
+    if (match[1] && Number(match[1]) === issueYear) start = index;
+  }
+  if (start < 0) return issueYears.size ? '' : undefined;
+  const selected: string[] = [lines[start]];
+  for (let index = start + 1; index < lines.length; index++) {
+    if (ISSUE_HEADER_FOR_SELECTION.test(lines[index])) break;
+    selected.push(lines[index]);
+  }
+  return selected.join('\n');
+}
+
+export function extractTenPlusCurrentPrediction(bodyText: string, issueNo: number, issueYear?: number, title = ''): string {
+  if (!bodyText.trim()) return '';
+  const selectedBody = issueYear == null ? undefined : selectExplicitYearIssueBlock(bodyText, issueNo, issueYear);
+  if (selectedBody === '') return '';
+  const extracted = extractFullTenPlusRecords({ issueNo, title, bodyText: selectedBody ?? bodyText });
+  const candidates = extracted.records.filter(record => record.issueNo === issueNo && record.mark === 'prediction');
+  const current = issueYear == null
+    ? candidates[0]
+    : candidates.find(record => explicitYearFromRecord(record.rawText) === issueYear);
   if (current) return current.bodyText.trim();
+  // A source may omit the year in every article heading. It is safe to use an
+  // unyear-tagged block only when the target issue has a single candidate;
+  // never fall back to a different explicit annual block.
+  if (issueYear != null && candidates.length === 1 && explicitYearFromRecord(candidates[0].rawText) == null) return candidates[0].bodyText.trim();
+  if (issueYear == null && candidates.length === 1) return candidates[0].bodyText.trim();
   // Some archived rows contain only the already-selected current block rather
   // than issue headers. Do not mistake a multi-issue body without the target
   // block for the current prediction.
-  return extracted.records.length === 0 ? bodyText : '';
+  return extracted.records.length === 0 && !/^(?:20\d{2}\s*年\s*)?\d{1,4}\s*期\b/imu.test(bodyText)
+    ? bodyText.trim() : '';
+}
+
+function articleCurrentPrediction(row: ArchiveRow, issueYear?: number): string {
+  const bodyText = row.bodyText.trim();
+  if (!bodyText) return '';
+  return extractTenPlusCurrentPrediction(bodyText, row.currentIssueNo, issueYear ?? row.currentIssueYear ?? undefined, row.title);
 }
 
 interface VerificationContext {
@@ -209,11 +282,17 @@ async function readVerificationContext(db: Db): Promise<VerificationContext> {
  * The article's other historical records remain qualification evidence and are
  * deliberately not turned into verification jobs.
  */
-export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Promise<TenPlusVerificationSummary> {
-  if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) throw new Error('ten_plus_issue_invalid');
-  const summary: TenPlusVerificationSummary = { issueNo, available: true, scanned: 0, checked: 0, hits: 0, misses: 0, provisional: 0, pending: 0, unchanged: 0, updated: 0 };
+export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number | TenPlusIssueIdentity, issueNo?: number): Promise<TenPlusVerificationSummary> {
+  const identity = validateIssueIdentity(normalizeIssueIdentity(issueOrYear, issueNo));
+  const targetIssueNo = identity.issueNo;
+  const targetYear = identity.issueYear;
+  const summary: TenPlusVerificationSummary = { issueNo: targetIssueNo, issueYear: targetYear, available: true, scanned: 0, checked: 0, hits: 0, misses: 0, provisional: 0, pending: 0, unchanged: 0, updated: 0 };
   try {
-    const archiveResult = await db.prepare(`SELECT ar.id,ar.article_id AS articleId,ar.current_issue_no AS currentIssueNo,ar.title,ar.source_name AS sourceName,
+    const archiveYear = `CASE WHEN substr(ar.current_issue_key,1,4) GLOB '[12][0-9][0-9][0-9]' AND substr(ar.current_issue_key,5,1) IN ('-', ':') THEN CAST(substr(ar.current_issue_key,1,4) AS INTEGER)
+      ELSE CAST(substr(COALESCE(a.collected_at,ar.archive_date,''),1,4) AS INTEGER) END`;
+    const drawJoin = targetYear == null ? `AND d.issue_year=${archiveYear}` : 'AND d.issue_year=?';
+    const archiveWhere = targetYear == null ? 'WHERE ar.current_issue_no=?' : `WHERE ar.current_issue_no=? AND ${archiveYear}=?`;
+    const query = `SELECT ar.id,ar.article_id AS articleId,ar.current_issue_no AS currentIssueNo,ar.current_issue_key AS currentIssueKey,${archiveYear} AS currentIssueYear,ar.title,ar.source_name AS sourceName,
       ar.gameplay,ar.sub_play AS subPlay,ar.direction,ar.current_prediction_text AS currentPredictionText,
       ar.records_json AS recordsJson,ar.archive_date AS archiveDate,ar.verification_status AS oldStatus,
       a.collected_at AS collectedAt,a.body_text AS bodyText,
@@ -223,10 +302,15 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       LEFT JOIN articles a ON a.id=ar.article_id
       LEFT JOIN draw_results d ON d.lottery_id=?
         AND d.issue_no=ar.current_issue_no
-        AND d.issue_year=CAST(substr(COALESCE(a.collected_at,ar.archive_date,''),1,4) AS INTEGER)
-      WHERE ar.current_issue_no=? ORDER BY ar.id`).bind(LOTTERY_ID, issueNo).all<Row>();
+        ${drawJoin}
+      ${archiveWhere} ORDER BY ar.id`;
+    const archiveResult = targetYear == null
+      ? await db.prepare(query).bind(LOTTERY_ID, targetIssueNo).all<Row>()
+      : await db.prepare(query).bind(LOTTERY_ID, targetYear, targetIssueNo, targetYear).all<Row>();
     const rows: ArchiveRow[] = (archiveResult.results ?? []).map((row) => ({
-      id: Number(row.id), articleId: row.articleId == null ? null : Number(row.articleId), currentIssueNo: Number(row.currentIssueNo ?? issueNo), title: safeString(row.title),
+      id: Number(row.id), articleId: row.articleId == null ? null : Number(row.articleId), currentIssueNo: Number(row.currentIssueNo ?? targetIssueNo),
+      currentIssueKey: row.currentIssueKey == null ? null : String(row.currentIssueKey),
+      currentIssueYear: row.currentIssueYear == null ? null : Number(row.currentIssueYear), title: safeString(row.title),
       sourceLabel: safeString(row.sourceName), gameplay: safeString(row.gameplay), subPlay: safeString(row.subPlay),
       direction: safeString(row.direction), currentPredictionText: safeString(row.currentPredictionText), recordsJson: safeString(row.recordsJson),
       bodyText: safeString(row.bodyText),
@@ -245,7 +329,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       let status: string;
       let timing: 'pre_draw' | 'post_draw' | 'unknown' = 'unknown';
       let reason = '';
-      const bodyCurrent = articleCurrentPrediction(row);
+      const bodyCurrent = articleCurrentPrediction(row, targetYear);
       const archived = archivePrediction(row);
       let gameplay = row.gameplay;
       let subPlay = row.subPlay;
@@ -263,7 +347,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       let classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
       let predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
       if (!predictionNumbers.length) {
-        const bodyPrediction = articleCurrentPrediction(row);
+        const bodyPrediction = articleCurrentPrediction(row, targetYear);
         if (bodyPrediction) {
           const bodyExtracted = extractTenPlusPredictionParts(bodyPrediction);
           const bodyLabel = bodyExtracted.label || classificationLabel;
@@ -280,11 +364,12 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
       subPlay = classification.subPlay || subPlay;
       if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
       classificationReason = classification.reason ?? '';
-      const playResolution = resolveTenPlusVerificationPlay(issueNo, {
+      const playResolution = resolveTenPlusVerificationPlay(targetIssueNo, {
         gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText,
       });
       const rule = playResolution.rule;
-      if (!row.drawYear || !row.drawDate || !row.drawNumbers) {
+      const drawYear = row.drawYear;
+      if (!drawYear || !row.drawDate || !row.drawNumbers) {
         status = 'pending_verification'; reason = '没有对应的完整开奖记录，待核验';
       } else if (!rule) {
         status = 'pending_verification'; reason = playResolution.reason || classificationReason || '玩法范围或规则无法确定，待核验';
@@ -292,8 +377,8 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueNo: number): Pro
         status = 'pending_verification'; reason = '当期预测未解析出有效号码，待核验';
       } else {
         timing = timingFor(row.collectedAt, row.archiveDate, row.drawDate, row.drawTime);
-        const draw = toDrawRecord({ issueKey: `${row.drawYear}:${issueNo}`, issueNo, issueYear: row.drawYear, drawDate: row.drawDate, status: 'confirmed', numbersJson: row.drawNumbers, identityReliable: true });
-        const prediction: PredictionRecord = { issueKey: `${row.drawYear}:${issueNo}`, issueNo, issueYear: row.drawYear, numbers: predictionNumbers, direction: direction as PredictionRecord['direction'], drawScope: rule.scope, requiredHitCount: rule.requiredHitCount, selectionCount: rule.selectionCount, recordStatus: 'observed', collectionTiming: timing };
+        const draw = toDrawRecord({ issueKey: `${drawYear}-${targetIssueNo}`, issueNo: targetIssueNo, issueYear: drawYear, drawDate: row.drawDate, status: 'confirmed', numbersJson: row.drawNumbers, identityReliable: true });
+        const prediction: PredictionRecord = { issueKey: `${drawYear}-${targetIssueNo}`, issueNo: targetIssueNo, issueYear: drawYear, numbers: predictionNumbers, direction: direction as PredictionRecord['direction'], drawScope: rule.scope, requiredHitCount: rule.requiredHitCount, selectionCount: rule.selectionCount, recordStatus: 'observed', collectionTiming: timing };
         const result = verifyPrediction(prediction, draw);
         status = result.checkStatus;
         reason = result.verificationReason;
