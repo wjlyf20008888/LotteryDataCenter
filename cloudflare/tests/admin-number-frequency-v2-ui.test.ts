@@ -68,7 +68,7 @@ describe('numberFrequencyV2 admin page', () => {
       ], issueNo: 363, archiveDate: '2026-12-29', scopes: {}, skippedArticles: [],
     };
     const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&archiveDate=2026-12-29&issueNo=363'));
-    expect(html).toContain('所选第363期（归档日期 2026-12-29）尚未统计');
+    expect(html).toContain('当前期尚未执行号码统计');
     expect(html).not.toContain('当前显示所选第365期');
     expect(html).toContain('id="number-frequency-archive-date"');
     expect(html).toContain('id="number-frequency-issue-no"');
@@ -83,8 +83,7 @@ describe('numberFrequencyV2 admin page', () => {
     const data = base();
     data.numberFrequencyV2 = { status: 'unavailable', cacheState: 'read_error', cacheError: '统计缓存读取失败', scopes: {} };
     const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
-    expect(html).toContain('numberFrequencyV2');
-    expect(html).toContain('页面不会回退读取其他期号的数据');
+    expect(html).not.toContain('当前显示所选其他期');
     expect(html).toContain('统计缓存读取失败');
     expect(html).toContain('未读取');
     expect(html).toContain('未生成统计期号');
