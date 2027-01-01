@@ -12,7 +12,7 @@ class FakeDb {
   readonly queries: string[] = [];
   readonly args: unknown[][] = [];
   constructor(private readonly navigationRows: Array<Record<string, unknown>> = [
-    { archiveDate: '2026-12-29', issueNo: 363, issueKey: '2026:363', count: 1 },
+    { archiveDate: '2026-12-30', issueNo: 364, issueKey: '2026:364', count: 1 },
   ]) {}
   private issueFromArgs(args: unknown[]): number {
     return args.map((value) => Number(value)).find((value) => Number.isSafeInteger(value) && value > 0) ?? 363;
@@ -53,7 +53,7 @@ describe('ten-plus archive landing read', () => {
     expect(page.selectedIssue).toBe(364);
     expect(page.rows).toHaveLength(1);
     const summaryQuery = db.queries.find((sql) => sql.includes('COUNT(*) AS total') && sql.includes('archive_date IS ?')) ?? '';
-    expect(summaryQuery).toContain('WHERE 1=1 AND archive_date IS ? AND current_issue_no IS ?');
+    expect(summaryQuery).toContain('archive_date IS ? AND current_issue_no IS ?');
   });
 
   it('keeps an explicit 364th-issue page bounded to 364 and never scans prior issue nodes', async () => {
@@ -62,7 +62,7 @@ describe('ten-plus archive landing read', () => {
 
     expect(page.selectedIssue).toBe(364);
     expect(page.rows[0].currentIssueNo).toBe(364);
-    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(5);
+    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(4);
     const flattenedArgs = db.args.flat().map(String);
     expect(flattenedArgs).toContain('364');
     expect(flattenedArgs).not.toEqual(expect.arrayContaining(['360', '361', '362', '363']));

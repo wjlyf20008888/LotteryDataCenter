@@ -947,7 +947,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         try {
           const archive = await tracker.db.prepare(`SELECT COUNT(*) AS count
             FROM article_organizer_ten_plus_archive
-            WHERE current_issue_no=? AND archive_date=? AND substr(archive_date,1,4)=?`)
+            WHERE current_issue_no=? AND archive_date=? AND CAST(substr(archive_date,1,4) AS INTEGER)=?`)
             .bind(issueNo, archiveDate, issueYear).first<{ count: number }>();
           if (Number(archive?.count ?? 0) < 1) {
             const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
