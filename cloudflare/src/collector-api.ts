@@ -687,7 +687,7 @@ async function prepareArticleCommit(env: Env, task: LeaseRow, article: Collector
   if (requiresIssue && (currentIssue === undefined || article.issueNo !== currentIssue || task.issueEpoch === null)) throw new Error('Article issue is not bound to the current issue epoch');
   if (isHistorical001) {
     if (article.issueNo !== 1 || !article.publishedAt || !/^2027-\d{2}-\d{2}/u.test(article.publishedAt)) throw new Error('Historical article is not verified as 2027-001');
-    if (!/\#issue-2027-1$/u.test(article.articleKey)) throw new Error('Historical article identity is not year-scoped');
+    if (!article.articleKey.endsWith('#issue-2027-1')) throw new Error('Historical article identity is not year-scoped');
   }
   if (images.some((image) => image.storageStatus !== 'uploaded' || !image.r2ObjectKey || !supportedImages.has(image.contentType))) throw new Error('Article contains images that are not confirmed uploaded');
   const imageHashes = [...new Set(images.map((image) => image.sha256))];
