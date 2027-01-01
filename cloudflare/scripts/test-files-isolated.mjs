@@ -5,9 +5,17 @@ import { fileURLToPath } from 'node:url';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const testsDir = join(root, 'tests');
-const testFiles = (await readdir(testsDir))
+const requested = (process.env.CI_TEST_FILES ?? '').split(',').map((name) => name.trim()).filter(Boolean);
+const available = (await readdir(testsDir))
   .filter((name) => /\.test\.(?:ts|mjs)$/.test(name))
   .sort();
+const requestedNames = requested.map((name) => name.replace(/^tests\//u, ''));
+const missingRequested = requestedNames.filter((name) => !available.includes(name));
+if (missingRequested.length > 0) {
+  console.error(`Requested Cloudflare test file(s) do not exist: ${missingRequested.join(', ')}`);
+  process.exit(2);
+}
+const testFiles = available.filter((name) => requested.length === 0 || requestedNames.includes(name));
 
 if (testFiles.length === 0) {
   console.error('No Cloudflare test files were found.');

@@ -44,6 +44,18 @@ function parseOpenTime(value: unknown): Date | undefined {
   return Number.isNaN(parsed.getTime()) ? undefined : parsed;
 }
 
+function nextScheduledIssue(latestDrawIssue: number, latestDrawDate: string, today: string): number {
+  const latestYear = Number(latestDrawDate.slice(0, 4));
+  const todayYear = Number(today.slice(0, 4));
+  // Issue numbers restart at 1 only after a verified year-end draw. A stale
+  // feed observation (for example issue 345 from the prior year) must not be
+  // promoted to the new year's issue merely because the wall clock crossed
+  // January 1. The annual series has at least 365 issues; leap years may end
+  // at 366, so this remains independent of a fixed annual length.
+  const isVerifiedYearEnd = latestDrawDate.slice(5) === '12-31' && latestDrawIssue >= 365;
+  return todayYear > latestYear && isVerifiedYearEnd ? 1 : latestDrawIssue + 1;
+}
+
 /** Resolve the current collection issue from the official draw feed. */
 export async function resolveCurrentIssue(
   env: Pick<Env, 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>,
@@ -73,7 +85,7 @@ export async function resolveCurrentIssue(
       // next issue both before and after today's draw; switching to the
       // just-drawn issue on the same Beijing date caused all pre-draw material
       // for the next issue to be rejected.
-      targetIssue: latestDrawIssue + 1,
+      targetIssue: nextScheduledIssue(latestDrawIssue, latestDrawDate, today),
       openTime: openedAt.toISOString(),
       latestDrawDate,
       resolvedAt: clock.toISOString(),
@@ -97,18 +109,27 @@ export async function persistCurrentIssueState(env: Pick<Env, 'DB'>, resolution:
   const payloadHash = await sha256Hex(JSON.stringify(resolution));
   // The feed's draw timestamp establishes the Beijing calendar year. A lower
   // issue number can advance the state only when that year has advanced.
-  const incomingYear = "strftime('%Y',datetime(excluded.open_time,'+8 hours'))";
-  const storedYear = "strftime('%Y',datetime(collection_issue_state.open_time,'+8 hours'))";
+  // `open_time` is the latest completed draw (which can still be Dec 31
+  // when the next annual issue is already effective). Compare the effective
+  // target year instead, while retaining open_time as the source's real draw.
+  const incomingYear = "strftime('%Y',datetime(excluded.effective_at,'+8 hours'))";
+  const storedYear = "strftime('%Y',datetime(collection_issue_state.effective_at,'+8 hours'))";
+  const incomingDrawYear = "strftime('%Y',datetime(excluded.open_time,'+8 hours'))";
   const newerYear = `(${incomingYear} IS NOT NULL AND ${storedYear} IS NOT NULL AND ${incomingYear}>${storedYear})`;
   const sameOrUnknownYear = `(${incomingYear} IS NULL OR ${storedYear} IS NULL OR ${incomingYear}=${storedYear})`;
-  const accept = `(${newerYear} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no))`;
+  // A prior buggy build could persist annual issue 366 for the new year.
+  // Permit the authoritative 001 correction, but never let a stale 366
+  // observation roll a confirmed 001/002 state backwards.
+  const rolloverCorrection = `(${sameOrUnknownYear} AND excluded.issue_no<=2 AND collection_issue_state.issue_no>=365 AND (excluded.latest_draw_issue>=365 OR (excluded.latest_draw_issue=1 AND ${incomingDrawYear}>=${storedYear})))`;
+  const staleRollover = `(collection_issue_state.issue_no<=2 AND excluded.issue_no>=365 AND excluded.latest_draw_issue>=365 AND ${incomingDrawYear}<${storedYear})`;
+  const accept = `(NOT ${staleRollover} AND (${newerYear} OR ${rolloverCorrection} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no)))`;
   await env.DB.prepare(`
     INSERT INTO collection_issue_state(
       lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at
     ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(lottery_id) DO UPDATE SET
       issue_no=excluded.issue_no,
-      issue_epoch=CASE WHEN ${newerYear} OR excluded.issue_no>collection_issue_state.issue_no THEN collection_issue_state.issue_epoch+1 ELSE collection_issue_state.issue_epoch END,
+      issue_epoch=CASE WHEN ${newerYear} OR ${rolloverCorrection} OR excluded.issue_no>collection_issue_state.issue_no THEN collection_issue_state.issue_epoch+1 ELSE collection_issue_state.issue_epoch END,
       latest_draw_issue=excluded.latest_draw_issue,
       open_time=excluded.open_time,
       effective_at=excluded.effective_at,

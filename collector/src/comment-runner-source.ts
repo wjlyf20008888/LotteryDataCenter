@@ -230,10 +230,8 @@ export class CommentSource {
     for (let retryAttempt = 0; ; retryAttempt += 1) {
       const response = normalizeResponsePayload(await this.get(url, MAX_COMMENT_RESPONSE_BYTES, context));
       const bareEmptyContinuation = isBareEmptyArray(response) && context.logicalPage > 1;
-      // Some source responses are a two-byte JSON placeholder rather than a
-      // page envelope. After the single transient retry, classify it before
-      // parsing so the persisted cursor can recover without surfacing a
-      // misleading invalid_comment_data error.
+      // Classify repeated raw [] placeholders before parser errors so cursor
+      // recovery can handle them without reporting invalid_comment_data.
       if (bareEmptyContinuation && retryAttempt > 0) {
         this.emitDiagnostic({ ...context, status: response.status, contentType: response.contentType,
           declaredBytes: response.declaredBytes, actualBytes: response.actualBytes, format: classifyFormat(response.text),
