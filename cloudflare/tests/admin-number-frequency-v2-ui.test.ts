@@ -17,7 +17,7 @@ describe('numberFrequencyV2 admin page', () => {
       number: 1, values: { 生肖: '鼠', 波色: '红波' }, statuses: { 生肖: 'verified', 波色: 'verified' },
     } as never];
     data.numberFrequencyV2 = {
-      status: 'ready', periods: [{ archiveDate: '2026-12-30', issueNo: 364, count: 287 }, { archiveDate: '2026-12-29', issueNo: 363, count: 287 }], issueNo: 364, archiveDate: '2026-12-30', ruleYear: 2026, generatedAt: '2026-12-30T12:00:00Z',
+      status: 'ready', cacheState: 'ready', participatingArticleCount: 218, periods: [{ archiveDate: '2026-12-30', issueNo: 364, count: 287 }, { archiveDate: '2026-12-29', issueNo: 363, count: 287 }], issueNo: 364, archiveDate: '2026-12-30', ruleYear: 2026, generatedAt: '2026-12-30T12:00:00Z',
       skippedArticles: [{ articleId: 8, archiveDate: '2026-12-30', issueNo: 364, title: '方向不明', reason: '方向待核，未参与统计' }],
       scopes: {
         front_six: {
@@ -50,6 +50,7 @@ describe('numberFrequencyV2 admin page', () => {
     expect(html).toContain('方向不明');
     expect(html).toContain('排除转换证据');
     expect(html).toContain('原始排除：01；补集：02、03');
+    expect(html).toContain('全部板块合计参与 218篇');
     expect(html).toContain('/admin/articles/9');
     expect(html).toContain('鼠');
     expect(html).toContain('红波');
@@ -80,11 +81,30 @@ describe('numberFrequencyV2 admin page', () => {
   });
   it('does not fall back to the legacy model when the v2 field is absent', () => {
     const data = base();
-    data.numberFrequencyV2 = { status: 'unavailable', scopes: {} };
+    data.numberFrequencyV2 = { status: 'unavailable', cacheState: 'read_error', cacheError: '统计缓存读取失败', scopes: {} };
     const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
     expect(html).toContain('numberFrequencyV2');
     expect(html).toContain('页面不会回退读取其他期号的数据');
+    expect(html).toContain('统计缓存读取失败');
+    expect(html).toContain('未读取');
     expect(html).toContain('未生成统计期号');
     expect(html).toContain('请先选择统计日期和期号');
+  });
+
+  it('shows an explicit state for an unrun period and a valid completed zero', () => {
+    const data = base();
+    data.numberFrequencyV2 = { status: 'empty', cacheState: 'not_run', issueNo: 365, archiveDate: '2026-12-31', scopes: {} };
+    const unrun = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
+    expect(unrun).toContain('尚未统计');
+    expect(unrun).toContain('不会把未统计显示为参与数0');
+
+    data.numberFrequencyV2 = { status: 'ready', cacheState: 'completed_zero', issueNo: 365, archiveDate: '2026-12-31', scopes: {
+      front_six: { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] },
+      seventh: { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] },
+      all_7: { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] },
+    } };
+    const zero = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
+    expect(zero).toContain('已统计，参与数为0');
+    expect(zero).toContain('已完成统计，全部板块合计参与0篇');
   });
 });

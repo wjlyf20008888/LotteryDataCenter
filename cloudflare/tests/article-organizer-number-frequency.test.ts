@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import {
-  calculateNumberFrequency, createD1NumberFrequencyPersistence, persistNumberFrequencyResults, readNumberFrequencyArchiveRows, readNumberFrequencyReadModel,
+  calculateNumberFrequency, createD1NumberFrequencyPersistence, persistNumberFrequencyResult, persistNumberFrequencyResults,
+  readNumberFrequencyArchiveRows, readNumberFrequencyReadModel,
   type NumberFrequencyArchiveRow,
 } from '../src/article-organizer-number-frequency';
 
@@ -189,4 +190,98 @@ describe('article-level number frequency engine', () => {
     expect(result.scopes.all_7.participatingArticleCount).toBe(1);
     expect(result.skippedByReason.number_conversion_unresolved).toBe(1);
   });
+
+  it('sums independent cached scope participation instead of hiding valid scopes behind a zero front-six board', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(readFileSync(new URL('../migrations/0048_article_organizer_number_frequency.sql', import.meta.url), 'utf8'));
+    const db = createTestD1(sqlite);
+    const result = calculateNumberFrequency(period, [
+      row({ id: 20, subPlay: '平码', currentPredictionText: '平码：01' }),
+      row({ id: 21, subPlay: '特码', currentPredictionText: '特码：02' }),
+      row({ id: 22, subPlay: '全七位', currentPredictionText: '全七位：03' }),
+    ], { numberAttributes: [] });
+    await persistNumberFrequencyResults(createD1NumberFrequencyPersistence(db as never), result);
+
+    const model = await readNumberFrequencyReadModel(db as never, period);
+    expect(model.cacheState).toBe('ready');
+    expect(model.participatingArticleCount).toBe(3);
+    expect(model.scopes.front_six?.participatingArticleCount).toBe(1);
+    expect(model.scopes.seventh?.participatingArticleCount).toBe(1);
+    expect(model.scopes.all_7?.participatingArticleCount).toBe(1);
+    sqlite.close();
+  });
+
+  it('distinguishes a completed zero-participation cache from an unrun period', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(readFileSync(new URL('../migrations/0048_article_organizer_number_frequency.sql', import.meta.url), 'utf8'));
+    const db = createTestD1(sqlite);
+    const result = calculateNumberFrequency(period, [row({ gameplay: '待识别', currentPredictionText: '未知：01' })], { numberAttributes: [] });
+    await persistNumberFrequencyResults(createD1NumberFrequencyPersistence(db as never), result);
+
+    const model = await readNumberFrequencyReadModel(db as never, period);
+    expect(model.status).toBe('ready');
+    expect(model.cacheState).toBe('completed_zero');
+    expect(model.participatingArticleCount).toBe(0);
+    expect(Object.keys(model.scopes)).toHaveLength(3);
+    sqlite.close();
+  });
+
+  it('reports an incomplete cache as a read error instead of fabricating zero participation', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(readFileSync(new URL('../migrations/0048_article_organizer_number_frequency.sql', import.meta.url), 'utf8'));
+    const db = createTestD1(sqlite);
+    const result = calculateNumberFrequency(period, [row({ currentPredictionText: '平码：01' })], { numberAttributes: [] });
+    await persistNumberFrequencyResult(createD1NumberFrequencyPersistence(db as never), result, 'front_six');
+
+    const model = await readNumberFrequencyReadModel(db as never, period);
+    expect(model.status).toBe('unavailable');
+    expect(model.cacheState).toBe('read_error');
+    expect(model.cacheError).toContain('板块不完整');
+    expect(model.participatingArticleCount).toBe(0);
+    sqlite.close();
+  });
+
+  it('keeps the same issue number isolated by archive date across the 2026/2027 boundary', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(readFileSync(new URL('../migrations/0048_article_organizer_number_frequency.sql', import.meta.url), 'utf8'));
+    const db = createTestD1(sqlite);
+    const previous = { archiveDate: '2026-12-31', issueNo: 1 } as const;
+    const next = { archiveDate: '2027-01-03', issueNo: 1 } as const;
+    const previousResult = calculateNumberFrequency(previous, [row({ id: 30, archiveDate: previous.archiveDate, currentIssueNo: previous.issueNo, currentPredictionText: '平码：04' })], { numberAttributes: [] });
+    const nextResult = calculateNumberFrequency(next, [row({ id: 31, archiveDate: next.archiveDate, currentIssueNo: next.issueNo, currentPredictionText: '平码：05' })], { numberAttributes: [] });
+    const persistence = createD1NumberFrequencyPersistence(db as never);
+    await persistNumberFrequencyResults(persistence, previousResult);
+    await persistNumberFrequencyResults(persistence, nextResult);
+
+    const model = await readNumberFrequencyReadModel(db as never, next);
+    expect(model.period).toEqual(next);
+    expect(model.participatingArticleCount).toBe(1);
+    expect(model.scopes.front_six?.rankings.find((entry) => entry.number === 5)?.totalCount).toBe(1);
+    expect(model.scopes.front_six?.rankings.find((entry) => entry.number === 4)?.totalCount).toBe(0);
+    sqlite.close();
+  });
 });
+
+function createTestD1(sqlite: DatabaseSync) {
+  return {
+    prepare(sql: string) {
+      const createStatement = (values: readonly unknown[]) => ({
+        async first<T>() { return (sqlite.prepare(sql).get(...values as never[]) as T | undefined) ?? null; },
+        async all<T>() { return { results: sqlite.prepare(sql).all(...values as never[]) as T[] }; },
+        async run() { sqlite.prepare(sql).run(...values as never[]); return { success: true, meta: { changes: 1 } }; },
+      });
+      return {
+        bind(...values: unknown[]) {
+          return createStatement(values);
+        },
+        ...createStatement([]),
+      };
+    },
+    async batch(statements: Array<{ run(): Promise<unknown> }>) {
+      sqlite.exec('BEGIN');
+      try { for (const statement of statements) await statement.run(); sqlite.exec('COMMIT'); }
+      catch (error) { sqlite.exec('ROLLBACK'); throw error; }
+      return [];
+    },
+  };
+}

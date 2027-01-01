@@ -194,6 +194,8 @@ function numberFrequencyViewModel(model: NumberFrequencyReadModel, ruleYear: num
   }
   return {
     status: model.status,
+    cacheState: model.cacheState,
+    cacheError: model.cacheError,
     periods: (model.periods ?? []).map((period) => ({ archiveDate: period.archiveDate, issueNo: period.issueNo, count: period.count })),
     issueNo: model.period?.issueNo,
     issueKey: model.period ? `${model.period.archiveDate}:${model.period.issueNo}` : undefined,

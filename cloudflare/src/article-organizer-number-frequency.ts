@@ -210,9 +210,11 @@ function persistedScopeFromRows(
   })).sort((left, right) => left.rank - right.rank);
   return {
     period, scope: {
-      scope, participatingArticleCount: safeInteger(run.participatingArticleCount),
-      positiveArticleCount: safeInteger(run.positiveArticleCount), exclusionArticleCount: safeInteger(run.exclusionArticleCount), rankings,
-    }, archiveArticleCount: safeInteger(run.archiveArticleCount), skippedArticleCount: safeInteger(run.skippedArticleCount),
+      scope, participatingArticleCount: safeNonNegativeInteger(run.participatingArticleCount, 'participating_article_count'),
+      positiveArticleCount: safeNonNegativeInteger(run.positiveArticleCount, 'positive_article_count'),
+      exclusionArticleCount: safeNonNegativeInteger(run.exclusionArticleCount, 'exclusion_article_count'), rankings,
+    }, archiveArticleCount: safeNonNegativeInteger(run.archiveArticleCount, 'archive_article_count'),
+    skippedArticleCount: safeNonNegativeInteger(run.skippedArticleCount, 'skipped_article_count'),
     skippedByReason: parseSkipCounts(run.skippedByReasonJson), skippedArticles: parseJson<NumberFrequencySkippedArticle[]>(run.skippedArticlesJson, []),
   };
 }
@@ -283,13 +285,23 @@ export function createD1NumberFrequencyPersistence(db: Pick<D1Database, 'prepare
         direct_positive_evidence_json AS directPositiveEvidenceJson,
         exclusion_conversion_evidence_json AS exclusionConversionEvidenceJson
         FROM article_organizer_number_frequency_rows WHERE run_key=? ORDER BY rank,number`).bind(key).all<Record<string, unknown>>();
-      return persistedScopeFromRows(period, scope, run, rows.results ?? []);
+      const rowResults = rows.results ?? [];
+      const rowNumbers = rowResults.map((row) => Number(row.number));
+      if (rowResults.length !== NUMBER_SET.length
+        || rowNumbers.some((number) => !Number.isSafeInteger(number) || number < 1 || number > 49)
+        || new Set(rowNumbers).size !== NUMBER_SET.length) {
+        throw new Error('number_frequency_cache_rows_incomplete');
+      }
+      return persistedScopeFromRows(period, scope, run, rowResults);
     },
   };
 }
 export interface NumberFrequencyReadModel {
   available: boolean;
   status: 'ready' | 'empty' | 'unavailable';
+  /** Distinguishes an unrun period from a valid zero-result cache. */
+  cacheState: 'not_run' | 'ready' | 'completed_zero' | 'read_error';
+  cacheError?: string;
   period?: NumberFrequencyPeriod;
   /** Independent archive navigation, never narrowed by the selected period. */
   periods: Array<NumberFrequencyPeriod & { count: number }>;
@@ -312,13 +324,14 @@ export async function readNumberFrequencyReadModel(
   db: Pick<D1Database, 'prepare' | 'batch'>,
   period?: NumberFrequencyPeriod,
 ): Promise<NumberFrequencyReadModel> {
+  let periods: Array<NumberFrequencyPeriod & { count: number }> = [];
   try {
     const periodRows = await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,
         MAX(archive_article_count) AS count
       FROM article_organizer_number_frequency_runs
       GROUP BY archive_date,issue_no
       ORDER BY archive_date DESC,issue_no DESC`).all<Record<string, unknown>>();
-    const periods = (periodRows.results ?? [])
+    periods = (periodRows.results ?? [])
       .map((row) => ({
         archiveDate: String(row.archiveDate ?? ''),
         issueNo: Number(row.issueNo),
@@ -327,18 +340,33 @@ export async function readNumberFrequencyReadModel(
       .filter((node) => /^\d{4}-\d{2}-\d{2}$/u.test(node.archiveDate)
         && Number.isSafeInteger(node.issueNo) && node.issueNo > 0);
     const run = period
-      ? await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,updated_at AS updatedAt
+      ? await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,updated_at AS updatedAt,
+          COUNT(*) AS scopeCount
           FROM article_organizer_number_frequency_runs
-          WHERE archive_date=? AND issue_no=? ORDER BY updated_at DESC LIMIT 1`)
+          WHERE archive_date=? AND issue_no=?`)
         .bind(period.archiveDate, period.issueNo).first<Record<string, unknown>>()
-      : await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,updated_at AS updatedAt
-          FROM article_organizer_number_frequency_runs ORDER BY updated_at DESC LIMIT 1`).first<Record<string, unknown>>();
+      : await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,MAX(updated_at) AS updatedAt,
+          COUNT(*) AS scopeCount
+          FROM article_organizer_number_frequency_runs
+          GROUP BY archive_date,issue_no ORDER BY MAX(updated_at) DESC LIMIT 1`).first<Record<string, unknown>>();
     const selected = run ? { archiveDate: String(run.archiveDate), issueNo: Number(run.issueNo) } : period
       ?? (periods[0] ? { archiveDate: periods[0].archiveDate, issueNo: periods[0].issueNo } : undefined);
     if (!selected) return {
-      available: true, status: 'empty', periods, scopes: {}, archiveArticleCount: 0,
+      available: true, status: 'empty', cacheState: 'not_run', periods, scopes: {}, archiveArticleCount: 0,
       participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
     };
+    if (!run) return {
+      available: true, status: 'empty', cacheState: 'not_run', period: selected, periods, scopes: {}, archiveArticleCount: 0,
+      participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
+    };
+    const scopeCount = safeNonNegativeInteger(run.scopeCount, 'scope_count');
+    if (scopeCount !== NUMBER_FREQUENCY_SCOPES.length) {
+      return {
+        available: false, status: 'unavailable', cacheState: 'read_error', cacheError: '统计缓存板块不完整，未将缺失板块显示为0。',
+        period: selected, periods, scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0,
+        skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
+      };
+    }
     const persistence = createD1NumberFrequencyPersistence(db);
     const scopes: Partial<Record<NumberFrequencyScope, NumberFrequencyScopeResult>> = {};
     let archiveArticleCount = 0, participatingArticleCount = 0, skippedArticleCount = 0;
@@ -350,22 +378,38 @@ export async function readNumberFrequencyReadModel(
       if (!stored) continue;
       scopes[scope] = stored.scope;
       archiveArticleCount = Math.max(archiveArticleCount, stored.archiveArticleCount);
-      participatingArticleCount = Math.max(participatingArticleCount, stored.scope.participatingArticleCount);
+      // Each archive article resolves to exactly one supported scope. Sum the
+      // three independent counters instead of taking Math.max; the latter
+      // made a valid 0-count front-six board hide the other two boards.
+      participatingArticleCount += stored.scope.participatingArticleCount;
       skippedArticleCount = Math.max(skippedArticleCount, stored.skippedArticleCount);
       skippedByReason = stored.skippedByReason;
       skippedArticles = stored.skippedArticles;
       generatedAt = generatedAt ?? String(run?.updatedAt ?? '');
     }
+    if (Object.keys(scopes).length !== NUMBER_FREQUENCY_SCOPES.length) {
+      return {
+        available: false, status: 'unavailable', cacheState: 'read_error', cacheError: '统计缓存读取不完整，未将缺失板块显示为0。',
+        period: selected, periods, scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0,
+        skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
+      };
+    }
     return {
-      available: true, status: Object.keys(scopes).length ? 'ready' : 'empty', period: selected, periods, generatedAt,
+      available: true, status: 'ready',
+      cacheState: participatingArticleCount === 0 ? 'completed_zero' : 'ready',
+      period: selected, periods, generatedAt,
       scopes, archiveArticleCount, participatingArticleCount, skippedArticleCount, skippedByReason, skippedArticles,
     };
   } catch (error) {
     if (isMissingNumberFrequencySchema(error)) return {
-      available: false, status: 'unavailable', periods: [], scopes: {}, archiveArticleCount: 0,
+      available: false, status: 'unavailable', cacheState: 'read_error', cacheError: '统计缓存表不可用。', periods, scopes: {}, archiveArticleCount: 0,
       participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
     };
-    throw error;
+    return {
+      available: false, status: 'unavailable', cacheState: 'read_error', cacheError: '统计缓存读取失败，未将读取失败显示为0。',
+      periods, scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0,
+      skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
+    };
   }
 }
 
@@ -383,6 +427,12 @@ function safeString(value: unknown): string {
 function safeInteger(value: unknown, fallback = 0): number {
   const number = Number(value);
   return Number.isSafeInteger(number) ? number : fallback;
+}
+
+function safeNonNegativeInteger(value: unknown, field: string): number {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 0) throw new Error(`number_frequency_cache_invalid_${field}`);
+  return number;
 }
 
 function parseJson<T>(value: unknown, fallback: T): T {
