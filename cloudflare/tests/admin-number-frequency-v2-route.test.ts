@@ -11,6 +11,7 @@ const routeMocks = vi.hoisted(() => ({
   readCatchUp: vi.fn(),
   readVerification: vi.fn(),
   readNumberModel: vi.fn(),
+  archiveRows: vi.fn(),
   calculate: vi.fn(),
   createPersistence: vi.fn(),
   persistResult: vi.fn(),
@@ -38,7 +39,7 @@ vi.mock('../src/article-organizer', async original => ({
 vi.mock('../src/article-organizer-number-frequency', async original => ({
   ...await original<typeof import('../src/article-organizer-number-frequency')>(),
   readNumberFrequencyReadModel: routeMocks.readNumberModel,
-  readNumberFrequencyArchiveRows: vi.fn(async (_db: unknown, period: { archiveDate: string; issueNo: number }) => ({ period, rows: [] })),
+  readNumberFrequencyArchiveRows: routeMocks.archiveRows,
   calculateNumberFrequency: routeMocks.calculate,
   createD1NumberFrequencyPersistence: routeMocks.createPersistence,
   persistNumberFrequencyResult: routeMocks.persistResult,
@@ -77,7 +78,8 @@ beforeEach(() => {
   routeMocks.readCatalog.mockResolvedValue({ numberAttributes: [], provenance: {} });
   routeMocks.readCatchUp.mockResolvedValue(undefined);
   routeMocks.readVerification.mockResolvedValue({ activeYear: 2026, rules: [], numberAttributes: [] });
-  routeMocks.readNumberModel.mockResolvedValue({ available: true, status: 'empty', periods: [], scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [] });
+  routeMocks.readNumberModel.mockResolvedValue({ available: true, status: 'empty', cacheState: 'not_run', periods: [], scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [] });
+  routeMocks.archiveRows.mockImplementation(async (_db: unknown, period: { archiveDate: string; issueNo: number }) => ({ period, rows: [{ id: 1 }] }));
   routeMocks.calculate.mockReturnValue({
     period: { archiveDate: '2026-12-30', issueNo: 364 }, archiveArticleCount: 0, participatingArticleCount: 0,
     positiveArticleCount: 0, exclusionArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [],
@@ -147,5 +149,29 @@ describe('numberFrequencyV2 admin GET/POST contract', () => {
     expect(next.searchParams.get('archiveDate')).toBe('2026-12-29');
     expect(next.searchParams.get('issueNo')).toBe('363');
     expect(next.searchParams.get('issueNo')).not.toBe('365');
+  });
+
+  it('rejects rerun for an ungenerated period and rejects run when a cache already exists', async () => {
+    const url = new URL('/admin/article-organizer/number-frequency-v2', origin);
+    const base = { csrf: 'valid', archiveDate: '2026-12-29', issueNo: '363', frequencyScope: 'front_six', idempotencyKey: '2026-12-29:363:front_six' };
+    routeMocks.readNumberModel.mockResolvedValueOnce({ cacheState: 'not_run' });
+    const rerun = await handleAdminPage(pageRequest(url, 'POST', { ...base, action: 'rerun' }), env, url);
+    expect(new URL(rerun.headers.get('location')!, origin).searchParams.get('numberFrequencyV2')).toBe('blocked');
+    routeMocks.readNumberModel.mockResolvedValueOnce({ cacheState: 'ready' });
+    const run = await handleAdminPage(pageRequest(url, 'POST', { ...base, action: 'run' }), env, url);
+    expect(new URL(run.headers.get('location')!, origin).searchParams.get('numberFrequencyV2')).toBe('blocked');
+    expect(routeMocks.calculate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a target period with no archived source rows before writing a cache', async () => {
+    const url = new URL('/admin/article-organizer/number-frequency-v2', origin);
+    routeMocks.archiveRows.mockResolvedValueOnce({ period: { archiveDate: '2026-12-28', issueNo: 362 }, rows: [] });
+    const response = await handleAdminPage(pageRequest(url, 'POST', {
+      csrf: 'valid', action: 'run', archiveDate: '2026-12-28', issueNo: '362', frequencyScope: 'front_six', idempotencyKey: '2026-12-28:362:front_six',
+    }), env, url);
+    const next = new URL(response.headers.get('location')!, origin);
+    expect(next.searchParams.get('numberFrequencyV2')).toBe('not_found');
+    expect(next.searchParams.get('numberFrequencyV2Reason')).toBe('archive_not_found');
+    expect(routeMocks.calculate).not.toHaveBeenCalled();
   });
 });

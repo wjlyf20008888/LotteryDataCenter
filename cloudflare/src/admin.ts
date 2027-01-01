@@ -246,12 +246,12 @@ export function parseTenPlusIssueSelection(form: URLSearchParams): {
   return { issueYear, issueNo, archiveDate };
 }
 
-async function runNumberFrequencyForPeriod(env: Pick<Env, 'DB'>, period: NumberFrequencyPeriod): Promise<{
+async function runNumberFrequencyForPeriod(env: Pick<Env, 'DB'>, period: NumberFrequencyPeriod, preloadedArchive?: Awaited<ReturnType<typeof readNumberFrequencyArchiveRows>>): Promise<{
   result: ReturnType<typeof calculateNumberFrequency>;
   ruleYear: number;
 }> {
   const context = await readOrganizerVerificationContext(env);
-  const archive = await readNumberFrequencyArchiveRows(env.DB, period);
+  const archive = preloadedArchive ?? await readNumberFrequencyArchiveRows(env.DB, period);
   const result = calculateNumberFrequency(period, archive.rows, {
     rules: context.rules as readonly OrganizerRule[], numberAttributes: context.numberAttributes,
   });
@@ -918,7 +918,24 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         const started = new Date().toISOString();
         let status = 'failed';
         try {
-          const result = await runNumberFrequencyForPeriod({ DB: tracker.db }, { archiveDate, issueNo });
+          const period = { archiveDate, issueNo };
+          const archive = await readNumberFrequencyArchiveRows(tracker.db, period);
+          const baseParams = new URLSearchParams({ tab: 'frequency', frequencyScope: scope, archiveDate, issueNo: String(issueNo) });
+          if (archive.rows.length === 0) {
+            baseParams.set('numberFrequencyV2', 'not_found');
+            baseParams.set('numberFrequencyV2Reason', 'archive_not_found');
+            return redirect(`/admin/article-organizer?${baseParams}`);
+          }
+          const cached = await readNumberFrequencyReadModel(tracker.db, period);
+          const allowed = action === 'run'
+            ? cached.cacheState === 'not_run'
+            : cached.cacheState === 'ready' || cached.cacheState === 'completed_zero';
+          if (!allowed) {
+            baseParams.set('numberFrequencyV2', 'blocked');
+            baseParams.set('numberFrequencyV2Reason', cached.cacheState === 'read_error' ? 'cache_read_error' : 'cache_state');
+            return redirect(`/admin/article-organizer?${baseParams}`);
+          }
+          const result = await runNumberFrequencyForPeriod({ DB: tracker.db }, period, archive);
           status = 'completed';
           const params = new URLSearchParams({ tab: 'frequency', frequencyScope: scope, archiveDate, issueNo: String(issueNo), numberFrequencyV2: 'completed', archiveArticles: String(result.result.archiveArticleCount), participating: String(result.result.participatingArticleCount), skipped: String(result.result.skippedArticleCount) });
           return redirect(`/admin/article-organizer?${params}`);

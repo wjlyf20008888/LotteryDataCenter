@@ -1,3 +1,4 @@
+import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { articleOrganizerContent, type OrganizerDataWithNumberFrequencyV2 } from '../src/admin-view';
 
@@ -106,4 +107,30 @@ describe('numberFrequencyV2 admin page', () => {
     expect(zero).toContain('已统计，参与数为0');
     expect(zero).toContain('已完成统计，全部板块合计参与0篇');
   });
+
+  it('requires reloading the selected issue before any statistics mutation and never retargets an old form', () => {
+    const data=base();
+    data.numberFrequencyV2={status:'empty',cacheState:'not_run',issueNo:363,archiveDate:'2026-12-29',scopes:{}};
+    const html=articleOrganizerContent(data,'csrf','frequency','',new URLSearchParams('tab=frequency&archiveDate=2026-12-29&issueNo=363'));
+    const scripts=[...html.matchAll(/<script>([\s\S]*?)<\/script>/gu)];
+    const guard=scripts.find(x=>x[1].includes('number-frequency-period-dirty'))?.[1];
+    expect(guard).toBeTruthy();
+    const element=(value:string)=>({value,events:new Map<string,()=>void>(),addEventListener(name:string,handler:()=>void){ this.events.set(name,handler); }});
+    const date=element('2026-12-29'),issue=element('363'),hint={hidden:true},button={disabled:false};
+    let submit:((e:{preventDefault:()=>void})=>void)|undefined;
+    const form={querySelector:(name:string)=>name==='button'?button:null,addEventListener:(name:string,handler:typeof submit)=>{if(name==='submit')submit=handler;}};
+    const nodes:Record<string,unknown>={'number-frequency-archive-date':date,'number-frequency-issue-no':issue,'number-frequency-period-dirty':hint};
+    runInNewContext(guard!,{document:{getElementById:(name:string)=>nodes[name],querySelectorAll:()=>[form]}});
+    expect(button.disabled).toBe(false);
+    issue.value='364';issue.events.get('change')?.();expect(button.disabled).toBe(true);expect(hint.hidden).toBe(false);
+    let prevented=false;submit?.({preventDefault(){prevented=true;}});expect(prevented).toBe(true);
+    expect(html).toContain('name="issueNo" value="363"');
+    issue.value='363';date.value='2026-12-30';date.events.get('input')?.();expect(button.disabled).toBe(true);
+    date.value='2026-12-29';date.events.get('change')?.();expect(button.disabled).toBe(false);expect(hint.hidden).toBe(true);
+    data.numberFrequencyV2={status:'unavailable',cacheState:'read_error',issueNo:364,archiveDate:'2026-12-30',scopes:{}};
+    const error=articleOrganizerContent(data,'csrf','frequency','',new URLSearchParams('tab=frequency&archiveDate=2026-12-30&issueNo=364&numberFrequencyV2=blocked'));
+    expect(error).not.toContain('method="post" action="/admin/article-organizer/number-frequency-v2"');
+    expect(error).toContain('未执行统计');
+  });
+
 });
