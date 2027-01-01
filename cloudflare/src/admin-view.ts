@@ -164,6 +164,7 @@ export function loginPage(csrf: string | null, message = '', status = 200, heade
       <input id="username" name="username" autocomplete="username" required maxlength="64">
       <label for="password">密码</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+      <label><input name="remember" type="checkbox" value="1"> 记住登录（30 天）</label>
       <button type="submit">登录后台</button>
     </form>` : '<a href="/admin/login">重新打开登录页</a>';
   return htmlPage('管理员登录', `

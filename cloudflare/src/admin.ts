@@ -368,7 +368,7 @@ async function handleLogin(request: Request, env: Env, origin: string): Promise<
     }
     if (await getAdminSession(request, env)) return redirect('/admin');
     const username = normalizeAdminUsername(form.get('username') ?? '');
-    const result = await signInAdmin(request, env, username, form.get('password') ?? '');
+    const result = await signInAdmin(request, env, username, form.get('password') ?? '', form.get('remember') === '1');
     switch (result.status) {
       case 'ok': return redirect('/admin', result.cookie);
       case 'limited': return showLogin(request, env, origin, '登录尝试过多，请稍后再试。', 429, { 'retry-after': '900' });

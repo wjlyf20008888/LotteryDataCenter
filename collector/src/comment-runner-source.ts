@@ -229,6 +229,17 @@ export class CommentSource {
   private async readRecordPage(url: string, context: CommentRequestContext, expectedPage: number, lastId?: string): Promise<RunnerCommentPage> {
     for (let retryAttempt = 0; ; retryAttempt += 1) {
       const response = normalizeResponsePayload(await this.get(url, MAX_COMMENT_RESPONSE_BYTES, context));
+      const bareEmptyContinuation = isBareEmptyArray(response) && context.logicalPage > 1;
+      // Some source responses are a two-byte JSON placeholder rather than a
+      // page envelope. After the single transient retry, classify it before
+      // parsing so the persisted cursor can recover without surfacing a
+      // misleading invalid_comment_data error.
+      if (bareEmptyContinuation && retryAttempt > 0) {
+        this.emitDiagnostic({ ...context, status: response.status, contentType: response.contentType,
+          declaredBytes: response.declaredBytes, actualBytes: response.actualBytes, format: classifyFormat(response.text),
+          outcome: 'failure', failureCode: 'comment_cursor_source_empty', retryAttempt });
+        throw new Error('comment_cursor_source_empty');
+      }
       try {
         const result = parseRunnerCommentPage(response.text, this.listUrl, this.currentIssue, this.allowedHosts,
           expectedPage, expectedPage > 1 ? lastId : undefined);
@@ -237,13 +248,13 @@ export class CommentSource {
           outcome: 'success', ...(retryAttempt ? { retryAttempt } : {}) });
         return result;
       } catch (error) {
-        const cursorEmpty = !shouldRetryTinyJson(response, error, retryAttempt)
-          && isBareEmptyArray(response) && context.logicalPage > 1;
+        const retryTinyJson = shouldRetryTinyJson(response, error, retryAttempt);
+        const cursorEmpty = !retryTinyJson && bareEmptyContinuation;
         this.emitDiagnostic({ ...context, status: response.status, contentType: response.contentType,
           declaredBytes: response.declaredBytes, actualBytes: response.actualBytes, format: formatForFailure(response.text, error),
           outcome: 'failure', failureCode: safeFailureCode(cursorEmpty ? new Error('comment_cursor_source_empty') : error), failurePosition: failurePosition(error),
           ...(retryAttempt ? { retryAttempt } : {}) });
-        if (!shouldRetryTinyJson(response, error, retryAttempt)) {
+        if (!retryTinyJson) {
           // A raw [] has no pagination metadata. It is a source placeholder,
           // not an authoritative end marker. On continuation pages, let the
           // caller perform a bounded no-cursor check so a stale cursor can be

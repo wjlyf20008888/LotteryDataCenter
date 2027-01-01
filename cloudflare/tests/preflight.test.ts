@@ -57,12 +57,14 @@ describe('Cloudflare local deployment preflight', () => {
     return { csrf: csrf!, cookie: cookie! };
   }
 
-  async function login(password = adminPassword, site = origin, ip = '192.0.2.1', bindings = env) {
+  async function login(password = adminPassword, site = origin, ip = '192.0.2.1', bindings = env, remember = false) {
     const { csrf, cookie } = await loginChallenge();
+    const form = new URLSearchParams({ username: 'test-admin', password, csrf });
+    if (remember) form.set('remember', '1');
     return adminRequest('/admin/login', {
       method: 'POST',
       headers: { origin: site, cookie, 'cf-connecting-ip': ip },
-      body: new URLSearchParams({ username: 'test-admin', password, csrf }),
+      body: form,
     }, bindings);
   }
 
@@ -95,6 +97,7 @@ describe('Cloudflare local deployment preflight', () => {
     expect((await adminRequest('/admin/sources')).status).toBe(302);
     const form = await adminRequest('/admin/login');
     const html = await form.text();
+    expect(html).toContain('name="remember"');
     expect(html).toContain('管理员登录');
     expect(html).not.toContain('ADMIN_TOKEN');
     expect(form.headers.get('content-security-policy')).toContain("form-action 'self'");
@@ -145,6 +148,21 @@ describe('Cloudflare local deployment preflight', () => {
     expect((await adminRequest('/admin/login', {}, { ...env, ADMIN_ALLOWED_ORIGINS: '*' })).status).toBe(403);
   });
 
+  it('reports D1 read quota failures as temporary authentication unavailability', async () => {
+    const { csrf, cookie } = await loginChallenge();
+    const quotaError = new Error('D1 row read quota exceeded');
+    const quotaDb = {
+      batch: async () => { throw quotaError; },
+      prepare: () => { throw quotaError; },
+    } as unknown as Env['DB'];
+    const response = await adminRequest('/admin/login', {
+      method: 'POST', headers: { origin, cookie, 'cf-connecting-ip': '192.0.2.30' },
+      body: new URLSearchParams({ username: 'test-admin', password: adminPassword, csrf }),
+    }, { ...env, DB: quotaDb });
+    expect(response.status).toBe(503);
+    expect(await response.text()).toContain('D1');
+  });
+
   it('uses a secure session across all modules, protects writes, and invalidates it on logout', async () => {
     const response = await login();
     expect(response.status).toBe(303);
@@ -184,6 +202,29 @@ describe('Cloudflare local deployment preflight', () => {
     expect(replayedPage.headers.get('location')).toBe('/admin/login');
     expect(replayedPage.headers.get('cache-control')).toBe('private, no-store');
     expect((await adminRequest('/api/admin/session', { headers })).status).toBe(401);
+  });
+
+  it('keeps the default session short and opts into a fixed 30-day session', async () => {
+    const short = await login(adminPassword, origin, '192.0.2.20');
+    expect(short.headers.get('set-cookie')).toMatch(/Max-Age=28800/);
+    const shortToken = sessionCookie(short).split('=')[1];
+    const shortRow = await env.DB.prepare('SELECT expires_at FROM admin_sessions WHERE token_hash=?')
+      .bind(await sha256Hex(shortToken)).first<{ expires_at: number }>();
+    expect(shortRow?.expires_at).toBeGreaterThan(Math.floor(Date.now() / 1000) + 28_000);
+    expect(shortRow?.expires_at).toBeLessThan(Math.floor(Date.now() / 1000) + 29_000);
+
+    const remembered = await login(adminPassword, origin, '192.0.2.21', env, true);
+    expect(remembered.headers.get('set-cookie')).toMatch(/Max-Age=2592000/);
+    const rememberedToken = sessionCookie(remembered).split('=')[1];
+    const rememberedRow = await env.DB.prepare('SELECT expires_at FROM admin_sessions WHERE token_hash=?')
+      .bind(await sha256Hex(rememberedToken)).first<{ expires_at: number }>();
+    expect(rememberedRow?.expires_at).toBeGreaterThan(Math.floor(Date.now() / 1000) + 2_590_000);
+    expect(rememberedRow?.expires_at).toBeLessThan(Math.floor(Date.now() / 1000) + 2_594_000);
+    const rememberedCookie = sessionCookie(remembered);
+    const identity = await (await adminRequest('/api/admin/session', { headers: { cookie: rememberedCookie } })).json<{ expiresAt: string }>();
+    expect(Math.floor(Date.parse(identity.expiresAt) / 1000)).toBe(rememberedRow?.expires_at);
+    const settings = await adminRequest('/admin/settings', { headers: { cookie: rememberedCookie } });
+    expect(await settings.text()).toMatch(/\d{4}/);
   });
 
   it('renders current account, schedule and truthful empty D1 states', async () => {
