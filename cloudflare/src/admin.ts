@@ -265,7 +265,19 @@ async function readNumberFrequencyForPage(env: Pick<Env, 'DB'>, search: URLSearc
   const period = search.get('archiveDate') && search.get('issueNo')
     ? numberFrequencyPeriodFromForm(search) : undefined;
   const context = await readOrganizerVerificationContext(env);
-  return { data: numberFrequencyViewModel(await readNumberFrequencyReadModel(env.DB, period), context.activeYear), context };
+  const data = numberFrequencyViewModel(await readNumberFrequencyReadModel(env.DB, period), context.activeYear);
+  try {
+    const periods = await env.DB.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,MAX(updated_at) AS updatedAt
+      FROM article_organizer_number_frequency_runs
+      GROUP BY archive_date,issue_no
+      ORDER BY archive_date DESC,issue_no DESC LIMIT 1000`).all<{ archiveDate: string; issueNo: number }>();
+    data.periods = (periods.results ?? []).map((row) => ({ archiveDate: String(row.archiveDate), issueNo: Number(row.issueNo) }))
+      .filter((row) => /^\d{4}-\d{2}-\d{2}$/u.test(row.archiveDate) && Number.isSafeInteger(row.issueNo) && row.issueNo > 0);
+  } catch (error) {
+    if (!/no such table:\s*article_organizer_number_frequency_runs|does not exist/iu.test(error instanceof Error ? error.message : String(error))) throw error;
+    data.periods = [];
+  }
+  return { data, context };
 }
 
 /** Enrich only displayed supplemental checks with the existing draw evidence.
@@ -935,7 +947,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         try {
           const archive = await tracker.db.prepare(`SELECT COUNT(*) AS count
             FROM article_organizer_ten_plus_archive
-            WHERE current_issue_no=? AND archive_date=? AND CAST(substr(archive_date,1,4) AS INTEGER)=?`)
+            WHERE current_issue_no=? AND archive_date=? AND substr(archive_date,1,4)=?`)
             .bind(issueNo, archiveDate, issueYear).first<{ count: number }>();
           if (Number(archive?.count ?? 0) < 1) {
             const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,

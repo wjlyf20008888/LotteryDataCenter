@@ -50,7 +50,14 @@ vi.mock('../src/resource-monitor', async original => ({
 }));
 
 const origin = 'https://admin.test';
-const env = { ADMIN_ALLOWED_ORIGINS: origin, DB: {} } as unknown as Env;
+const env = {
+  ADMIN_ALLOWED_ORIGINS: origin,
+  DB: {
+    prepare: vi.fn(() => ({
+      all: vi.fn(async () => ({ results: [], meta: { rows_read: 0, rows_written: 0 } })),
+    })),
+  },
+} as unknown as Env;
 const baseData = {
   currentIssue: 365, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
   automaticEnabled: false,

@@ -18,6 +18,7 @@ describe('numberFrequencyV2 admin page', () => {
     } as never];
     data.numberFrequencyV2 = {
       status: 'ready', issueNo: 364, archiveDate: '2026-12-30', ruleYear: 2026, generatedAt: '2026-12-30T12:00:00Z',
+      periods: [{ archiveDate: '2026-12-30', issueNo: 364 }, { archiveDate: '2026-12-29', issueNo: 363 }],
       skippedArticles: [{ articleId: 8, archiveDate: '2026-12-30', issueNo: 364, title: '方向不明', reason: '方向待核，未参与统计' }],
       scopes: {
         front_six: {
@@ -38,6 +39,9 @@ describe('numberFrequencyV2 admin page', () => {
     expect(html).toContain('6个正码＋1个特码');
     expect(html).toContain('value="2026-12-30"');
     expect(html).toContain('value="364"');
+    expect(html).toContain('历史日期 / 期号');
+    expect(html).toContain('archiveDate=2026-12-29');
+    expect(html).toContain('issueNo=363');
     expect(html).toContain('立即统计');
     expect(html).toContain('重新统计本期');
     expect(html).toContain('action="/admin/article-organizer/number-frequency-v2"');

@@ -105,4 +105,24 @@ describe('organizer admin view', () => {
     expect(html).toContain('待规则核验');
     expect(html).toContain('真正待识别');
   });
+
+  it('keeps archive date navigation independent from the active article filters', () => {
+    const data = {
+      ...fixture(),
+      tenPlusArchive: {
+        dates: [
+          { archiveDate: '2026-12-31', issueNo: 365, count: 12 },
+          { archiveDate: '2026-12-30', issueNo: 364, count: 11 },
+        ],
+        rows: [], selectedDate: '2026-12-31', selectedIssue: 365, page: 1, pageSize: 50, hasNext: false,
+        filteredSummary: { total: 0, checked: 0, hits: 0, misses: 0, pending: 0 },
+        periodSummary: { total: 12, checked: 0, hits: 0, misses: 0, pending: 12 },
+      },
+    } as never;
+    const html = articleOrganizerContent(data, 'csrf', 'full-ten', '', new URLSearchParams('tab=full-ten&gameplay=生肖&verificationFilter=checked&directionFilter=positive&page=3'));
+    expect(html).toContain('2026-12-30');
+    expect(html).toContain('第364期');
+    expect(html).toContain('href="/admin/article-organizer?tab=full-ten&amp;archiveDate=2026-12-30&amp;issueNo=364"');
+    expect(html).not.toContain('href="/admin/article-organizer?tab=full-ten&amp;gameplay=生肖');
+  });
 });
