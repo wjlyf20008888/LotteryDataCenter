@@ -27,7 +27,10 @@ export function isMatchedPR(pr, repo, sha) {
 export function selectLatestRun(runs, pr, repo) {
   const matching = runs.filter(r => r.event === 'pull_request' && r.path?.split('@')[0] === '.github/workflows/baseline-guard.yml' &&
     r.repository?.full_name === repo && r.head_repository?.full_name === repo && r.head_sha === pr.head.sha &&
-    r.pull_requests?.some(p => p.number === pr.number));
+    r.head_branch === pr.head.ref && Array.isArray(r.pull_requests) &&
+    // GitHub can return an empty run.pull_requests for same-repo App runs.
+    // The exact PR merge ref + tested commit parents/tree are mandatory below.
+    (r.pull_requests.length === 0 || r.pull_requests.some(p => p.number === pr.number)));
   const latest = matching.sort((a,b) => b.id-a.id)[0];
   return latest?.status === 'completed' && latest.conclusion === 'success' && latest.run_attempt === 1 ? latest : undefined;
 }
