@@ -586,7 +586,7 @@ function manualCollectionPanel(activeSourceId: number | undefined, columns: Read
     <div class="manual-collection-head"><div><strong>批量手动采集${source ? ` · ${escapeHtml(source.name)}` : ''}</strong><p class="muted">只提交已启用的有效栏目；玄机诗、谜语、公式和全年资料不会进入采集。</p></div><span id="manual-selected-count">已选 0 个栏目</span></div>
     <div class="manual-collection-toolbar"><input id="manual-column-search" type="search" placeholder="搜索栏目"><button type="button" class="secondary" id="manual-select-all">全选</button><button type="button" class="secondary" id="manual-invert">反选</button><button type="button" class="secondary" id="manual-clear">清空</button></div>
     <div class="manual-column-grid" id="manual-column-grid">${cards || '<span class="muted">当前来源没有可手动采集的启用栏目。</span>'}</div>
-    <div class="manual-collection-footer"><button type="button" id="manual-collect-button"${selectable.length ? '' : ' disabled'}>立即手动采集</button><span id="manual-collect-result" class="muted" role="status"></span></div>
+    <div class="manual-collection-footer"><label>采集目标 <select id="manual-collection-target" aria-label="采集目标"><option value="current">当前有效期</option><option value="2027-001">一次性补采 2027-001</option></select></label><button type="button" id="manual-collect-button"${selectable.length ? '' : ' disabled'}>立即手动采集</button><span id="manual-collect-result" class="muted" role="status"></span></div>
   </section>`;
 }
 
@@ -1133,7 +1133,7 @@ export function adminScript(): Response {
         const response = await fetch('/api/admin/columns/manual-run-batch', {
           method: 'POST', credentials: 'same-origin',
           headers: { 'content-type': 'application/json', 'x-csrf-token': manualPanel.getAttribute('data-csrf') || '' },
-          body: JSON.stringify({ columnIds }),
+          body: JSON.stringify({ columnIds, ...(document.getElementById('manual-collection-target')?.value === '2027-001' ? { historicalIssueYear: 2027, historicalIssueNo: 1 } : {}) }),
         });
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || ('HTTP ' + response.status));
