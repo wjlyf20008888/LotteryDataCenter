@@ -7,13 +7,36 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: read
+  pull-requests: read
 
 concurrency:
   group: baseline-guard-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: Determine test scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
+      files: ${{ steps.scope.outputs.files }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: scope
+        name: Classify exact tree changes conservatively
+        shell: bash
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            node scripts/ci-test-scope.mjs
+          else
+            node scripts/ci-test-scope.mjs "$(git rev-parse HEAD^1 2>/dev/null || true)" "$(git rev-parse HEAD)"
+          fi
+
   baseline:
     name: Non-business baseline guards
     runs-on: ubuntu-latest
@@ -40,14 +63,17 @@ jobs:
           path: build/lottery-data-center-build-metadata.json
           if-no-files-found: error
       - name: Run non-business regression assertions
-        run: node --test tests/baseline-invariants.test.mjs tests/actions-cost-guard.test.mjs
+        run: node --test tests/baseline-invariants.test.mjs tests/actions-cost-guard.test.mjs scripts/ci-test-scope.test.mjs scripts/ci-reuse-main.test.mjs
 
   cloudflare:
     name: Cloudflare typecheck and unit tests
+    needs: scope
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Check out pinned Collector integration dependency
         uses: actions/checkout@v4
         with:
@@ -68,9 +94,20 @@ jobs:
         working-directory: cloudflare
       - run: npm run typecheck
         working-directory: cloudflare
+      - id: reuse
+        name: Verify same-tree successful PR evidence
+        run: node scripts/ci-reuse-main.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
       - name: Run Cloudflare tests in isolated Vitest processes
+        if: steps.reuse.outputs.reusable != 'true'
         run: npm test
         working-directory: cloudflare
+        env:
+          CI_TEST_FILES: ${{ needs.scope.outputs.scope == 'targeted' && needs.scope.outputs.files || '' }}
+      - name: Report reused Cloudflare tests
+        if: steps.reuse.outputs.reusable == 'true'
+        run: echo "Reused official same-tree Cloudflare tests from baseline run ${{ steps.reuse.outputs.source_run_id }}"
 
   collector:
     name: Collector typecheck and unit tests
@@ -102,7 +139,15 @@ jobs:
           echo "COLLECTOR_SOURCE_DIR=${candidates[0]}/collector" >> "$GITHUB_ENV"
       - run: npm --prefix "$COLLECTOR_DIR" ci
       - run: npm --prefix "$COLLECTOR_DIR" run typecheck
+      - id: reuse
+        name: Verify same-tree successful PR evidence
+        run: node scripts/ci-reuse-main.mjs
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
       - run: npm --prefix "$COLLECTOR_DIR" test
+        if: steps.reuse.outputs.reusable != 'true'
+      - if: steps.reuse.outputs.reusable == 'true'
+        run: echo "Reused official same-tree Collector tests from baseline run ${{ steps.reuse.outputs.source_run_id }}"
 
 # This workflow intentionally has no wrangler deploy, D1/R2 write, Secret update,
 # workflow dispatch, scheduled trigger, or real collection step.
