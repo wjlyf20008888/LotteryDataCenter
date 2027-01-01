@@ -148,7 +148,6 @@ function parseTask(value: unknown, index: number): CollectorTask {
     sourceId,
     columnId,
     listUrl,
-    archiveDate: task.archiveDate === undefined ? undefined : requiredString(task.archiveDate, `tasks[${index}].archiveDate`),
     parsingRules: parseRules(task.parsingRules),
     incrementalCursor: task.incrementalCursor === undefined ? undefined : requiredString(task.incrementalCursor, `tasks[${index}].incrementalCursor`),
     concurrencyLimit: optionalPositiveNumber(task.concurrencyLimit, `tasks[${index}].concurrencyLimit`),
