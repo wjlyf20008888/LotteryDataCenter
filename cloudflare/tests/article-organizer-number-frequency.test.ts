@@ -168,6 +168,44 @@ describe('article-level number frequency engine', () => {
     expect(result.skippedByReason.gameplay_unrecognized).toBe(1);
   });
 
+  it('reclassifies legacy 360–362 archive metadata from a verified local prediction label without mutating it', () => {
+    for (const target of [
+      { archiveDate: '2026-12-26', issueNo: 360 },
+      { archiveDate: '2026-12-27', issueNo: 361 },
+      { archiveDate: '2026-12-28', issueNo: 362 },
+    ]) {
+      const base = { archiveDate: target.archiveDate, currentIssueNo: target.issueNo, gameplay: '', subPlay: '', direction: '' };
+      const positive = row({ ...base, id: 301, title: '明确特码', currentPredictionText: '精选特码 : 【03】 开 ?? 准' });
+      const exclude = row({ ...base, id: 302, gameplay: '号码', title: '绝杀特码', currentPredictionText: '绝杀特码 : 【07】 开 ?? 准' });
+      const opaque = row({ ...base, id: 303, title: '特码', currentPredictionText: '随笔 : 【09】 开 ?? 准' });
+      const pending = row({ ...base, id: 304, direction: '待核', title: '特码', currentPredictionText: '精选特码 : 【08】 开 ?? 准' });
+      const malformed = row({ ...base, id: 305, title: '特码', currentPredictionText: '精选特码 : 【??】 开 ?? 准' });
+      const result = calculateNumberFrequency(target, [positive, exclude, opaque, pending, malformed], { numberAttributes: [] });
+      expect(result.archiveArticleCount).toBe(5);
+      expect(result.scopes.seventh.participatingArticleCount).toBe(2);
+      expect(result.scopes.seventh.positiveArticleCount).toBe(1);
+      expect(result.scopes.seventh.exclusionArticleCount).toBe(1);
+      expect(result.scopes.seventh.rankings.find(item => item.number === 3)).toMatchObject({ directPositiveCount: 1, exclusionConversionCount: 1 });
+      expect(result.scopes.seventh.rankings.find(item => item.number === 7)).toMatchObject({ directPositiveCount: 0, exclusionConversionCount: 0 });
+      expect(result.skippedByReason.direction_pending).toBeGreaterThanOrEqual(2);
+      expect(positive).toMatchObject({ direction: '', gameplay: '', subPlay: '' });
+      expect(exclude).toMatchObject({ direction: '', gameplay: '号码', subPlay: '' });
+      expect(result.scopes.seventh.rankings.find(item => item.number === 3)?.directPositiveEvidence[0]).toMatchObject({ direction: '正选', gameplay: '号码' });
+    }
+  });
+
+  it('does not reinterpret a modern explicit direction or use a fallback title for ambiguous legacy labels', () => {
+    const result = calculateNumberFrequency(period, [
+      row({ id: 311, direction: '待核', currentPredictionText: '特码：01' }),
+      row({ id: 312, direction: '', subPlay: '号码', currentPredictionText: '特码：02' }),
+      row({ id: 313, direction: '', subPlay: '', gameplay: '号码', title: '绝杀特码', currentPredictionText: '随笔 : 【03】 开 ?? 准' }),
+      row({ id: 314, direction: '正选', currentPredictionText: '特码：04' }),
+    ], { numberAttributes: [] });
+    expect(result.participatingArticleCount).toBe(1);
+    expect(result.skippedByReason.direction_pending).toBe(3);
+    expect(result.scopes.seventh.rankings.find(item => item.number === 4)?.directPositiveCount).toBe(1);
+  });
+
   it('is idempotent for duplicate archive rows and keeps scopes independent', () => {
     const duplicate = row({ id: 4, articleKey: 'same-article', currentPredictionText: '平码：01' });
     const result = calculateNumberFrequency(period, [duplicate, { ...duplicate, id: 5 }], { numberAttributes: [] });

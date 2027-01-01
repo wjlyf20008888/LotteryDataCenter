@@ -1899,7 +1899,7 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
   const visibleDate = v2?.archiveDate ?? requestedDate;
   const cacheState = v2?.cacheState ?? (v2?.status === 'ready' ? 'ready' : v2?.status === 'empty' ? 'not_run' : 'read_error');
   const statusLabel = cacheState === 'ready' ? '已生成'
-    : cacheState === 'completed_zero' ? '已统计，参与数为0'
+    : cacheState === 'completed_zero' ? '已统计，参与数为0；请核对未参与原因，必要时重新统计本期'
       : cacheState === 'not_run' ? '尚未统计'
         : '缓存读取异常';
   const attributeByNumber = new Map((data.numberAttributes ?? []).map(row => [Number(row.number), row]));
