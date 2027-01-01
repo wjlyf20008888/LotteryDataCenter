@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { persistCurrentIssueState, resolveCurrentIssue } from '../src/current-issue';
 
 const env = { CURRENT_ISSUE_API_URL: 'https://issue.example.test/latest', WORKER_ENVIRONMENT: 'preview' as const };
@@ -50,7 +50,7 @@ describe('active collection issue resolution', () => {
       '2027-01-01T04:00:00.000Z', '2027-01-01T04:00:00.000Z', 'fixture', 'old', 'confirmed', '2027-01-01T04:00:00.000Z',
     );
     const DB = { prepare(sql: string) {
-      return { bind(...args: unknown[]) {
+      return { bind(...args: SQLInputValue[]) {
         return {
           run: async () => sqlite.prepare(sql).run(...args),
           first: async <T>() => sqlite.prepare(sql).get(...args) as T | undefined,
