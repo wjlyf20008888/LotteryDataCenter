@@ -216,14 +216,12 @@ export async function persistDrawResult(db: D1Database, input: DrawPersistenceIn
   const status = !['confirmed','source_reported'].includes(stored.status) || stored.draw_date !== drawDate || stored.numbers_json !== numbers
     ? 'conflict' : results[0].meta.changes > 0 ? 'inserted' : 'unchanged';
   const extraStatements = [];
-  if (input.ruleYear !== undefined && input.ruleVersion !== undefined) {
+  // A replay or historical verification must never replace (or invent) an earlier binding.
+  if (status === 'inserted' && input.ruleYear !== undefined && input.ruleVersion !== undefined) {
     extraStatements.push(db.prepare(`INSERT INTO draw_rule_contexts
       (lottery_id,issue_year,issue_no,rule_year,rule_version,selected_at)
       VALUES(?,?,?,?,?,?)
-      ON CONFLICT(lottery_id,issue_year,issue_no) DO UPDATE SET
-        rule_year=excluded.rule_year,rule_version=excluded.rule_version,selected_at=excluded.selected_at
-      WHERE draw_rule_contexts.rule_year IS NOT excluded.rule_year
-        OR draw_rule_contexts.rule_version IS NOT excluded.rule_version`)
+      ON CONFLICT(lottery_id,issue_year,issue_no) DO NOTHING`)
       .bind(lotteryId, issueYear, issueNo, input.ruleYear, input.ruleVersion.trim(), now));
   }
   if (input.sourceAttributes !== undefined) {

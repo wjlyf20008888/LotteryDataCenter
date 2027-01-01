@@ -233,6 +233,7 @@ export interface OrganizerRuleYearHistoryEntry {
   version: string;
   year: number;
   effectiveIssue: number;
+  effectiveIssueYear?: number;
   changedBy: string;
   changedAt: string;
   changeReason: string;
@@ -241,6 +242,7 @@ export interface OrganizerRuleYearHistoryEntry {
 export interface OrganizerRuleYearControl {
   currentYear: number;
   effectiveIssue?: number;
+  effectiveIssueYear?: number;
   explicit: boolean;
   version: string;
   selectedAt?: string;
@@ -1276,16 +1278,18 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
  * behind the organizer module prevents those consumers from silently falling
  * back to empty alias rules or a different annual-attribute source.
  */
-export async function readOrganizerVerificationContext(env: Pick<Env, 'DB'>): Promise<{
+export async function readOrganizerVerificationContext(env: Pick<Env, 'DB'>, period?: OrganizerRulePeriod): Promise<{
   rules: OrganizerRule[];
   catalog: RuleCatalogEntry[];
   numberAttributes: NumberAttributeRow[];
   activeYear: number;
 }> {
+  const selection = period ? await readOrganizerRulePeriod(env, period) : undefined;
   const [rules, catalog] = await Promise.all([
     readRules(env),
-    readOrganizerRuleCatalog(env),
+    readOrganizerRuleCatalog(env, selection?.ruleYear, undefined, false, period),
   ]);
+  if (selection?.source === 'unknown') catalog.numberAttributes = buildNumberAttributeRows([], selection.ruleYear, { ...period, fixedCatalog: [] });
   return {
     rules,
     catalog: catalog.catalog,
@@ -1311,6 +1315,7 @@ function parseRuleYearHistoryRow(row: Record<string, unknown>): OrganizerRuleYea
   const id = Number(row.id);
   if (!snapshot || !Number.isSafeInteger(id) || id <= 0) return undefined;
   return { id, version: snapshot.version, year: snapshot.year, effectiveIssue: snapshot.effectiveIssue,
+    ...(snapshot.effectiveIssueYear === undefined ? {} : { effectiveIssueYear: snapshot.effectiveIssueYear }),
     changedBy: String(row.changedBy ?? snapshot.selectedBy), changedAt: String(row.changedAt ?? snapshot.selectedAt),
     changeReason: String(row.changeReason ?? MANUAL_RULE_YEAR_CHANGE_REASON) };
 }
@@ -1332,13 +1337,13 @@ export async function readOrganizerRuleYearControl(env: Pick<Env, 'DB'>): Promis
     const versions = await withD1Retry(() => env.DB.prepare(`
       SELECT v.id,v.version,v.snapshot_json AS snapshotJson,v.changed_by AS changedBy,v.changed_at AS changedAt,v.change_reason AS changeReason
       FROM article_organizer_rule_versions v JOIN article_organizer_rule_catalog c ON c.id=v.rule_id
-      WHERE c.rule_key='builtin.生肖' AND v.change_reason IN (?,?) ORDER BY v.changed_at DESC,v.id DESC LIMIT 30`)
+      WHERE c.rule_key='builtin.生肖' AND v.change_reason IN (?,?) ORDER BY v.changed_at DESC,v.id DESC`)
       .bind(...MANUAL_RULE_YEAR_REASONS).all<Record<string, unknown>>());
     const history = (versions.results ?? []).map(parseRuleYearHistoryRow)
       .filter((row): row is OrganizerRuleYearHistoryEntry => !!row);
     const latest = history[0];
     if (!latest || !years.includes(latest.year)) return { ...fallback, candidates: years, history };
-    return { currentYear: latest.year, effectiveIssue: latest.effectiveIssue, explicit: true, version: latest.version,
+    return { currentYear: latest.year, effectiveIssue: latest.effectiveIssue, effectiveIssueYear: latest.effectiveIssueYear, explicit: true, version: latest.version,
       selectedAt: latest.changedAt, selectedBy: latest.changedBy, candidates: years, history };
   } catch (error) {
     if (/no such table|no such column/i.test(String(error))) return fallback;
@@ -1355,12 +1360,16 @@ async function ruleYearCatalogId(db: Pick<Env, 'DB'>['DB']): Promise<number> {
   return id;
 }
 
-export async function setOrganizerManualRuleYear(env: Pick<Env, 'DB'>, input: { year: number; effectiveIssue: number; actor: string }): Promise<OrganizerRuleYearControl> {
-  validateManualRuleYearSelection(input.year, input.effectiveIssue);
+export async function setOrganizerManualRuleYear(env: Pick<Env, 'DB'>, input: { year: number; effectiveIssue: number; effectiveIssueYear?: number; actor: string }): Promise<OrganizerRuleYearControl> {
+  const effectiveIssueYear = input.effectiveIssueYear ?? input.year; // Legacy programmatic callers used same-year periods.
+  validateManualRuleYearSelection(input.year, input.effectiveIssue, effectiveIssueYear);
   const control = await readOrganizerRuleYearControl(env);
   if (!control.candidates.includes(input.year)) throw new Error('该年度没有完整且已核验的生肖映射，不能切换。');
   const now = nowIso();
-  const snapshot = buildManualRuleYearSnapshot({ year: input.year, effectiveIssue: input.effectiveIssue, selectedAt: now,
+  const verification = await readOrganizerRuleCatalog(env, input.year, undefined, false, { issueYear: effectiveIssueYear, issueNo: input.effectiveIssue });
+  if (!hasCompleteVerifiedAttribute(verification.numberAttributes, "生肖"))
+    throw new Error("所选年度和生效期缺少完整已核验生肖映射，不能切换。");
+  const snapshot = buildManualRuleYearSnapshot({ year: input.year, effectiveIssue: input.effectiveIssue, effectiveIssueYear, selectedAt: now,
     selectedBy: input.actor || 'admin', version: manualRuleYearVersion(), source: 'manual' });
   const ruleId = await ruleYearCatalogId(env.DB);
   await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
@@ -1370,7 +1379,7 @@ export async function setOrganizerManualRuleYear(env: Pick<Env, 'DB'>, input: { 
   return readOrganizerRuleYearControl(env);
 }
 
-export async function restoreOrganizerManualRuleYear(env: Pick<Env, 'DB'>, historyId: number, actor: string): Promise<OrganizerRuleYearControl> {
+export async function restoreOrganizerManualRuleYear(env: Pick<Env, 'DB'>, historyId: number, actor: string, effective?: { issueYear: number; issueNo: number }): Promise<OrganizerRuleYearControl> {
   if (!Number.isSafeInteger(historyId) || historyId <= 0) throw new Error('年度规则版本编号无效。');
   const row = await env.DB.prepare(`SELECT v.snapshot_json AS snapshotJson FROM article_organizer_rule_versions v
     JOIN article_organizer_rule_catalog c ON c.id=v.rule_id WHERE v.id=? AND c.rule_key='builtin.生肖'
@@ -1382,19 +1391,84 @@ export async function restoreOrganizerManualRuleYear(env: Pick<Env, 'DB'>, histo
   const control = await readOrganizerRuleYearControl(env);
   if (!control.candidates.includes(source.year)) throw new Error('该历史版本的年度映射当前未完整核验，不能恢复。');
   const now = nowIso();
-  const snapshot = buildManualRuleYearSnapshot({ year: source.year, effectiveIssue: source.effectiveIssue, selectedAt: now,
+  const effectiveIssue = effective?.issueNo ?? source.effectiveIssue;
+  const effectiveIssueYear = effective?.issueYear ?? source.effectiveIssueYear;
+  if (effectiveIssueYear === undefined) throw new Error("旧配置缺少明确生效开奖年度，请重新选择。");
+  validateManualRuleYearSelection(source.year, effectiveIssue, effectiveIssueYear);
+  const verification = await readOrganizerRuleCatalog(env, source.year, undefined, false, { issueYear: effectiveIssueYear, issueNo: effectiveIssue });
+  if (!hasCompleteVerifiedAttribute(verification.numberAttributes, "生肖"))
+    throw new Error("旧配置所选生效期缺少完整已核验生肖映射，不能恢复。");
+  const snapshot = buildManualRuleYearSnapshot({ year: source.year, effectiveIssue, effectiveIssueYear, selectedAt: now,
     selectedBy: actor || 'admin', version: manualRuleYearVersion(), source: 'restored' });
   const ruleId = await ruleYearCatalogId(env.DB);
   await mutateOrganizerScopedConfiguration(env.DB, env.DB.prepare(`INSERT INTO article_organizer_rule_versions(rule_id,version,snapshot_json,changed_by,changed_at,change_reason)
     VALUES(?,?,?,?,?,?)`).bind(ruleId, snapshot.version, JSON.stringify(snapshot), snapshot.selectedBy, now, MANUAL_RULE_YEAR_RESTORE_REASON),
-  [{ scopeType: 'value', ruleKind: 'annual', categoryKey: '生肖', value: '', effectiveYear: source.year, effectiveIssueFrom: source.effectiveIssue }],
+  [{ scopeType: 'value', ruleKind: 'annual', categoryKey: '生肖', value: '', effectiveYear: source.year, effectiveIssueFrom: effectiveIssue }],
   snapshot.selectedBy, now);
   return readOrganizerRuleYearControl(env);
 }
 
-export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number, sourceKey?: string, includeProvenance = false): Promise<OrganizerRuleCatalogRead> {
+export interface OrganizerRulePeriod { issueYear: number; issueNo: number; effectiveDate?: string }
+type RulePeriodSelection = { ruleYear: number; ruleVersion?: string; source: 'recorded' | 'manual' | 'reference' | 'unknown' };
+
+export function resolveOrganizerRulePeriod(control: OrganizerRuleYearControl, period: OrganizerRulePeriod): RulePeriodSelection {
+  const reference = LOTTERY_MANAGER_2026_REFERENCE.year;
+  const baseline: RulePeriodSelection = period.issueYear >= reference
+    ? { ruleYear: reference, ruleVersion: `lotterymanager-${reference}-reference`, source: 'reference' }
+    : { ruleYear: period.issueYear, source: 'unknown' };
+  if (!isOrganizerRuleYear(period.issueYear) || !Number.isSafeInteger(period.issueNo) || period.issueNo < 1 || period.issueNo > 9999) return { ruleYear: reference, source: 'unknown' };
+  // A legacy configuration without an explicit calendar boundary is not sufficient to infer one.
+  const eligible = control.history.map(entry => ({ entry, effectiveYear: entry.effectiveIssueYear }))
+    .filter(({ entry, effectiveYear }) => isOrganizerRuleYear(effectiveYear) && control.candidates.includes(entry.year)
+      && (effectiveYear! < period.issueYear || (effectiveYear === period.issueYear && entry.effectiveIssue <= period.issueNo)))
+    .sort((a, b) => b.effectiveYear! - a.effectiveYear! || b.entry.effectiveIssue - a.entry.effectiveIssue || b.entry.id - a.entry.id);
+  const selected = eligible[0]?.entry;
+  return selected ? { ruleYear: selected.year, ruleVersion: selected.version, source: 'manual' } : baseline;
+}
+
+export function resolveRecordedOrganizerRulePeriod(control: OrganizerRuleYearControl, row: { ruleYear: number; ruleVersion: string }): RulePeriodSelection {
+  const known = (row.ruleYear === LOTTERY_MANAGER_2026_REFERENCE.year && row.ruleVersion === `lotterymanager-${LOTTERY_MANAGER_2026_REFERENCE.year}-reference`)
+    || control.history.some(v => v.year === row.ruleYear && v.version === row.ruleVersion);
+  return { ruleYear: row.ruleYear, ruleVersion: row.ruleVersion, source: known ? 'recorded' : 'unknown' };
+}
+
+export async function readOrganizerRulePeriod(env: Pick<Env, 'DB'>, period: OrganizerRulePeriod, control?: OrganizerRuleYearControl): Promise<RulePeriodSelection> {
+  const versions = control ?? await readOrganizerRuleYearControl(env);
   try {
-    const activeYear = year ?? (await readOrganizerRuleYearControl(env)).currentYear;
+    const row = await env.DB.prepare(`SELECT rule_year AS ruleYear,rule_version AS ruleVersion FROM draw_rule_contexts
+      WHERE lottery_id=? AND issue_year=? AND issue_no=?`).bind(LOTTERY_ID, period.issueYear, period.issueNo).first<{ ruleYear: number; ruleVersion: string }>();
+    if (row) {
+      return resolveRecordedOrganizerRulePeriod(versions, row);
+    }
+  } catch (error) {
+    if (!/no such table/i.test(String(error))) throw error;
+  }
+  return resolveOrganizerRulePeriod(versions, period);
+}
+
+async function readCurrentOrganizerRulePeriod(env: Pick<Env, 'DB'>, control: OrganizerRuleYearControl): Promise<RulePeriodSelection> {
+  if (control.history.length) {
+    try {
+      const row = await env.DB.prepare(`SELECT issue_no AS issueNo,latest_draw_issue AS latestDrawIssue,open_time AS openTime, status FROM collection_issue_state WHERE lottery_id=?`)
+        .bind(LOTTERY_ID).first<{ issueNo: number; latestDrawIssue: number; openTime: string; status: string }>();
+      if (row?.status === 'confirmed' && Number.isSafeInteger(row.issueNo) && Number.isSafeInteger(row.latestDrawIssue)
+        && Number.isFinite(Date.parse(row.openTime))) {
+        const lastYear = Number(new Date(Date.parse(row.openTime) + 8*3_600_000).toISOString().slice(0, 4));
+        // The state names the next issue; an explicit annual reset may follow the previous draw.
+        const issueYear = row.issueNo < row.latestDrawIssue ? lastYear + 1 : lastYear;
+        return resolveOrganizerRulePeriod(control, { issueYear, issueNo: row.issueNo });
+      }
+    } catch (error) { if (!/no such table/i.test(String(error))) throw error; }
+  }
+  if (control.history.some(entry => entry.year !== LOTTERY_MANAGER_2026_REFERENCE.year))
+    return { ruleYear: control.currentYear, source: 'unknown' };
+  return { ruleYear: LOTTERY_MANAGER_2026_REFERENCE.year, ruleVersion: `lotterymanager-${LOTTERY_MANAGER_2026_REFERENCE.year}-reference`, source: 'reference' };
+}
+
+export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: number, sourceKey?: string, includeProvenance = false, evaluation: RuleEvaluationContext = {}): Promise<OrganizerRuleCatalogRead> {
+  try {
+    const selection = year === undefined ? await readCurrentOrganizerRulePeriod(env, await readOrganizerRuleYearControl(env)) : undefined;
+    const activeYear = year ?? selection!.ruleYear;
     const catalogRows = await withD1Retry(() => env.DB.prepare(`SELECT id,rule_key AS ruleKey,category_key AS categoryKey,display_name AS name,rule_kind AS kind,verification_status AS verificationStatus,is_enabled AS isEnabled,version,source_reference AS sourceReference,notes,updated_at AS updatedAt FROM article_organizer_rule_catalog ORDER BY category_key,rule_key`).all<Record<string, unknown>>());
     const valueColumns = await withD1Retry(() => env.DB.prepare('PRAGMA table_info(article_organizer_rule_values)').all<{ name: string }>());
     const sourceColumn = (valueColumns.results ?? []).some((column) => column.name === 'source_key') ? 'v.source_key' : 'NULL';
@@ -1425,9 +1499,11 @@ export async function readOrganizerRuleCatalog(env: Pick<Env, 'DB'>, year?: numb
       sourceKey: row.sourceKey == null ? undefined : String(row.sourceKey),
       number: row.number == null ? undefined : Number(row.number),
     }));
-    const context = { fixedCatalog: catalog, sourceKey };
-    const snapshot = includeProvenance ? buildNumberAttributeSnapshot(values, activeYear, context) : undefined;
-    return { catalog, entries: values, numberAttributes: snapshot?.rows ?? buildNumberAttributeRows(values, activeYear, context),
+    const context = { ...evaluation, fixedCatalog: catalog, sourceKey };
+    // Missing period evidence after a non-reference selection must not activate either annual mapping.
+    const effectiveValues = selection?.source === 'unknown' ? values.filter(value => value.kind === 'fixed') : values;
+    const snapshot = includeProvenance ? buildNumberAttributeSnapshot(effectiveValues, activeYear, context) : undefined;
+    return { catalog, entries: effectiveValues, numberAttributes: snapshot?.rows ?? buildNumberAttributeRows(effectiveValues, activeYear, context),
       activeYear, provenance: snapshot?.provenance };
   } catch (error) {
     // The read model remains compatible with a local database frozen before

@@ -58,6 +58,8 @@ describe('manual annual rule year admin view', () => {
     expect(html).toContain('切换版本记录');
     expect(html).toContain('恢复配置');
     expect(html).toContain('action="/admin/article-organizer/rule-year"');
+    expect(html).toContain('name="effectiveIssueYear"');
+    expect(html).toContain('这是开奖日历年度，不是候选规则年度');
     expect(html).toContain('未配置的2027年度不会被创建');
     expect(html).toContain('不改写旧期记录');
   });

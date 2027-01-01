@@ -17,7 +17,7 @@ import { dispatchCommentRunner, getCommentRunnerStatus, parseCommentRunnerTarget
 import { readEffectiveCurrentIssue } from './current-issue';
 import { reclassifyStoredComments } from './jinniu-comment-sync';
 import { auditImageStorage, createImageCleanupPreview, createUnreferencedImageCleanupPreview, executeImageCleanup, executeUnreferencedImageCleanup } from './image-storage-admin';
-import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, readOrganizerCatchUpTarget, readOrganizerRuleCatalog, readOrganizerRuleYearControl, readOrganizerVerificationContext, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerRule } from './article-organizer';
+import { clearOrganizerData, deleteOrganizerSeries, getArticleOrganizerData, invalidateOrganizerReadCache, organizeArticles, processOrganizerRuleImpactBatch, readOrganizerCatchUpTarget, readOrganizerRuleCatalog, readOrganizerRuleYearControl, readOrganizerVerificationContext, resolveOrganizerRulePeriod, resolveRecordedOrganizerRulePeriod, restoreOrganizerManualRuleYear, setOrganizerAutomaticSetting, setOrganizerManualRuleYear, setOrganizerRuleCatalogEnabled, setOrganizerRuleEnabled, upsertOrganizerRule, upsertOrganizerRuleCatalog, upsertOrganizerRuleValue, type OrganizerRule } from './article-organizer';
 import { buildNumberAttributeSnapshot } from './article-organizer-rule-library';
 import { readOrganizerRuleImpactGate, type OrganizerRuleImpactGate } from './organizer-rule-impact';
 import type { RuleCatalogEntry } from './article-organizer-rule-library';
@@ -129,7 +129,7 @@ function drawRecheckKey(issue: DrawRecheckIdentity): string {
 }
 
 async function readAdminDrawRuleSnapshot(env: Pick<Env, 'DB'>): Promise<{
-  ruleYear: number;
+  control: Awaited<ReturnType<typeof readOrganizerRuleYearControl>>;
   entries: Awaited<ReturnType<typeof readOrganizerRuleCatalog>>['entries'];
   fixedCatalog: Awaited<ReturnType<typeof readOrganizerRuleCatalog>>['catalog'];
 } | undefined> {
@@ -140,9 +140,10 @@ async function readAdminDrawRuleSnapshot(env: Pick<Env, 'DB'>): Promise<{
       SELECT 1 FROM sqlite_master WHERE name IN ('article_organizer_rule_catalog','article_organizer_rule_values')
     ) AS present`).all<{ present: number }>();
     if (Number(schema.results?.[0]?.present ?? 0) !== 1) return undefined;
-    const catalog = await readOrganizerRuleCatalog(env, undefined, undefined, true);
+    const control = await readOrganizerRuleYearControl(env);
+    const catalog = await readOrganizerRuleCatalog(env, control.currentYear, undefined, true);
     return {
-      ruleYear: catalog.activeYear,
+      control,
       entries: catalog.entries,
       fixedCatalog: catalog.catalog,
     };
@@ -250,7 +251,7 @@ async function runNumberFrequencyForPeriod(env: Pick<Env, 'DB'>, period: NumberF
   result: ReturnType<typeof calculateNumberFrequency>;
   ruleYear: number;
 }> {
-  const context = await readOrganizerVerificationContext(env);
+  const context = await readOrganizerVerificationContext(env, { issueYear: Number(period.archiveDate.slice(0, 4)), issueNo: period.issueNo, effectiveDate: period.archiveDate });
   const archive = preloadedArchive ?? await readNumberFrequencyArchiveRows(env.DB, period);
   const result = calculateNumberFrequency(period, archive.rows, {
     rules: context.rules as readonly OrganizerRule[], numberAttributes: context.numberAttributes,
@@ -266,8 +267,10 @@ async function readNumberFrequencyForPage(env: Pick<Env, 'DB'>, search: URLSearc
 }> {
   const period = search.get('archiveDate') && search.get('issueNo')
     ? numberFrequencyPeriodFromForm(search) : undefined;
-  const context = await readOrganizerVerificationContext(env);
-  const data = numberFrequencyViewModel(await readNumberFrequencyReadModel(env.DB, period), context.activeYear);
+  const model = await readNumberFrequencyReadModel(env.DB, period);
+  const selected = model.period;
+  const context = await readOrganizerVerificationContext(env, selected ? { issueYear: Number(selected.archiveDate.slice(0, 4)), issueNo: selected.issueNo, effectiveDate: selected.archiveDate } : undefined);
+  const data = numberFrequencyViewModel(model, context.activeYear);
   return { data, context };
 }
 
@@ -862,7 +865,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     const imported = parseManualDrawImport(form.get('payload') ?? '');
     const errors = [...imported.errors];
     if (imported.rows.length > 100) return errorResponse('单次人工导入最多处理100条，请分批导入。', 400);
-    let manualDrawRule: { currentYear: number; version: string } | undefined;
+    let manualDrawRule: Awaited<ReturnType<typeof readOrganizerRuleYearControl>> | undefined;
     try { manualDrawRule = await readOrganizerRuleYearControl(env); } catch { /* legacy databases may not have the rule library yet */ }
     const affected: Array<{ issueNo: number; issueYear: number }> = [];
     let importedCount = 0;
@@ -877,8 +880,9 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         continue;
       }
       try {
+        const rule = manualDrawRule ? resolveOrganizerRulePeriod(manualDrawRule, { issueYear, issueNo, effectiveDate: drawDate }) : undefined;
         const result = await persistDrawResult(env.DB, { lotteryId: LOTTERY_ID, issueNo, issueYear, drawDate,
-          numbers: parsed.orderedNumbers, source: 'manual:admin', ruleYear: manualDrawRule?.currentYear, ruleVersion: manualDrawRule?.version });
+          numbers: parsed.orderedNumbers, source: 'manual:admin', ruleYear: rule?.ruleYear, ruleVersion: rule?.ruleVersion });
         if (result.status === 'conflict') errors.push(`第${issueNo}期与已保存开奖冲突，未覆盖`);
         else {
           if (result.status === 'inserted') importedCount++;
@@ -1125,13 +1129,16 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       }
       if (path === '/admin/article-organizer/rule-year') {
         const action = form.get('action') ?? 'switch';
+        const effectiveIssue = Number(form.get('effectiveIssue') ?? 0);
+        const effectiveIssueYear = Number(form.get('effectiveIssueYear') ?? 0);
+        if (!Number.isSafeInteger(effectiveIssueYear) || effectiveIssueYear < 2000 || effectiveIssueYear > 2100
+          || !Number.isSafeInteger(effectiveIssue) || effectiveIssue < 1 || effectiveIssue > 9999) return errorResponse('请指定有效的开奖年度和生效期号。', 400);
         if (action === 'restore') {
-          await restoreOrganizerManualRuleYear(env, Number(form.get('historyId') ?? 0), session.username);
-        } else {
+          await restoreOrganizerManualRuleYear(env, Number(form.get('historyId') ?? 0), session.username, { issueYear: effectiveIssueYear, issueNo: effectiveIssue });
+        } else if (action === 'switch') {
           const year = Number(form.get('year') ?? 0);
-          const effectiveIssue = Number(form.get('effectiveIssue') ?? 0);
-          await setOrganizerManualRuleYear(env, { year, effectiveIssue, actor: session.username });
-        }
+          await setOrganizerManualRuleYear(env, { year, effectiveIssue, effectiveIssueYear, actor: session.username });
+        } else return errorResponse('无效的年度规则操作。', 400);
         return redirect('/admin/article-organizer?tab=rules&ruleYearSaved=1');
       }
       if (form.get('action') === 'disable' || form.get('action') === 'enable') {
@@ -1347,24 +1354,36 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       }
       const drawRuleSnapshot = rows.length ? await readAdminDrawRuleSnapshot(env) : undefined;
       if (drawRuleSnapshot) {
+        const recorded = new Map<string, { ruleYear: number; ruleVersion: string }>();
+        let contextReadable = true;
+        try {
+          const contexts = await env.DB.prepare(`SELECT c.issue_year AS issueYear,c.issue_no AS issueNo,c.rule_year AS ruleYear,c.rule_version AS ruleVersion
+            FROM json_each(?) j JOIN draw_rule_contexts c ON c.lottery_id=? AND c.issue_year=json_extract(j.value,'$[0]') AND c.issue_no=json_extract(j.value,'$[1]')`)
+            .bind(JSON.stringify(rows.map(row => [row.issueYear, row.issueNumber])), LOTTERY_ID)
+            .all<{ issueYear: number; issueNo: number; ruleYear: number; ruleVersion: string }>();
+          for (const row of contexts.results ?? []) recorded.set(`${row.issueYear}:${row.issueNo}`, row);
+        } catch (error) { if (!/no such table/i.test(String(error))) contextReadable = false; }
         rows = rows.map((row) => {
           const issueYear = Number(row.issueYear);
           const issueNo = Number(row.issueNumber);
           const drawDate = typeof row.drawDate === 'string' && /^\d{4}-\d{2}-\d{2}$/u.test(row.drawDate) ? row.drawDate : undefined;
-          // A historical draw uses the rule snapshot for its own recorded
-          // year.  The manually selected current year must not repaint old
-          // rows when the administrator later switches to a new year.
-          const attributeYear = Number.isSafeInteger(issueYear) ? issueYear : drawRuleSnapshot.ruleYear;
-          const applicable = Number.isSafeInteger(issueYear)
+          // Prefer the immutable recorded context. Legacy rows without a context
+          // can only display a read-only effective-period projection.
+          const stored = recorded.get(`${issueYear}:${issueNo}`);
+          const applicable = contextReadable && Number.isSafeInteger(issueYear) && issueYear >= 2000 && issueYear <= 2100
             && Number.isSafeInteger(issueNo) && issueNo >= 1 && issueNo <= 9999;
-          const attributes = applicable
-            ? buildNumberAttributeSnapshot(drawRuleSnapshot.entries, attributeYear, {
-              issueNo, effectiveDate: drawDate, fixedCatalog: drawRuleSnapshot.fixedCatalog,
-            })
-            : undefined;
+          const selection = !applicable ? undefined : stored
+            ? resolveRecordedOrganizerRulePeriod(drawRuleSnapshot.control, stored)
+            : resolveOrganizerRulePeriod(drawRuleSnapshot.control, { issueYear, issueNo, effectiveDate: drawDate });
+          const attributes = selection && selection.source !== 'unknown'
+            ? buildNumberAttributeSnapshot(drawRuleSnapshot.entries, selection.ruleYear, {
+              issueYear, issueNo, effectiveDate: drawDate, fixedCatalog: drawRuleSnapshot.fixedCatalog,
+            }) : undefined;
           return {
             ...row,
-            ruleYear: attributeYear,
+            ruleYear: selection?.ruleYear,
+            ruleVersion: selection?.ruleVersion,
+            ruleYearBinding: selection?.source,
             numberAttributes: attributes?.rows,
             numberAttributeProvenance: attributes?.provenance,
           };
