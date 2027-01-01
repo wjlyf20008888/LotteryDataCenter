@@ -948,17 +948,21 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
               tenPlusRun: result.available ? 'completed' : 'failed', scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
             return redirect(`/admin/article-organizer?${params}`);
           }
-          // Keep the deployed verifier contract intact. The admin request is
-          // still bound to the explicit year/date above; only the verifier's
-          // existing issue-number entry point is called from this UI scope.
-          const result = await verifyTenPlusArchiveForIssue(tracker.db, issueNo);
+          // Pass the selected annual identity through to the verifier. A
+          // bare issue number is ambiguous at a year boundary (for example,
+          // 2026/365 versus a later year's issue 365).
+          const result = await verifyTenPlusArchiveForIssue(tracker.db, {
+            issueYear,
+            issueNo,
+            issueKey: `${issueYear}-${String(issueNo).padStart(3, '0')}`,
+          });
           status = result.available ? 'completed' : 'failed';
           const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
             tenPlusVerify: result.available ? 'completed' : 'failed', scanned: String(result.scanned), checked: String(result.checked), hits: String(result.hits), misses: String(result.misses), provisional: String(result.provisional), pending: String(result.pending), unchanged: String(result.unchanged), updated: String(result.updated) });
           if (result.scanned === 0) params.set('tenPlusVerifyReason', 'ten_plus_archive_empty');
           return redirect(`/admin/article-organizer?${params}`);
         } finally {
-          await recordResourceUsage(env, path.endsWith('/verify') ? 'article.organizer.ten_plus.verify' : 'article.organizer.ten_plus.run', tracker.results, started, status, { issueNo });
+          await recordResourceUsage(env, path.endsWith('/verify') ? 'article.organizer.ten_plus.verify' : 'article.organizer.ten_plus.run', tracker.results, started, status, { issueYear, issueNo, archiveDate });
         }
       }
       if (path === '/admin/article-organizer/rule-impact/run') {
