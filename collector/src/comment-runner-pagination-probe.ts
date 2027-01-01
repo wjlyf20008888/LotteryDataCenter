@@ -58,8 +58,19 @@ function compare(page: Page, first: Page) {
 export async function probeCommentPagination(readText: ReadText, depth = 1) {
   if (!Number.isSafeInteger(depth) || depth < 1 || depth > 3) throw new Error('probe_invalid_depth');
   const entry = await readText(LIST_URL, ENTRY_LIMIT);
-  const server = commentServiceCandidates(entry)[0];
-  const first = inspectPage(await readText(commentRecordUrl(server, 1), PAGE_LIMIT));
+  let server: string | undefined;
+  let first: Page | undefined;
+  let firstError: unknown;
+  for (const candidate of commentServiceCandidates(entry)) {
+    try {
+      first = inspectPage(await readText(commentRecordUrl(candidate, 1), PAGE_LIMIT));
+      server = candidate;
+      break;
+    } catch (error) {
+      firstError ??= error;
+    }
+  }
+  if (!server || !first) throw firstError instanceof Error ? firstError : new Error('probe_server_unavailable');
   const result: {
     first: Summary;
     cursor?: Summary & ReturnType<typeof compare>;

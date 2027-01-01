@@ -47,6 +47,15 @@ function validJsonp(): string {
   return 'codexCommentResponse(' + JSON.stringify({ page: 1, page_total: 1, data: [] }) + ');';
 }
 
+function pageJsonp(page: number, pageTotal: number, data: unknown[], sourceTotal?: number): string {
+  return 'codexCommentResponse(' + JSON.stringify({ page, page_total: pageTotal, data,
+    ...(sourceTotal === undefined ? {} : { total: sourceTotal }) }) + ');';
+}
+
+function comment(id: number): Record<string, unknown> {
+  return { id, username: 'user', time: '1760000000', content: 'comment' };
+}
+
 test('diagnoses a valid JSONP response without exposing source data', async () => {
   const diagnostics: CommentResponseDiagnostic[] = [];
   const source = sourceFor(response(validJsonp(), 'application/javascript; charset=utf-8'), diagnostics);
@@ -140,5 +149,37 @@ test('retries one transient two-byte JSON placeholder without advancing the curs
   assert.equal(recordEvents[0].actualBytes, 2);
   assert.equal(recordEvents[1].outcome, 'success');
   assert.equal(recordEvents[1].retryAttempt, 1);
+});
+
+test('rejects a repeated raw empty array on a continuation without advancing the cursor', async () => {
+  const diagnostics: CommentResponseDiagnostic[] = [];
+  const source = sourceFor([
+    response(pageJsonp(1, 2, [comment(10)]), 'application/javascript'),
+    response('[]', 'application/json'),
+    response('[]', 'application/json'),
+    response(pageJsonp(2, 2, [comment(9)]), 'application/javascript'),
+  ], diagnostics);
+  await assert.rejects(() => source.readPage(2, '10', 0), (error: unknown) =>
+    error instanceof Error && error.message === 'comment_cursor_source_empty');
+  const recordEvents = diagnostics.filter((event) => event.stage === 'record');
+  assert.equal(recordEvents.filter((event) => event.outcome === 'failure').length, 2);
+  const failedEvents = recordEvents.filter((event) => event.outcome === 'failure');
+  assert.equal(failedEvents.at(-1)?.failureCode, 'comment_cursor_source_empty');
+  assert.equal(failedEvents.at(-1)?.retryAttempt, 1);
+});
+
+test('treats an explicit empty page after page_total as normal completion', async () => {
+  const diagnostics: CommentResponseDiagnostic[] = [];
+  const source = sourceFor([
+    response(pageJsonp(1, 656, [comment(10)]), 'application/javascript'),
+    response('[]', 'application/json'),
+    response('[]', 'application/json'),
+    response(pageJsonp(657, 656, [], 19656), 'application/javascript'),
+  ], diagnostics);
+  const result = await source.readPage(657, '10', 0);
+  assert.deepEqual(result.comments, []);
+  assert.equal(result.page, 657);
+  assert.equal(result.hasNext, false);
+  assert.equal(diagnostics.at(-1)?.outcome, 'success');
 });
 

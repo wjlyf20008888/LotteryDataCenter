@@ -269,7 +269,14 @@ export function parseRunnerCommentPage(payload: string, listUrl: string, current
   }
   if (!Number.isSafeInteger(total)) throw new Error('invalid_comment_pagination_total_invalid');
   if (total < 0 || total > 10000) throw new Error('invalid_comment_pagination_total_range');
-  if (total < page && !(page === 1 && total === 0 && value.data.length === 0)) {
+  // Jinniu returns one explicit empty envelope after the last page (for
+  // example page=657 with page_total=656). It is a normal end marker, not a
+  // malformed pagination response. A bare [] is still rejected above because
+  // it carries no page metadata and cannot safely advance a cursor.
+  const sourceTotal = value.total == null ? NaN : Number(value.total);
+  const emptyAfterLastPage = value.data.length === 0 && page === total + 1
+    && Number.isSafeInteger(sourceTotal) && sourceTotal >= 0;
+  if (total < page && !emptyAfterLastPage && !(page === 1 && total === 0 && value.data.length === 0)) {
     throw new Error('invalid_comment_pagination_total_before_page');
   }
   // Bound raw entries before invoking the HTML parser for every reply.

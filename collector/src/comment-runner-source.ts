@@ -92,6 +92,7 @@ function formatForFailure(payload: string, error: unknown): CommentResponseForma
 function safeFailureCode(error: unknown): string {
   if (error instanceof CommentResponseParseError) return error.code;
   if (error instanceof Error && error.message === 'comment_time_budget_exceeded') return error.message;
+  if (error instanceof Error && error.message === 'comment_cursor_source_empty') return error.message;
   if (error instanceof Error && /^(?:comment_source_http_|comment_server_|comment_response_|comment_flat_|missing_comment_|invalid_comment_)/u.test(error.message)) {
     return error.message;
   }
@@ -108,6 +109,12 @@ function shouldRetryTinyJson(response: CommentResponsePayload, error: unknown, r
   if ((response.contentType ?? '').split(';', 1)[0].trim() !== 'application/json') return false;
   const code = error instanceof Error ? error.message : '';
   return code === 'invalid_comment_data' || code === 'invalid_comment_json' || code === 'invalid_comment_jsonp';
+}
+
+function isBareEmptyArray(response: CommentResponsePayload): boolean {
+  return response.status === 200 && response.actualBytes === 2
+    && (response.contentType ?? '').split(';', 1)[0].trim() === 'application/json'
+    && response.text.trim() === '[]';
 }
 
 export function validateCommentListUrl(raw: string): string {
@@ -230,11 +237,22 @@ export class CommentSource {
           outcome: 'success', ...(retryAttempt ? { retryAttempt } : {}) });
         return result;
       } catch (error) {
+        const cursorEmpty = !shouldRetryTinyJson(response, error, retryAttempt)
+          && isBareEmptyArray(response) && context.logicalPage > 1;
         this.emitDiagnostic({ ...context, status: response.status, contentType: response.contentType,
           declaredBytes: response.declaredBytes, actualBytes: response.actualBytes, format: formatForFailure(response.text, error),
-          outcome: 'failure', failureCode: safeFailureCode(error), failurePosition: failurePosition(error),
+          outcome: 'failure', failureCode: safeFailureCode(cursorEmpty ? new Error('comment_cursor_source_empty') : error), failurePosition: failurePosition(error),
           ...(retryAttempt ? { retryAttempt } : {}) });
-        if (!shouldRetryTinyJson(response, error, retryAttempt)) throw error;
+        if (!shouldRetryTinyJson(response, error, retryAttempt)) {
+          // A raw [] has no pagination metadata. It is a source placeholder,
+          // not an authoritative end marker. On continuation pages, let the
+          // caller perform a bounded no-cursor check so a stale cursor can be
+          // recovered without advancing or losing the saved checkpoint.
+          if (cursorEmpty) {
+            throw new Error('comment_cursor_source_empty');
+          }
+          throw error;
+        }
       }
     }
   }
@@ -287,10 +305,24 @@ export class CommentSource {
     // The source applies both lastid and the page offset. Advancing both
     // skips pages, so use page 2 for every keyset continuation.
     const sourcePage = page > 1 ? 2 : 1;
-    const result = await this.readRecordPage(commentRecordUrl(this.server, sourcePage, lastId, lastTop), {
-      stage: 'record', candidateIndex: this.serverCandidateIndex, logicalPage: page, requestPage: sourcePage,
-    }, page, lastId);
-    return result;
+    try {
+      return await this.readRecordPage(commentRecordUrl(this.server, sourcePage, lastId, lastTop), {
+        stage: 'record', candidateIndex: this.serverCandidateIndex, logicalPage: page, requestPage: sourcePage,
+      }, page, lastId);
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'comment_cursor_source_empty') throw error;
+      // The source can return a bare [] for an expired/stale lastid while the
+      // same logical page is still available. Probe that page without a
+      // cursor, once. A valid non-empty response proves the cursor was bad;
+      // a valid explicit empty envelope proves the source really ended.
+      try {
+        const control = await this.readRecordPage(commentRecordUrl(this.server, page), {
+          stage: 'record', candidateIndex: this.serverCandidateIndex, logicalPage: page, requestPage: page,
+        }, page);
+        if (!control.comments.length && !control.hasNext) return control;
+      } catch { /* Preserve the original placeholder failure. */ }
+      throw error;
+    }
   }
 
   close(): Promise<void> { return this.http.close(); }

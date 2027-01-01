@@ -45,6 +45,13 @@ test('accepts harmless whitespace and a single trailing semicolon only', () => {
   assert.equal(page.hasNext, false);
 });
 
+test('accepts the source end envelope one page after page_total', () => {
+  const page = parseRunnerCommentPage(jsonPayload({ page: 657, page_total: 656, total: 19656, data: [] }), listUrl, 349, [], 657);
+  assert.deepEqual(page.comments, []);
+  assert.equal(page.page, 657);
+  assert.equal(page.hasNext, false);
+});
+
 test('accepts only non-executable trailing comments and repeated semicolons', () => {
   const page = parse(`codexCommentResponse(${jsonPayload({ page: 1, page_total: 1, data: [] })});/**/;;/*transport marker*/`);
   assert.deepEqual(page.comments, []);
