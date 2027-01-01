@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CommentSource, type CommentResponseDiagnostic } from '../src/comment-runner-source.js';
+import { scanRunnerHeadComments } from '../src/comment-runner-scan.js';
 import { JINNIU_BASE_URL } from '../src/parsing/jinniu-rules.js';
 
 const listUrl = JINNIU_BASE_URL + 'pinglun.html';
@@ -54,6 +55,10 @@ function pageJsonp(page: number, pageTotal: number, data: unknown[], sourceTotal
 
 function comment(id: number): Record<string, unknown> {
   return { id, username: 'user', time: '1760000000', content: 'comment' };
+}
+
+function recentComment(id: number): Record<string, unknown> {
+  return { id, username: 'user', time: '1799000000', content: 'comment' };
 }
 
 test('diagnoses a valid JSONP response without exposing source data', async () => {
@@ -181,6 +186,66 @@ test('classifies a charset-tagged repeated empty placeholder before parser error
   const failures = diagnostics.filter((event) => event.stage === 'record' && event.outcome === 'failure');
   assert.equal(failures.at(-1)?.failureCode, 'comment_cursor_source_empty');
   assert.equal(failures.at(-1)?.retryAttempt, 1);
+});
+
+test('recovers the exact logical page 614/request page 2 tiny JSON placeholder', async () => {
+  const diagnostics: CommentResponseDiagnostic[] = [];
+  const source = sourceFor([
+    response(pageJsonp(1, 700, [recentComment(10)]), 'application/javascript'),
+    response('\u0000\u0000', 'application/json; charset=utf-8'),
+    response('\u0000\u0000', 'application/json; charset=utf-8'),
+    response(pageJsonp(614, 613, [], 21000), 'application/javascript'),
+  ], diagnostics);
+  const result = await source.readPage(614, '10', 0);
+  assert.deepEqual(result.comments, []);
+  const failures = diagnostics.filter((event) => event.stage === 'record' && event.outcome === 'failure');
+  assert.equal(failures.at(-1)?.logicalPage, 614);
+  assert.equal(failures.at(-1)?.requestPage, 2);
+  assert.equal(failures.at(-1)?.failureCode, 'comment_cursor_source_empty');
+});
+
+test('scan runner recovers a stale 614 cursor through CommentSource and deduplicates the replayed head', async () => {
+  const diagnostics: CommentResponseDiagnostic[] = [];
+  const fixedNow = Date.parse('2027-01-02T00:00:00.000Z');
+  const source = sourceFor([
+    response(pageJsonp(1, 700, [recentComment(10)]), 'application/javascript'),
+    response('\u0000\u0000', 'application/json; charset=utf-8'),
+    response('\u0000\u0000', 'application/json; charset=utf-8'),
+    response(pageJsonp(614, 700, [comment(99)], 21000), 'application/javascript'),
+    response(pageJsonp(1, 1, [recentComment(11), recentComment(10), recentComment(10)]), 'application/javascript'),
+  ], diagnostics);
+  const result = await scanRunnerHeadComments({
+    cursor: {
+      schemaVersion: 1, runnerVersion: 1, pageUrl: listUrl, lastCommentKey: 'native:10',
+      scan: { page: 614, lastId: 'stale', offset: 9, anchorKey: 'native:10', restartCount: 1,
+        retentionCutoff: '2026-12-26T16:00:00.000Z' },
+    },
+    listUrl, maxPages: 3, maxComments: 50, deadline: fixedNow + 10000,
+    legacyRetentionCutoff: '2026-12-26T16:00:00.000Z',
+    lookupKnown: async (keys) => new Map(keys.filter((key) => key === 'native:10')
+      .map((key) => [key, { contentHash: 'known', likeCount: null, imageUrls: [] }])),
+    readPage: (page, lastId, lastTop) => source.readPage(page, lastId, lastTop),
+    now: () => fixedNow,
+  });
+  assert.deepEqual(result.comments.map((item) => item.sourceCommentId), ['11', '10']);
+  assert.equal(result.statistics.deduplicated, 1);
+  assert.equal(result.statistics.pagesScanned, 1);
+  assert.equal(result.cursor.lastCommentKey, 'native:11');
+  assert.equal(result.cursor.scan, undefined);
+  const failures = diagnostics.filter((event) => event.stage === 'record' && event.outcome === 'failure');
+  assert.equal(failures.filter((event) => event.failureCode === 'comment_cursor_source_empty').length, 1);
+  assert.equal(failures.at(-1)?.logicalPage, 614);
+  assert.equal(failures.at(-1)?.requestPage, 2);
+});
+
+test('a tiny JSON placeholder on page one never enters continuation recovery', async () => {
+  const diagnostics: CommentResponseDiagnostic[] = [];
+  const source = sourceFor([
+    response('\u0000\u0000', 'application/json; charset=utf-8'),
+    response('\u0000\u0000', 'application/json; charset=utf-8'),
+  ], diagnostics);
+  await assert.rejects(() => source.readPage(1), (error: unknown) => error instanceof Error);
+  assert.equal(diagnostics.some((event) => event.failureCode === 'comment_cursor_source_empty'), false);
 });
 
 test('treats an explicit empty page after page_total as normal completion', async () => {
