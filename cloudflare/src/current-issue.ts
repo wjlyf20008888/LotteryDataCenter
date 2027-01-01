@@ -116,14 +116,19 @@ export async function persistCurrentIssueState(env: Pick<Env, 'DB'>, resolution:
   const storedYear = "strftime('%Y',datetime(collection_issue_state.effective_at,'+8 hours'))";
   const newerYear = `(${incomingYear} IS NOT NULL AND ${storedYear} IS NOT NULL AND ${incomingYear}>${storedYear})`;
   const sameOrUnknownYear = `(${incomingYear} IS NULL OR ${storedYear} IS NULL OR ${incomingYear}=${storedYear})`;
-  const accept = `(${newerYear} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no))`;
+  // A prior buggy build could persist annual issue 366 for the new year.
+  // Permit the authoritative 001 correction, but never let a stale 366
+  // observation roll a confirmed 001/002 state backwards.
+  const rolloverCorrection = `(${sameOrUnknownYear} AND excluded.issue_no=1 AND excluded.latest_draw_issue>=365 AND collection_issue_state.issue_no>=365)`;
+  const staleRollover = `(collection_issue_state.issue_no<=2 AND excluded.issue_no>=365 AND excluded.latest_draw_issue>=365)`;
+  const accept = `(NOT ${staleRollover} AND (${newerYear} OR ${rolloverCorrection} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no)))`;
   await env.DB.prepare(`
     INSERT INTO collection_issue_state(
       lottery_id,issue_no,issue_epoch,latest_draw_issue,open_time,effective_at,observed_at,source,source_payload_hash,status,updated_at
     ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(lottery_id) DO UPDATE SET
       issue_no=excluded.issue_no,
-      issue_epoch=CASE WHEN ${newerYear} OR excluded.issue_no>collection_issue_state.issue_no THEN collection_issue_state.issue_epoch+1 ELSE collection_issue_state.issue_epoch END,
+      issue_epoch=CASE WHEN ${newerYear} OR ${rolloverCorrection} OR excluded.issue_no>collection_issue_state.issue_no THEN collection_issue_state.issue_epoch+1 ELSE collection_issue_state.issue_epoch END,
       latest_draw_issue=excluded.latest_draw_issue,
       open_time=excluded.open_time,
       effective_at=excluded.effective_at,

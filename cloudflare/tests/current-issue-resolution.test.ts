@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { resolveCurrentIssue } from '../src/current-issue';
+import { DatabaseSync } from 'node:sqlite';
+import { persistCurrentIssueState, resolveCurrentIssue } from '../src/current-issue';
 
 const env = { CURRENT_ISSUE_API_URL: 'https://issue.example.test/latest', WORKER_ENVIRONMENT: 'preview' as const };
 
@@ -35,5 +36,42 @@ describe('active collection issue resolution', () => {
 
   it('fails closed when the feed claims a draw in the future', async () => {
     await expect(resolveCurrentIssue(env, new Date('2026-12-16T20:00:00+08:00'), feed('2026350', '2026-12-16 21:36:00'))).resolves.toBeUndefined();
+  });
+
+  it('corrects an erroneous same-year 366 state to authoritative 001 and advances the epoch', async () => {
+    const sqlite = new DatabaseSync(':memory:');
+    sqlite.exec(`CREATE TABLE collection_issue_state (
+      lottery_id TEXT PRIMARY KEY, issue_no INTEGER NOT NULL, issue_epoch INTEGER NOT NULL,
+      latest_draw_issue INTEGER, open_time TEXT, effective_at TEXT NOT NULL, observed_at TEXT NOT NULL,
+      source TEXT NOT NULL, source_payload_hash TEXT NOT NULL, status TEXT NOT NULL, updated_at TEXT NOT NULL
+    )`);
+    sqlite.prepare(`INSERT INTO collection_issue_state VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(
+      'new_macau_mark_six', 366, 17, 365, '2026-12-31T13:32:32.000Z',
+      '2027-01-01T04:00:00.000Z', '2027-01-01T04:00:00.000Z', 'fixture', 'old', 'confirmed', '2027-01-01T04:00:00.000Z',
+    );
+    const DB = { prepare(sql: string) {
+      return { bind(...args: unknown[]) {
+        return {
+          run: async () => sqlite.prepare(sql).run(...args),
+          first: async <T>() => sqlite.prepare(sql).get(...args) as T | undefined,
+        };
+      } };
+    } } as never;
+    const corrected = await persistCurrentIssueState({ DB } as never, {
+      latestDrawIssue: 365, targetIssue: 1, openTime: '2026-12-31T13:32:32.000Z',
+      latestDrawDate: '2026-12-31', resolvedAt: '2027-01-01T04:10:00.000Z',
+      basis: 'next-scheduled-after-latest-draw', source: 'fixture',
+    });
+    expect(corrected).toMatchObject({ targetIssue: 1, issueEpoch: 18 });
+    const row = sqlite.prepare('SELECT issue_no AS issueNo,issue_epoch AS issueEpoch FROM collection_issue_state').get() as { issueNo: number; issueEpoch: number };
+    expect(row).toEqual({ issueNo: 1, issueEpoch: 18 });
+
+    const stale = await persistCurrentIssueState({ DB } as never, {
+      latestDrawIssue: 365, targetIssue: 366, openTime: '2026-12-31T13:32:32.000Z',
+      latestDrawDate: '2026-12-31', resolvedAt: '2027-01-01T04:20:00.000Z',
+      basis: 'next-scheduled-after-latest-draw', source: 'fixture',
+    });
+    expect(stale.targetIssue).toBe(1);
+    expect(stale.issueEpoch).toBe(18);
   });
 });
