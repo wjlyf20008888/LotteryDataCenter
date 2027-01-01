@@ -11,6 +11,9 @@ class Statement {
 class FakeDb {
   readonly queries: string[] = [];
   readonly args: unknown[][] = [];
+  constructor(private readonly navigationRows: Array<Record<string, unknown>> = [
+    { archiveDate: '2026-12-29', issueNo: 363, issueKey: '2026:363', count: 1 },
+  ]) {}
   private issueFromArgs(args: unknown[]): number {
     return args.map((value) => Number(value)).find((value) => Number.isSafeInteger(value) && value > 0) ?? 363;
   }
@@ -26,7 +29,9 @@ class FakeDb {
   all<T>(sql: string, args: unknown[]) {
     this.args.push(args);
     if (sql.includes('GROUP BY archive_date,current_issue_no')) {
-      return { results: [{ archiveDate: '2026-12-29', issueNo: this.issueFromArgs(args), count: 1 }] } as { results: T[] };
+      return { results: (sql.includes('current_issue_key AS issueKey')
+        ? this.navigationRows
+        : [{ archiveDate: '2026-12-29', issueNo: this.issueFromArgs(args), issueKey: '2026:363', count: 1 }]) } as { results: T[] };
     }
     if (sql.includes('SELECT a.id,a.article_key')) {
       const issueNo = this.issueFromArgs(args);
@@ -47,8 +52,8 @@ describe('ten-plus archive landing read', () => {
     const page = await readTenPlusArchivePage(db as never);
     expect(page.selectedIssue).toBe(363);
     expect(page.rows).toHaveLength(1);
-    const countQuery = db.queries.find((sql) => sql.includes('COUNT(*) AS count')) ?? '';
-    expect(countQuery).toContain('WHERE 1=1 AND archive_date IS ? AND current_issue_no IS ?');
+    const summaryQuery = db.queries.find((sql) => sql.includes('COUNT(*) AS total') && sql.includes('archive_date IS ?')) ?? '';
+    expect(summaryQuery).toContain('WHERE 1=1 AND archive_date IS ? AND current_issue_no IS ?');
   });
 
   it('keeps an explicit 364th-issue page bounded to 364 and never scans prior issue nodes', async () => {
@@ -57,7 +62,7 @@ describe('ten-plus archive landing read', () => {
 
     expect(page.selectedIssue).toBe(364);
     expect(page.rows[0].currentIssueNo).toBe(364);
-    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(4);
+    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(5);
     const flattenedArgs = db.args.flat().map(String);
     expect(flattenedArgs).toContain('364');
     expect(flattenedArgs).not.toEqual(expect.arrayContaining(['360', '361', '362', '363']));
@@ -74,5 +79,34 @@ describe('ten-plus archive landing read', () => {
     expect(rowQuery).toContain('a.verification_status LIKE');
     expect(page.filteredSummary).toMatchObject({ total: 2, checked: 1, hits: 1, pending: 1 });
     expect(page.periodSummary).toMatchObject({ total: 2, checked: 1 });
+    const navigationQuery = db.queries.find((sql) => sql.includes('current_issue_key AS issueKey')) ?? '';
+    expect(navigationQuery).toContain('WHERE archive_date IS NOT NULL AND current_issue_no IS NOT NULL');
+    expect(navigationQuery).not.toContain('verification_status');
+    expect(navigationQuery).not.toContain("direction IN ('排除','不中')");
+  });
+
+  it('keeps every historical date node, including the 2026/2027 boundary, independent from row filters', async () => {
+    const db = new FakeDb([
+      { archiveDate: '2027-01-01', issueNo: 1, issueKey: '2027:1', count: 1 },
+      ...[365, 364, 363, 362, 361, 360].map((issueNo) => ({
+        archiveDate: `2026-12-${String(issueNo - 334).padStart(2, '0')}`,
+        issueNo,
+        issueKey: `2026:${issueNo}`,
+        count: 1,
+      })),
+    ]);
+    const page = await readTenPlusArchivePage(db as never, {
+      archiveDate: '2026-12-31', issueNo: 365, gameplay: '生肖', directionFilter: 'positive', page: 1, pageSize: 25,
+    });
+
+    expect(page.dates.map((entry) => `${entry.archiveDate}:${entry.issueNo}:${entry.issueKey}`)).toEqual([
+      '2027-01-01:1:2027:1', '2026-12-31:365:2026:365', '2026-12-30:364:2026:364',
+      '2026-12-29:363:2026:363', '2026-12-28:362:2026:362', '2026-12-27:361:2026:361',
+      '2026-12-26:360:2026:360',
+    ]);
+    const navigationQuery = db.queries.find((sql) => sql.includes('current_issue_key AS issueKey')) ?? '';
+    expect(navigationQuery).toContain('WHERE archive_date IS NOT NULL AND current_issue_no IS NOT NULL');
+    expect(navigationQuery).not.toContain('gameplay');
+    expect(navigationQuery).not.toContain('direction');
   });
 });

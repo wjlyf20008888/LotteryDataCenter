@@ -141,7 +141,10 @@ describe('新版号码统计的 ten-plus 输入契约', () => {
 
     expect(page.selectedDate).toBe('2026-12-30');
     expect(page.selectedIssue).toBe(364);
-    expect(page.dates).toEqual([{ archiveDate: '2026-12-30', issueNo: 364, count: 1 }]);
+    expect(page.dates).toEqual([
+      { archiveDate: '2026-12-30', issueNo: 364, issueKey: '2026:364', count: 1 },
+      { archiveDate: '2026-12-29', issueNo: 363, issueKey: '2026:363', count: 1 },
+    ]);
     expect(page.rows).toHaveLength(1);
     expect(page.rows[0].currentIssueNo).toBe(364);
     expect(db.writeCount).toBe(writesBeforeRead);

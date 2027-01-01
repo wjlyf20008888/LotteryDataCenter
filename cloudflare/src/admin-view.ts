@@ -81,6 +81,7 @@ export interface NumberFrequencyV2Data {
   issueNo?: number;
   issueKey?: string;
   archiveDate?: string;
+  periods?: Array<{ archiveDate: string; issueNo: number }>;
   ruleYear?: number;
   generatedAt?: string;
   archiveArticleCount?: number;
@@ -1787,8 +1788,14 @@ function fullTenArchiveContent(data: OrganizerData, search: URLSearchParams): st
     }
     return `/admin/article-organizer?${escapeHtml(params.toString())}`;
   };
+  const dateNavLink = (entry: { archiveDate: string | null; issueNo: number | null }): string => {
+    const params = new URLSearchParams({ tab: 'full-ten' });
+    if (entry.archiveDate) params.set('archiveDate', entry.archiveDate);
+    if (entry.issueNo != null) params.set('issueNo', String(entry.issueNo));
+    return `/admin/article-organizer?${escapeHtml(params.toString())}`;
+  };
   const dateNav = archive?.dates?.length
-    ? archive.dates.map((entry) => `<a class="secondary button-link"${entry.issueNo === archive.selectedIssue ? ' aria-current="page"' : ''} href="${queryLink({ archiveDate: entry.archiveDate ?? undefined, issueNo: entry.issueNo == null ? undefined : String(entry.issueNo) })}">${escapeHtml(entry.archiveDate ?? '日期未确认')} · ${entry.issueNo == null ? '期号未确认' : `第${entry.issueNo}期`} · ${entry.count}${isTenPlus ? '篇文章' : '个系列'}</a>`).join('')
+    ? archive.dates.map((entry) => `<a class="secondary button-link"${entry.archiveDate === archive.selectedDate && entry.issueNo === archive.selectedIssue ? ' aria-current="page"' : ''} href="${dateNavLink(entry)}">${escapeHtml(entry.archiveDate ?? '日期未确认')} · ${entry.issueNo == null ? '期号未确认' : `第${entry.issueNo}期`} · ${entry.count}${isTenPlus ? '篇文章' : '个系列'}</a>`).join('')
     : `<span class="muted">暂无已归档的${isTenPlus ? '十期及以上资料' : '满十期资料'}。</span>`;
   const columns = (data.availableColumns ?? []).map((column) => `<option value="${column.id}"${String(column.id) === (search.get('columnId') ?? '') ? ' selected' : ''}>${escapeHtml(column.name)}</option>`).join('');
   const rows = (archive?.rows ?? []).map((row) => {
@@ -1926,6 +1933,13 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
     params.set('tab', 'frequency'); params.set('frequencyScope', value);
     return `<a class="${value === scope ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${value === scope ? ' aria-current="page"' : ''}>${numberFrequencyV2ScopeLabel(value)}</a>`;
   }).join('');
+  const periodNav = v2?.periods?.length
+    ? `<section class="panel"><div class="actions"><strong>历史日期 / 期号</strong>${v2.periods.map((period) => {
+      const params = new URLSearchParams({ tab: 'frequency', frequencyScope: scope, archiveDate: period.archiveDate, issueNo: String(period.issueNo) });
+      const current = period.archiveDate === visibleDate && period.issueNo === visibleIssue;
+      return `<a class="secondary button-link"${current ? ' aria-current="page"' : ''} href="/admin/article-organizer?${escapeHtml(params.toString())}">${escapeHtml(period.archiveDate)} · 第${period.issueNo}期</a>`;
+    }).join('')}</div></section>`
+    : '';
   const issueText = visibleIssue ? `第${visibleIssue}期` : '未生成统计期号';
   const dataNotice = v2?.status === 'ready'
     ? `<p class="notice success" role="status">默认显示最近已完成统计的${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}；本页仅使用 numberFrequencyV2。</p>`
@@ -1940,7 +1954,7 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
   const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计')}${numberFrequencyAction('rerun', '重新统计本期')}<span class="muted">${escapeHtml(statusLabel)}</span></div></section>`;
   const summary = `<section class="panel"><h2>${numberFrequencyV2ScopeLabel(scope)} · ${issueText}</h2><p class="muted">归档文章 ${numberFrequencyV2SafeCount(selectedScope.archiveArticleCount)} 篇；参与统计 ${numberFrequencyV2SafeCount(selectedScope.participatingArticleCount)} 篇；正选 ${numberFrequencyV2SafeCount(selectedScope.directArticleCount)} 篇；排除（含不中） ${numberFrequencyV2SafeCount(selectedScope.excludedArticleCount)} 篇；未参与 ${numberFrequencyV2SafeCount(selectedScope.skippedArticleCount)} 篇。${v2?.generatedAt ? `生成时间：${escapeHtml(v2.generatedAt)}` : ''}</p>${skipped.length ? `<details><summary>查看未参与统计文章（${skipped.length}篇）</summary><ul>${skippedRows}</ul></details>` : '<p class="muted">暂无未参与统计文章。</p>'}</section>`;
   const css = `<style>.number-frequency-v2-ball{display:inline-flex;align-items:center;justify-content:center;width:2.25rem;height:2.25rem;border:1px solid #52616b;border-radius:50%;font-weight:700}.number-frequency-v2-ball.wave-red{background:#fff1f0;border-color:#c0392b;color:#b42318}.number-frequency-v2-ball.wave-blue{background:#eef4ff;border-color:#2563eb;color:#1d4ed8}.number-frequency-v2-ball.wave-green{background:#effaf3;border-color:#15803d;color:#166534}.number-frequency-v2-evidence{min-width:18rem}.number-frequency-v2-evidence ul{margin:.4rem 0 .2rem 1rem;padding:0}.number-frequency-v2-evidence li{margin:.35rem 0}.organizer-tabs .active{background:#12675e;color:#fff}</style>`;
-  return `${css}${controls}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+  return `${css}${periodNav}${controls}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
 /**

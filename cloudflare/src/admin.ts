@@ -264,7 +264,19 @@ async function readNumberFrequencyForPage(env: Pick<Env, 'DB'>, search: URLSearc
   const period = search.get('archiveDate') && search.get('issueNo')
     ? numberFrequencyPeriodFromForm(search) : undefined;
   const context = await readOrganizerVerificationContext(env);
-  return { data: numberFrequencyViewModel(await readNumberFrequencyReadModel(env.DB, period), context.activeYear), context };
+  const data = numberFrequencyViewModel(await readNumberFrequencyReadModel(env.DB, period), context.activeYear);
+  try {
+    const periods = await env.DB.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,MAX(updated_at) AS updatedAt
+      FROM article_organizer_number_frequency_runs
+      GROUP BY archive_date,issue_no
+      ORDER BY archive_date DESC,issue_no DESC LIMIT 1000`).all<{ archiveDate: string; issueNo: number }>();
+    data.periods = (periods.results ?? []).map((row) => ({ archiveDate: String(row.archiveDate), issueNo: Number(row.issueNo) }))
+      .filter((row) => /^\d{4}-\d{2}-\d{2}$/u.test(row.archiveDate) && Number.isSafeInteger(row.issueNo) && row.issueNo > 0);
+  } catch (error) {
+    if (!/no such table:\s*article_organizer_number_frequency_runs|does not exist/iu.test(error instanceof Error ? error.message : String(error))) throw error;
+    data.periods = [];
+  }
+  return { data, context };
 }
 
 /** Enrich only displayed supplemental checks with the existing draw evidence.

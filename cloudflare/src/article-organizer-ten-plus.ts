@@ -63,6 +63,7 @@ export interface TenPlusArchiveRow {
 export interface TenPlusArchiveDate {
   archiveDate: string | null;
   issueNo: number | null;
+  issueKey?: string | null;
   count: number;
 }
 
@@ -271,34 +272,20 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
   if (query.resultFilter === 'hit') where.push(hitSql);
   if (query.resultFilter === 'miss') where.push(missSql);
   try {
-    const hasExplicitScope = Boolean(query.archiveDate || (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0)
-      || (Number.isSafeInteger(query.articleId) && Number(query.articleId) > 0));
-    let groups: TenPlusArchiveDate[] = [];
-    if (hasExplicitScope) {
-      // A caller-provided date, issue, or article ID is already a bounded
-      // scope. Keep date navigation bounded as well; callers can request the
-      // next scope explicitly instead of forcing a global GROUP BY.
-      const dates = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count
-        FROM article_organizer_ten_plus_archive WHERE ${where.join(' AND ')}
-        GROUP BY archive_date,current_issue_no ORDER BY archive_date DESC,current_issue_no DESC LIMIT ?`).bind(...binds, 100).all<Row>();
-      groups = (dates.results ?? []).map((row) => ({ archiveDate: row.archiveDate == null ? null : String(row.archiveDate), issueNo: row.issueNo == null ? null : Number(row.issueNo), count: Number(row.count ?? 0) }));
-    } else {
-      // The unfiltered landing page must not aggregate the whole archive.
-      // First seek the newest indexed node, then count and page only that
-      // date/issue. Date navigation for older nodes is requested explicitly.
-      const latest = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo
-        FROM article_organizer_ten_plus_archive WHERE ${where.join(' AND ')} AND archive_date IS NOT NULL
-        ORDER BY archive_date DESC,current_issue_no DESC,id DESC LIMIT 1`).bind(...binds).first<Row>();
-      if (latest) {
-        const selectedWhere = [...where, 'archive_date IS ?', 'current_issue_no IS ?'];
-        const selectedBinds = [...binds, latest.archiveDate ?? null, latest.issueNo ?? null];
-        const count = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count
-          FROM article_organizer_ten_plus_archive WHERE ${selectedWhere.join(' AND ')}`).bind(...selectedBinds).first<Row>();
-        groups = [{ archiveDate: count?.archiveDate == null ? null : String(count.archiveDate), issueNo: count?.issueNo == null ? null : Number(count.issueNo), count: Number(count?.count ?? 0) }];
-      }
-    }
+    // Date/issue navigation is deliberately independent from the active
+    // article filters. Otherwise selecting gameplay, direction or result
+    // filters hides historical nodes (for example 360–365) that have no match
+    // in the filtered subset. This query returns navigation metadata only;
+    // article rows remain bounded by the selected node and SQL pagination.
+    const dates = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,current_issue_key AS issueKey,COUNT(*) AS count
+      FROM article_organizer_ten_plus_archive
+      WHERE archive_date IS NOT NULL AND current_issue_no IS NOT NULL
+      GROUP BY archive_date,current_issue_no,current_issue_key
+      ORDER BY archive_date DESC,current_issue_no DESC,current_issue_key DESC LIMIT ?`).bind(1000).all<Row>();
+    const groups = (dates.results ?? []).map((row) => ({ archiveDate: row.archiveDate == null ? null : String(row.archiveDate), issueNo: row.issueNo == null ? null : Number(row.issueNo), issueKey: row.issueKey == null ? null : String(row.issueKey), count: Number(row.count ?? 0) }));
+    const hasRequestedScope = Boolean(query.archiveDate || (Number.isSafeInteger(query.issueNo) && Number(query.issueNo) > 0));
     const selected = groups.find((row) => (!query.archiveDate || row.archiveDate === query.archiveDate)
-      && (!query.issueNo || row.issueNo === query.issueNo)) ?? groups[0];
+      && (!query.issueNo || row.issueNo === query.issueNo)) ?? (hasRequestedScope ? undefined : groups[0]);
     const rowWhere = [...where]; const rowBinds = [...binds];
     if (selected) { rowWhere.push('archive_date IS ?'); rowBinds.push(selected.archiveDate); rowWhere.push('current_issue_no IS ?'); rowBinds.push(selected.issueNo); }
     // A filter can legitimately have zero matches. Resolve the period summary
