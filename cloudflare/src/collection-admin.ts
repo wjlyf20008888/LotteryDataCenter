@@ -419,14 +419,6 @@ export async function forceDeleteCollectionTasks(env: Env, rawTaskIds: number[])
 async function manualRun(env: Env, columnId: number, request: Request, dispatchNow = true): Promise<Response> {
   const body = await jsonBody(request);
   const currentIssue = optionalInteger(body, 'currentIssue', 1, 99999);
-  const historicalIssueYear = optionalInteger(body, 'historicalIssueYear', 2000, 2100);
-  const historicalIssueNo = optionalInteger(body, 'historicalIssueNo', 1, 99999);
-  const historicalTarget = historicalIssueYear !== undefined || historicalIssueNo !== undefined
-    ? (historicalIssueYear === 2027 && historicalIssueNo === 1 ? { issueYear: 2027, issueNo: 1 } : undefined)
-    : undefined;
-  if ((historicalIssueYear !== undefined || historicalIssueNo !== undefined) && !historicalTarget) {
-    return bad('历史补采仅允许明确的 2027-001 一次性目标', 400);
-  }
   const articleLimit = optionalInteger(body, 'articleLimit', 1, 100);
   const imageLimit = optionalInteger(body, 'imageLimit', 0, 100);
   const maxRetries = optionalInteger(body, 'maxRetries', 0, 10);
@@ -460,9 +452,9 @@ async function manualRun(env: Env, columnId: number, request: Request, dispatchN
   const schedule = validateSchedule(JSON.parse(row.scheduleJson));
   const autoArticle = row.articleLimitMode === 'auto';
   const autoImage = row.imageLimitMode === 'auto';
-  const issueResolution = historicalTarget ? undefined : await resolveCurrentIssue(env);
+  const issueResolution = await resolveCurrentIssue(env);
   const issueBinding = issueResolution ? await persistCurrentIssueState(env, issueResolution) : undefined;
-  const resolvedIssue = historicalTarget?.issueNo ?? issueBinding?.targetIssue
+  const resolvedIssue = issueBinding?.targetIssue
     ?? (env.WORKER_ENVIRONMENT === 'local' ? currentIssue ?? (row.currentIssue === null ? undefined : row.currentIssue) : undefined);
   if ((autoArticle || autoImage) && resolvedIssue === undefined) return bad('当前期无法确定，Auto 采集已安全停止。', 409);
   const effectiveMaxPages = autoArticle || autoImage ? Number(schedule.maxPages ?? 20) : (parsingRules.maxPages ?? 1);
@@ -477,7 +469,7 @@ async function manualRun(env: Env, columnId: number, request: Request, dispatchN
       maxRequests: schedule.maxRequests, timeBudgetSeconds: schedule.timeBudgetSeconds,
       maxImages: schedule.maxImages, maxArticles: schedule.maxArticles,
       ...(manualBatchId ? { manualBatchId } : {}),
-      ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, issueYear: historicalTarget?.issueYear, issueEpoch: issueBinding?.issueEpoch, requireCurrentIssue: !historicalTarget, historicalTarget, currentIssueResolution: issueBinding ?? issueResolution }),
+      ...(resolvedIssue === undefined ? {} : { currentIssue: resolvedIssue, issueEpoch: issueBinding?.issueEpoch, requireCurrentIssue: true, currentIssueResolution: issueBinding ?? issueResolution }),
       parsingRules: { ...parsingRules, maxPages: effectiveMaxPages }, requestTimeoutMs: row.requestTimeoutMs, concurrencyLimit: row.concurrencyLimit, maxRetries: maxRetries ?? row.retryLimit },
   }, now);
   const inserted = await statement.run();
@@ -538,10 +530,6 @@ async function handleCollectionAdminApiInternal(request: Request, env: Env, path
       if (request.method !== 'POST') return methodNotAllowed('POST');
       const body = await jsonBody(request);
       const rawIds = Array.isArray(body?.columnIds) ? body.columnIds : [];
-      const historicalIssueYear = optionalInteger(body, 'historicalIssueYear', 2000, 2100);
-      const historicalIssueNo = optionalInteger(body, 'historicalIssueNo', 1, 99999);
-      if ((historicalIssueYear !== undefined || historicalIssueNo !== undefined)
-        && !(historicalIssueYear === 2027 && historicalIssueNo === 1)) return bad('Invalid one-time historical target', 400);
       const columnIds = [...new Set(rawIds.filter((value): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0))];
       if (!columnIds.length || columnIds.length > 100) return bad('请选择 1 到 100 个栏目。');
       const rows = await env.DB.prepare(`SELECT c.id,c.source_id AS sourceId,c.name,c.column_key AS columnKey,c.is_enabled AS isEnabled,s.is_enabled AS sourceEnabled,s.license_status AS licenseStatus
@@ -566,8 +554,7 @@ async function handleCollectionAdminApiInternal(request: Request, env: Env, path
         }
         const active = await env.DB.prepare(`SELECT id,status,progress FROM collection_tasks
           WHERE column_id=? AND archive_date=? AND status IN ('queued','running','partial','retry_wait')
-            AND COALESCE(json_extract(payload_json,'$.historicalTarget.issueNo'),0)=COALESCE(?,0)
-          ORDER BY id DESC LIMIT 1`).bind(row.id, beijingDate(), historicalIssueNo ?? null).first<{ id: number; status: string; progress: string }>();
+          ORDER BY id DESC LIMIT 1`).bind(row.id, beijingDate()).first<{ id: number; status: string; progress: string }>();
         if (active) {
           created.push({ columnId: row.id, name: row.name, taskId: Number(active.id), duplicate: true, status: active.status, progress: active.progress });
           continue;
@@ -575,7 +562,7 @@ async function handleCollectionAdminApiInternal(request: Request, env: Env, path
         const runResponse = await manualRun(env, row.id, new Request('https://admin.internal/api', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ manualBatchId, historicalIssueYear, historicalIssueNo }),
+          body: JSON.stringify({ manualBatchId }),
         }), false);
         const payload = await runResponse.json() as Record<string, unknown>;
         if (!runResponse.ok) {

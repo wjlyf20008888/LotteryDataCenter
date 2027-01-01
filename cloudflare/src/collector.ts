@@ -308,7 +308,6 @@ interface ListingPayload {
   categoryId?: number; listUrl?: string; page: number; maxPages: number;
   articleLimit?: number; imageLimit?: number; maxRetries?: number; articleOffset?: number;
   scheduleWindowKey?: string; listingTaskId?: number;
-  historicalTarget?: { issueYear: number; issueNo: number };
 }
 
 async function sourceBaseUrl(env: Env, sourceId: number | null): Promise<string> {
@@ -346,19 +345,14 @@ async function collectListing(env: Env, task: ClaimedTask, clock: Clock): Promis
   const remaining = Math.max(effectiveArticleLimit - articleOffset, 0);
   const listingTaskId = payload.listingTaskId ?? task.id;
   const candidates = listing.articles
-    .filter((article) => !payload.historicalTarget
-      || (article.issueNo === payload.historicalTarget.issueNo
-        && typeof article.archiveDate === 'string'
-        && article.archiveDate.startsWith(`${payload.historicalTarget.issueYear}-`)))
     .slice(0, remaining)
-    .map((article) => ({ id: article.sourceArticleId, date: article.archiveDate ?? task.date, imageLimit: effectiveImageLimit, maxRetries, scheduleWindowKey, listingTaskId, historicalTarget: payload.historicalTarget }));
+    .map((article) => ({ id: article.sourceArticleId, date: article.archiveDate ?? task.date, imageLimit: effectiveImageLimit, maxRetries, scheduleWindowKey, listingTaskId }));
   const writes = [
     env.DB.prepare(`INSERT INTO collection_tasks(task_key,task_type,source_id,source_article_id,category_slug,archive_date,
       payload_json,status,progress,next_run_at,created_at,updated_at)
       SELECT 'article:' || CAST(? AS INTEGER) || ':' || json_extract(value,'$.id'),'article',?,json_extract(value,'$.id'),?,json_extract(value,'$.date'),
         json_object('imageLimit',json_extract(value,'$.imageLimit'),'maxRetries',json_extract(value,'$.maxRetries'),
-          'scheduleWindowKey',json_extract(value,'$.scheduleWindowKey'),'listingTaskId',json_extract(value,'$.listingTaskId'),
-          'historicalTarget',json_extract(value,'$.historicalTarget')),
+          'scheduleWindowKey',json_extract(value,'$.scheduleWindowKey'),'listingTaskId',json_extract(value,'$.listingTaskId')),
         'queued','queued',?,?,? FROM json_each(?) WHERE ${ownsTask}
       ON CONFLICT(task_key) DO NOTHING`)
       .bind(sourceId, sourceId, task.category, now, now, now, JSON.stringify(candidates), ...taskOwner(task, now)),
@@ -391,9 +385,6 @@ async function collectArticle(env: Env, task: ClaimedTask, clock: Clock): Promis
   url.searchParams.set('id', task.articleId);
   const html = await fetchText(url.toString());
   const article = parseArticle(html, task.articleId, baseUrl, task.category || '图文文章');
-  let target: { issueYear: number; issueNo: number } | undefined;
-  try { target = (JSON.parse(task.payload) as { historicalTarget?: { issueYear?: unknown; issueNo?: unknown } }).historicalTarget as typeof target; } catch { /* fail closed below */ }
-  if (target && (article.issueNo !== target.issueNo || !article.archiveDate?.startsWith(`${target.issueYear}-`))) throw new Error('historical_target_mismatch');
   if (!article.archiveDate || !isInRetentionWindow(article.archiveDate, today)) article.reviewStatus = 'pending_review';
   await stageArticle(env, task, article, clock().toISOString());
 }
