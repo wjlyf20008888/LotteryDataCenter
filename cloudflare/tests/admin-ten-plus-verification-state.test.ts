@@ -26,7 +26,9 @@ describe('ten-plus verification page state', () => {
     expect(html).toContain('name="issueNo" min="1" required value="363" id="organizer-ten-plus-issue"');
     expect(html).toContain('id="organizer-ten-plus-reprocess-issue" type="hidden" name="issueNo" value="363"');
     expect(html).toContain('id="organizer-ten-plus-verify-issue" type="hidden" name="issueNo" value="363"');
-    expect(html).toContain("source.addEventListener('input',sync)");
+    expect(html).toContain("var year=document.getElementById('organizer-ten-plus-year')");
+    expect(html).toContain("var date=document.getElementById('organizer-ten-plus-date')");
+    expect(html).toContain("input.addEventListener('input',sync)");
     expect(html).toContain("form.addEventListener('submit',sync)");
   });
 

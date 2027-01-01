@@ -4,6 +4,15 @@ export type DrawScope = 'front_six' | 'seventh' | 'all_7';
 
 export type CollectionTiming = 'pre_draw' | 'post_draw' | 'unknown';
 
+/**
+ * A year-scoped lottery identity.  The issue number alone is not a key: it
+ * resets at the year boundary and must never match a draw from another year.
+ */
+export interface IssueIdentity {
+  issueYear: number;
+  issueNo: number;
+}
+
 /** Evidence must refer to the exact captured prediction version and a verified draw time. */
 export interface VerificationTimingEvidence {
   issueYear?: number;
@@ -76,6 +85,8 @@ export interface PredictionRecord {
 export interface VerificationResult {
   issueKey?: string;
   issueNo: number;
+  /** Resolved from the record or its year-scoped issue key when available. */
+  issueYear?: number;
   checkStatus: CheckStatus;
   drawStatus: DrawStatus;
   drawScope: DrawScope;

@@ -291,6 +291,8 @@ export interface NumberFrequencyReadModel {
   available: boolean;
   status: 'ready' | 'empty' | 'unavailable';
   period?: NumberFrequencyPeriod;
+  /** Independent archive navigation, never narrowed by the selected period. */
+  periods: Array<NumberFrequencyPeriod & { count: number }>;
   generatedAt?: string;
   scopes: Partial<Record<NumberFrequencyScope, NumberFrequencyScopeResult>>;
   archiveArticleCount: number;
@@ -311,6 +313,19 @@ export async function readNumberFrequencyReadModel(
   period?: NumberFrequencyPeriod,
 ): Promise<NumberFrequencyReadModel> {
   try {
+    const periodRows = await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,
+        MAX(archive_article_count) AS count
+      FROM article_organizer_number_frequency_runs
+      GROUP BY archive_date,issue_no
+      ORDER BY archive_date DESC,issue_no DESC`).all<Record<string, unknown>>();
+    const periods = (periodRows.results ?? [])
+      .map((row) => ({
+        archiveDate: String(row.archiveDate ?? ''),
+        issueNo: Number(row.issueNo),
+        count: Number(row.count ?? 0),
+      }))
+      .filter((node) => /^\d{4}-\d{2}-\d{2}$/u.test(node.archiveDate)
+        && Number.isSafeInteger(node.issueNo) && node.issueNo > 0);
     const run = period
       ? await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,updated_at AS updatedAt
           FROM article_organizer_number_frequency_runs
@@ -318,8 +333,12 @@ export async function readNumberFrequencyReadModel(
         .bind(period.archiveDate, period.issueNo).first<Record<string, unknown>>()
       : await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,updated_at AS updatedAt
           FROM article_organizer_number_frequency_runs ORDER BY updated_at DESC LIMIT 1`).first<Record<string, unknown>>();
-    const selected = run ? { archiveDate: String(run.archiveDate), issueNo: Number(run.issueNo) } : period;
-    if (!selected) return { available: true, status: 'empty', scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [] };
+    const selected = run ? { archiveDate: String(run.archiveDate), issueNo: Number(run.issueNo) } : period
+      ?? (periods[0] ? { archiveDate: periods[0].archiveDate, issueNo: periods[0].issueNo } : undefined);
+    if (!selected) return {
+      available: true, status: 'empty', periods, scopes: {}, archiveArticleCount: 0,
+      participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
+    };
     const persistence = createD1NumberFrequencyPersistence(db);
     const scopes: Partial<Record<NumberFrequencyScope, NumberFrequencyScopeResult>> = {};
     let archiveArticleCount = 0, participatingArticleCount = 0, skippedArticleCount = 0;
@@ -338,11 +357,14 @@ export async function readNumberFrequencyReadModel(
       generatedAt = generatedAt ?? String(run?.updatedAt ?? '');
     }
     return {
-      available: true, status: Object.keys(scopes).length ? 'ready' : 'empty', period: selected, generatedAt,
+      available: true, status: Object.keys(scopes).length ? 'ready' : 'empty', period: selected, periods, generatedAt,
       scopes, archiveArticleCount, participatingArticleCount, skippedArticleCount, skippedByReason, skippedArticles,
     };
   } catch (error) {
-    if (isMissingNumberFrequencySchema(error)) return { available: false, status: 'unavailable', scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [] };
+    if (isMissingNumberFrequencySchema(error)) return {
+      available: false, status: 'unavailable', periods: [], scopes: {}, archiveArticleCount: 0,
+      participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: emptySkipCounts(), skippedArticles: [],
+    };
     throw error;
   }
 }

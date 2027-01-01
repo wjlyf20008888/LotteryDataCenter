@@ -3641,6 +3641,11 @@ async function organizeArticlesInternal(env: Pick<Env, 'DB' | 'CURRENT_ISSUE_API
         && /(?:Z|[+-]\d{2}:\d{2})$/u.test(previous.startedAt) && Number.isFinite(Date.parse(previous.startedAt))
         && Number(previous.currentIssue) > 0 && Number(previous.currentIssue) + 1 === currentIssue
         && Date.parse(previous.startedAt) < Date.parse(runIdentity.openTime)
+        // Do not bootstrap a legacy run from a future-dated control state.
+        // A confirmed feed record may be stored ahead of the local clock
+        // during rollover preparation, but it cannot prove that the next
+        // issue was actually current when the organizer ran.
+        && Date.parse(runIdentity.openTime) <= Date.now()
         && organizerBeijingYear(previous.startedAt) === organizerBeijingYear(runIdentity.openTime);
       if (legacyForward) transition = 'forward';
       else {
