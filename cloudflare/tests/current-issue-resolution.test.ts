@@ -28,6 +28,11 @@ describe('active collection issue resolution', () => {
     expect(result).toMatchObject({ latestDrawIssue: 366, targetIssue: 1, basis: 'next-scheduled-after-latest-draw' });
   });
 
+  it('does not wrap a stale prior-year issue just because the date crossed New Year', async () => {
+    const result = await resolveCurrentIssue(env, new Date('2027-01-01T12:00:00+08:00'), feed('2026345', '2026-12-30 21:32:32'));
+    expect(result).toMatchObject({ latestDrawIssue: 345, targetIssue: 346, basis: 'next-scheduled-after-latest-draw' });
+  });
+
   it('fails closed when the feed claims a draw in the future', async () => {
     await expect(resolveCurrentIssue(env, new Date('2026-12-16T20:00:00+08:00'), feed('2026350', '2026-12-16 21:36:00'))).resolves.toBeUndefined();
   });

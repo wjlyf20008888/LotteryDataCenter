@@ -47,10 +47,13 @@ function parseOpenTime(value: unknown): Date | undefined {
 function nextScheduledIssue(latestDrawIssue: number, latestDrawDate: string, today: string): number {
   const latestYear = Number(latestDrawDate.slice(0, 4));
   const todayYear = Number(today.slice(0, 4));
-  // Issue numbers restart at 1 when the Beijing calendar year rolls over.
-  // The feed's `expect` value carries the year, while the persisted issue
-  // number intentionally remains the annual number used by source articles.
-  return todayYear > latestYear ? 1 : latestDrawIssue + 1;
+  // Issue numbers restart at 1 only after a verified year-end draw. A stale
+  // feed observation (for example issue 345 from the prior year) must not be
+  // promoted to the new year's issue merely because the wall clock crossed
+  // January 1. The annual series has at least 365 issues; leap years may end
+  // at 366, so this remains independent of a fixed annual length.
+  const isVerifiedYearEnd = latestDrawDate.slice(5) === '12-31' && latestDrawIssue >= 365;
+  return todayYear > latestYear && isVerifiedYearEnd ? 1 : latestDrawIssue + 1;
 }
 
 /** Resolve the current collection issue from the official draw feed. */
