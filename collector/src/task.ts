@@ -158,6 +158,13 @@ function parseTask(value: unknown, index: number): CollectorTask {
     articleLimit: optionalPositiveInteger(task.articleLimit, `tasks[${index}].articleLimit`, 100),
     articleLimitMode: parseLimitMode(task.articleLimitMode, `tasks[${index}].articleLimitMode`),
     currentIssue: optionalPositiveInteger(task.currentIssue, `tasks[${index}].currentIssue`, 9999),
+    historicalTarget: task.historicalTarget === undefined ? undefined : (() => {
+      const value = task.historicalTarget as { issueYear?: unknown; issueNo?: unknown };
+      if (value.issueYear !== 2027 || value.issueNo !== 1 || task.currentIssue !== 1 || task.requireCurrentIssue !== false) {
+        throw new Error(`tasks[${index}].historicalTarget must be the isolated 2027-001 target`);
+      }
+      return { issueYear: 2027, issueNo: 1 };
+    })(),
     requireCurrentIssue: task.requireCurrentIssue === undefined ? undefined : task.requireCurrentIssue === true,
     imageLimit: optionalPositiveInteger(task.imageLimit, `tasks[${index}].imageLimit`, 32),
     imageLimitMode: parseLimitMode(task.imageLimitMode, `tasks[${index}].imageLimitMode`),
