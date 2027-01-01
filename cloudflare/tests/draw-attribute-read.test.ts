@@ -62,6 +62,22 @@ describe('persisted draw attribute reads', () => {
     }
   });
 
+  it('binds a new 2027 draw to 2026 and never repaints it on a replay', async () => {
+    const key = { lotteryId: lotteryId + '_crossyear', issueYear: 2027, issueNo: 1 };
+    const draw = { ...key, drawDate: '2027-01-01', numbers: [1,2,3,4,5,6,49], source: 'test:crossyear',
+      sourceVerified: true, ruleYear: 2026, ruleVersion: 'lotterymanager-2026-reference' };
+    expect((await persistDrawResult(db, draw)).status).toBe('inserted');
+    expect((await readPersistedDrawAttributes(db, key))?.ruleYear).toBe(2026);
+    expect((await persistDrawResult(db, { ...draw, ruleYear: 2027, ruleVersion: 'manual-newer' })).status).toBe('unchanged');
+    const context = await db.prepare('SELECT rule_year,rule_version FROM draw_rule_contexts WHERE lottery_id=? AND issue_year=? AND issue_no=?')
+      .bind(key.lotteryId, key.issueYear, key.issueNo).first();
+    expect(context).toMatchObject({ rule_year: 2026, rule_version: 'lotterymanager-2026-reference' });
+    const read = await readPersistedDrawAttributes(db, key);
+    expect(read?.ruleYear).toBe(2026);
+    expect(read?.status).toBe('ready');
+    expect(read?.record?.positions[0].attributes.生肖.value).toBe(baseline[0].values.生肖);
+  });
+
   it('does not read the 0045 article archive as draw data', async () => {
     await db.prepare(`INSERT INTO article_organizer_ten_plus_archive
       (article_key,source_id,column_id,source_article_id,archive_date,current_issue_no,current_issue_key,

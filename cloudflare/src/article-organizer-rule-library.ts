@@ -112,6 +112,8 @@ export const MANUAL_RULE_YEAR_RESTORE_REASON = '恢复年度规则配置';
 export interface ManualRuleYearSelection {
   year: number;
   effectiveIssue: number;
+  /** Calendar year of the first issue using this mapping; not the rule year. */
+  effectiveIssueYear?: number;
   selectedAt: string;
   selectedBy: string;
   version: string;
@@ -122,13 +124,14 @@ export interface ManualRuleYearSnapshot extends ManualRuleYearSelection {
   type: 'manual_rule_year_selection';
 }
 
-export function validateManualRuleYearSelection(year: number, effectiveIssue: number): void {
+export function validateManualRuleYearSelection(year: number, effectiveIssue: number, effectiveIssueYear?: number): void {
+  if (effectiveIssueYear !== undefined && !isOrganizerRuleYear(effectiveIssueYear)) throw new Error("生效开奖年度无效。");
   if (!isOrganizerRuleYear(year)) throw new Error('规则年度无效。');
   if (!Number.isSafeInteger(effectiveIssue) || effectiveIssue < 1 || effectiveIssue > 9999) throw new Error('规则生效期号无效。');
 }
 
 export function buildManualRuleYearSnapshot(input: ManualRuleYearSelection): ManualRuleYearSnapshot {
-  validateManualRuleYearSelection(input.year, input.effectiveIssue);
+  validateManualRuleYearSelection(input.year, input.effectiveIssue, input.effectiveIssueYear);
   return { type: 'manual_rule_year_selection', ...input };
 }
 
@@ -138,13 +141,15 @@ export function parseManualRuleYearSnapshot(value: unknown): ManualRuleYearSnaps
   const year = Number(row.year);
   const effectiveIssue = Number(row.effectiveIssue);
   if (row.type !== 'manual_rule_year_selection' || !Number.isSafeInteger(year) || !Number.isSafeInteger(effectiveIssue)) return undefined;
-  try { validateManualRuleYearSelection(year, effectiveIssue); } catch { return undefined; }
+  const effectiveIssueYear = row.effectiveIssueYear === undefined ? undefined : Number(row.effectiveIssueYear);
+  try { validateManualRuleYearSelection(year, effectiveIssue, effectiveIssueYear); } catch { return undefined; }
   const selectedAt = typeof row.selectedAt === 'string' ? row.selectedAt : '';
   const selectedBy = typeof row.selectedBy === 'string' ? row.selectedBy : '';
   const version = typeof row.version === 'string' ? row.version : '';
   if (!selectedAt || !selectedBy || !version) return undefined;
   return {
     type: 'manual_rule_year_selection', year, effectiveIssue, selectedAt, selectedBy, version,
+    ...(effectiveIssueYear === undefined ? {} : { effectiveIssueYear }),
     source: row.source === 'restored' ? 'restored' : 'manual',
   };
 }
@@ -352,6 +357,8 @@ export function resolveFixedAttribute(column: string, number: number): string | 
 
 export interface RuleEvaluationContext extends RuleEffectiveContext {
   issueNo?: number;
+  /** Explicit calendar draw year, independent of the effective mapping year. */
+  issueYear?: number;
   /** Calendar date in YYYY-MM-DD form, from the source's effective date. */
   effectiveDate?: string;
   sourceKey?: string;
@@ -408,7 +415,8 @@ export function evaluateOrganizerRuleValidity(
     if (entry.effectiveYear !== year) return 'no';
   }
   const date = context.effectiveDate ?? context.date;
-  if (date != null && (!validDate(date) || Number(date.slice(0, 4)) !== year)) return 'unknown';
+  if (context.issueYear !== undefined && !isOrganizerRuleYear(context.issueYear)) return 'unknown';
+  if (date != null && (!validDate(date) || Number(date.slice(0, 4)) !== (context.issueYear ?? year))) return 'unknown';
   return appliesToContext(entry, context);
 }
 
@@ -535,7 +543,8 @@ function indexAttributeRules(entries: readonly RuleCatalogEntry[], year: number 
 function buildAttributeData(entries: readonly RuleCatalogEntry[], year: number | undefined, context: RuleAttributeContext,
   collectProvenance: boolean): NumberAttributeSnapshot {
   const date = context.effectiveDate ?? context.date;
-  const validContext = date == null || (validDate(date) && Number(date.slice(0, 4)) === year);
+  const validContext = (context.issueYear === undefined || isOrganizerRuleYear(context.issueYear))
+    && (date == null || (validDate(date) && Number(date.slice(0, 4)) === (context.issueYear ?? year)));
   const lookup = valueLookup(validContext && isOrganizerRuleYear(year) ? entries : [], context);
   const fixedStatuses = new Map([...FIXED_ATTRIBUTE_CATEGORIES].map((category) =>
     [category, attributeCatalogStatus(category, entries, year, context)] as const));
@@ -630,7 +639,8 @@ function verificationEntries(entries: readonly RuleCatalogEntry[], year: number 
   const date = context.effectiveDate ?? context.date;
   const validIdentity = Number.isSafeInteger(year) && year! >= 2000 && year! <= 2100
     && (issue == null || (Number.isSafeInteger(issue) && issue >= 1 && issue <= 9999))
-    && (date == null || (validDate(date) && Number(date.slice(0, 4)) === year));
+    && (context.issueYear === undefined || isOrganizerRuleYear(context.issueYear))
+    && (date == null || (validDate(date) && Number(date.slice(0, 4)) === (context.issueYear ?? year)));
   return entries.map(entry => entry.number == null
     || validIdentity && entry.categoryKey === '五行' && entry.effectiveYear === year
       && entry.version?.startsWith('manual-') && entry.sourceReference.startsWith('管理员选择 ')

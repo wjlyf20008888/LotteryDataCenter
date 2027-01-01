@@ -11,10 +11,13 @@ test('different synthetic merge and squash SHA with identical tree and exact par
  for(const bad of [{currentTreeSha:other},{runHeadSha:other},{mainParentSha:other},{runId:41},{prNumber:51},{testedCommit:{...valid.testedCommit,sha:main}},{metadata:{...metadata,missingEvidence:['unknown']}},{metadata:{...metadata,gitCommit:head}}])assert.equal(validateReuseEvidence({...valid,...bad}),false);
 });
 test('exact PR and latest successful first-attempt official run required',()=>{
- const pr={number:50,merged_at:'date',merge_commit_sha:main,base:{ref:'main',repo:{full_name:repo}},head:{sha:head,repo:{full_name:repo}}};
+ const pr={number:50,merged_at:'date',merge_commit_sha:main,base:{ref:'main',repo:{full_name:repo}},head:{sha:head,ref:'codex/example',repo:{full_name:repo}}};
  assert.equal(isMatchedPR(pr,repo,main),true);assert.equal(isMatchedPR({...pr,head:{...pr.head,repo:{full_name:'fork/example'}}},repo,main),false);
- const run={id:42,run_attempt:1,status:'completed',conclusion:'success',event:'pull_request',path:'.github/workflows/baseline-guard.yml',repository:{full_name:repo},head_repository:{full_name:repo},head_sha:head,pull_requests:[{number:50}]};
+ const run={id:42,run_attempt:1,status:'completed',conclusion:'success',event:'pull_request',path:'.github/workflows/baseline-guard.yml',repository:{full_name:repo},head_repository:{full_name:repo},head_sha:head,head_branch:'codex/example',pull_requests:[{number:50}]};
  assert.equal(selectLatestRun([run],pr,repo)?.id,42);
+ assert.equal(selectLatestRun([{...run,pull_requests:[]}],pr,repo)?.id,42);
+ assert.equal(selectLatestRun([{...run,head_branch:'other'}],pr,repo),undefined);
+ assert.equal(selectLatestRun([{...run,pull_requests:[{number:99}]}],pr,repo),undefined);
  assert.equal(selectLatestRun([run,{...run,id:43,conclusion:'failure'}],pr,repo),undefined);
  assert.equal(selectLatestRun([{...run,run_attempt:2}],pr,repo),undefined);
  assert.equal(selectLatestRun([{...run,head_sha:other}],pr,repo),undefined);

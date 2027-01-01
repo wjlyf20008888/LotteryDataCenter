@@ -14,7 +14,7 @@ import { recheckStoredDraws } from './draw-recheck';
 import type { AffectedDrawIssue } from './draw-reverification';
 import { createD1UsageTracker, recordResourceUsage, summarizeD1Usage } from './resource-monitor';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
-import { readOrganizerRuleYearControl } from './article-organizer';
+import { readOrganizerRuleYearControl, resolveOrganizerRulePeriod, type OrganizerRuleYearControl } from './article-organizer';
 
 export interface DrawSyncResult {
   status: 'completed' | 'partial';
@@ -85,14 +85,13 @@ function isPastDraw(draw: DrawFeedRecord, now: Date): boolean {
   return Number.isFinite(Date.parse(draw.openTime)) && Date.parse(draw.openTime) <= now.getTime();
 }
 
-async function readManualDrawRuleContext(db: Env['DB']): Promise<{ ruleYear?: number; ruleVersion?: string }> {
+async function readManualDrawRuleContext(db: Env['DB']): Promise<OrganizerRuleYearControl | undefined> {
   try {
-    const control = await readOrganizerRuleYearControl({ DB: db });
-    return { ruleYear: control.currentYear, ruleVersion: control.version };
+    return await readOrganizerRuleYearControl({ DB: db });
   } catch {
     // Draw persistence remains usable on a pre-rule-library database. It will
     // simply omit the optional context until the additive migration is present.
-    return {};
+    return undefined;
   }
 }
 
@@ -106,9 +105,10 @@ export async function syncLotteryDraws(
   const tracker = createD1UsageTracker(env.DB);
   const db = tracker.db;
   const manualRuleContext = options.ruleYear === undefined && options.ruleVersion === undefined
-    ? await readManualDrawRuleContext(db) : {};
-  const effectiveRuleYear = options.ruleYear ?? manualRuleContext.ruleYear;
-  const effectiveRuleVersion = options.ruleVersion ?? manualRuleContext.ruleVersion;
+    ? await readManualDrawRuleContext(db) : undefined;
+  const ruleFor = (draw: DrawFeedRecord) => manualRuleContext
+    ? resolveOrganizerRulePeriod(manualRuleContext, { issueYear: draw.issueYear, issueNo: draw.issueNo, effectiveDate: draw.drawDate })
+    : { ruleYear: options.ruleYear, ruleVersion: options.ruleVersion };
   const errors: string[] = [];
   let latestFromLive = true;
   let fallbackHistory: DrawFeedRecord[] | undefined;
@@ -147,7 +147,7 @@ export async function syncLotteryDraws(
       lotteryId: LOTTERY_ID, issueNo: draw.issueNo, issueYear: draw.issueYear, drawDate: draw.drawDate, drawTime: draw.openTime,
       frontSix: draw.frontSix, specialNumber: draw.specialNumber,
       numbers: draw.orderedNumbers, source: draw.source, sourceVerified: draw.sourceVerified,
-      ruleYear: effectiveRuleYear, ruleVersion: effectiveRuleVersion, sourceAttributes: draw.sourceAttributes,
+      ruleYear: ruleFor(draw).ruleYear, ruleVersion: ruleFor(draw).ruleVersion, sourceAttributes: draw.sourceAttributes,
     }));
     result[outcome.status === 'inserted' ? 'inserted' : outcome.status === 'unchanged' ? 'unchanged' : 'conflicts']++;
     if (outcome.status !== 'conflict') saved.set(identity, draw);
@@ -191,7 +191,7 @@ export async function syncLotteryDraws(
   for (const draw of recent) await save(draw);
   if (options.attributeRows !== undefined) {
     result.attributeBatch = parseDrawAttributes(recent, options.attributeRows, {
-      ...options, ruleYear: effectiveRuleYear, ruleVersion: effectiveRuleVersion,
+      ...options, ruleYear: ruleFor(latest).ruleYear, ruleVersion: ruleFor(latest).ruleVersion,
     });
   }
   // Advance only after the latest observation has passed source and storage

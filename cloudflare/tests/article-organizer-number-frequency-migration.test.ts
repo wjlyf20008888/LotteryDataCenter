@@ -1,3 +1,4 @@
+import { readNumberFrequencyReadModel } from '../src/article-organizer-number-frequency';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
@@ -131,4 +132,42 @@ describe('0048 independent number-frequency persistence', () => {
     expect(db.prepare('SELECT series_id, number, count FROM article_organizer_frequency').all()).toEqual([{ series_id: 7, number: 1, count: 3 }]);
     db.close();
   });
+
+  it('reads real SQLite 363 before first run, retains 364 existing 218 participation, and switches periods without writes', async () => {
+    const db=createDatabase();
+    try {
+      db.exec('CREATE TABLE article_organizer_ten_plus_archive (id INTEGER PRIMARY KEY, archive_date TEXT, current_issue_no INTEGER)');
+      const insert=db.prepare('INSERT INTO article_organizer_ten_plus_archive(archive_date,current_issue_no) VALUES(?,?)');
+      for(const [date,issue,count] of [['2026-12-28',362,292],['2026-12-29',363,287],['2026-12-30',364,287],['2027-01-01',1,1]] as const) {
+        for(let n=0;n<count;n++)insert.run(date,issue);
+      }
+      for(const [scope,count] of [['front_six',0],['seventh',178],['all_7',40]] as const) {
+        const key='2026-12-30:364:'+scope;
+        insertRun(db,{runKey:key,archiveDate:'2026-12-30',issueNo:364,scope});
+        db.prepare('UPDATE article_organizer_number_frequency_runs SET archive_article_count=287, participating_article_count=?, positive_article_count=? WHERE run_key=?').run(count,count,key);
+        const row=db.prepare("INSERT INTO article_organizer_number_frequency_rows VALUES(?,?,?,0,0,0,'[]','[]')");
+        for(let n=1;n<=49;n++)row.run(key,n,n);
+      }
+      const before=db.prepare('SELECT * FROM article_organizer_number_frequency_runs ORDER BY run_key').all();
+      const adapter={prepare(sql:string){
+        const statement=db.prepare(sql);
+        const bound=(args:any[]=[])=>({first:async()=>statement.get(...args)??null,all:async()=>({results:statement.all(...args)})});
+        return {...bound(),bind:(...args:any[])=>bound(args)};
+      },batch:async()=>{throw Error('read model must never write');}} as unknown as Pick<D1Database,'prepare'|'batch'>;
+      const missing=await readNumberFrequencyReadModel(adapter,{archiveDate:'2026-12-29',issueNo:363});
+      expect(missing.cacheState).toBe('not_run');
+      expect(missing.period).toEqual({archiveDate:'2026-12-29',issueNo:363});
+      expect(missing.periods).toEqual(expect.arrayContaining([{archiveDate:'2026-12-29',issueNo:363,count:287},{archiveDate:'2026-12-28',issueNo:362,count:292},{archiveDate:'2027-01-01',issueNo:1,count:1}]));
+      const ready=await readNumberFrequencyReadModel(adapter,{archiveDate:'2026-12-30',issueNo:364});
+      expect(ready.cacheState).toBe('ready');
+      expect(ready.period).toEqual({archiveDate:'2026-12-30',issueNo:364});
+      expect(ready.participatingArticleCount).toBe(218);
+      expect(ready.scopes.front_six?.participatingArticleCount).toBe(0);
+      expect(ready.scopes.seventh?.participatingArticleCount).toBe(178);
+      expect(ready.scopes.all_7?.participatingArticleCount).toBe(40);
+      expect((await readNumberFrequencyReadModel(adapter,{archiveDate:'2027-01-01',issueNo:1})).period).toEqual({archiveDate:'2027-01-01',issueNo:1});
+      expect(db.prepare('SELECT * FROM article_organizer_number_frequency_runs ORDER BY run_key').all()).toEqual(before);
+    } finally {db.close();}
+  });
+
 });

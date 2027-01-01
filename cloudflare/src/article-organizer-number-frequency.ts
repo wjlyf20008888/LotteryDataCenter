@@ -339,11 +339,31 @@ export async function readNumberFrequencyReadModel(
       }))
       .filter((node) => /^\d{4}-\d{2}-\d{2}$/u.test(node.archiveDate)
         && Number.isSafeInteger(node.issueNo) && node.issueNo > 0);
+    let archivePeriodRows: { results?: Array<Record<string, unknown>> } = {};
+    try {
+      archivePeriodRows = await db.prepare(`SELECT archive_date AS archiveDate,current_issue_no AS issueNo,COUNT(*) AS count
+        FROM article_organizer_ten_plus_archive
+        WHERE archive_date IS NOT NULL AND current_issue_no IS NOT NULL
+        GROUP BY archive_date,current_issue_no
+        ORDER BY archive_date DESC,current_issue_no DESC`).all<Record<string, unknown>>();
+    } catch {
+      // Older/local fixtures may not include the source archive table; cached runs remain usable.
+    }
+    const periodByKey = new Map(periods.map((node) => [`${node.archiveDate}:${node.issueNo}`, node]));
+    for (const row of archivePeriodRows.results ?? []) {
+      const archiveDate = String(row.archiveDate ?? ''), issueNo = Number(row.issueNo);
+      if (!/^\d{4}-\d{2}-\d{2}$/u.test(archiveDate) || !Number.isSafeInteger(issueNo) || issueNo < 1) continue;
+      const key = `${archiveDate}:${issueNo}`, count = Number(row.count ?? 0);
+      const existing = periodByKey.get(key);
+      periodByKey.set(key, { archiveDate, issueNo, count: Math.max(existing?.count ?? 0, Number.isFinite(count) ? count : 0) });
+    }
+    periods = [...periodByKey.values()].sort((left, right) => right.archiveDate.localeCompare(left.archiveDate) || right.issueNo - left.issueNo);
     const run = period
       ? await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,updated_at AS updatedAt,
           COUNT(*) AS scopeCount
           FROM article_organizer_number_frequency_runs
-          WHERE archive_date=? AND issue_no=?`)
+          WHERE archive_date=? AND issue_no=?
+          GROUP BY archive_date,issue_no`)
         .bind(period.archiveDate, period.issueNo).first<Record<string, unknown>>()
       : await db.prepare(`SELECT archive_date AS archiveDate,issue_no AS issueNo,MAX(updated_at) AS updatedAt,
           COUNT(*) AS scopeCount
