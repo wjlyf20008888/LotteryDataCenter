@@ -1,6 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { classifyOrganizerPrediction, type OrganizerRule } from './article-organizer';
 import { extractTenPlusPredictionParts } from './article-organizer-ten-plus-verification';
+import { recognizeOrganizerRuleDirection } from './article-organizer-rule-recognition';
 import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
 import type { DrawScope } from './lottery-verification-model';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
@@ -564,8 +565,11 @@ interface ResolvedContribution {
 function resolveContribution(row: NumberFrequencyArchiveRow, context: NumberFrequencyRuleContext):
   | { contribution: ResolvedContribution }
   | { skipped: Omit<NumberFrequencySkippedArticle, 'articleKey' | 'articleId' | 'title' | 'gameplay' | 'direction'> } {
-  const direction = row.direction.trim();
-  if (direction !== '正选' && direction !== '排除' && direction !== '不中') {
+  let direction = row.direction.trim();
+  // Older imports have neither direction nor sub-play metadata. Reclassify
+  // only that legacy shape; explicit pending directions must remain pending.
+  const legacyMetadata = !direction && !row.subPlay.trim();
+  if (!legacyMetadata && direction !== '正选' && direction !== '排除' && direction !== '不中') {
     return { skipped: { code: 'direction_pending', reason: '方向未明确，不能默认按正选或排除统计' } };
   }
   const text = archivePredictionText(row);
@@ -575,6 +579,22 @@ function resolveContribution(row: NumberFrequencyArchiveRow, context: NumberFreq
   if (!parts.label || !parts.pickText) return { skipped: { code: 'missing_prediction', reason: '当期预测正文无法拆出玩法标签和预测内容' } };
 
   const classification = classifyOrganizerPrediction(parts.pickText, parts.label, row.title, context.rules ?? [], context.numberAttributes);
+  if (legacyMetadata) {
+    // An explicit local prediction label is required: neither legacy
+    // metadata nor a title alone can establish the direction. Apply the
+    // established convention only for recognizable play/direction labels.
+    const archivedLabel = extractTenPlusPredictionParts(text).label.trim();
+    const labelHasPlayEvidence = /正选|推荐|精选|必中|不中|杀|不出|不取|不选|不入|不要|避开|禁|剔除|排除|干掉|砍|特[肖尾头码段]|平特|平码|生肖|肖|尾|码|波|单双|大小|家禽|野兽|头|合|五行|前后肖/u.test(archivedLabel);
+    if (!archivedLabel || !labelHasPlayEvidence || classification.direction === '待核'
+      || classification.gameplay === '待识别'
+      || classification.direction !== recognizeOrganizerRuleDirection(archivedLabel)) {
+      return { skipped: { code: 'direction_pending', reason: '旧归档缺少方向，原文证据不足或分类未核验，不强行统计' } };
+    }
+    direction = classification.direction;
+    // Derived values exist only in this calculation/evidence; never rewrite
+    // the saved archival record or any other period's cache.
+    row = { ...row, direction, gameplay: classification.gameplay, subPlay: classification.subPlay };
+  }
   const gameplay = classification.gameplay.trim();
   const combinedText = `${row.gameplay} ${row.subPlay} ${parts.label} ${parts.pickText} ${row.title}`;
   if (canonicalCombinationText(combinedText) || gameplay === '平码组合' || /组合/u.test(row.gameplay) || /组合/u.test(row.subPlay)) {
@@ -601,6 +621,9 @@ function resolveContribution(row: NumberFrequencyArchiveRow, context: NumberFreq
   }
   if (resolution.definition?.scopePolicy === 'combination') {
     return { skipped: { code: 'special_combination', reason: '组合玩法不参与三个普通号码次数板块' } };
+  }
+  if (direction !== '正选' && direction !== '排除' && direction !== '不中') {
+    return { skipped: { code: 'direction_pending', reason: '方向仍待核验' } };
   }
   const scope = resolution.rule.scope;
   const sourceNumbers = [...new Set(classification.numbers)].filter((number) => NUMBER_SET.includes(number)).sort((a, b) => a - b);
