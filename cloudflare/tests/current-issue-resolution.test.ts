@@ -18,6 +18,16 @@ describe('active collection issue resolution', () => {
     expect(result).toMatchObject({ latestDrawIssue: 350, targetIssue: 351, basis: 'next-scheduled-after-latest-draw' });
   });
 
+  it('wraps the annual issue number from 365 to 1 at the Beijing new year', async () => {
+    const result = await resolveCurrentIssue(env, new Date('2027-01-01T12:00:00+08:00'), feed('2026365', '2026-12-31 21:32:32'));
+    expect(result).toMatchObject({ latestDrawIssue: 365, targetIssue: 1, basis: 'next-scheduled-after-latest-draw' });
+  });
+
+  it('wraps a leap-year final issue without assuming a fixed annual count', async () => {
+    const result = await resolveCurrentIssue(env, new Date('2029-01-01T12:00:00+08:00'), feed('2028366', '2028-12-31 21:32:32'));
+    expect(result).toMatchObject({ latestDrawIssue: 366, targetIssue: 1, basis: 'next-scheduled-after-latest-draw' });
+  });
+
   it('fails closed when the feed claims a draw in the future', async () => {
     await expect(resolveCurrentIssue(env, new Date('2026-12-16T20:00:00+08:00'), feed('2026350', '2026-12-16 21:36:00'))).resolves.toBeUndefined();
   });

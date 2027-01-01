@@ -44,6 +44,15 @@ function parseOpenTime(value: unknown): Date | undefined {
   return Number.isNaN(parsed.getTime()) ? undefined : parsed;
 }
 
+function nextScheduledIssue(latestDrawIssue: number, latestDrawDate: string, today: string): number {
+  const latestYear = Number(latestDrawDate.slice(0, 4));
+  const todayYear = Number(today.slice(0, 4));
+  // Issue numbers restart at 1 when the Beijing calendar year rolls over.
+  // The feed's `expect` value carries the year, while the persisted issue
+  // number intentionally remains the annual number used by source articles.
+  return todayYear > latestYear ? 1 : latestDrawIssue + 1;
+}
+
 /** Resolve the current collection issue from the official draw feed. */
 export async function resolveCurrentIssue(
   env: Pick<Env, 'CURRENT_ISSUE_API_URL' | 'WORKER_ENVIRONMENT'>,
@@ -73,7 +82,7 @@ export async function resolveCurrentIssue(
       // next issue both before and after today's draw; switching to the
       // just-drawn issue on the same Beijing date caused all pre-draw material
       // for the next issue to be rejected.
-      targetIssue: latestDrawIssue + 1,
+      targetIssue: nextScheduledIssue(latestDrawIssue, latestDrawDate, today),
       openTime: openedAt.toISOString(),
       latestDrawDate,
       resolvedAt: clock.toISOString(),
@@ -97,8 +106,11 @@ export async function persistCurrentIssueState(env: Pick<Env, 'DB'>, resolution:
   const payloadHash = await sha256Hex(JSON.stringify(resolution));
   // The feed's draw timestamp establishes the Beijing calendar year. A lower
   // issue number can advance the state only when that year has advanced.
-  const incomingYear = "strftime('%Y',datetime(excluded.open_time,'+8 hours'))";
-  const storedYear = "strftime('%Y',datetime(collection_issue_state.open_time,'+8 hours'))";
+  // `open_time` is the latest completed draw (which can still be Dec 31
+  // when the next annual issue is already effective). Compare the effective
+  // target year instead, while retaining open_time as the source's real draw.
+  const incomingYear = "strftime('%Y',datetime(excluded.effective_at,'+8 hours'))";
+  const storedYear = "strftime('%Y',datetime(collection_issue_state.effective_at,'+8 hours'))";
   const newerYear = `(${incomingYear} IS NOT NULL AND ${storedYear} IS NOT NULL AND ${incomingYear}>${storedYear})`;
   const sameOrUnknownYear = `(${incomingYear} IS NULL OR ${storedYear} IS NULL OR ${incomingYear}=${storedYear})`;
   const accept = `(${newerYear} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no))`;
