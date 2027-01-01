@@ -114,13 +114,14 @@ export async function persistCurrentIssueState(env: Pick<Env, 'DB'>, resolution:
   // target year instead, while retaining open_time as the source's real draw.
   const incomingYear = "strftime('%Y',datetime(excluded.effective_at,'+8 hours'))";
   const storedYear = "strftime('%Y',datetime(collection_issue_state.effective_at,'+8 hours'))";
+  const incomingDrawYear = "strftime('%Y',datetime(excluded.open_time,'+8 hours'))";
   const newerYear = `(${incomingYear} IS NOT NULL AND ${storedYear} IS NOT NULL AND ${incomingYear}>${storedYear})`;
   const sameOrUnknownYear = `(${incomingYear} IS NULL OR ${storedYear} IS NULL OR ${incomingYear}=${storedYear})`;
   // A prior buggy build could persist annual issue 366 for the new year.
   // Permit the authoritative 001 correction, but never let a stale 366
   // observation roll a confirmed 001/002 state backwards.
-  const rolloverCorrection = `(${sameOrUnknownYear} AND excluded.issue_no=1 AND excluded.latest_draw_issue>=365 AND collection_issue_state.issue_no>=365)`;
-  const staleRollover = `(collection_issue_state.issue_no<=2 AND excluded.issue_no>=365 AND excluded.latest_draw_issue>=365)`;
+  const rolloverCorrection = `(${sameOrUnknownYear} AND excluded.issue_no<=2 AND collection_issue_state.issue_no>=365 AND (excluded.latest_draw_issue>=365 OR (excluded.latest_draw_issue=1 AND ${incomingDrawYear}>=${storedYear})))`;
+  const staleRollover = `(collection_issue_state.issue_no<=2 AND excluded.issue_no>=365 AND excluded.latest_draw_issue>=365 AND ${incomingDrawYear}<${storedYear})`;
   const accept = `(NOT ${staleRollover} AND (${newerYear} OR ${rolloverCorrection} OR (${sameOrUnknownYear} AND excluded.issue_no>=collection_issue_state.issue_no)))`;
   await env.DB.prepare(`
     INSERT INTO collection_issue_state(

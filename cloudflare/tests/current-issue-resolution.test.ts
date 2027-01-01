@@ -66,12 +66,20 @@ describe('active collection issue resolution', () => {
     const row = sqlite.prepare('SELECT issue_no AS issueNo,issue_epoch AS issueEpoch FROM collection_issue_state').get() as { issueNo: number; issueEpoch: number };
     expect(row).toEqual({ issueNo: 1, issueEpoch: 18 });
 
+    sqlite.prepare('UPDATE collection_issue_state SET issue_no=366,issue_epoch=17').run();
+    const afterFirstDraw = await persistCurrentIssueState({ DB } as never, {
+      latestDrawIssue: 1, targetIssue: 2, openTime: '2027-01-01T13:32:32.000Z',
+      latestDrawDate: '2027-01-01', resolvedAt: '2027-01-01T14:00:00.000Z',
+      basis: 'next-scheduled-after-latest-draw', source: 'fixture',
+    });
+    expect(afterFirstDraw).toMatchObject({ targetIssue: 2, issueEpoch: 18 });
+
     const stale = await persistCurrentIssueState({ DB } as never, {
       latestDrawIssue: 365, targetIssue: 366, openTime: '2026-12-31T13:32:32.000Z',
       latestDrawDate: '2026-12-31', resolvedAt: '2027-01-01T04:20:00.000Z',
       basis: 'next-scheduled-after-latest-draw', source: 'fixture',
     });
-    expect(stale.targetIssue).toBe(1);
+    expect(stale.targetIssue).toBe(2);
     expect(stale.issueEpoch).toBe(18);
   });
 });
