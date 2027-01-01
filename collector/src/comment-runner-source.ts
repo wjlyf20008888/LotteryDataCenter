@@ -111,10 +111,9 @@ function shouldRetryTinyJson(response: CommentResponsePayload, error: unknown, r
   return code === 'invalid_comment_data' || code === 'invalid_comment_json' || code === 'invalid_comment_jsonp';
 }
 
-function isBareEmptyArray(response: CommentResponsePayload): boolean {
-  return response.status === 200 && response.actualBytes === 2
+function isTinyJsonPlaceholder(response: CommentResponsePayload): boolean {
+  return response.status === 200 && response.actualBytes <= 2
     && (response.contentType ?? '').split(';', 1)[0].trim() === 'application/json'
-    && response.text.trim() === '[]';
 }
 
 export function validateCommentListUrl(raw: string): string {
@@ -229,10 +228,14 @@ export class CommentSource {
   private async readRecordPage(url: string, context: CommentRequestContext, expectedPage: number, lastId?: string): Promise<RunnerCommentPage> {
     for (let retryAttempt = 0; ; retryAttempt += 1) {
       const response = normalizeResponsePayload(await this.get(url, MAX_COMMENT_RESPONSE_BYTES, context));
-      const bareEmptyContinuation = isBareEmptyArray(response) && context.logicalPage > 1;
+      // Some source nodes return a two-byte JSON placeholder whose decoded
+      // text is not stable enough to match literally (occasionally logged as
+      // format=unknown). On continuation pages it carries no page metadata,
+      // so treat it as the same bounded stale-cursor signal as raw [].
+      const tinyJsonContinuation = isTinyJsonPlaceholder(response) && context.logicalPage > 1;
       // Classify repeated raw [] placeholders before parser errors so cursor
       // recovery can handle them without reporting invalid_comment_data.
-      if (bareEmptyContinuation && retryAttempt > 0) {
+      if (tinyJsonContinuation && retryAttempt > 0) {
         this.emitDiagnostic({ ...context, status: response.status, contentType: response.contentType,
           declaredBytes: response.declaredBytes, actualBytes: response.actualBytes, format: classifyFormat(response.text),
           outcome: 'failure', failureCode: 'comment_cursor_source_empty', retryAttempt });
@@ -247,7 +250,7 @@ export class CommentSource {
         return result;
       } catch (error) {
         const retryTinyJson = shouldRetryTinyJson(response, error, retryAttempt);
-        const cursorEmpty = !retryTinyJson && bareEmptyContinuation;
+        const cursorEmpty = !retryTinyJson && tinyJsonContinuation;
         this.emitDiagnostic({ ...context, status: response.status, contentType: response.contentType,
           declaredBytes: response.declaredBytes, actualBytes: response.actualBytes, format: formatForFailure(response.text, error),
           outcome: 'failure', failureCode: safeFailureCode(cursorEmpty ? new Error('comment_cursor_source_empty') : error), failurePosition: failurePosition(error),
