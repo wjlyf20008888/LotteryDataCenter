@@ -81,7 +81,7 @@ export interface NumberFrequencyV2Data {
   issueNo?: number;
   issueKey?: string;
   archiveDate?: string;
-  periods?: Array<{ archiveDate: string; issueNo: number }>;
+  periods?: Array<{ archiveDate: string; issueNo: number; count: number }>;
   ruleYear?: number;
   generatedAt?: string;
   archiveArticleCount?: number;
@@ -1894,7 +1894,7 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
   const requestedDate = search.get('archiveDate') ?? '';
   const visibleIssue = v2?.issueNo ?? (Number.isSafeInteger(Number(requestedIssue)) && Number(requestedIssue) > 0 ? Number(requestedIssue) : undefined);
   const visibleDate = v2?.archiveDate ?? requestedDate;
-  const statusLabel = v2?.status === 'ready' ? '已生成' : v2?.status === 'empty' ? '暂无符合条件的统计资料' : '统计结果不可用（请先确认0048迁移已完成）';
+  const statusLabel = v2?.status === 'ready' ? '已生成' : v2?.status === 'empty' && visibleIssue ? '尚未统计' : v2?.status === 'empty' ? '暂无符合条件的统计资料' : '统计结果不可用（请先确认0048迁移已完成）';
   const attributeByNumber = new Map((data.numberAttributes ?? []).map(row => [Number(row.number), row]));
   const entryByNumber = new Map((scopeData?.entries ?? []).map(entry => [Number(entry.number), entry]));
   const entries = Array.from({ length: 49 }, (_, index) => {
@@ -1933,28 +1933,35 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
     params.set('tab', 'frequency'); params.set('frequencyScope', value);
     return `<a class="${value === scope ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${value === scope ? ' aria-current="page"' : ''}>${numberFrequencyV2ScopeLabel(value)}</a>`;
   }).join('');
-  const periodNav = v2?.periods?.length
-    ? `<section class="panel"><div class="actions"><strong>历史日期 / 期号</strong>${v2.periods.map((period) => {
-      const params = new URLSearchParams({ tab: 'frequency', frequencyScope: scope, archiveDate: period.archiveDate, issueNo: String(period.issueNo) });
-      const current = period.archiveDate === visibleDate && period.issueNo === visibleIssue;
-      return `<a class="secondary button-link"${current ? ' aria-current="page"' : ''} href="/admin/article-organizer?${escapeHtml(params.toString())}">${escapeHtml(period.archiveDate)} · 第${period.issueNo}期</a>`;
-    }).join('')}</div></section>`
-    : '';
   const issueText = visibleIssue ? `第${visibleIssue}期` : '未生成统计期号';
+  const periodLinks = (v2?.periods ?? []).map((node) => {
+    const params = new URLSearchParams({
+      tab: 'frequency', frequencyScope: scope,
+      archiveDate: node.archiveDate, issueNo: String(node.issueNo),
+    });
+    const active = visibleDate === node.archiveDate && visibleIssue === node.issueNo;
+    return `<a class="${active ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${active ? ' aria-current="page"' : ''}>${escapeHtml(node.archiveDate)} · 第${node.issueNo}期 · ${numberFrequencyV2SafeCount(node.count)}篇</a>`;
+  }).join('');
+  const periodNavigation = periodLinks
+    ? `<section class="panel"><h2>按日期 / 期号</h2><div class="actions" aria-label="号码统计历史期号">${periodLinks}</div></section>`
+    : '';
   const dataNotice = v2?.status === 'ready'
-    ? `<p class="notice success" role="status">默认显示最近已完成统计的${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}；本页仅使用 numberFrequencyV2。</p>`
-    : '<p class="notice" role="status">当前没有可展示的 numberFrequencyV2 结果。页面不会回退读取旧版连续十期、历史补期或旧频次数据。</p>';
+    ? `<p class="notice success" role="status">当前显示所选${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}的已生成统计；本页仅使用 numberFrequencyV2。</p>`
+    : v2?.status === 'empty' && visibleIssue
+      ? `<p class="notice" role="status">所选${issueText}${visibleDate ? `（归档日期 ${escapeHtml(visibleDate)}）` : ''}尚未统计；页面不会回退显示其他期号的数据。</p>`
+      : '<p class="notice" role="status">当前没有可展示的 numberFrequencyV2 结果。页面不会回退读取其他期号的数据。</p>';
   const runKey = visibleDate && visibleIssue ? `${visibleDate}:${visibleIssue}:${scope}` : '';
   const numberFrequencyAction = (action: 'run' | 'rerun', label: string) => visibleDate && visibleIssue
-    ? `<form class="inline-form" method="post" action="/admin/article-organizer/number-frequency-v2">${csrfField(csrf)}<input type="hidden" name="action" value="${action}"><input type="hidden" name="archiveDate" value="${escapeHtml(visibleDate)}"><input type="hidden" name="issueNo" value="${escapeHtml(visibleIssue)}"><input type="hidden" name="frequencyScope" value="${scope}"><input type="hidden" name="idempotencyKey" value="${escapeHtml(runKey)}"><button type="submit">${label}</button></form>`
+    ? `<form class="inline-form" method="post" action="/admin/article-organizer/number-frequency-v2" data-number-frequency-action="${action}">${csrfField(csrf)}<input type="hidden" name="action" value="${action}"><input type="hidden" name="archiveDate" value="${escapeHtml(visibleDate)}"><input type="hidden" name="issueNo" value="${escapeHtml(visibleIssue)}"><input type="hidden" name="frequencyScope" value="${scope}"><input type="hidden" name="idempotencyKey" value="${escapeHtml(runKey)}"><button type="submit">${label}</button></form>`
     : `<button type="button" disabled title="请先选择统计日期和期号">${label}</button>`;
+  const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form id="number-frequency-period-form" method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input id="number-frequency-archive-date" type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input id="number-frequency-issue-no" name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计')}${numberFrequencyAction('rerun', '重新统计本期')}<span class="muted">${escapeHtml(statusLabel)}</span></div></section>`;
+  const periodActionSync = `<script>(function(){const d=document.getElementById('number-frequency-archive-date');const i=document.getElementById('number-frequency-issue-no');if(!d||!i)return;const sync=function(){document.querySelectorAll('form[data-number-frequency-action]').forEach(function(form){const date=form.querySelector('input[name="archiveDate"]');const issue=form.querySelector('input[name="issueNo"]');const key=form.querySelector('input[name="idempotencyKey"]');const scope=form.querySelector('input[name="frequencyScope"]');if(date)date.value=d.value;if(issue)issue.value=i.value;if(key)key.value=d.value+':'+i.value+':'+(scope?scope.value:'');});};d.addEventListener('input',sync);d.addEventListener('change',sync);i.addEventListener('input',sync);i.addEventListener('change',sync);document.querySelectorAll('form[data-number-frequency-action]').forEach(function(form){form.addEventListener('submit',sync);});sync();})();</script>`;
   const actionNotice = search.get('numberFrequencyV2') === 'unavailable'
     ? '<p class="notice" role="status">统计请求参数已校验，但统计结果未写入；请确认0048迁移已完成后重试。</p>'
     : search.get('numberFrequencyV2') === 'invalid' ? '<p class="notice" role="alert">号码统计请求参数无效，未执行统计。</p>' : '';
-  const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计')}${numberFrequencyAction('rerun', '重新统计本期')}<span class="muted">${escapeHtml(statusLabel)}</span></div></section>`;
   const summary = `<section class="panel"><h2>${numberFrequencyV2ScopeLabel(scope)} · ${issueText}</h2><p class="muted">归档文章 ${numberFrequencyV2SafeCount(selectedScope.archiveArticleCount)} 篇；参与统计 ${numberFrequencyV2SafeCount(selectedScope.participatingArticleCount)} 篇；正选 ${numberFrequencyV2SafeCount(selectedScope.directArticleCount)} 篇；排除（含不中） ${numberFrequencyV2SafeCount(selectedScope.excludedArticleCount)} 篇；未参与 ${numberFrequencyV2SafeCount(selectedScope.skippedArticleCount)} 篇。${v2?.generatedAt ? `生成时间：${escapeHtml(v2.generatedAt)}` : ''}</p>${skipped.length ? `<details><summary>查看未参与统计文章（${skipped.length}篇）</summary><ul>${skippedRows}</ul></details>` : '<p class="muted">暂无未参与统计文章。</p>'}</section>`;
   const css = `<style>.number-frequency-v2-ball{display:inline-flex;align-items:center;justify-content:center;width:2.25rem;height:2.25rem;border:1px solid #52616b;border-radius:50%;font-weight:700}.number-frequency-v2-ball.wave-red{background:#fff1f0;border-color:#c0392b;color:#b42318}.number-frequency-v2-ball.wave-blue{background:#eef4ff;border-color:#2563eb;color:#1d4ed8}.number-frequency-v2-ball.wave-green{background:#effaf3;border-color:#15803d;color:#166534}.number-frequency-v2-evidence{min-width:18rem}.number-frequency-v2-evidence ul{margin:.4rem 0 .2rem 1rem;padding:0}.number-frequency-v2-evidence li{margin:.35rem 0}.organizer-tabs .active{background:#12675e;color:#fff}</style>`;
-  return `${css}${periodNav}${controls}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+  return `${css}${periodNavigation}${controls}${periodActionSync}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
 /**

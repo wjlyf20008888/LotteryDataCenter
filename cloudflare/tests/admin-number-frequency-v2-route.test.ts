@@ -38,7 +38,7 @@ vi.mock('../src/article-organizer', async original => ({
 vi.mock('../src/article-organizer-number-frequency', async original => ({
   ...await original<typeof import('../src/article-organizer-number-frequency')>(),
   readNumberFrequencyReadModel: routeMocks.readNumberModel,
-  readNumberFrequencyArchiveRows: vi.fn(async () => ({ period: { archiveDate: '2026-12-30', issueNo: 364 }, rows: [] })),
+  readNumberFrequencyArchiveRows: vi.fn(async (_db: unknown, period: { archiveDate: string; issueNo: number }) => ({ period, rows: [] })),
   calculateNumberFrequency: routeMocks.calculate,
   createD1NumberFrequencyPersistence: routeMocks.createPersistence,
   persistNumberFrequencyResult: routeMocks.persistResult,
@@ -50,14 +50,7 @@ vi.mock('../src/resource-monitor', async original => ({
 }));
 
 const origin = 'https://admin.test';
-const env = {
-  ADMIN_ALLOWED_ORIGINS: origin,
-  DB: {
-    prepare: vi.fn(() => ({
-      all: vi.fn(async () => ({ results: [], meta: { rows_read: 0, rows_written: 0 } })),
-    })),
-  },
-} as unknown as Env;
+const env = { ADMIN_ALLOWED_ORIGINS: origin, DB: {} } as unknown as Env;
 const baseData = {
   currentIssue: 365, lastRun: null, series: [], records: [], frequency: [], rules: [], currentPredictions: [],
   automaticEnabled: false,
@@ -81,7 +74,7 @@ beforeEach(() => {
   routeMocks.readCatalog.mockResolvedValue({ numberAttributes: [], provenance: {} });
   routeMocks.readCatchUp.mockResolvedValue(undefined);
   routeMocks.readVerification.mockResolvedValue({ activeYear: 2026, rules: [], numberAttributes: [] });
-  routeMocks.readNumberModel.mockResolvedValue({ available: true, status: 'empty', scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [] });
+  routeMocks.readNumberModel.mockResolvedValue({ available: true, status: 'empty', periods: [], scopes: {}, archiveArticleCount: 0, participatingArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [] });
   routeMocks.calculate.mockReturnValue({
     period: { archiveDate: '2026-12-30', issueNo: 364 }, archiveArticleCount: 0, participatingArticleCount: 0,
     positiveArticleCount: 0, exclusionArticleCount: 0, skippedArticleCount: 0, skippedByReason: {}, skippedArticles: [],
@@ -135,5 +128,21 @@ describe('numberFrequencyV2 admin GET/POST contract', () => {
     expect(invalidKey.status).toBe(303);
     expect(new URL(invalidKey.headers.get('location')!, origin).searchParams.get('numberFrequencyV2')).toBe('invalid');
     expect(routeMocks.createTracker).toHaveBeenCalledTimes(beforeInvalid);
+  });
+
+  it('passes the explicitly selected 363rd period through the POST and does not use the current 365th issue', async () => {
+    const url = new URL('/admin/article-organizer/number-frequency-v2', origin);
+    const fields = { csrf: 'valid', action: 'run', archiveDate: '2026-12-29', issueNo: '363', frequencyScope: 'front_six', idempotencyKey: '2026-12-29:363:front_six' };
+    const response = await handleAdminPage(pageRequest(url, 'POST', fields), env, url);
+    expect(response.status).toBe(303);
+    expect(routeMocks.calculate).toHaveBeenCalledWith(
+      { archiveDate: '2026-12-29', issueNo: 363 },
+      expect.any(Array),
+      expect.any(Object),
+    );
+    const next = new URL(response.headers.get('location')!, origin);
+    expect(next.searchParams.get('archiveDate')).toBe('2026-12-29');
+    expect(next.searchParams.get('issueNo')).toBe('363');
+    expect(next.searchParams.get('issueNo')).not.toBe('365');
   });
 });

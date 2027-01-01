@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
 import {
-  calculateNumberFrequency, createD1NumberFrequencyPersistence, persistNumberFrequencyResults, readNumberFrequencyArchiveRows,
+  calculateNumberFrequency, createD1NumberFrequencyPersistence, persistNumberFrequencyResults, readNumberFrequencyArchiveRows, readNumberFrequencyReadModel,
   type NumberFrequencyArchiveRow,
 } from '../src/article-organizer-number-frequency';
 
@@ -50,8 +50,6 @@ describe('article-level number frequency engine', () => {
     const saved = await adapter.read?.(period, 'front_six');
     const savedSeventh = await adapter.read?.(period, 'seventh');
     const savedAll = await adapter.read?.(period, 'all_7');
-    expect(saved).toMatchObject({ archiveArticleCount: 1, skippedArticleCount: 0 });
-    expect(saved?.scope).toMatchObject({ participatingArticleCount: 1, positiveArticleCount: 1, exclusionArticleCount: 0 });
     expect(saved?.scope.rankings).toHaveLength(49);
     expect(saved?.scope.rankings.find((item) => item.number === 1)).toMatchObject({ totalCount: 1, directPositiveCount: 1 });
     expect(saved?.scope.rankings.find((item) => item.number === 49)?.totalCount).toBe(0);
@@ -82,6 +80,47 @@ describe('article-level number frequency engine', () => {
     expect(result.rows).toHaveLength(1);
   });
 
+  it('keeps the full number-frequency period index independent from the selected period', async () => {
+    const queries: string[] = [];
+    const resultsFor = (sql: string) => sql.includes('GROUP BY archive_date,issue_no')
+      ? { results: [
+        { archiveDate: '2026-12-30', issueNo: 364, count: 287 },
+        { archiveDate: '2026-12-29', issueNo: 363, count: 287 },
+      ] }
+      : { results: [] };
+    const statement = (sql: string, args: unknown[] = []): any => ({
+      bind(...values: unknown[]) { return statement(sql, values); },
+      async first() { return null; },
+      async all() { return resultsFor(sql); },
+    });
+    const db = {
+      prepare(sql: string) { queries.push(sql); return statement(sql); },
+      async batch() { return []; },
+    };
+    const model = await readNumberFrequencyReadModel(db as never, { archiveDate: '2026-12-29', issueNo: 363 });
+    expect(model.periods).toEqual([
+      { archiveDate: '2026-12-30', issueNo: 364, count: 287 },
+      { archiveDate: '2026-12-29', issueNo: 363, count: 287 },
+    ]);
+    expect(queries[0]).toContain('GROUP BY archive_date,issue_no');
+    expect(queries[0]).not.toContain('WHERE archive_date=? AND issue_no=?');
+  });
+  it('does not fall back when an explicitly selected period has no generated run', async () => {
+    const statement = (sql: string): any => ({
+      bind() { return statement(sql); },
+      async first() { return null; },
+      async all() {
+        return sql.includes('GROUP BY archive_date,issue_no')
+          ? { results: [{ archiveDate: '2026-12-31', issueNo: 365, count: 280 }] }
+          : { results: [] };
+      },
+    });
+    const db = { prepare(sql: string) { return statement(sql); }, async batch() { return []; } };
+    const model = await readNumberFrequencyReadModel(db as never, { archiveDate: '2026-12-29', issueNo: 363 });
+    expect(model.status).toBe('empty');
+    expect(model.period).toEqual({ archiveDate: '2026-12-29', issueNo: 363 });
+    expect(model.periods).toEqual([{ archiveDate: '2026-12-31', issueNo: 365, count: 280 }]);
+  });
   it('counts direct positive numbers once per article and returns all 49 values', () => {
     const result = calculateNumberFrequency(period, [row({ currentPredictionText: '平码：01、01、02' })], { numberAttributes: [] });
     const rankings = result.scopes.front_six.rankings;

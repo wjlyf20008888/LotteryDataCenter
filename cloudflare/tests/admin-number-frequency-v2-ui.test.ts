@@ -17,8 +17,7 @@ describe('numberFrequencyV2 admin page', () => {
       number: 1, values: { 生肖: '鼠', 波色: '红波' }, statuses: { 生肖: 'verified', 波色: 'verified' },
     } as never];
     data.numberFrequencyV2 = {
-      status: 'ready', issueNo: 364, archiveDate: '2026-12-30', ruleYear: 2026, generatedAt: '2026-12-30T12:00:00Z',
-      periods: [{ archiveDate: '2026-12-30', issueNo: 364 }, { archiveDate: '2026-12-29', issueNo: 363 }],
+      status: 'ready', periods: [{ archiveDate: '2026-12-30', issueNo: 364, count: 287 }, { archiveDate: '2026-12-29', issueNo: 363, count: 287 }], issueNo: 364, archiveDate: '2026-12-30', ruleYear: 2026, generatedAt: '2026-12-30T12:00:00Z',
       skippedArticles: [{ articleId: 8, archiveDate: '2026-12-30', issueNo: 364, title: '方向不明', reason: '方向待核，未参与统计' }],
       scopes: {
         front_six: {
@@ -34,14 +33,14 @@ describe('numberFrequencyV2 admin page', () => {
     data.currentFrequency = { status: 'ok', issueNo: 111, series: [], entries: [], groups: [], totals: [], rejected: [] };
 
     const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&frequencyScope=front_six'));
+    expect(html).toContain('按日期 / 期号');
+    expect(html).toContain('2026-12-30 · 第364期 · 287篇');
+    expect(html).toContain('2026-12-29 · 第363期 · 287篇');
     expect(html).toContain('6个正码');
     expect(html).toContain('1个特码');
     expect(html).toContain('6个正码＋1个特码');
     expect(html).toContain('value="2026-12-30"');
     expect(html).toContain('value="364"');
-    expect(html).toContain('历史日期 / 期号');
-    expect(html).toContain('archiveDate=2026-12-29');
-    expect(html).toContain('issueNo=363');
     expect(html).toContain('立即统计');
     expect(html).toContain('重新统计本期');
     expect(html).toContain('action="/admin/article-organizer/number-frequency-v2"');
@@ -58,12 +57,33 @@ describe('numberFrequencyV2 admin page', () => {
     expect((html.match(/class="number-frequency-v2-ball/g) ?? []).length).toBe(49);
   });
 
+  it('shows an explicitly selected ungenerated period as pending and binds actions to its inputs', () => {
+    const data = base();
+    data.numberFrequencyV2 = {
+      status: 'empty', periods: [
+        { archiveDate: '2026-12-31', issueNo: 365, count: 280 },
+        { archiveDate: '2026-12-30', issueNo: 364, count: 287 },
+        { archiveDate: '2026-12-29', issueNo: 363, count: 287 },
+      ], issueNo: 363, archiveDate: '2026-12-29', scopes: {}, skippedArticles: [],
+    };
+    const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&archiveDate=2026-12-29&issueNo=363'));
+    expect(html).toContain('所选第363期（归档日期 2026-12-29）尚未统计');
+    expect(html).not.toContain('当前显示所选第365期');
+    expect(html).toContain('id="number-frequency-archive-date"');
+    expect(html).toContain('id="number-frequency-issue-no"');
+    expect(html).toContain('data-number-frequency-action="run"');
+    expect(html).toContain('data-number-frequency-action="rerun"');
+    expect(html).toContain('number-frequency-archive-date');
+    expect(html).toContain('number-frequency-issue-no');
+    expect(html).toContain('value="2026-12-29"');
+    expect(html).toContain('value="363"');
+  });
   it('does not fall back to the legacy model when the v2 field is absent', () => {
     const data = base();
     data.numberFrequencyV2 = { status: 'unavailable', scopes: {} };
     const html = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
     expect(html).toContain('numberFrequencyV2');
-    expect(html).toContain('页面不会回退读取旧版连续十期、历史补期或旧频次数据');
+    expect(html).toContain('页面不会回退读取其他期号的数据');
     expect(html).toContain('未生成统计期号');
     expect(html).toContain('请先选择统计日期和期号');
   });
