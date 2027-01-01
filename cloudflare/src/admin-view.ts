@@ -1891,7 +1891,9 @@ function numberFrequencyV2Evidence(evidence: NumberFrequencyV2Evidence[], label:
 function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, search: URLSearchParams, csrf: string): string {
   const v2 = data.numberFrequencyV2;
   const scopeValue = search.get('frequencyScope');
-  const scope: NumberFrequencyV2Scope = scopeValue === 'seventh' || scopeValue === 'all_7' ? scopeValue : 'front_six';
+  const isExplicitScope = scopeValue === 'front_six' || scopeValue === 'seventh' || scopeValue === 'all_7';
+  const populatedScope = (['seventh', 'all_7', 'front_six'] as NumberFrequencyV2Scope[]).find(value => numberFrequencyV2SafeCount(v2?.scopes?.[value]?.participatingArticleCount) > 0);
+  const scope: NumberFrequencyV2Scope = isExplicitScope ? scopeValue : populatedScope ?? 'seventh';
   const scopeData = v2?.scopes?.[scope];
   const requestedIssue = search.get('issueNo') ?? '';
   const requestedDate = search.get('archiveDate') ?? '';
@@ -1938,7 +1940,7 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
   const scopeLinks = (['front_six', 'seventh', 'all_7'] as NumberFrequencyV2Scope[]).map(value => {
     const params = new URLSearchParams(search);
     params.set('tab', 'frequency'); params.set('frequencyScope', value);
-    return `<a class="${value === scope ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${value === scope ? ' aria-current="page"' : ''}>${numberFrequencyV2ScopeLabel(value)}</a>`;
+    return `<a class="${value === scope ? 'active' : 'secondary'} button-link" href="/admin/article-organizer?${escapeHtml(params.toString())}"${value === scope ? ' aria-current="page"' : ''}>${numberFrequencyV2ScopeLabel(value)}${v2?.scopes?.[value] && (cacheState === 'ready' || cacheState === 'completed_zero') ? `（${numberFrequencyV2SafeCount(v2.scopes[value]?.participatingArticleCount)}篇）` : ''}</a>`;
   }).join('');
   const issueText = visibleIssue ? `第${visibleIssue}期` : '未生成统计期号';
   const periodLinks = (v2?.periods ?? []).map((node) => {
@@ -1962,6 +1964,8 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
       : cacheState === 'completed_zero'
         ? `<p class="notice success" role="status">${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}已完成统计，全部板块合计参与0篇；本页仅使用 numberFrequencyV2。</p>`
         : `<p class="notice success" role="status">默认显示最近已完成统计的${issueText}${visibleDate ? `，归档日期 ${escapeHtml(visibleDate)}` : ''}；全部板块合计参与${totalParticipationText}；本页仅使用 numberFrequencyV2。</p>`;
+  const emptyScopeNotice = cacheState === 'ready' && numberFrequencyV2SafeCount(selectedScope.participatingArticleCount) === 0 && numberFrequencyV2SafeCount(v2?.participatingArticleCount) > 0
+    ? `<p class="notice" role="status">当前${numberFrequencyV2ScopeLabel(scope)}板块没有参与文章，但本期其他板块已生成统计。请点击上方有参与篇数的板块查看次数；无需重新统计。</p>` : '';
   const runKey = visibleDate && visibleIssue ? `${visibleDate}:${visibleIssue}:${scope}` : '';
   const numberFrequencyAction = (action: 'run' | 'rerun', label: string, enabled = true) => visibleDate && visibleIssue && enabled
     ? `<form class="inline-form" method="post" action="/admin/article-organizer/number-frequency-v2" data-number-frequency-action="${action}">${csrfField(csrf)}<input type="hidden" name="action" value="${action}"><input type="hidden" name="archiveDate" value="${escapeHtml(visibleDate)}"><input type="hidden" name="issueNo" value="${escapeHtml(visibleIssue)}"><input type="hidden" name="frequencyScope" value="${scope}"><input type="hidden" name="idempotencyKey" value="${escapeHtml(runKey)}"><button type="submit">${label}</button></form>`
@@ -1975,7 +1979,7 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
     : search.get('numberFrequencyV2') === 'blocked' ? '<p class="notice" role="alert">该期缓存状态与操作不匹配或读取失败，未执行统计；请重新查看该期。</p>' : '';
   const summary = `<section class="panel"><h2>${numberFrequencyV2ScopeLabel(scope)} · ${issueText}</h2><p class="muted">归档文章 ${numberFrequencyV2SafeCount(selectedScope.archiveArticleCount)} 篇；当前板块参与统计 ${numberFrequencyV2SafeCount(selectedScope.participatingArticleCount)} 篇；全部板块合计参与 ${totalParticipationText}；正选 ${numberFrequencyV2SafeCount(selectedScope.directArticleCount)} 篇；排除（含不中） ${numberFrequencyV2SafeCount(selectedScope.excludedArticleCount)} 篇；未参与 ${numberFrequencyV2SafeCount(selectedScope.skippedArticleCount)} 篇。${v2?.generatedAt ? `生成时间：${escapeHtml(v2.generatedAt)}` : ''}</p>${skipped.length ? `<details><summary>查看未参与统计文章（${skipped.length}篇）</summary><ul>${skippedRows}</ul></details>` : '<p class="muted">暂无未参与统计文章。</p>'}</section>`;
   const css = `<style>.number-frequency-v2-ball{display:inline-flex;align-items:center;justify-content:center;width:2.25rem;height:2.25rem;border:1px solid #52616b;border-radius:50%;font-weight:700}.number-frequency-v2-ball.wave-red{background:#fff1f0;border-color:#c0392b;color:#b42318}.number-frequency-v2-ball.wave-blue{background:#eef4ff;border-color:#2563eb;color:#1d4ed8}.number-frequency-v2-ball.wave-green{background:#effaf3;border-color:#15803d;color:#166534}.number-frequency-v2-evidence{min-width:18rem}.number-frequency-v2-evidence ul{margin:.4rem 0 .2rem 1rem;padding:0}.number-frequency-v2-evidence li{margin:.35rem 0}.organizer-tabs .active{background:#12675e;color:#fff}</style>`;
-  return `${css}${periodNavigation}${controls}${periodActionSync}${actionNotice}${dataNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+  return `${css}${periodNavigation}${controls}${periodActionSync}${actionNotice}${dataNotice}${emptyScopeNotice}${summary}<section class="panel table-wrap"><h2>01–49号码排行榜</h2><p class="muted">按总次数从高到低排序；同次数按号码从小到大。直接正选与排除转换分别计数，每篇文章、每个号码只贡献一次。点击证据可查看文章依据。</p><table><thead><tr><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th><th>操作 / 证据</th></tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
 /**
