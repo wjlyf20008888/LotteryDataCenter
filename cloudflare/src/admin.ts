@@ -221,6 +221,28 @@ function numberFrequencyPeriodFromForm(form: URLSearchParams): NumberFrequencyPe
   return { archiveDate, issueNo };
 }
 
+/**
+ * The ten-plus actions must carry the same immutable archive identity that is
+ * visible on the page. Keeping the year and archive date in the request
+ * prevents a late current-issue refresh from silently switching a 2026 issue
+ * to a same-number issue in another year (or to the next issue).
+ */
+export function parseTenPlusIssueSelection(form: URLSearchParams): {
+  issueYear: number;
+  issueNo: number;
+  archiveDate: string;
+} | null {
+  const issueYear = Number(form.get('issueYear') ?? 0);
+  const issueNo = Number(form.get('issueNo') ?? 0);
+  const archiveDate = String(form.get('archiveDate') ?? '').trim();
+  const parsedDate = /^\d{4}-\d{2}-\d{2}$/u.test(archiveDate) ? new Date(`${archiveDate}T00:00:00Z`) : null;
+  if (!Number.isSafeInteger(issueYear) || issueYear < 2000 || issueYear > 2100
+    || !Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999
+    || !parsedDate || !Number.isFinite(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== archiveDate
+    || Number(archiveDate.slice(0, 4)) !== issueYear) return null;
+  return { issueYear, issueNo, archiveDate };
+}
+
 async function runNumberFrequencyForPeriod(env: Pick<Env, 'DB'>, period: NumberFrequencyPeriod): Promise<{
   result: ReturnType<typeof calculateNumberFrequency>;
   ruleYear: number;
@@ -903,21 +925,37 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         }
       }
       if (path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify') {
-        const issueNo = Number(form.get('issueNo') ?? 0);
-        if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) return errorResponse('期号无效，请选择已采集期号。', 400);
+        const selection = parseTenPlusIssueSelection(form);
+        if (!selection) return errorResponse('年度、期号或归档日期无效，请从已归档期号页面重新选择。', 400);
+        const { issueYear, issueNo, archiveDate } = selection;
         const tracker = createD1UsageTracker(env.DB);
         const started = new Date().toISOString();
         let status = 'failed';
         try {
+          const archive = await tracker.db.prepare(`SELECT COUNT(*) AS count
+            FROM article_organizer_ten_plus_archive
+            WHERE current_issue_no=? AND archive_date=? AND substr(archive_date,1,4)=?`)
+            .bind(issueNo, archiveDate, issueYear).first<{ count: number }>();
+          if (Number(archive?.count ?? 0) < 1) {
+            const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
+              tenPlusVerify: path.endsWith('/verify') ? 'failed' : 'not_found', tenPlusVerifyReason: 'ten_plus_archive_not_found' });
+            return redirect(`/admin/article-organizer?${params}`);
+          }
           if (path === '/admin/article-organizer/ten-plus/run') {
             const result = await syncTenPlusArchiveForIssue(tracker.db, issueNo);
             status = result.available ? 'completed' : 'failed';
-            const params = new URLSearchParams({ tab: 'full-ten', issueNo: String(issueNo), tenPlusRun: result.available ? 'completed' : 'failed', scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
+            const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
+              tenPlusRun: result.available ? 'completed' : 'failed', scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
             return redirect(`/admin/article-organizer?${params}`);
           }
+          // Keep the deployed verifier contract intact. The admin request is
+          // still bound to the explicit year/date above; only the verifier's
+          // existing issue-number entry point is called from this UI scope.
           const result = await verifyTenPlusArchiveForIssue(tracker.db, issueNo);
           status = result.available ? 'completed' : 'failed';
-          const params = new URLSearchParams({ tab: 'full-ten', issueNo: String(issueNo), tenPlusVerify: result.available ? 'completed' : 'failed', scanned: String(result.scanned), checked: String(result.checked), hits: String(result.hits), misses: String(result.misses), provisional: String(result.provisional), pending: String(result.pending), unchanged: String(result.unchanged), updated: String(result.updated) });
+          const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
+            tenPlusVerify: result.available ? 'completed' : 'failed', scanned: String(result.scanned), checked: String(result.checked), hits: String(result.hits), misses: String(result.misses), provisional: String(result.provisional), pending: String(result.pending), unchanged: String(result.unchanged), updated: String(result.updated) });
+          if (result.scanned === 0) params.set('tenPlusVerifyReason', 'ten_plus_archive_empty');
           return redirect(`/admin/article-organizer?${params}`);
         } finally {
           await recordResourceUsage(env, path.endsWith('/verify') ? 'article.organizer.ten_plus.verify' : 'article.organizer.ten_plus.run', tracker.results, started, status, { issueNo });
