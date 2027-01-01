@@ -205,9 +205,6 @@ function isNonSubstantiveArticleParseError(error: StageError): boolean {
  * `article` (for example, AMZC list.aspx/article.aspx pages).
  */
 export function forumArticleIdentity(task: CollectorTask, articleUrl: string, issueNo?: number): string {
-  if (task.historicalTarget && Number.isSafeInteger(issueNo) && issueNo === task.historicalTarget.issueNo) {
-    return `${articleUrl}#issue-${task.historicalTarget.issueYear}-${issueNo}`;
-  }
   const rollingIssuePage = task.parsingRules.contentPolicy === 'current-lottery'
     || (task.parsingRules.parserMode === 'forum' && task.parsingRules.forumPageMode === 'single');
   if (rollingIssuePage && Number.isSafeInteger(issueNo) && Number(issueNo) > 0) {
@@ -767,17 +764,6 @@ export class Collector {
       detectedIssue: parsed.issueNo,
       requireCurrentIssue: task.requireCurrentIssue,
     });
-    if (issueDecision.accepted && task.historicalTarget) {
-      const publishedYear = parsed.publishedAt ? Number(parsed.publishedAt.slice(0, 4)) : undefined;
-      const missingPublishedAtAllowed = task.archiveDate === '2027-01-01' && parsed.publishedAt === undefined;
-      if (parsed.issueNo !== task.historicalTarget.issueNo
-        || (publishedYear !== undefined && publishedYear !== task.historicalTarget.issueYear)
-        || (publishedYear === undefined && !missingPublishedAtAllowed)) {
-        local.issueMismatchCount += 1;
-        local.detectedIssueCounts[String(parsed.issueNo)] = (local.detectedIssueCounts[String(parsed.issueNo)] ?? 0) + 1;
-        return undefined;
-      }
-    }
     const detectedIssueKey = parsed.issueNo === undefined ? 'unknown' : String(parsed.issueNo);
     local.detectedIssueCounts[detectedIssueKey] = (local.detectedIssueCounts[detectedIssueKey] ?? 0) + 1;
     if (!issueDecision.accepted) {

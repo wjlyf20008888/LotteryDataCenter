@@ -36,8 +36,6 @@ export interface CollectorTask {
   sourceId: string;
   columnId: string;
   listUrl: string;
-  /** Control-plane archive date for this task; historical runs use this as the explicit evidence date. */
-  archiveDate?: string;
   parsingRules: ParsingRules;
   incrementalCursor?: string;
   concurrencyLimit?: number;
@@ -51,8 +49,6 @@ export interface CollectorTask {
   articleLimitMode?: 'fixed' | 'auto';
   /** Current issue supplied by the control plane; never hard-coded by the collector. */
   currentIssue?: number;
-  /** One-time historical target; must be paired with currentIssue and never changes control-plane state. */
-  historicalTarget?: { issueYear: number; issueNo: number };
   /** Reject an article when its issue is unknown or does not equal currentIssue. */
   requireCurrentIssue?: boolean;
   /** Maximum number of accepted images to download for one article. */

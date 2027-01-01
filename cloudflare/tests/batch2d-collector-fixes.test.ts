@@ -51,7 +51,7 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
     return worker.fetch(new Request(`https://worker.example.test${path}`, { ...init, headers }), env);
   }
 
-  async function addTask(key: string, payload: Record<string, unknown> = {}, date = '2026-12-13'): Promise<void> {
+  async function addTask(key: string, payload: Record<string, unknown> = {}): Promise<void> {
     const mergedPayload: Record<string, unknown> = {
       listUrl: `${sourceOrigin}/list`, articleLimitMode: 'auto', imageLimitMode: 'auto',
       maxPages: 20, maxRequests: 120, timeBudgetSeconds: 60, maxArticles: 10, maxImages: 10,
@@ -68,7 +68,7 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
       })).issueEpoch;
     }
     await enqueueTask(env, {
-      key, type: 'listing', date, sourceId, columnId, rulesVersion: 1, issueEpoch,
+      key, type: 'listing', date: '2026-12-13', sourceId, columnId, rulesVersion: 1, issueEpoch,
       category: 'batch2d-column', payload: mergedPayload,
     }, '2026-12-13T00:00:00.000Z').run();
   }
@@ -113,21 +113,6 @@ describe('Batch2-D partial ingest and live issue revalidation', () => {
     expect((await env.DB.prepare('SELECT status,progress FROM collection_tasks WHERE id=?').bind(Number(first.taskId)).first())).toEqual({ status: 'succeeded', progress: 'result_committed' });
   });
 
-  it('archives undated explicit 2027-001 results without inventing publication time', async () => {
-    await addTask('historical-001', { currentIssue: 1, requireCurrentIssue: false, historicalTarget: { issueYear: 2027, issueNo: 1 } }, '2027-01-01');
-    const task = await claim('historical-001-runner');
-    expect(task.archiveDate).toBe('2027-01-01');
-    const item = await article('historic001', 1);
-    item.articleKey = `${item.sourceUrl}#issue-2027-1`;
-    item.ingestIdempotencyKey = await sha256Hex(`article-v1\0batch2d-source\0batch2d-column\0${item.articleKey}\0${item.contentHash}`);
-    const response = await request(`/api/collector/tasks/${task.taskId}/result`, { method: 'POST', body: JSON.stringify({
-      leaseToken: task.leaseToken, runId: 'historic-001-run', status: 'completed', articles: [item], statistics: { articleCount: 1 },
-    }) });
-    expect(response.status, await response.clone().text()).toBe(200);
-    const stored = await env.DB.prepare('SELECT archive_date AS archiveDate,published_at AS publishedAt,collected_at AS collectedAt,is_prediction AS prediction,issue_no AS issueNo FROM articles').first();
-    expect(stored).toMatchObject({ archiveDate: '2027-01-01', publishedAt: null, prediction: 0, issueNo: 1 });
-    expect(stored?.collectedAt).toBeTruthy();
-  });
   it('records storage outcomes separately from parsed article count', async () => {
     await addTask('storage-counts-first');
     const first = await claim('storage-counts-runner-a');

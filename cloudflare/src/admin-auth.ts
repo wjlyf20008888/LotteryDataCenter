@@ -1,7 +1,8 @@
 import { type Env, sha256Hex } from './domain';
 import { hashAdminPassword, hexEncode, isAdminPassword, isAdminPepper, isAdminUsername, matchesPasswordHash } from './admin-password';
 
-const sessionSeconds = 8 * 60 * 60;
+export const DEFAULT_SESSION_SECONDS = 8 * 60 * 60;
+export const REMEMBERED_SESSION_SECONDS = 30 * 24 * 60 * 60;
 const attemptsPerWindow = 8;
 const windowSeconds = 15 * 60;
 const dummySalt = '0'.repeat(32);
@@ -79,7 +80,7 @@ async function claimLoginAttempt(request: Request, env: Env, now: number): Promi
   return attempt.results.length > 0;
 }
 
-export async function signInAdmin(request: Request, env: Env, username: string, password: string): Promise<LoginResult> {
+export async function signInAdmin(request: Request, env: Env, username: string, password: string, remember = false): Promise<LoginResult> {
   const name = sessionCookieName(request, env);
   const pepper = env.ADMIN_PASSWORD_PEPPER;
   if (!name || !isAdminPepper(pepper)) return { status: 'unavailable' };
@@ -97,6 +98,7 @@ export async function signInAdmin(request: Request, env: Env, username: string, 
 
   const token = hexEncode(crypto.getRandomValues(new Uint8Array(32)));
   const tokenHash = await sha256Hex(token);
+  const sessionSeconds = remember ? REMEMBERED_SESSION_SECONDS : DEFAULT_SESSION_SECONDS;
   await env.DB.batch([
     env.DB.prepare(`
       DELETE FROM admin_sessions
