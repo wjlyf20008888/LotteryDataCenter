@@ -1,3 +1,6 @@
+import { deriveArchiveDirection } from './organizer-archive-direction';
+import { extractTenPlusPredictionParts, predictionLineScore } from './organizer-prediction-parts';
+export { extractTenPlusPredictionParts } from './organizer-prediction-parts';
 import { classifyOrganizerPrediction, readOrganizerVerificationContext, type OrganizerRule } from './article-organizer';
 import { LOTTERY_ID, nowIso } from './domain';
 import { toDrawRecord, verifyPrediction } from './lottery-verification';
@@ -85,27 +88,6 @@ function validateIssueIdentity(identity: TenPlusIssueIdentity): TenPlusIssueIden
  * Keep the original label separate so explicit scope words such as 特码 or
  * 平码 remain available to the shared verification policy.
  */
-export function extractTenPlusPredictionParts(text: string): { label: string; pickText: string } {
-  const lines = text.split(/[\n；;]/u).map((item) => item.trim()).filter(Boolean);
-  const line = lines
-    .map((value, index) => ({ value, index }))
-    .sort((left, right) => predictionLineScore(right.value, right.index) - predictionLineScore(left.value, left.index))[0]?.value ?? text.trim();
-  const colon = Math.max(line.lastIndexOf(':'), line.lastIndexOf('：'));
-  const label = (colon >= 0 ? line.slice(0, colon) : '').trim();
-  const rawPick = (colon >= 0 ? line.slice(colon + 1) : line).trim();
-  const bracket = rawPick.match(/[【\[]([^】\]]+)[】\]]/u);
-  if (bracket?.[1]?.trim()) return { label, pickText: bracket[1].trim() };
-  return { label, pickText: rawPick.replace(/\s+(?:开|開|准|準|不准|不準|命中)(?:\s|$).*/u, '').trim() };
-}
-
-function predictionLineScore(value: string, index: number): number {
-  let score = -index;
-  if (/[开開]\s*(?:\?{1,2}|？{1,2}|准|準|命中|不准|不準)/u.test(value)) score += 10000;
-  if (/[：:]\s*[【\[][^】\]]+[】\]]/u.test(value)) score += 2000;
-  if (/[合数合數肖尾码碼波单双單雙大小头頭家禽野兽野獸五行杀殺禁绝絶不出不中]/u.test(value)) score += 500;
-  return score;
-}
-
 function parseJson<T>(value: unknown, fallback: T): T {
   if (typeof value !== 'string') return fallback;
   try { return JSON.parse(value) as T; } catch { return fallback; }
@@ -344,9 +326,15 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
       let ruleSourceLabel = joinVerificationEvidence([classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]);
       let classificationReason = '';
       const attributes = row.drawYear === context.activeYear || row.drawYear == null ? context.attributes : [];
+      const reviewed = deriveArchiveDirection({ ...row, currentPredictionText: row.currentPredictionText || bodyCurrent }, context.rules, attributes);
+      if (reviewed?.reviewedTemplate) {
+        classificationLabel = reviewed.label;
+        ruleSourceLabel = reviewed.label;
+        pickText = reviewed.pickText;
+      }
       let classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
       let predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
-      if (!predictionNumbers.length) {
+      if (!predictionNumbers.length && !reviewed?.reviewedTemplate) {
         const bodyPrediction = articleCurrentPrediction(row, targetYear);
         if (bodyPrediction) {
           const bodyExtracted = extractTenPlusPredictionParts(bodyPrediction);
@@ -362,15 +350,19 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
       }
       gameplay = classification.gameplay || gameplay;
       subPlay = classification.subPlay || subPlay;
-      if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
+      if (reviewed) direction = reviewed.direction;
+      else if (classification.direction === '排除' || classification.direction === '不中' || !['正选', '排除', '不中'].includes(direction)) direction = classification.direction;
+      if (reviewed?.directionOnly) predictionNumbers = [];
       classificationReason = classification.reason ?? '';
       const playResolution = resolveTenPlusVerificationPlay(targetIssueNo, {
-        gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: row.title, pickText,
+        gameplay, subPlay, direction, sourceLabel: ruleSourceLabel, title: reviewed?.reviewedTemplate ? reviewed.label : row.title, pickText,
       });
       const rule = playResolution.rule;
       const drawYear = row.drawYear;
       if (!drawYear || !row.drawDate || !row.drawNumbers) {
         status = 'pending_verification'; reason = '没有对应的完整开奖记录，待核验';
+      } else if (reviewed?.directionOnly) {
+        status = 'pending_verification'; reason = '方向已确认；组合玩法转换待核验';
       } else if (!rule) {
         status = 'pending_verification'; reason = playResolution.reason || classificationReason || '玩法范围或规则无法确定，待核验';
       } else if (!predictionNumbers.length) {
@@ -384,7 +376,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
         reason = result.verificationReason;
       }
       const encoded = encodeTenPlusVerificationStatus({ status, timing, reason, sourceVerified: row.sourceVerified });
-      const currentPredictionText = currentPredictionTextForPersistence(row, bodyCurrent);
+      const currentPredictionText = reviewed?.reviewedTemplate && row.currentPredictionText ? row.currentPredictionText : currentPredictionTextForPersistence(row, bodyCurrent);
       const bucket = parseTenPlusVerificationStatus(encoded);
       // Each persisted row contributes to one bucket only. Provisional is an
       // evidence-quality annotation on the same objective comparison.

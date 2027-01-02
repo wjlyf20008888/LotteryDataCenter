@@ -1,3 +1,4 @@
+import { reviewOrganizerDirectionLabel } from './organizer-direction-label';
 import { LOTTERY_ID, nowIso, type Env } from './domain';
 import { readEffectiveCurrentIssue } from './current-issue';
 import { resolveReverificationPlay } from './draw-reverification';
@@ -557,7 +558,12 @@ export function classifyOrganizerPrediction(pickText: string, label: string, tit
     try { return current.replace(new RegExp(rule.pattern, 'giu'), rule.replacement); }
     catch { return current; }
   }, value);
-  const effectiveLabel = applyVerifiedAliases(label);
+  const reviewed = reviewOrganizerDirectionLabel(label, pickText, title);
+  if (reviewed?.directionOnly) return {
+    gameplay: '待识别', subPlay: reviewed.label, direction: reviewed.direction,
+    numbers: [], reason: '方向已确认；组合玩法转换待核验',
+  };
+  const effectiveLabel = applyVerifiedAliases(reviewed?.label ?? label);
   const localDirection = recognizeOrganizerRuleDirection(effectiveLabel);
   const localLabel = predictionLabelLikely(effectiveLabel)
     || /正选|推荐/u.test(effectiveLabel)

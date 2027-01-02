@@ -1,3 +1,4 @@
+import { lotteryManagerBaselineAttributes } from '../src/article-organizer-rule-library';
 import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
@@ -20,6 +21,16 @@ function row(overrides: Partial<NumberFrequencyArchiveRow> = {}): NumberFrequenc
 }
 
 describe('article-level number frequency engine', () => {
+  it('uses the same audited positive direction as the historical source view rather than complementing an author alias', () => {
+    const article = row({ title: '364期: ★码上杀庄★独家平特二连肖★期期实战,机会难得!【码上杀庄】', gameplay: '生肖', subPlay: '平特·二肖',
+      direction: '排除', currentPredictionText: '★码上杀庄★独家平特二连肖 :【狗猪】 开 ?? 准' });
+    const result = calculateNumberFrequency(period, [article], { numberAttributes: lotteryManagerBaselineAttributes(2026) });
+    expect(result.scopes.all_7.participatingArticleCount).toBe(1);
+    expect(result.scopes.all_7.positiveArticleCount).toBe(1);
+    expect(result.scopes.all_7.exclusionArticleCount).toBe(0);
+    expect(article.direction).toBe('排除');
+  });
+
   it('persists all scopes atomically through the independent D1 adapter', async () => {
     const sqlite = new DatabaseSync(':memory:');
     sqlite.exec(readFileSync(new URL('../migrations/0048_article_organizer_number_frequency.sql', import.meta.url), 'utf8'));

@@ -62,7 +62,7 @@ describe('ten-plus archive landing read', () => {
 
     expect(page.selectedIssue).toBe(364);
     expect(page.rows[0].currentIssueNo).toBe(364);
-    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(4);
+    expect(db.queries.filter((sql) => sql.includes('FROM article_organizer_ten_plus_archive')).length).toBe(5);
     const flattenedArgs = db.args.flat().map(String);
     expect(flattenedArgs).toContain('364');
     expect(flattenedArgs).not.toEqual(expect.arrayContaining(['360', '361', '362', '363']));

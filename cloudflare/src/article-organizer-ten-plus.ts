@@ -1,3 +1,5 @@
+import { deriveArchiveDirection } from './organizer-archive-direction';
+import { extractTenPlusPredictionParts } from './organizer-prediction-parts';
 import { LOTTERY_ID } from './domain';
 import type { Env } from './domain';
 import { isEligibleOrganizerArticle, classifyOrganizerPrediction, type OrganizerArticle } from './article-organizer';
@@ -149,12 +151,10 @@ function parseBodyBlocks(article: Pick<TenPlusArticleInput, 'bodyText' | 'title'
 }
 
 function parsePredictionSummary(text: string, title: string): { gameplay: string; subPlay: string; direction: string } {
-  const line = text.split(/[\n；;]/u).map((item) => item.trim()).find(Boolean) ?? title;
-  const bracket = line.match(/^(.{1,100}?)[【\[](.+?)[】\]]/u);
-  const label = (bracket?.[1] ?? line.split(/[：:]/u)[0] ?? title).trim();
-  const pick = (bracket?.[2] ?? line.split(/[：:]/u).slice(1).join(':') ?? '').trim();
-  const classified = classifyOrganizerPrediction(pick, label, title, [], []);
-  return { gameplay: classified.gameplay || '', subPlay: classified.gameplay || '', direction: classified.direction || '' };
+  const parts = extractTenPlusPredictionParts(text);
+  const reviewed = deriveArchiveDirection({ title, direction: '', gameplay: '', subPlay: '', currentPredictionText: text });
+  const classified = classifyOrganizerPrediction(parts.pickText, reviewed?.label ?? parts.label, title, [], []);
+  return { gameplay: classified.gameplay || '', subPlay: classified.gameplay || '', direction: reviewed?.direction ?? classified.direction ?? '' };
 }
 
 /**
@@ -302,6 +302,40 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
         ORDER BY archive_date DESC,current_issue_no DESC,id DESC LIMIT 1`).bind(query.archiveDate ?? null, query.archiveDate ?? null, query.issueNo ?? null, query.issueNo ?? null).first<Row>();
       if (fallback) selectedScope = { archiveDate: fallback.archiveDate == null ? null : String(fallback.archiveDate), issueNo: fallback.issueNo == null ? null : Number(fallback.issueNo) };
     }
+    // Derive direction only for the selected archive node. Use the same
+    // projection for filters, summaries, and paginated rows; no archive or
+    // frequency-cache mutations. Numeric IDs originate in the D1 query, are
+    // validated below, and cannot inject SQL.
+    const overrides = new Map<string, number[]>();
+    const recheckIds: number[] = [];
+    if (selectedScope?.archiveDate != null && selectedScope.issueNo != null) {
+      const candidates = await db.prepare(`SELECT id,title,gameplay,sub_play AS subPlay,direction,
+        current_prediction_text AS currentPredictionText,verification_status AS verificationStatus
+        FROM article_organizer_ten_plus_archive WHERE archive_date IS ? AND current_issue_no IS ?`)
+        .bind(selectedScope.archiveDate, selectedScope.issueNo).all<Row>();
+      for (const candidate of candidates.results ?? []) {
+        const id = Number(candidate.id);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        const oldDirection = String(candidate.direction ?? '').trim();
+        const derived = deriveArchiveDirection({ title: String(candidate.title ?? ''), gameplay: String(candidate.gameplay ?? ''),
+          subPlay: String(candidate.subPlay ?? ''), direction: oldDirection, currentPredictionText: String(candidate.currentPredictionText ?? '') });
+        if (!derived || derived.direction === oldDirection) continue;
+        const ids = overrides.get(derived.direction) ?? [];
+        ids.push(id); overrides.set(derived.direction, ids);
+        if (/^(?:verified|provisional)_(?:hit|miss)(?:\||$)/u.test(String(candidate.verificationStatus ?? ''))) recheckIds.push(id);
+      }
+    }
+    const projection = (name: 'direction' | 'verification_status', prefix = '') => {
+      if (name === 'direction' && overrides.size) {
+        const cases = [...overrides].map(([direction, ids]) => `WHEN ${prefix}id IN (${ids.join(',')}) THEN '${direction}'`);
+        return `(CASE ${cases.join(' ')} ELSE ${prefix}direction END)`;
+      }
+      if (name === 'verification_status' && recheckIds.length) {
+        return `(CASE WHEN ${prefix}id IN (${recheckIds.join(',')}) THEN 'pending_verification|unknown|方向原文复核已修正，历史结果待重新核验' ELSE ${prefix}verification_status END)`;
+      }
+      return prefix + name;
+    };
+    const project = (sql: string, prefix = '') => sql.replace(/\b(?:direction|verification_status)\b/gu, name => projection(name as 'direction' | 'verification_status', prefix));
     const summary = (row: Row | null | undefined): TenPlusArchiveSummary => ({
       total: Number(row?.total ?? 0), checked: Number(row?.checked ?? 0), hits: Number(row?.hits ?? 0),
       misses: Number(row?.misses ?? 0), pending: Number(row?.pending ?? 0),
@@ -311,22 +345,22 @@ export async function readTenPlusArchivePage(db: Db['DB'], query: TenPlusArchive
       SUM(CASE WHEN ${hitSql} THEN 1 ELSE 0 END) AS hits,
       SUM(CASE WHEN ${missSql} THEN 1 ELSE 0 END) AS misses,
       SUM(CASE WHEN NOT ${checkedSql} THEN 1 ELSE 0 END) AS pending`;
-    const filteredSummary = await db.prepare(`SELECT ${summarySelect} FROM article_organizer_ten_plus_archive WHERE ${rowWhere.join(' AND ')}`).bind(...rowBinds).first<Row>();
+    const filteredSummary = await db.prepare(`SELECT ${project(summarySelect)} FROM article_organizer_ten_plus_archive WHERE ${project(rowWhere.join(' AND '))}`).bind(...rowBinds).first<Row>();
     const periodWhere: string[] = [];
     const periodBinds: unknown[] = [];
     if (selectedScope?.archiveDate != null) { periodWhere.push('archive_date IS ?'); periodBinds.push(selectedScope.archiveDate); }
     if (selectedScope?.issueNo != null) { periodWhere.push('current_issue_no IS ?'); periodBinds.push(selectedScope.issueNo); }
     if (!periodWhere.length) periodWhere.push('0=1');
-    const periodSummary = await db.prepare(`SELECT ${summarySelect} FROM article_organizer_ten_plus_archive WHERE ${periodWhere.join(' AND ')}`).bind(...periodBinds).first<Row>();
+    const periodSummary = await db.prepare(`SELECT ${project(summarySelect)} FROM article_organizer_ten_plus_archive WHERE ${project(periodWhere.join(' AND '))}`).bind(...periodBinds).first<Row>();
     const rows = await db.prepare(`SELECT a.id,a.article_key AS articleKey,a.article_id AS articleId,a.source_id AS sourceId,a.column_id AS columnId,a.source_article_id AS sourceArticleId,
       archive_date AS archiveDate,current_issue_no AS currentIssueNo,current_issue_key AS currentIssueKey,source_name AS sourceName,column_name AS columnName,title,
-      gameplay,sub_play AS subPlay,direction,record_count AS recordCount,issue_numbers_json AS issueNumbersJson,records_json AS recordsJson,current_prediction_text AS currentPredictionText,
-      content_hash AS contentHash,verification_status AS verificationStatus,
+      gameplay,sub_play AS subPlay,${projection('direction', 'a.')} AS direction,record_count AS recordCount,issue_numbers_json AS issueNumbersJson,records_json AS recordsJson,current_prediction_text AS currentPredictionText,
+      content_hash AS contentHash,${projection('verification_status', 'a.')} AS verificationStatus,
       d.issue_year AS drawYear,d.draw_date AS drawDate,d.draw_time AS drawTime,d.numbers_json AS drawNumbers,d.source_verified AS drawSourceVerified
       FROM article_organizer_ten_plus_archive a
       LEFT JOIN draw_results d ON d.lottery_id=? AND d.issue_no=a.current_issue_no
         AND d.issue_year=CAST(substr(COALESCE(a.archive_date,''),1,4) AS INTEGER)
-      WHERE ${rowWhere.map((part) => part.replace(/\barchive_date\b/gu, 'a.archive_date').replace(/\bcurrent_issue_no\b/gu, 'a.current_issue_no').replace(/\barticle_id\b/gu, 'a.article_id').replace(/\bgameplay\b/gu, 'a.gameplay').replace(/\bcolumn_id\b/gu, 'a.column_id').replace(/\bverification_status\b/gu, 'a.verification_status').replace(/\bdirection\b/gu, 'a.direction')).join(' AND ')} ORDER BY a.archive_date DESC,a.current_issue_no DESC,a.title,a.id LIMIT ? OFFSET ?`).bind(LOTTERY_ID, ...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
+      WHERE ${rowWhere.map((part) => part.replace(/\barchive_date\b/gu, 'a.archive_date').replace(/\bcurrent_issue_no\b/gu, 'a.current_issue_no').replace(/\barticle_id\b/gu, 'a.article_id').replace(/\bgameplay\b/gu, 'a.gameplay').replace(/\bcolumn_id\b/gu, 'a.column_id').replace(/\b(?:direction|verification_status)\b/gu, name => projection(name as 'direction' | 'verification_status', 'a.'))).join(' AND ')} ORDER BY a.archive_date DESC,a.current_issue_no DESC,a.title,a.id LIMIT ? OFFSET ?`).bind(LOTTERY_ID, ...rowBinds, pageSize + 1, (page - 1) * pageSize).all<Row>();
     const resultRows = (rows.results ?? []).map(toArchiveRow);
     return { dates: groups, rows: resultRows.slice(0, pageSize), selectedDate: selected?.archiveDate ?? selectedScope?.archiveDate ?? null, selectedIssue: selected?.issueNo ?? selectedScope?.issueNo ?? null, page, pageSize, hasNext: resultRows.length > pageSize,
       filteredSummary: summary(filteredSummary), periodSummary: summary(periodSummary) };
