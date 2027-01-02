@@ -22,6 +22,10 @@ describe('read-only desktop client API', () => {
       const sql = await (await import('node:fs/promises')).readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8');
       await env.DB.batch(unstable_splitSqlQuery(sql).map((query) => env.DB.prepare(query)));
     }
+    // These indexes already exist in production migrations 0014/0025. This
+    // minimal route fixture loads only the relevant schema, so mirror them.
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_articles_collected_at ON articles(collected_at,is_deleted)').run();
+    await env.DB.prepare('CREATE INDEX IF NOT EXISTS idx_comments_posted_id ON collection_comments(posted_at DESC,id DESC)').run();
     await env.DB.prepare("INSERT INTO sources(source_key,name,base_url,license_status,access_status,is_enabled,created_at,updated_at) VALUES('desktop-source','桌面测试来源','https://source.invalid','approved','ok',1,datetime('now'),datetime('now'))").run();
     const source = await env.DB.prepare("SELECT id FROM sources WHERE source_key='desktop-source'").first<{ id: number }>();
     await env.DB.prepare("INSERT INTO source_columns(source_id,column_key,name,list_url,rules_json,schedule_json,is_enabled,created_at,updated_at) VALUES(?,?,?,?,?,'{}',1,datetime('now'),datetime('now'))")
@@ -76,6 +80,117 @@ describe('read-only desktop client API', () => {
     expect(await (await request('/api/client/v1/articles?imagesOnly=1&q='+encodeURIComponent('私密文字'))).json()).toMatchObject({items:[]});
     expect(await (await request('/api/client/v1/articles?imagesOnly=1&afterId='+picture!.id)).json()).toMatchObject({items:[]});
     expect(await env.DB.prepare('SELECT body_text FROM articles WHERE id=?').bind(picture!.id).first()).toMatchObject({body_text:'私密文字'});
+  });
+
+  it('pages exactly the Beijing day of active image metadata and rejects out-of-day detail', async () => {
+    const day='2027-01-02';
+    const source=await env.DB.prepare("SELECT id FROM sources WHERE source_key='desktop-source'").first<{id:number}>();
+    const column=await env.DB.prepare("SELECT id FROM source_columns WHERE source_id=?").bind(source!.id).first<{id:number}>();
+    await env.DB.prepare("INSERT INTO images(sha256,object_key,content_type,byte_size,source_url,created_at,is_deleted) VALUES(?,?,?,?,?,datetime('now'),0)")
+      .bind('c'.repeat(64),'day.png','image/png',100,'https://source.invalid/day.png').run();
+    const image=await env.DB.prepare("SELECT id FROM images WHERE object_key='day.png'").first<{id:number}>();
+    const inDay=['2027-01-01T16:00:00Z','2027-01-01T16:00:00.000Z',...Array.from({length:37},(_,i)=>'2027-01-02T00:'+String(i).padStart(2,'0')+':00.000Z'),'2027-01-02T15:59:59.999Z'];
+    const samples=[
+      {key:'day-before',stamp:'2027-01-01T15:59:59.999Z',hasImage:true},
+      ...inDay.slice(0,20).map((stamp,i)=>({key:'day-picture-'+i,stamp,hasImage:true})),
+      {key:'day-after',stamp:'2027-01-02T16:00:00Z',hasImage:true},
+      {key:'day-after-ms',stamp:'2027-01-02T16:00:00.000Z',hasImage:true},
+      {key:'day-text',stamp:'2027-01-02T03:00:00.000Z',hasImage:false},
+      ...inDay.slice(20).map((stamp,i)=>({key:'day-picture-'+(i+20),stamp,hasImage:true})),
+    ];
+    const statements=[];
+    for(const [index,sample] of samples.entries()){
+      statements.push(env.DB.prepare("INSERT INTO articles(lottery_id,source_id,source_column_id,issue_no,source_article_id,title,body_html,body_text,source_url,collected_at,updated_at,content_hash,review_status,is_prediction) VALUES('new_macau_mark_six',?,?,?,?,?,?,?,?,?,?,?,?,1)")
+        .bind(source!.id,column!.id,2,sample.key,sample.key,'<p>PRIVATE ARTICLE BODY</p>','PRIVATE ARTICLE BODY','https://source.invalid/day',sample.stamp,'2027-01-03T01:00:00.000Z',index.toString(16).padStart(64,'0'),'approved'));
+      if(sample.hasImage)statements.push(env.DB.prepare("INSERT INTO article_images(article_id,image_id,sort_order) SELECT id,?,0 FROM articles WHERE source_article_id=?").bind(image!.id,sample.key));
+    }
+    await env.DB.batch(statements);
+    type Page={items:Array<{id:number;sourceArticleId:string;collectedAt:string;bodyHtml:string;bodyText:string;images:Array<{id:number}>}>;nextAfterId:number;hasMore:boolean;beijingDate?:string};
+    const base='/api/client/v1/articles?imagesOnly=1&beijingDate='+day+'&limit=20';
+    expect((await request(base,'')).status).toBe(401);
+    const first=await (await request(base+'&afterId=0')).json() as Page;
+    expect(first).toMatchObject({beijingDate:day,hasMore:true});
+    expect(first.items).toHaveLength(20);
+    expect(first.nextAfterId).toBe(first.items[19].id);
+    const second=await (await request(base+'&afterId='+first.nextAfterId)).json() as Page;
+    expect(second).toMatchObject({beijingDate:day,hasMore:false});
+    expect(second.items).toHaveLength(20);
+    expect(second.nextAfterId).toBe(second.items[19].id);
+    const all=[...first.items,...second.items];
+    expect(all.map(a=>a.sourceArticleId)).toEqual(inDay.map((_,i)=>'day-picture-'+i));
+    expect(all.map(a=>a.collectedAt)).toEqual(inDay);
+    expect(new Set(all.map(a=>a.id)).size).toBe(40);
+    expect(all.every(a=>a.bodyHtml===''&&a.bodyText===''&&a.images.length===1&&a.images[0].id===image!.id)).toBe(true);
+    const detail='/api/client/v1/articles/'+first.items[0].id+'?imagesOnly=1';
+    expect(await (await request(detail+'&beijingDate='+day)).json()).toMatchObject({bodyHtml:'',bodyText:'',collectedAt:inDay[0]});
+    expect((await request(detail+'&beijingDate=2027-01-01')).status).toBe(404);
+    const out=await env.DB.prepare("SELECT id FROM articles WHERE source_article_id='day-before'").first<{id:number}>();
+    expect((await request('/api/client/v1/articles/'+out!.id+'?imagesOnly=1&beijingDate='+day)).status).toBe(404);
+    expect((await request('/api/client/v1/articles/'+out!.id+'?imagesOnly=1')).status).toBe(200);
+    const empty=await (await request(base+'&afterId='+second.nextAfterId)).json() as Page;
+    expect(empty).toEqual({items:[],nextAfterId:second.nextAfterId,hasMore:false,beijingDate:day});
+    const legacy=await (await request('/api/client/v1/articles?imagesOnly=1&date=2027-01-01&limit=100')).json() as Page;
+    expect(legacy.beijingDate).toBeUndefined();
+    expect(legacy.items.map(a=>a.sourceArticleId)).toEqual(['day-before','day-picture-0','day-picture-1']);
+    expect((await env.DB.prepare("SELECT body_text FROM articles WHERE id=?").bind(first.items[0].id).first<{body_text:string}>())?.body_text).toBe('PRIVATE ARTICLE BODY');
+    expect(await (await request(base+'&q=PRIVATE%20ARTICLE%20BODY')).json()).toMatchObject({items:[],beijingDate:day});
+    for(const invalid of ['2027-02-29','2027-02-30','2027-1-2','2027-13-01','','2027-01-02T00:00:00Z']){
+      const encoded=encodeURIComponent(invalid);
+      expect((await request('/api/client/v1/articles?imagesOnly=1&beijingDate='+encoded)).status).toBe(400);
+      expect((await request(detail+'&beijingDate='+encoded)).status).toBe(400);
+    }
+    expect((await request(base+'&beijingDate=2027-01-03')).status).toBe(400);
+    expect((await request('/api/client/v1/articles?imagesOnly=1&beijingDate=2028-02-29')).status).toBe(200);
+    expect((await env.DB.prepare("SELECT count(*) AS n FROM articles WHERE source_article_id LIKE 'day-%'").first<{n:number}>())?.n).toBe(samples.length);
+  });
+
+  it('pages comments by Beijing posted date rather than updated or collected date, without affecting the old route', async () => {
+    const day='2027-01-02';
+    const source=await env.DB.prepare("SELECT id FROM sources WHERE source_key='desktop-source'").first<{id:number}>();
+    const column=await env.DB.prepare("SELECT id FROM source_columns WHERE source_id=?").bind(source!.id).first<{id:number}>();
+    const inDay=['2027-01-01T16:00:00Z','2027-01-01T16:00:00.000Z',...Array.from({length:38},(_,i)=>'2027-01-02T01:'+String(i).padStart(2,'0')+':00.000Z'),'2027-01-02T15:59:59.999Z'];
+    const samples=[
+      {key:'before',stamp:'2027-01-01T15:59:59.999Z'},
+      ...inDay.slice(0,20).map((stamp,i)=>({key:'inside-'+i,stamp})),
+      {key:'after',stamp:'2027-01-02T16:00:00Z'},
+      {key:'after-ms',stamp:'2027-01-02T16:00:00.000Z'},
+      {key:'unknown-time',stamp:''},
+      ...inDay.slice(20).map((stamp,i)=>({key:'inside-'+(i+20),stamp})),
+    ];
+    await env.DB.batch(samples.map(({key,stamp})=>env.DB.prepare("INSERT INTO collection_comments(source_id,column_id,source_comment_id,identity_kind,comment_key,author,posted_at,body_text,body_html,issue_no,category,filter_state,source_url,content_hash,created_at,updated_at) VALUES(?,?,?,'native-id',?,'fixture',?,?,?,2,'conversation','accepted','https://source.invalid/comments','hash',?,?)")
+      .bind(source!.id,column!.id,key,key,stamp,'Comment '+key,'<p>Comment '+key+'</p>','2027-01-02T05:00:00.000Z','2027-01-03T01:00:00.000Z')));
+    const firstId=await env.DB.prepare("SELECT id FROM collection_comments WHERE comment_key='inside-0'").first<{id:number}>();
+    const image=await env.DB.prepare("SELECT id FROM images WHERE object_key='day.png'").first<{id:number}>();
+    await env.DB.prepare('INSERT INTO comment_images(comment_id,image_id,sort_order) VALUES(?,?,0)').bind(firstId!.id,image!.id).run();
+    type Page={items:Array<{id:number;sourceCommentId:string;postedAt:string;bodyText:string;images:Array<{id:number}>}>;nextAfterId:number;hasMore:boolean;beijingDate?:string};
+    const base='/api/client/v1/comments?beijingDate='+day+'&limit=20';
+    expect((await request(base,'')).status).toBe(401);
+    const pages:Page[]=[];
+    let afterId=0;
+    do {
+      const response=await request(base+'&afterId='+afterId);
+      expect(response.status).toBe(200);
+      const page=await response.json() as Page;
+      expect(page.beijingDate).toBe(day);
+      expect(page.nextAfterId).toBe(page.items.at(-1)?.id??afterId);
+      expect(page.nextAfterId).toBeGreaterThan(afterId);
+      afterId=page.nextAfterId;
+      pages.push(page);
+    } while(pages.at(-1)!.hasMore&&pages.length<5);
+    expect(pages.map(p=>[p.items.length,p.hasMore])).toEqual([[20,true],[20,true],[1,false]]);
+    const all=pages.flatMap(p=>p.items);
+    expect(all.map(c=>c.sourceCommentId)).toEqual(inDay.map((_,i)=>'inside-'+i));
+    expect(all.map(c=>c.postedAt)).toEqual(inDay);
+    expect(all[0]).toMatchObject({bodyText:'Comment inside-0',images:[expect.objectContaining({id:image!.id})]});
+    expect(new Set(all.map(c=>c.id)).size).toBe(41);
+    expect(await (await request(base+'&afterId='+afterId)).json()).toEqual({items:[],nextAfterId:afterId,hasMore:false,beijingDate:day});
+    const legacy=await (await request('/api/client/v1/comments?limit=100')).json() as Page;
+    expect(legacy.beijingDate).toBeUndefined();
+    expect(legacy.items.map(c=>c.sourceCommentId)).toEqual(samples.map(s=>s.key));
+    expect((await request('/api/client/v1/comments?beijingDate=2027-02-29')).status).toBe(400);
+    expect((await request('/api/client/v1/comments?beijingDate=')).status).toBe(400);
+    expect((await request(base+'&beijingDate=2027-01-03')).status).toBe(400);
+    expect((await env.DB.prepare('SELECT count(*) AS n FROM collection_comments').first<{n:number}>())?.n).toBe(samples.length);
   });
 
   it('lists and reads exact complete cached statistics and immutable post-draw imports without evidence', async () => {
