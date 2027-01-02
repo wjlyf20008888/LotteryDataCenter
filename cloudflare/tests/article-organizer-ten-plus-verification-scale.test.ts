@@ -60,6 +60,11 @@ class ReplayStatement {
     return this.db.all<T>(this.sql, this.args);
   }
 
+  async first<T>() {
+    this.db.queries.push({ sql: this.sql, args: [...this.args] });
+    return (this.sql.includes('FROM draw_rule_contexts') ? { ruleYear: 2026, ruleVersion: 'lotterymanager-2026-reference' } : null) as T | null;
+  }
+
   async run() {
     return { success: true, meta: { rows_written: 1 } };
   }
@@ -273,9 +278,9 @@ describe('ten-plus verification four-issue scale replay', () => {
     expect(archiveQueries).toHaveLength(1);
     expect(archiveQueries[0].sql).toContain('WHERE ar.current_issue_no=?');
     expect(archiveQueries[0].args).toContain(360);
-    // One bounded archive query plus the six rule/annual-attribute context
+    // One bounded archive query plus seven rule/annual-attribute context
     // reads. No query in this path is allowed to expand to old organizer data.
-    expect(db.queries.length).toBe(7);
+    expect(db.queries.length).toBe(8);
     expect(db.queries.some(({ sql }) => /article_organizer_(?:records|series)/iu.test(sql))).toBe(false);
     expect(db.queries.some(({ sql }) => /SELECT\s+\*/iu.test(sql))).toBe(false);
     expect(db.batchSizes.every((size) => size <= 40)).toBe(true);

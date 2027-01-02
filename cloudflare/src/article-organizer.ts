@@ -1284,13 +1284,21 @@ async function readRules(env: Pick<Env, 'DB'>): Promise<OrganizerRule[]> {
  * behind the organizer module prevents those consumers from silently falling
  * back to empty alias rules or a different annual-attribute source.
  */
-export async function readOrganizerVerificationContext(env: Pick<Env, 'DB'>, period?: OrganizerRulePeriod): Promise<{
+export async function readOrganizerVerificationContext(env: Pick<Env, 'DB'>, period?: OrganizerRulePeriod, policy: { requireRecordedPeriod?: boolean } = {}): Promise<{
   rules: OrganizerRule[];
   catalog: RuleCatalogEntry[];
   numberAttributes: NumberAttributeRow[];
   activeYear: number;
+  rulePeriod?: RulePeriodSelection;
 }> {
   const selection = period ? await readOrganizerRulePeriod(env, period) : undefined;
+  // Completed-draw verification must not use a future/manual/default rule
+  // selection merely because a recorded draw binding is missing or unknown.
+  // Pre-draw/statistics consumers can still use their established fallback.
+  if (policy.requireRecordedPeriod && selection?.source !== 'recorded') {
+    return { rules: [], catalog: [], numberAttributes: [],
+      activeYear: selection?.ruleYear ?? period?.issueYear ?? LOTTERY_MANAGER_2026_REFERENCE.year, rulePeriod: selection };
+  }
   const [rules, catalog] = await Promise.all([
     readRules(env),
     readOrganizerRuleCatalog(env, selection?.ruleYear, undefined, false, period),
@@ -1301,6 +1309,7 @@ export async function readOrganizerVerificationContext(env: Pick<Env, 'DB'>, per
     catalog: catalog.catalog,
     numberAttributes: catalog.numberAttributes,
     activeYear: catalog.activeYear,
+    rulePeriod: selection,
   };
 }
 

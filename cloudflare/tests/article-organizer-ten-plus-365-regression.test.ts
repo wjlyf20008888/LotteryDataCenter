@@ -7,7 +7,9 @@ class Statement {
   constructor(private readonly db: FakeDb, private readonly sql: string, private readonly args: unknown[] = []) {}
   bind(...args: unknown[]) { return new Statement(this.db, this.sql, args); }
   async all<T>() { return this.db.all<T>(this.sql, this.args); }
-  async first<T>() { return null as T | null; }
+  async first<T>() {
+    return (this.sql.includes('FROM draw_rule_contexts') ? { ruleYear: 2026, ruleVersion: 'lotterymanager-2026-reference' } : null) as T | null;
+  }
   async run() { return this.db.run(this.sql, this.args); }
 }
 
