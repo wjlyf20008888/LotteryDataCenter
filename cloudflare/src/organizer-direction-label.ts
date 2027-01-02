@@ -79,6 +79,24 @@ export function reviewOrganizerDirectionLabel(label: string, pickText: string, t
     (local === '曾道人提供' && /曾道人提供特码大小【已公开】$/u.test(heading)) ||
     (local === '主' && /澳门賽马會原创-【必中TM大小】已公开$/iu.test(heading))
   )) return review('特码大小', '正选');
+  // Source-local author/heading pairs and exact typed values (002 archive).
+  // Avoid stripping arbitrary marketing text or accepting mixed predictions.
+  const ordinaryValues = pick.split(/[,、]/u);
+  const uniqueOrdinaryValues = new Set(ordinaryValues).size === ordinaryValues.length;
+  if (local === '必中特码波路' && /【必中特码波路】→已公开!$/u.test(heading)
+    && uniqueOrdinaryValues && ordinaryValues.length === 2 && ordinaryValues.every(value => /^[红蓝绿]波$/u.test(value))) return review('特码波色', '正选');
+  if (local === '6合彩开奖资料【单双大小】' && /原创资料【单双大小】〖已更新〗$/u.test(heading)
+    && uniqueOrdinaryValues && ordinaryValues.length === 3 && ordinaryValues.every(value => /^[大小][单双]$/u.test(value))) return review('大小单双', '正选');
+  if (local === '6合彩开奖资料【最新杀码】' && /原创资料【最新杀码】〖已更新〗$/u.test(heading)
+    && numberList(pick) && ordinaryValues.length === 5) return review('杀五码', '排除');
+  if (local === '6合赌圣九肖' && /6合赌圣╬◤精精选九肖◥100%准$/u.test(heading) && zodiacCount(pick, 9)) return review('九肖', '正选');
+  if (local === '6合彩开奖资料【必中二波】' && /原创资料【必中二波】〖已更新〗$/u.test(heading)
+    && uniqueOrdinaryValues && ordinaryValues.length === 2 && ordinaryValues.every(value => /^[红蓝绿]波$/u.test(value))) return review('波色', '正选');
+  if (local === '赛码会原创资料【期期必中2波】' && /《百大姐信息中心》2波仲特$/u.test(heading)
+    && uniqueOrdinaryValues && ordinaryValues.length === 2 && ordinaryValues.every(value => /^[红蓝绿]波$/u.test(value))) return review('特码波色', '正选');
+  if (local === '林中一叶九肖' && /林中一叶【火鸟九肖】$/u.test(heading) && zodiacCount(pick, 9)) return review('九肖', '正选');
+  if (local === '六合宝典' && /六合宝典【绝杀半波】已免费公开$/u.test(heading) && /^[红蓝绿]波?[单双]$/u.test(pick)) return review('绝杀半波', '排除');
+
   // Identical source templates also appear in 363–365 with explicit stored
   // directions. Older archive rows had empty metadata. Require the exact
   // local placeholder AND heading AND matching typed values, not a title
