@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 
 PREVIEW = "https://lottery-data-center-preview.liming12345688.workers.dev"
+USER_AGENT = "LotteryDataCenter-Preview"
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -26,7 +27,7 @@ try:
         day = datetime.now(timezone(timedelta(hours=8))).date().isoformat()
         query = urlencode({"beijingDate": day, "limit": 1, "afterId": 0})
         request = Request(PREVIEW + "/api/collector/image-variants/pending?" + query,
-                          headers={"Authorization": "Bearer " + os.environ["COLLECTOR_INGEST_TOKEN"]})
+                          headers={"Authorization": "Bearer " + os.environ["COLLECTOR_INGEST_TOKEN"], "User-Agent": USER_AGENT})
         with build_opener(NoRedirect()).open(request, timeout=15) as result:
             raw = result.read(65537)
             if len(raw) > 65536:
@@ -37,7 +38,7 @@ except HTTPError as exc:
     if exc.code in (404, 405):
         print("Optional compression API not deployed; skipped.")
     else:
-        print("Optional compression preflight failed.", file=sys.stderr)
+        print(f"Optional compression preflight failed: HTTP {exc.code}", file=sys.stderr)
 except Exception:
     print("Optional compression preflight failed.", file=sys.stderr)
 if os.environ.get("GITHUB_OUTPUT"):
