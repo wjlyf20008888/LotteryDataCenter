@@ -47,6 +47,8 @@ describe('numberFrequencyV2 admin page', () => {
     expect(html).toContain('action="/admin/article-organizer/number-frequency-v2"');
     expect(html).toContain('name="frequencyScope" value="front_six"');
     expect(html).toContain('name="idempotencyKey" value="2026-12-30:364:front_six"');
+    expect(html).toContain('/admin/article-organizer/number-frequency-v2/export?archiveDate=2026-12-30&amp;issueNo=364&amp;frequencyScope=front_six');
+    expect(html).toContain('导出排序 Excel');
     expect(html).not.toContain('立即统计</button><button type="button" disabled');
     expect(html).toContain('方向不明');
     expect(html).toContain('排除转换证据');
@@ -115,6 +117,8 @@ describe('numberFrequencyV2 admin page', () => {
     data.numberFrequencyV2 = { status: 'empty', cacheState: 'not_run', issueNo: 365, archiveDate: '2026-12-31', scopes: {} };
     const unrun = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency'));
     expect(unrun).toContain('尚未统计');
+    expect(unrun).not.toContain('id="number-frequency-export"');
+    expect(unrun).toContain('导出排序 Excel');
     expect(unrun).toContain('不会把未统计显示为参与数0');
 
     data.numberFrequencyV2 = { status: 'ready', cacheState: 'completed_zero', issueNo: 365, archiveDate: '2026-12-31', scopes: {
@@ -135,13 +139,13 @@ describe('numberFrequencyV2 admin page', () => {
     const guard=scripts.find(x=>x[1].includes('number-frequency-period-dirty'))?.[1];
     expect(guard).toBeTruthy();
     const element=(value:string)=>({value,events:new Map<string,()=>void>(),addEventListener(name:string,handler:()=>void){ this.events.set(name,handler); }});
-    const date=element('2026-12-29'),issue=element('363'),hint={hidden:true},button={disabled:false};
+    const date=element('2026-12-29'),issue=element('363'),hint={hidden:true},button={disabled:false},exportLink={hidden:false,style:{display:''}};
     let submit:((e:{preventDefault:()=>void})=>void)|undefined;
     const form={querySelector:(name:string)=>name==='button'?button:null,addEventListener:(name:string,handler:typeof submit)=>{if(name==='submit')submit=handler;}};
-    const nodes:Record<string,unknown>={'number-frequency-archive-date':date,'number-frequency-issue-no':issue,'number-frequency-period-dirty':hint};
+    const nodes:Record<string,unknown>={'number-frequency-archive-date':date,'number-frequency-issue-no':issue,'number-frequency-period-dirty':hint,'number-frequency-export':exportLink};
     runInNewContext(guard!,{document:{getElementById:(name:string)=>nodes[name],querySelectorAll:()=>[form]}});
     expect(button.disabled).toBe(false);
-    issue.value='364';issue.events.get('change')?.();expect(button.disabled).toBe(true);expect(hint.hidden).toBe(false);
+    issue.value='364';issue.events.get('change')?.();expect(button.disabled).toBe(true);expect(hint.hidden).toBe(false);expect(exportLink.hidden).toBe(true);expect(exportLink.style.display).toBe('none');
     let prevented=false;submit?.({preventDefault(){prevented=true;}});expect(prevented).toBe(true);
     expect(html).toContain('name="issueNo" value="363"');
     issue.value='363';date.value='2026-12-30';date.events.get('input')?.();expect(button.disabled).toBe(true);

@@ -1,3 +1,4 @@
+import { buildNumberFrequencyXlsx } from './number-frequency-excel';
 import { beijingDate, beijingDayUtcRange, nowIso, LOTTERY_ID, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
@@ -736,6 +737,30 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     return redirect('/admin/login', clearAdminCookie(request, env));
   }
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
+  if (path === '/admin/article-organizer/number-frequency-v2/export') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const scope = url.searchParams.get('frequencyScope');
+    if (scope !== 'front_six' && scope !== 'seventh' && scope !== 'all_7') return errorResponse('导出板块无效。', 400);
+    let period: NumberFrequencyPeriod;
+    try { period = numberFrequencyPeriodFromForm(url.searchParams); }
+    catch { return errorResponse('请选择有效的统计日期和期号。', 400); }
+    try {
+      // Read the selected cache only. Never calculate, collect or persist on export.
+      const { data, context } = await readNumberFrequencyForPage(env, url.searchParams);
+      if (data.archiveDate !== period.archiveDate || data.issueNo !== period.issueNo || data.cacheState === 'not_run') return errorResponse('所选期号尚无可导出的统计缓存。', 409);
+      if (data.cacheState !== 'ready' && data.cacheState !== 'completed_zero') return errorResponse('统计缓存读取失败，无法导出。', 503);
+      const workbook = buildNumberFrequencyXlsx(data, context.numberAttributes, scope);
+      const filename = '号码次数排序-' + period.archiveDate + '-' + String(period.issueNo).padStart(3, '0') + '.xlsx';
+      return new Response(workbook, { headers: {
+        'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'content-disposition': "attachment; filename=number-frequency-" + period.archiveDate + "-" + period.issueNo + ".xlsx; filename*=UTF-8''" + encodeURIComponent(filename),
+        'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+      } });
+    } catch (error) {
+      console.error('number_frequency_export_failed', error instanceof Error ? error.name : 'unknown');
+      return errorResponse('统计缓存不完整或暂时无法导出，请刷新后重试。', 503);
+    }
+  }
   if (path === '/admin/settings/github-preflight') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);

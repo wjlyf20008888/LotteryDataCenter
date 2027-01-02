@@ -1,3 +1,4 @@
+import { rankedNumberFrequency } from './number-frequency-excel';
 import type { AdminSession } from './admin-auth';
 import type { GitHubDiagnosticCode, GitHubDiagnosticStage } from './github-app';
 import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery, CollectionDateOption } from './article-admin';
@@ -1904,36 +1905,9 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
     : cacheState === 'completed_zero' ? '已统计，参与数为0；请核对未参与原因，必要时重新统计本期'
       : cacheState === 'not_run' ? '尚未统计'
         : '缓存读取异常';
-  const attributeByNumber = new Map((data.numberAttributes ?? []).map(row => [Number(row.number), row]));
-  const entryByNumber = new Map((scopeData?.entries ?? []).map(entry => [Number(entry.number), entry]));
-  const entries = Array.from({ length: 49 }, (_, index) => {
-    const number = index + 1;
-    const entry = entryByNumber.get(number);
-    const attribute = attributeByNumber.get(number);
-    const direct = numberFrequencyV2SafeCount(entry?.directPositiveCount);
-    const excluded = numberFrequencyV2SafeCount(entry?.excludeConvertedCount);
-    return {
-      number,
-      zodiac: entry?.zodiac ?? (attribute?.statuses['生肖'] === 'verified' ? attribute.values['生肖'] : '待核验'),
-      wave: entry?.wave ?? (attribute?.statuses['波色'] === 'verified' ? attribute.values['波色'] : '待核验'),
-      direct,
-      excluded,
-      total: direct + excluded,
-      directEvidence: entry?.directEvidence ?? [],
-      excludeEvidence: entry?.excludeEvidence ?? [],
-    };
-  });
-  const sorted = [...entries].sort((a, b) => b.total - a.total || a.number - b.number);
-  const rankByNumber = new Map<number, number>();
-  let previousTotal: number | undefined;
-  let previousRank = 0;
-  sorted.forEach((entry, index) => {
-    if (entry.total !== previousTotal) previousRank = index + 1;
-    rankByNumber.set(entry.number, entry.total > 0 ? previousRank : 0);
-    previousTotal = entry.total;
-  });
+  const sorted = rankedNumberFrequency(scopeData, data.numberAttributes ?? []);
   const waveClass = (wave: string): string => wave.includes('红') ? ' wave-red' : wave.includes('蓝') ? ' wave-blue' : wave.includes('绿') ? ' wave-green' : '';
-  const rows = sorted.map(entry => `<tr><td>${entry.total > 0 ? rankByNumber.get(entry.number) : '—'}</td><td><span class="number-frequency-v2-ball${waveClass(String(entry.wave))}">${String(entry.number).padStart(2, '0')}</span></td><td>${escapeHtml(entry.zodiac)}</td><td>${escapeHtml(entry.wave)}</td><td>${entry.direct}</td><td>${entry.excluded}</td><td><strong>${entry.total}</strong></td><td>${numberFrequencyV2Evidence(entry.directEvidence, '直接正选', entry.number)}${numberFrequencyV2Evidence(entry.excludeEvidence, '排除转换', entry.number)}</td></tr>`).join('');
+  const rows = sorted.map(entry => `<tr><td>${entry.rank ?? '—'}</td><td><span class="number-frequency-v2-ball${waveClass(String(entry.wave))}">${String(entry.number).padStart(2, '0')}</span></td><td>${escapeHtml(entry.zodiac)}</td><td>${escapeHtml(entry.wave)}</td><td>${entry.direct}</td><td>${entry.excluded}</td><td><strong>${entry.total}</strong></td><td>${numberFrequencyV2Evidence(entry.directEvidence, '直接正选', entry.number)}${numberFrequencyV2Evidence(entry.excludeEvidence, '排除转换', entry.number)}</td></tr>`).join('');
   const selectedScope = scopeData ?? { archiveArticleCount: 0, participatingArticleCount: 0, directArticleCount: 0, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] };
   const skipped = v2?.skippedArticles ?? [];
   const skippedRows = skipped.map(item => `<li>${escapeHtml(item.archiveDate ?? '日期未确认')} · 第${escapeHtml(item.issueNo ?? '未确认')}期 · ${escapeHtml(item.sourceName ?? '来源未提供')} / ${escapeHtml(item.columnName ?? '栏目未提供')} · ${escapeHtml(item.title ?? '标题未提供')} · ${escapeHtml(item.gameplay ?? '玩法未提供')} / ${escapeHtml(item.direction ?? '方向未确认')}：${escapeHtml(item.reason)}</li>`).join('');
@@ -1970,8 +1944,11 @@ function numberFrequencyV2Content(data: OrganizerDataWithNumberFrequencyV2, sear
   const numberFrequencyAction = (action: 'run' | 'rerun', label: string, enabled = true) => visibleDate && visibleIssue && enabled
     ? `<form class="inline-form" method="post" action="/admin/article-organizer/number-frequency-v2" data-number-frequency-action="${action}">${csrfField(csrf)}<input type="hidden" name="action" value="${action}"><input type="hidden" name="archiveDate" value="${escapeHtml(visibleDate)}"><input type="hidden" name="issueNo" value="${escapeHtml(visibleIssue)}"><input type="hidden" name="frequencyScope" value="${scope}"><input type="hidden" name="idempotencyKey" value="${escapeHtml(runKey)}"><button type="submit">${label}</button></form>`
     : `<button type="button" disabled data-number-frequency-action="${action}" title="请先选择统计日期和期号">${label}</button>`;
-  const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form id="number-frequency-period-form" method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input id="number-frequency-archive-date" type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input id="number-frequency-issue-no" name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计', cacheState === 'not_run')}${numberFrequencyAction('rerun', '重新统计本期', cacheState === 'ready' || cacheState === 'completed_zero')}<span class="muted">${escapeHtml(statusLabel)}</span><span id="number-frequency-period-dirty" role="status" class="muted" hidden>已更改统计日期或期号，请先查看统计，再执行操作。</span></div></section>`;
-  const periodActionSync = `<script>(function(){const d=document.getElementById('number-frequency-archive-date');const i=document.getElementById('number-frequency-issue-no');const hint=document.getElementById('number-frequency-period-dirty');if(!d||!i)return;const forms=Array.from(document.querySelectorAll('form[data-number-frequency-action]'));const initialDate=d.value;const initialIssue=i.value;const changed=function(){return d.value!==initialDate||i.value!==initialIssue;};const guard=function(){const dirty=changed();forms.forEach(function(form){const button=form.querySelector('button');if(button)button.disabled=dirty;});if(hint)hint.hidden=!dirty;};d.addEventListener('input',guard);d.addEventListener('change',guard);i.addEventListener('input',guard);i.addEventListener('change',guard);forms.forEach(function(form){form.addEventListener('submit',function(event){if(changed()){event.preventDefault();guard();}});});guard();})();</script>`;
+  const exportControl = visibleDate && visibleIssue && (cacheState === 'ready' || cacheState === 'completed_zero')
+    ? `<a class="button-link secondary" id="number-frequency-export" href="/admin/article-organizer/number-frequency-v2/export?archiveDate=${encodeURIComponent(visibleDate)}&amp;issueNo=${encodeURIComponent(visibleIssue)}&amp;frequencyScope=${scope}">导出排序 Excel</a>`
+    : '<button type="button" disabled title="请先生成本期统计">导出排序 Excel</button>';
+  const controls = `<section class="panel"><div class="actions" role="tablist" aria-label="号码统计开奖范围">${scopeLinks}</div><form id="number-frequency-period-form" method="get" action="/admin/article-organizer" class="config-form"><input type="hidden" name="tab" value="frequency"><input type="hidden" name="frequencyScope" value="${scope}"><label>统计日期<input id="number-frequency-archive-date" type="date" name="archiveDate" value="${escapeHtml(visibleDate)}"></label><label>统计期号<input id="number-frequency-issue-no" name="issueNo" type="number" min="1" max="9999" value="${escapeHtml(visibleIssue ?? '')}" required></label><button type="submit">查看统计</button><a class="secondary button-link" href="/admin/article-organizer?tab=frequency">最近已完成期</a></form><div class="actions">${numberFrequencyAction('run', '立即统计', cacheState === 'not_run')}${numberFrequencyAction('rerun', '重新统计本期', cacheState === 'ready' || cacheState === 'completed_zero')}${exportControl}<span class="muted">${escapeHtml(statusLabel)}</span><span id="number-frequency-period-dirty" role="status" class="muted" hidden>已更改统计日期或期号，请先查看统计，再执行操作。</span></div></section>`;
+  const periodActionSync = `<script>(function(){const d=document.getElementById('number-frequency-archive-date');const i=document.getElementById('number-frequency-issue-no');const hint=document.getElementById('number-frequency-period-dirty');if(!d||!i)return;const forms=Array.from(document.querySelectorAll('form[data-number-frequency-action]'));const initialDate=d.value;const initialIssue=i.value;const changed=function(){return d.value!==initialDate||i.value!==initialIssue;};const guard=function(){const dirty=changed();forms.forEach(function(form){const button=form.querySelector('button');if(button)button.disabled=dirty;});if(hint)hint.hidden=!dirty;const exportLink=document.getElementById('number-frequency-export');if(exportLink){exportLink.hidden=dirty;exportLink.style.display=dirty?'none':'';}};d.addEventListener('input',guard);d.addEventListener('change',guard);i.addEventListener('input',guard);i.addEventListener('change',guard);forms.forEach(function(form){form.addEventListener('submit',function(event){if(changed()){event.preventDefault();guard();}});});guard();})();</script>`;
   const actionNotice = search.get('numberFrequencyV2') === 'unavailable'
     ? '<p class="notice" role="status">统计请求参数已校验，但统计结果未写入；请确认0048迁移已完成后重试。</p>'
     : search.get('numberFrequencyV2') === 'invalid' ? '<p class="notice" role="alert">号码统计请求参数无效，未执行统计。</p>'
