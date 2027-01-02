@@ -87,6 +87,16 @@ function normalizeVerificationLabel(value: string): string {
     .replace(/號碼/gu, '号码').replace(/組合/gu, '组合').replace(/待識別/gu, '待识别').replace(/殺/gu, '杀');
 }
 
+/** A selection count after “必中/稳中” and before a single attribute unit
+ * is not an N-in-M combination threshold. An observed author heading also
+ * includes a fixed promotional score before its delimited play title.
+ * Keep literal N中M, 复试/组合, scope and direction tokens intact. */
+function normalizeCombinationEvidence(value: string): string {
+  const normalized = normalizeVerificationLabel(value);
+  return normalized
+    .replace(/王中王10中7料(?=\s*[-—]\s*【)/gu, '王中王')
+    .replace(/(?:必|稳)中(?=\s*[一二三四五六七八九十两\d]+\s*(?:肖|波|头|頭|尾|行|码|碼)(?![中连連组組]))/gu, '选');
+}
 function normalizeVerificationDirection(value: string): '正选' | '排除' | '不中' | undefined {
   const normalized = normalizeVerificationLabel(value);
   if (normalized === '正选' || normalized === '选取' || normalized === '取') return '正选';
@@ -186,16 +196,22 @@ function unresolved(reasonCode: VerificationPlayReasonCode, reason: string, inpu
  * an empty result.
  */
 export function resolveVerificationPlayDetailed(input: VerificationPlayInput): VerificationPlayResolution {
-  const sourceLabel = normalizeVerificationLabel(input.sourceLabel ?? '');
+  const rawEvidence = [input.sourceLabel, input.subPlay, input.gameplay, input.title, input.pickText]
+    .map(value => normalizeVerificationLabel(value ?? '')).join(' / ');
+  // A real compound play anywhere in the evidence keeps the original
+  // combination markers; do not promote it to an ordinary one-hit check.
+  const normalizeEvidence = /复[试式]|複[試式]|连肖|連肖|组合/u.test(rawEvidence)
+    ? normalizeVerificationLabel : normalizeCombinationEvidence;
+  const sourceLabel = normalizeEvidence(input.sourceLabel ?? '');
   const canonical = normalizedGameplay(input);
   const direction = normalizeVerificationDirection(input.direction);
   const evidenceText = [sourceLabel, input.subPlay, input.gameplay, input.title, input.pickText]
-    .map(value => normalizeVerificationLabel(value ?? '')).filter(Boolean).join(' / ');
+    .map(value => normalizeEvidence(value ?? '')).filter(Boolean).join(' / ');
   // subPlay/gameplay are normalized classifier fields, not independent source
   // evidence. A derived “平码” label must not override an ordinary source
   // label that is otherwise covered by the default seventh-number policy.
   const scopeEvidenceText = [sourceLabel, input.title, input.pickText]
-    .map(value => normalizeVerificationLabel(value ?? '')).filter(Boolean).join(' / ');
+    .map(value => normalizeEvidence(value ?? '')).filter(Boolean).join(' / ');
   const sourceScopes = verificationScopes(sourceLabel);
   const evidenceScopes = verificationScopes(scopeEvidenceText);
 
