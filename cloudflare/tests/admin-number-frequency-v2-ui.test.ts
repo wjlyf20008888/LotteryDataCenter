@@ -59,6 +59,25 @@ describe('numberFrequencyV2 admin page', () => {
     expect((html.match(/class="number-frequency-v2-ball/g) ?? []).length).toBe(49);
   });
 
+  it('defaults to a populated scope and labels an explicitly selected empty scope without hiding other results', () => {
+    const data = base();
+    const scopeData = (count: number) => ({ archiveArticleCount: 285, participatingArticleCount: count, directArticleCount: count, excludedArticleCount: 0, skippedArticleCount: 0, entries: [] });
+    data.numberFrequencyV2 = {
+      status: 'ready', cacheState: 'ready', issueNo: 361, archiveDate: '2026-12-27', participatingArticleCount: 197,
+      scopes: { front_six: scopeData(0), seventh: scopeData(163), all_7: scopeData(34) },
+    };
+    const defaultHtml = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&archiveDate=2026-12-27&issueNo=361'));
+    expect(defaultHtml).toContain('name="frequencyScope" value="seventh"');
+    expect(defaultHtml).toContain('1个特码（163篇）');
+    expect(defaultHtml).toContain('6个正码（0篇）');
+    expect(defaultHtml).toContain('6个正码＋1个特码（34篇）');
+    expect(defaultHtml).toContain('当前板块参与统计 163 篇');
+    const explicitHtml = articleOrganizerContent(data, 'csrf', 'frequency', '', new URLSearchParams('tab=frequency&archiveDate=2026-12-27&issueNo=361&frequencyScope=front_six'));
+    expect(explicitHtml).toContain('name="frequencyScope" value="front_six"');
+    expect(explicitHtml).toContain('本期其他板块已生成统计');
+    expect(explicitHtml).toContain('当前板块参与统计 0 篇');
+    expect(explicitHtml).toContain('全部板块合计参与 197篇');
+  });
   it('shows an explicitly selected ungenerated period as pending and binds actions to its inputs', () => {
     const data = base();
     data.numberFrequencyV2 = {
