@@ -37,6 +37,7 @@ import { parseDrawNumbersJson } from './lottery-verification';
 import { parseManualDrawImport } from './lottery-draw-source';
 import { syncLotteryDraws } from './draw-sync';
 import { probeDrawFeeds } from './draw-feed-diagnostics';
+import { readNumberSnapshotHistory } from './number-frequency-snapshots';
 import { persistDrawResult } from './draw-persistence';
 import { resolveDrawCorroboration, reverifyAffectedDraws } from './draw-reverification';
 import { recheckStoredDrawPage, recheckStoredDraws } from './draw-recheck';
@@ -44,7 +45,7 @@ import { consumeDrawRecheckQueue } from './draw-recheck-queue';
 import { runDrawRecheckResumeBatch } from './draw-recheck-resume';
 import {
   adminModules, adminPage, adminScript, adminStylesheet, articleDetailContent, articleListContent, articleOverviewContent, calendarContent, collectionContent, collectionControlContent, dashboardContent, dashboardUnavailableContent, dispatchDetailContent, imageGalleryContent,
-  articleOrganizerContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent, type NumberFrequencyV2Data, type OrganizerDataWithNumberFrequencyV2, type SafeGitHubPreflight,
+  articleOrganizerContent, numberSnapshotHistoryContent, commentAdminContent, drawRecheckPanel, issuesContent, lifecycleContent, loginPage, moduleStatusContent, resourceMonitorContent, settingsContent, sourcesContent, type NumberFrequencyV2Data, type OrganizerDataWithNumberFrequencyV2, type SafeGitHubPreflight,
 } from './admin-view';
 
 const bodyLimit = 4096;
@@ -1444,6 +1445,24 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
         retention: await getCommentRetentionSettings(env),
         cleanup: cleanupId ? await getCommentCleanupRun(env, cleanupId) : undefined,
       });
+      break;
+    }
+    case '/admin/number-frequency-snapshots': {
+      try {
+        const history=await readNumberSnapshotHistory(env.DB,url.searchParams);
+        if(url.searchParams.get('download')==='xlsx'){
+          if(!history.selected||!url.searchParams.has('archiveDate')||!url.searchParams.has('issueNo'))return errorResponse('请选择真实存在的历史快照。',404);
+          const view=url.searchParams.get('view');
+          const scope=view==='front_six'||view==='all_7'?view:'seventh';
+          const workbook=buildNumberFrequencyXlsx(history.selected.payload.data,[],scope);
+          const filename='历史统计快照-'+history.selected.archiveDate+'-'+String(history.selected.issueNo).padStart(3,'0')+'.xlsx';
+          return new Response(workbook,{headers:{'content-type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','content-disposition':"attachment; filename=number-snapshot.xlsx; filename*=UTF-8''"+encodeURIComponent(filename),'cache-control':'private, no-store'}});
+        }
+        content=numberSnapshotHistoryContent(history,url.searchParams,date);
+      }catch(error){
+        console.error('number_snapshot_read_failed',error instanceof Error?error.name:'unknown');
+        return errorResponse('历史快照暂时无法读取，现有快照未被修改。',503);
+      }
       break;
     }
     case '/admin/article-organizer': {

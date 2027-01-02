@@ -1,5 +1,6 @@
 import { rankedNumberFrequency } from './number-frequency-excel';
 import { intersectionNumberRanking } from './number-frequency-intersection';
+import type { NumberFrequencySnapshotHistory } from './number-frequency-snapshots';
 import type { AdminSession } from './admin-auth';
 import type { GitHubDiagnosticCode, GitHubDiagnosticStage } from './github-app';
 import type { AdminArticleDetail, AdminArticleListResult, ArticleFilterOptions, ArticleListQuery, CollectionDateOption } from './article-admin';
@@ -107,6 +108,7 @@ export const adminModules = [
   { path: '/admin/calendar', title: '归档日历', group: '资料管理', description: '查看最近 14 个北京时间自然日的归档状态。' },
   { path: '/admin/articles', title: '图文资料', group: '资料管理', description: '统一管理文章、图库及当前来源下的采集分栏目。' },
   { path: '/admin/article-organizer', title: '文章整理', group: '资料管理', description: '按真实文章正文识别玩法、归集标题并核对十期资料。' },
+  { path: '/admin/number-frequency-snapshots', title: '历史快照', group: '资料管理', description: '独立保存与查看每期开奖前的号码次数及交集综合排序。' },
   { path: '/admin/issues', title: '开奖资料', group: '资料管理', description: '期号、开奖结果和核验记录入口。' },
   { path: '/admin/sources', title: '来源管理', group: '采集管理', description: '来源登记及采集许可审核入口。' },
   { path: '/admin/schedule', title: '采集调度', group: '采集管理', description: '统一控制自动调度、GitHub 分发和 Preview Collector 执行授权。' },
@@ -2122,6 +2124,30 @@ function legacyFrequencyFixtureCompatibility(data: OrganizerData, search: URLSea
 
 }
 
+export function numberSnapshotHistoryContent(history: NumberFrequencySnapshotHistory, search: URLSearchParams, today: string): string {
+  const selected=history.selected;
+  const labels: Record<string,string>={front_six:'6个正码',seventh:'1个特码',all_7:'6个正码＋1个特码',intersection:'交集综合排序'};
+  const requested=search.get('view')??'seventh';
+  const view=requested==='front_six'||requested==='all_7'||requested==='intersection'?requested:'seventh';
+  const formatIssue=(year:number,issue:number)=>`${year}-${String(issue).padStart(3,'0')}`;
+  const sourceLabel=(kind:string)=>kind==='cache'?'已有统计缓存':'当期归档独立计算';
+  const href=(date:string,issue:number,scope=view,download=false)=>'/admin/number-frequency-snapshots?'+escapeHtml(new URLSearchParams({archiveDate:date,issueNo:String(issue),view:scope,page:String(history.page),...(download?{download:'xlsx'}:{})}).toString());
+  const periods=history.items.map(row=>`<tr><td><a href="${href(row.archiveDate,row.issueNo)}">${escapeHtml(formatIssue(row.issueYear,row.issueNo))}</a></td><td>${escapeHtml(row.archiveDate)}</td><td>${escapeHtml(formatBeijingDateTime(row.capturedAt))}</td><td>${escapeHtml(sourceLabel(row.sourceKind))}</td><td>${row.archiveArticleCount}</td><td>${row.frontSixCount}</td><td>${row.seventhCount}</td><td>${row.allSevenCount}</td><td>${row.intersectionCount??'待生成'}</td><td><a href="${href(row.archiveDate,row.issueNo)}">查看</a></td></tr>`).join('');
+  const list=`<section class="panel"><h2>历史快照</h2><p class="muted">每天北京时间21:15开始保存，21:20/21:25补试，21:28截止。只保存开奖前当期的实际统计；没有有效资料不会伪造快照。快照独立于14天原始资料清理及后续重新统计，不能被自动覆盖。今日：${escapeHtml(today)}。</p><form method="get" action="/admin/number-frequency-snapshots" class="actions"><label>归档日期<input type="date" name="archiveDate" value="${escapeHtml(selected?.archiveDate??search.get('archiveDate')??'')}" required></label><label>期号<input type="number" min="1" max="9999" name="issueNo" value="${escapeHtml(selected?.issueNo??search.get('issueNo')??'')}" required></label><button type="submit">查看指定期号</button><a class="button-link secondary" href="/admin/number-frequency-snapshots">最近快照</a></form></section><section class="panel table-wrap"><h2>已保存快照</h2><table><thead><tr><th>期号</th><th>归档日期</th><th>保存时间（北京）</th><th>来源</th><th>归档篇数</th><th>正码参与</th><th>特码参与</th><th>七码参与</th><th>交集号码数</th><th>详情</th></tr></thead><tbody>${periods||'<tr><td colspan="10">尚无实际开奖前快照，不回填往期作为开奖前数据。</td></tr>'}</tbody></table><div class="actions">${history.page>1?`<a class="button-link secondary" href="/admin/number-frequency-snapshots?page=${history.page-1}">上一页</a>`:''}<span>第${history.page}页</span>${history.hasNext?`<a class="button-link secondary" href="/admin/number-frequency-snapshots?page=${history.page+1}">下一页</a>`:''}</div></section>`;
+  if (!selected) return list+(history.selectionMissing?'<p class="notice" role="status">指定日期和期号没有已保存的开奖前快照。</p>':'');
+  const panelLinks=Object.entries(labels).map(([scope,label])=>`<a class="${view===scope?'active':'secondary'} button-link" href="${href(selected.archiveDate,selected.issueNo,scope as typeof view)}"${view===scope?' aria-current="page"':''}>${escapeHtml(label)}</a>`).join('');
+  const panelTitle=`<h2>${escapeHtml(formatIssue(selected.issueYear,selected.issueNo))} · ${escapeHtml(labels[view])}</h2><p class="muted">快照保存：${escapeHtml(formatBeijingDateTime(selected.capturedAt))}；统计来源时间：${escapeHtml(formatBeijingDateTime(selected.sourceGeneratedAt))}；保存时规则年度：${escapeHtml(selected.payload.data.ruleYear??'待核验')}。只展示当时冻结的数据，不读取现有原文及次数缓存。</p><div class="actions">${panelLinks}<a class="button-link secondary" href="${href(selected.archiveDate,selected.issueNo,view,true)}">导出快照 Excel（三板块）</a></div>`;
+  if(view==='intersection'){
+    const values=selected.payload.intersection;
+    if(!values)return list+`<section class="panel">${panelTitle}<p class="notice">保存时两组有效资料未齐备，未生成交集。</p></section>`;
+    const rows=values.map((row,index)=>`<tr><td>${index+1}</td><td><strong>${String(row.number).padStart(2,'0')}</strong></td><td>${row.seventhPosition}</td><td>${row.allSevenPosition}</td><td>${row.distance}</td></tr>`).join('');
+    return list+`<section class="panel table-wrap">${panelTitle}<p>冻结交集：${values.length}个号码</p><label>复制排序号码<textarea readonly rows="8">${values.map(row=>String(row.number).padStart(2,'0')).join('\n')}</textarea></label><table><thead><tr><th>排列位置</th><th>号码</th><th>特码原位置</th><th>七码原位置</th><th>中心距离</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+  }
+  const scope=selected.payload.data.scopes[view];
+  const rows=scope.entries.map((row,index)=>`<tr><td>${index+1}</td><td>${row.rank??'—'}</td><td><strong>${String(row.number).padStart(2,'0')}</strong></td><td>${escapeHtml(row.zodiac??'待核验')}</td><td>${escapeHtml(row.wave??'待核验')}</td><td>${row.directPositiveCount}</td><td>${row.excludeConvertedCount}</td><td>${row.totalCount}</td></tr>`).join('');
+  return list+`<section class="panel table-wrap">${panelTitle}<p>本板块当时参与：${scope.participatingArticleCount}篇</p><table><thead><tr><th>排列位置</th><th>排名</th><th>号码</th><th>生肖</th><th>波色</th><th>直接正选次数</th><th>排除转换次数</th><th>总次数</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+}
+
 export function articleOrganizerContent(data: OrganizerDataWithNumberFrequencyV2, csrf: string, tab = 'overview', notice = '', search = new URLSearchParams(), fiveValues: HistoricalFiveElementsValue[] = [], impactGate?: OrganizerRuleImpactGate | null, catchUpTargetIssue?: number): string {
   if (!search.toString() && data.query) {
     search = new URLSearchParams(Object.entries(data.query).filter(([, value]) => value != null && value !== '')
@@ -2129,7 +2155,7 @@ export function articleOrganizerContent(data: OrganizerDataWithNumberFrequencyV2
   }
   const tabs = [
     ['overview', '玩法总览'], ['titles', '栏目与标题'], ['full-ten', '十期及以上资料'], ['frequency', '号码次数'], ['rules', '玩法规则管理'], ['settings', '整理设置'],
-  ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('');
+  ].map(([key, label]) => `<a href="/admin/article-organizer?tab=${key}"${tab === key ? ' aria-current="page"' : ''}>${label}</a>`).join('') + '<a href="/admin/number-frequency-snapshots">历史快照</a>';
   const lastRun = data.lastRun;
   const runChanges = lastRun?.changeSummary ? (() => { try { const value = JSON.parse(String(lastRun.changeSummary)) as Record<string, unknown>; return `；本次新增系列 ${Number(value.newSeries ?? 0)}，更新系列 ${Number(value.updatedSeries ?? 0)}，新增历史记录 ${Number(value.newHistoricalRecords ?? 0)}，新增当期记录 ${Number(value.newCurrentRecords ?? 0)}，淘汰记录 ${Number(value.evictedRecords ?? 0)}，无变化跳过 ${Number(value.skippedSeries ?? 0)}`; } catch { return ''; } })() : '';
   const runSummary = lastRun ? `最近整理：${organizerStatus(lastRun.status)}，${escapeHtml(lastRun.mode ?? '')}，文章 ${Number(lastRun.articleCount ?? 0)} 篇，系列 ${Number(lastRun.seriesCount ?? 0)} 个，读取 ${Number(lastRun.rowsRead ?? 0)} 行，写入 ${Number(lastRun.rowsWritten ?? 0)} 行，耗时 ${Number(lastRun.durationMs ?? 0)}ms${runChanges}，开始 ${adminDate(lastRun.startedAt == null ? null : String(lastRun.startedAt))}` : '尚未执行整理。';

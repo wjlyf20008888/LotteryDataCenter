@@ -11,6 +11,7 @@ const routeMocks = vi.hoisted(() => ({
   readCatchUp: vi.fn(),
   readVerification: vi.fn(),
   readNumberModel: vi.fn(),
+  readSnapshot: vi.fn(),
   archiveRows: vi.fn(),
   calculate: vi.fn(),
   createPersistence: vi.fn(),
@@ -44,6 +45,10 @@ vi.mock('../src/article-organizer-number-frequency', async original => ({
   createD1NumberFrequencyPersistence: routeMocks.createPersistence,
   persistNumberFrequencyResult: routeMocks.persistResult,
 }));
+vi.mock('../src/number-frequency-snapshots', async original => ({
+  ...await original<typeof import('../src/number-frequency-snapshots')>(),
+  readNumberSnapshotHistory: routeMocks.readSnapshot,
+}));
 vi.mock('../src/resource-monitor', async original => ({
   ...await original<typeof import('../src/resource-monitor')>(),
   createD1UsageTracker: routeMocks.createTracker,
@@ -74,6 +79,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   routeMocks.session = { adminId: 1, username: 'admin', expiresAt: 9999999999, tokenHash: 'a'.repeat(64) };
   routeMocks.readData.mockResolvedValue(baseData);
+  routeMocks.readSnapshot.mockResolvedValue({items:[],page:1,hasNext:false,selectionMissing:false});
   routeMocks.readYear.mockResolvedValue({ currentYear: 2026 });
   routeMocks.readCatalog.mockResolvedValue({ numberAttributes: [], provenance: {} });
   routeMocks.readCatchUp.mockResolvedValue(undefined);
@@ -152,6 +158,31 @@ describe('numberFrequencyV2 admin GET/POST contract', () => {
     expect(routeMocks.archiveRows).not.toHaveBeenCalled();
     routeMocks.session = null;
     expect((await handleAdminPage(pageRequest(url,'GET'),env,url)).status).toBe(302);
+  });
+
+
+  it('serves the isolated authenticated historical snapshots page and exports only a selected frozen snapshot', async () => {
+    const list = new URL('/admin/number-frequency-snapshots',origin);
+    const empty = await handleAdminPage(pageRequest(list,'GET'),env,list);
+    expect(empty.status).toBe(200);
+    expect(await empty.text()).toContain('尚无实际开奖前快照');
+    expect(routeMocks.readData).not.toHaveBeenCalled();
+    expect(routeMocks.readNumberModel).not.toHaveBeenCalled();
+    const date='2027-01-02',issue=2;
+    const rows=Array.from({length:49},(_,i)=>({number:i+1,rank:i+1,directPositiveCount:49-i,excludeConvertedCount:0,totalCount:49-i}));
+    const scopes=Object.fromEntries(['front_six','seventh','all_7'].map(scope=>[scope,{archiveArticleCount:17,participatingArticleCount:1,directArticleCount:1,excludedArticleCount:0,skippedArticleCount:0,entries:rows}]));
+    const selected={issueYear:2027,issueNo:issue,archiveDate:date,capturedAt:date+'T13:15:00Z',sourceGeneratedAt:date+'T03:00:00Z',sourceKind:'cache',archiveArticleCount:17,participatingArticleCount:3,frontSixCount:1,seventhCount:1,allSevenCount:1,intersectionCount:39,payload:{version:1,sourceKind:'cache',data:{status:'ready',cacheState:'ready',archiveDate:date,issueNo:issue,generatedAt:date+'T03:00:00Z',scopes},intersection:[]}};
+    const url=new URL('/admin/number-frequency-snapshots?archiveDate=2027-01-02&issueNo=2&download=xlsx',origin);
+    routeMocks.readSnapshot.mockResolvedValueOnce({items:[selected],selected,page:1,hasNext:false,selectionMissing:false});
+    const download=await handleAdminPage(pageRequest(url,'GET'),env,url);
+    expect(download.status).toBe(200);
+    expect(download.headers.get('content-disposition')).toContain('number-snapshot.xlsx');
+    expect(download.headers.get('cache-control')).toBe('private, no-store');
+    expect(new Uint8Array(await download.arrayBuffer()).slice(0,4)).toEqual(new Uint8Array([80,75,3,4]));
+    expect(routeMocks.calculate).not.toHaveBeenCalled();
+    expect(routeMocks.createPersistence).not.toHaveBeenCalled();
+    routeMocks.session=null;
+    expect((await handleAdminPage(pageRequest(list,'GET'),env,list)).status).toBe(302);
   });
 
   it('validates CSRF, date, issue, scope and idempotency before recording a request', async () => {
