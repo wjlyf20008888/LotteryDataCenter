@@ -64,7 +64,9 @@ class FakeDb {
     throw new Error(`unexpected query: ${sql}`);
   }
 
-  first<T>(_sql: string, _args: unknown[]) { return null as T | null; }
+  first<T>(sql: string, _args: unknown[]) {
+    return (sql.includes('FROM draw_rule_contexts') ? { ruleYear: 2026, ruleVersion: 'lotterymanager-2026-reference' } : null) as T | null;
+  }
 
   run(sql: string, args: unknown[]) {
     this.writes.push({ sql, args: [...args] });

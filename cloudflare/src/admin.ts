@@ -1010,6 +1010,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
           const result = await verifyTenPlusArchiveForIssue(tracker.db, {
             issueYear,
             issueNo,
+            archiveDate,
             issueKey: `${issueYear}-${String(issueNo).padStart(3, '0')}`,
           });
           status = result.available ? 'completed' : 'failed';

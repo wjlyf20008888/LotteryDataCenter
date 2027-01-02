@@ -1,7 +1,7 @@
 import { deriveArchiveDirection } from './organizer-archive-direction';
 import { extractTenPlusPredictionParts, predictionLineScore } from './organizer-prediction-parts';
 export { extractTenPlusPredictionParts } from './organizer-prediction-parts';
-import { classifyOrganizerPrediction, readOrganizerVerificationContext, type OrganizerRule } from './article-organizer';
+import { classifyOrganizerPrediction, readOrganizerVerificationContext, type OrganizerRule, type OrganizerRulePeriod } from './article-organizer';
 import { LOTTERY_ID, nowIso } from './domain';
 import { toDrawRecord, verifyPrediction } from './lottery-verification';
 import type { PredictionRecord } from './lottery-verification-model';
@@ -57,6 +57,7 @@ export interface TenPlusIssueIdentity {
   issueNo: number;
   issueYear?: number;
   issueKey?: string;
+  archiveDate?: string;
 }
 
 function issueYearFromKey(value: string | null | undefined): number | undefined {
@@ -78,7 +79,13 @@ function validateIssueIdentity(identity: TenPlusIssueIdentity): TenPlusIssueIden
   const keyIssue = identity.issueKey?.trim().match(/^20\d{2}(?:-|:)(\d{1,4})$/u)?.[1];
   if (keyYear != null && Number(keyIssue) !== identity.issueNo) throw new Error('ten_plus_issue_key_mismatch');
   if (keyYear != null && identity.issueYear != null && keyYear !== identity.issueYear) throw new Error('ten_plus_year_key_mismatch');
-  return { ...identity, issueKey: identity.issueKey?.trim() || (identity.issueYear == null ? undefined : `${identity.issueYear}-${identity.issueNo}`) };
+  const year = identity.issueYear ?? keyYear;
+  if (identity.archiveDate !== undefined) {
+    const date = /^\d{4}-\d{2}-\d{2}$/u.test(identity.archiveDate) ? new Date(`${identity.archiveDate}T00:00:00Z`) : null;
+    if (!date || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== identity.archiveDate
+      || year == null || Number(identity.archiveDate.slice(0, 4)) !== year) throw new Error('ten_plus_archive_date_invalid');
+  }
+  return { ...identity, issueYear: year, issueKey: identity.issueKey?.trim() || (year == null ? undefined : `${year}-${identity.issueNo}`) };
 }
 
 /**
@@ -117,11 +124,21 @@ function timingFor(collectedAt: string | null, archiveDate: string | null, drawD
 
 interface ArchivedCurrentRecord {
   issueNo?: unknown;
+  issueYear?: unknown;
   isCurrentPrediction?: unknown;
   text?: unknown;
   bodyText?: unknown;
 }
 
+function selectedArchivedCurrentRecord(row: ArchiveRow): ArchivedCurrentRecord | undefined {
+  const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
+  // A true flag from a different issue is not current-issue evidence. A
+  // different explicit annual identity is also ineligible for fallback.
+  const selected = records.filter(record => Number(record.issueNo) === row.currentIssueNo
+    && (record.issueYear == null || row.currentIssueYear == null || Number(record.issueYear) === row.currentIssueYear));
+  const marked = selected.filter(record => Boolean(record.isCurrentPrediction));
+  return marked.length === 1 ? marked[0] : marked.length === 0 && selected.length === 1 ? selected[0] : undefined;
+}
 function archiveRecordText(row: ArchiveRow): string {
   // Older archive rows sometimes copied the article title into
   // current_prediction_text. The original body is authoritative for this
@@ -129,8 +146,7 @@ function archiveRecordText(row: ArchiveRow): string {
   // available.
   const bodyCurrent = articleCurrentPrediction(row);
   if (bodyCurrent) return bodyCurrent;
-  const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
-  const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === row.currentIssueNo);
+  const current = selectedArchivedCurrentRecord(row);
   const archived = row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
   return isInternalArchiveText(archived) ? '' : archived;
 }
@@ -151,8 +167,7 @@ function joinVerificationEvidence(values: readonly string[]): string {
 
 function currentPredictionTextForPersistence(row: ArchiveRow, bodyCurrent: string): string {
   if (bodyCurrent.trim()) return extractPredictionSourceLine(bodyCurrent);
-  const records = parseJson<ArchivedCurrentRecord[]>(row.recordsJson, []);
-  const current = records.find((record) => Boolean(record.isCurrentPrediction) || Number(record.issueNo) === row.currentIssueNo);
+  const current = selectedArchivedCurrentRecord(row);
   const archived = row.currentPredictionText.trim() || safeString(current?.text ?? current?.bodyText).trim();
   return isInternalArchiveText(archived) ? '' : archived;
 }
@@ -227,7 +242,7 @@ export function extractTenPlusCurrentPrediction(bodyText: string, issueNo: numbe
   // Some archived rows contain only the already-selected current block rather
   // than issue headers. Do not mistake a multi-issue body without the target
   // block for the current prediction.
-  return extracted.records.length === 0 && !/^(?:20\d{2}\s*年\s*)?\d{1,4}\s*期\b/imu.test(bodyText)
+  return extracted.records.length === 0 && !bodyText.replace(/\r\n?/gu, '\n').split('\n').some(line => ISSUE_HEADER_FOR_SELECTION.test(line))
     ? bodyText.trim() : '';
 }
 
@@ -240,7 +255,7 @@ function articleCurrentPrediction(row: ArchiveRow, issueYear?: number): string {
 interface VerificationContext {
   rules: OrganizerRule[];
   attributes: NumberAttributeRow[];
-  activeYear: number;
+  recorded: boolean;
 }
 
 /**
@@ -254,9 +269,11 @@ export function resolveTenPlusVerificationPlay(issueNo: number, input: Verificat
   return resolveVerificationPlayDetailed(input);
 }
 
-async function readVerificationContext(db: Db): Promise<VerificationContext> {
-  const context = await readOrganizerVerificationContext({ DB: db as D1Database });
-  return { rules: context.rules, attributes: context.numberAttributes, activeYear: context.activeYear };
+async function readVerificationContext(db: Db, period: OrganizerRulePeriod): Promise<VerificationContext> {
+  const context = await readOrganizerVerificationContext({ DB: db as D1Database }, period, { requireRecordedPeriod: true });
+  const recorded = context.rulePeriod?.source === 'recorded' && context.activeYear === context.rulePeriod.ruleYear;
+  // The recorded rule year is not necessarily the draw's calendar year.
+  return { rules: recorded ? context.rules : [], attributes: recorded ? context.numberAttributes : [], recorded };
 }
 
 /**
@@ -271,9 +288,10 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
   const summary: TenPlusVerificationSummary = { issueNo: targetIssueNo, issueYear: targetYear, available: true, scanned: 0, checked: 0, hits: 0, misses: 0, provisional: 0, pending: 0, unchanged: 0, updated: 0 };
   try {
     const archiveYear = `CASE WHEN substr(ar.current_issue_key,1,4) GLOB '[12][0-9][0-9][0-9]' AND substr(ar.current_issue_key,5,1) IN ('-', ':') THEN CAST(substr(ar.current_issue_key,1,4) AS INTEGER)
-      ELSE CAST(substr(COALESCE(a.collected_at,ar.archive_date,''),1,4) AS INTEGER) END`;
+      ELSE CAST(substr(COALESCE(NULLIF(ar.archive_date,''),date(a.collected_at,'+8 hours'),''),1,4) AS INTEGER) END`;
     const drawJoin = targetYear == null ? `AND d.issue_year=${archiveYear}` : 'AND d.issue_year=?';
-    const archiveWhere = targetYear == null ? 'WHERE ar.current_issue_no=?' : `WHERE ar.current_issue_no=? AND ${archiveYear}=?`;
+    const archiveWhere = (targetYear == null ? 'WHERE ar.current_issue_no=?' : `WHERE ar.current_issue_no=? AND ${archiveYear}=?`)
+      + (identity.archiveDate ? ' AND ar.archive_date=?' : '');
     const query = `SELECT ar.id,ar.article_id AS articleId,ar.current_issue_no AS currentIssueNo,ar.current_issue_key AS currentIssueKey,${archiveYear} AS currentIssueYear,ar.title,ar.source_name AS sourceName,
       ar.gameplay,ar.sub_play AS subPlay,ar.direction,ar.current_prediction_text AS currentPredictionText,
       ar.records_json AS recordsJson,ar.archive_date AS archiveDate,ar.verification_status AS oldStatus,
@@ -286,9 +304,9 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
         AND d.issue_no=ar.current_issue_no
         ${drawJoin}
       ${archiveWhere} ORDER BY ar.id`;
-    const archiveResult = targetYear == null
-      ? await db.prepare(query).bind(LOTTERY_ID, targetIssueNo).all<Row>()
-      : await db.prepare(query).bind(LOTTERY_ID, targetYear, targetIssueNo, targetYear).all<Row>();
+    const binds: Array<string | number> = targetYear == null ? [LOTTERY_ID, targetIssueNo] : [LOTTERY_ID, targetYear, targetIssueNo, targetYear];
+    if (identity.archiveDate) binds.push(identity.archiveDate);
+    const archiveResult = await db.prepare(query).bind(...binds).all<Row>();
     const rows: ArchiveRow[] = (archiveResult.results ?? []).map((row) => ({
       id: Number(row.id), articleId: row.articleId == null ? null : Number(row.articleId), currentIssueNo: Number(row.currentIssueNo ?? targetIssueNo),
       currentIssueKey: row.currentIssueKey == null ? null : String(row.currentIssueKey),
@@ -304,7 +322,20 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
     summary.scanned = rows.length;
     if (!rows.length) return summary;
 
-    const context = await readVerificationContext(db);
+    // Reuse one immutable rule binding per draw period, never one per article.
+    const contexts = new Map<string, VerificationContext>();
+    const contextFor = async (row: ArchiveRow): Promise<VerificationContext | undefined> => {
+      if (!row.drawYear || !row.drawDate || !row.drawNumbers || row.currentIssueNo !== targetIssueNo
+        || (targetYear != null && row.drawYear !== targetYear)
+        || (row.currentIssueYear != null && row.currentIssueYear !== row.drawYear)) return undefined;
+      const key = `${row.drawYear}:${row.currentIssueNo}:${row.drawDate}`;
+      let context = contexts.get(key);
+      if (!context) {
+        context = await readVerificationContext(db, { issueYear: row.drawYear, issueNo: row.currentIssueNo, effectiveDate: row.drawDate });
+        contexts.set(key, context);
+      }
+      return context;
+    };
     const writes: D1PreparedStatement[] = [];
     const now = nowIso();
     for (const row of rows) {
@@ -325,14 +356,16 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
         .find(usableVerificationEvidence) ?? '';
       let ruleSourceLabel = joinVerificationEvidence([classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]);
       let classificationReason = '';
-      const attributes = row.drawYear === context.activeYear || row.drawYear == null ? context.attributes : [];
-      const reviewed = deriveArchiveDirection({ ...row, currentPredictionText: row.currentPredictionText || bodyCurrent }, context.rules, attributes);
+      const context = await contextFor(row);
+      const attributes = context?.attributes ?? [];
+      const rules = context?.rules ?? [];
+      const reviewed = deriveArchiveDirection({ ...row, currentPredictionText: row.currentPredictionText || bodyCurrent }, rules, attributes);
       if (reviewed?.reviewedTemplate) {
         classificationLabel = reviewed.label;
         ruleSourceLabel = reviewed.label;
         pickText = reviewed.pickText;
       }
-      let classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
+      let classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, rules, attributes);
       let predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
       if (!predictionNumbers.length && !reviewed?.reviewedTemplate) {
         const bodyPrediction = articleCurrentPrediction(row, targetYear);
@@ -344,7 +377,7 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
           classificationLabel = [bodyLabel, row.sourceLabel, row.subPlay, row.gameplay]
             .find(usableVerificationEvidence) ?? '';
           ruleSourceLabel = joinVerificationEvidence([classificationLabel, row.title, row.sourceLabel, row.subPlay, row.gameplay]);
-          classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, context.rules, attributes);
+          classification = classifyOrganizerPrediction(pickText, classificationLabel, row.title, rules, attributes);
           predictionNumbers = classification.numbers.map(Number).filter((value) => Number.isInteger(value) && value >= 1 && value <= 49);
         }
       }
@@ -361,6 +394,9 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
       const drawYear = row.drawYear;
       if (!drawYear || !row.drawDate || !row.drawNumbers) {
         status = 'pending_verification'; reason = '没有对应的完整开奖记录，待核验';
+      } else if (!context?.recorded) {
+        status = 'pending_verification'; reason = '当期开奖记录尚未绑定可核验的规则年度与版本，待核验';
+        gameplay = row.gameplay; subPlay = row.subPlay; direction = row.direction;
       } else if (reviewed?.directionOnly) {
         status = 'pending_verification'; reason = '方向已确认；组合玩法转换待核验';
       } else if (!rule) {
@@ -376,7 +412,13 @@ export async function verifyTenPlusArchiveForIssue(db: Db, issueOrYear: number |
         reason = result.verificationReason;
       }
       const encoded = encodeTenPlusVerificationStatus({ status, timing, reason, sourceVerified: row.sourceVerified });
-      const currentPredictionText = reviewed?.reviewedTemplate && row.currentPredictionText ? row.currentPredictionText : currentPredictionTextForPersistence(row, bodyCurrent);
+      // Do not collapse an already captured complete current block (including
+      // multi-line evidence), or rewrite evidence when the bound rule is
+      // unavailable. Older incorrect derived projections keep their existing
+      // repair path; the source article and historical records_json never change.
+      const currentPredictionText = !context?.recorded || (row.currentPredictionText && (
+        reviewed?.reviewedTemplate || row.currentPredictionText.trim() === bodyCurrent.trim()))
+        ? row.currentPredictionText : currentPredictionTextForPersistence(row, bodyCurrent);
       const bucket = parseTenPlusVerificationStatus(encoded);
       // Each persisted row contributes to one bucket only. Provisional is an
       // evidence-quality annotation on the same objective comparison.
