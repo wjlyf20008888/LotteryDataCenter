@@ -22,6 +22,22 @@ function intParam(value: string | null, fallback: number, max: number): number {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? Math.min(parsed, max) : fallback;
 }
 
+type BeijingDay = { date: string; start: string; end: string };
+
+/** Compare stored UTC ISO timestamps against a Beijing calendar day's bounds.
+ * Bare second prefixes cover both ...:00Z and ...:00.000Z forms.
+ */
+function parseBeijingDay(url: URL): BeijingDay | null | undefined {
+  if (!url.searchParams.has('beijingDate')) return undefined;
+  const values=url.searchParams.getAll('beijingDate');
+  const date=values[0];
+  if (values.length!==1 || !/^\d{4}-\d{2}-\d{2}$/.test(date) || date.startsWith('0000')) return null;
+  const midnight=Date.parse(date+'T00:00:00Z');
+  if (!Number.isFinite(midnight) || new Date(midnight).toISOString().slice(0,10)!==date) return null;
+  const start=midnight-8*3_600_000;
+  return {date,start:new Date(start).toISOString().slice(0,19),end:new Date(start+86_400_000).toISOString().slice(0,19)};
+}
+
 function idParam(value: string | null): number | undefined {
   const parsed = Number(value ?? '');
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
@@ -120,7 +136,7 @@ async function attachImages(env: ClientEnv, rows: ArticleRow[]) {
 
 const activeArticleImage = 'EXISTS (SELECT 1 FROM article_images ai JOIN images i ON i.id=ai.image_id AND i.is_deleted=0 WHERE ai.article_id=a.id)';
 
-async function listArticles(env: ClientEnv, url: URL): Promise<Response> {
+async function listArticles(env: ClientEnv, url: URL, day?: BeijingDay): Promise<Response> {
   const limit = Math.max(1, intParam(url.searchParams.get('limit'), 50, maxPageSize));
   const afterId = intParam(url.searchParams.get('afterId'), 0, Number.MAX_SAFE_INTEGER);
   const sourceId = idParam(url.searchParams.get('sourceId'));
@@ -136,7 +152,8 @@ async function listArticles(env: ClientEnv, url: URL): Promise<Response> {
   const params: unknown[] = [afterId, LOTTERY_ID];
   if (sourceId !== undefined) { conditions.push('a.source_id=?'); params.push(sourceId); }
   if (columnId !== undefined) { conditions.push('a.source_column_id=?'); params.push(columnId); }
-  if (date) { conditions.push('substr(a.collected_at,1,10)=?'); params.push(date); }
+  if (day) { conditions.push('a.collected_at>=? AND a.collected_at<?'); params.push(day.start,day.end); }
+  else if (date) { conditions.push('substr(a.collected_at,1,10)=?'); params.push(date); }
   if (imagesOnly) conditions.push(activeArticleImage);
   if (q) {
     conditions.push(imagesOnly ? "a.title LIKE '%'||?||'%'" : "(a.title LIKE '%'||?||'%' OR a.body_text LIKE '%'||?||'%')");
@@ -149,20 +166,23 @@ async function listArticles(env: ClientEnv, url: URL): Promise<Response> {
       a.title,${imagesOnly ? "'' AS bodyHtml,'' AS bodyText" : 'a.body_html AS bodyHtml,a.body_text AS bodyText'},a.source_article_id AS sourceArticleId,
       a.source_url AS sourceUrl,a.issue_no AS issueNo,a.archive_date AS archiveDate,
       a.published_at AS publishedAt,a.collected_at AS collectedAt,a.updated_at AS updatedAt,a.content_hash AS contentHash
-    FROM articles a JOIN sources s ON s.id=a.source_id
+    FROM articles a ${day ? 'INDEXED BY idx_articles_collected_at' : ''} JOIN sources s ON s.id=a.source_id
       LEFT JOIN source_columns c ON c.id=a.source_column_id
     WHERE ${conditions.join(' AND ')}
     ORDER BY a.id ASC LIMIT ?
-  `).bind(...params, limit).all<ArticleRow>();
-  const attached = await attachImages(env, rows.results ?? []);
+  `).bind(...params, day ? limit+1 : limit).all<ArticleRow>();
+  const matches=rows.results??[];
+  const page=day ? matches.slice(0,limit) : matches;
+  const attached = await attachImages(env, page);
   // An image can expire between the metadata and link reads. Keep the original
   // cursor/hasMore in that case, but do not return an image-less card.
   const items = imagesOnly ? attached.filter(item=>item.images.length>0) : attached;
-  const lastId = rows.results?.at(-1)?.id ?? afterId;
-  return privateJson({ items, nextAfterId: lastId, hasMore: attached.length === limit });
+  const lastId = page.at(-1)?.id ?? afterId;
+  return privateJson({ items, nextAfterId: lastId, hasMore: day ? matches.length>limit : attached.length===limit,
+    ...(day?{beijingDate:day.date}:{}) });
 }
 
-async function getArticle(env: ClientEnv, id: number, imagesOnly = false): Promise<Response> {
+async function getArticle(env: ClientEnv, id: number, imagesOnly = false, day?: BeijingDay): Promise<Response> {
   const row = await env.DB.prepare(`
     SELECT a.id,a.source_id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
       a.source_column_id AS columnId,c.column_key AS columnKey,c.name AS columnName,
@@ -173,7 +193,8 @@ async function getArticle(env: ClientEnv, id: number, imagesOnly = false): Promi
       LEFT JOIN source_columns c ON c.id=a.source_column_id
     WHERE a.id=? AND a.is_deleted=0 AND (a.lottery_id=? OR a.lottery_id IS NULL)
     ${imagesOnly ? 'AND '+activeArticleImage : ''}
-  `).bind(id, LOTTERY_ID).first<ArticleRow>();
+    ${day ? 'AND a.collected_at>=? AND a.collected_at<?' : ''}
+  `).bind(id, LOTTERY_ID, ...(day?[day.start,day.end]:[])).first<ArticleRow>();
   if (!row) return privateJson({ error: 'article not found' }, 404);
   const attached=(await attachImages(env,[row]))[0];
   if (imagesOnly&&!attached.images.length) return privateJson({error:'article not found'},404);
@@ -216,13 +237,14 @@ async function changes(env: ClientEnv, url: URL): Promise<Response> {
   return privateJson({ cursor, nextCursor, items, hasMore: items.length === limit });
 }
 
-async function comments(env: ClientEnv, url: URL): Promise<Response> {
+async function comments(env: ClientEnv, url: URL, day?: BeijingDay): Promise<Response> {
   const afterId = intParam(url.searchParams.get('afterId'), 0, Number.MAX_SAFE_INTEGER);
   const limit = Math.max(1, intParam(url.searchParams.get('limit'), 100, maxPageSize));
   const sourceId = idParam(url.searchParams.get('sourceId'));
   const columnId = idParam(url.searchParams.get('columnId'));
   const conditions = ['cc.id>?'];
   const params: unknown[] = [afterId];
+  if (day) { conditions.push('cc.posted_at>=? AND cc.posted_at<?'); params.push(day.start,day.end); }
   if (sourceId !== undefined) { conditions.push('cc.source_id=?'); params.push(sourceId); }
   if (columnId !== undefined) { conditions.push('cc.column_id=?'); params.push(columnId); }
   const result = await env.DB.prepare(`
@@ -230,9 +252,10 @@ async function comments(env: ClientEnv, url: URL): Promise<Response> {
       cc.author,cc.posted_at AS postedAt,cc.body_text AS bodyText,cc.body_html AS bodyHtml,cc.issue_no AS issueNo,
       cc.category,cc.filter_state AS filterState,cc.filter_reason AS filterReason,cc.like_count AS likeCount,
       cc.reply_to_id AS replyToId,cc.source_url AS sourceUrl,cc.content_hash AS contentHash,cc.updated_at AS updatedAt
-    FROM collection_comments cc WHERE ${conditions.join(' AND ')} ORDER BY cc.id ASC LIMIT ?
-  `).bind(...params, limit).all();
-  const commentRows = (result.results ?? []) as Array<Record<string, unknown>>;
+    FROM collection_comments cc ${day ? 'INDEXED BY idx_comments_posted_id' : ''} WHERE ${conditions.join(' AND ')} ORDER BY cc.id ASC LIMIT ?
+  `).bind(...params, day ? limit+1 : limit).all();
+  const matches=(result.results??[]) as Array<Record<string, unknown>>;
+  const commentRows=day ? matches.slice(0,limit) : matches;
   const commentIds = commentRows.map((row) => Number(row.id));
   const imageMap = new Map<number, unknown[]>();
   if (commentIds.length) {
@@ -248,7 +271,8 @@ async function comments(env: ClientEnv, url: URL): Promise<Response> {
   }
   const items = commentRows.map((row) => ({ ...row, images: imageMap.get(Number(row.id)) ?? [] }));
   const lastId = commentRows.at(-1)?.id ? Number(commentRows.at(-1)!.id) : afterId;
-  return privateJson({ items, nextAfterId: lastId, hasMore: items.length === limit });
+  return privateJson({ items, nextAfterId: lastId, hasMore: day ? matches.length>limit : items.length===limit,
+    ...(day?{beijingDate:day.date}:{}) });
 }
 
 async function image(env: ClientEnv, id: number): Promise<Response> {
@@ -264,6 +288,10 @@ export async function handleClientApi(request: Request, env: ClientEnv, path: st
   if (!env.CLIENT_READ_TOKEN) return privateJson({ error: 'CLIENT_READ_TOKEN is not configured' }, 503);
   if (!authorized(request, env)) return privateJson({ error: 'client authorization required' }, 401);
   const url = new URL(request.url);
+  const articleMatch = path.match(/^\/api\/client\/v1\/articles\/(\d+)$/);
+  const dayScoped=path==='/api/client/v1/articles' || !!articleMatch || path==='/api/client/v1/comments';
+  const day=dayScoped ? parseBeijingDay(url) : undefined;
+  if (day===null) return privateJson({error:'invalid beijingDate; expected YYYY-MM-DD'},400);
   const startedAt = new Date().toISOString();
   const tracker = createD1UsageTracker(env.DB);
   const trackedEnv = { ...env, DB: tracker.db };
@@ -283,11 +311,10 @@ export async function handleClientApi(request: Request, env: ClientEnv, path: st
       return privateJson(state ?? { activeCollectionIssue: null, latestDrawnIssue: null, issueEpoch: null, status: 'unknown' });
     }
     if (path === '/api/client/v1/number-frequency') return await readClientNumberFrequency(trackedEnv, url, privateJson);
-    if (path === '/api/client/v1/articles') return listArticles(trackedEnv, url);
-    const articleMatch = path.match(/^\/api\/client\/v1\/articles\/(\d+)$/);
-    if (articleMatch) return getArticle(trackedEnv, Number(articleMatch[1]), url.searchParams.get('imagesOnly') === '1');
+    if (path === '/api/client/v1/articles') return listArticles(trackedEnv, url, day);
+    if (articleMatch) return getArticle(trackedEnv, Number(articleMatch[1]), url.searchParams.get('imagesOnly') === '1', day);
     if (path === '/api/client/v1/sync/changes') return changes(trackedEnv, url);
-    if (path === '/api/client/v1/comments') return comments(trackedEnv, url);
+    if (path === '/api/client/v1/comments') return comments(trackedEnv, url, day);
     const imageMatch = path.match(/^\/api\/client\/v1\/images\/(\d+)$/);
     if (imageMatch) return image(trackedEnv, Number(imageMatch[1]));
     return privateJson({ error: 'client API route not found' }, 404);
