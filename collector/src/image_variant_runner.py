@@ -21,6 +21,7 @@ from urllib.request import Request, build_opener, HTTPRedirectHandler
 from PIL import Image, ImageSequence, features, __version__ as pillow_version
 
 PREVIEW = "https://lottery-data-center-preview.liming12345688.workers.dev"
+USER_AGENT = "LotteryDataCenter-Preview"
 ENCODER = "pillow-12.3.0-webp90-m4"
 MAX_BYTES = 10 * 1024 * 1024
 MAX_PIXELS = 48_000_000
@@ -31,9 +32,19 @@ HEX = re.compile(r"^[0-9a-f]{64}$")
 
 
 class Failure(Exception):
-    def __init__(self, code: str):
+    def __init__(self, code: str, http_status: int | None = None, stage: str | None = None):
         self.code = code
+        self.http_status = http_status if isinstance(http_status, int) and 100 <= http_status <= 599 else None
+        self.stage = stage if stage in {"source", "upload", "pending", "cleanup", "retry"} else None
         super().__init__(code)
+
+    def detail(self):
+        result = {"reason": self.code}
+        if self.http_status is not None:
+            result["httpStatus"] = self.http_status
+        if self.stage:
+            result["stage"] = self.stage
+        return result
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -121,7 +132,7 @@ class Api:
     def fetch(self, path: str, method="GET", headers=None, data=None, cap=1024 * 1024, params=None):
         args = {"beijingDate": self.date, **(params or {})}
         req = Request(self.base + path + "?" + urlencode(args), data=data, method=method,
-                      headers={"Authorization": "Bearer " + self.token, **(headers or {})})
+                      headers={**(headers or {}), "Authorization": "Bearer " + self.token, "User-Agent": USER_AGENT})
         with self.opener.open(req, timeout=30) as res:
             raw = res.read(cap + 1)
             if len(raw) > cap:
@@ -145,8 +156,8 @@ class Api:
             data, headers = self.fetch(f"/api/collector/image-variants/{image_id}/source", cap=MAX_BYTES)
         except HTTPError as exc:
             if exc.code in (404, 409):
-                raise Failure("source_missing") from None
-            raise Failure("network") from None
+                raise Failure("source_missing", exc.code, "source") from None
+            raise Failure("network", exc.code, "source") from None
         digest = headers.get("x-original-sha256", "")
         if not HEX.fullmatch(digest) or not data or sha256(data).hexdigest() != digest:
             raise Failure("source_hash")
@@ -163,8 +174,8 @@ class Api:
         try:
             data, _ = self.fetch(f"/api/collector/image-variants/{image_id}/webp90", method="PUT",
                                  headers=headers, data=copy.data)
-        except HTTPError:
-            raise Failure("upload") from None
+        except HTTPError as exc:
+            raise Failure("upload", exc.code, "upload") from None
         value = json.loads(data)
         if (value.get("variantStatus") != "ready" or value.get("sha256") != copy.sha
                 or value.get("byteSize") != len(copy.data) or value.get("width") != copy.width
@@ -175,8 +186,10 @@ class Api:
         try:
             self.fetch(f"/api/collector/image-variants/{image_id}/retry", method="POST",
                        headers={"x-variant-error": code}, data=b"")
+        except HTTPError as exc:
+            # Only numeric status; do not print URL, token, or response body.
+            print(f"Retry note not recorded for image {image_id}: HTTP {exc.code}", file=sys.stderr)
         except Exception:
-            # Do not print URL, token, or response body.
             print(f"Retry note not recorded for image {image_id}", file=sys.stderr)
 
 
@@ -189,6 +202,8 @@ def run(api: Api, max_images: int, max_seconds: int, image_ids: list[int] | None
         try:
             cleanup=api.retry_cleanup()
             print('Derivative cleanup retry: '+json.dumps(cleanup,separators=(',',':')))
+        except HTTPError as exc:
+            print(f'Derivative cleanup retry deferred: HTTP {exc.code}',file=sys.stderr)
         except Exception:
             print('Derivative cleanup retry deferred.',file=sys.stderr)
     queue = [(i, None, None) for i in image_ids] if image_ids else []
@@ -205,7 +220,7 @@ def run(api: Api, max_images: int, max_seconds: int, image_ids: list[int] | None
                 if automatic and exc.code in (404, 405) and not totals["attempted"]:
                     print("Compression API not deployed; optional step skipped.")
                     return totals
-                raise Failure("network") from None
+                raise Failure("network", exc.code, "pending") from None
             more = result.get("hasMore") is True
             next_cursor = result.get("nextAfterId", cursor)
             if not isinstance(next_cursor, int) or next_cursor < cursor or (more and next_cursor == cursor):
@@ -232,7 +247,7 @@ def run(api: Api, max_images: int, max_seconds: int, image_ids: list[int] | None
             totals["variantBytes"] += len(copy.data)
         except Failure as exc:
             totals["failed"] += 1
-            failures.append({"imageId": image_id, "reason": exc.code})
+            failures.append({"imageId": image_id, **exc.detail()})
             api.failure(image_id, exc.code)
         except (URLError, TimeoutError, OSError, ValueError):
             totals["failed"] += 1
@@ -271,8 +286,8 @@ def main():
             return 1
         return 0
     except Exception as exc:
-        code = exc.code if isinstance(exc, Failure) else type(exc).__name__
-        print("Compression runner stopped: " + code, file=sys.stderr)
+        detail = exc.detail() if isinstance(exc, Failure) else {"reason": type(exc).__name__}
+        print("Compression runner stopped: " + json.dumps(detail, separators=(",", ":")), file=sys.stderr)
         return 1
 
 
