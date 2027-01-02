@@ -1,6 +1,7 @@
 import { LOTTERY_ID, errorResponse, jsonResponse, type Env } from './domain';
 import { createD1UsageTracker, recordResourceUsage } from './resource-monitor';
 import { readClientNumberFrequency } from './client-number-frequency';
+import { IMAGE_VARIANT, clientVariantMetadata, serveClientVariant, variantColumns, variantJoin } from './image-variants';
 
 type ClientEnv = Pick<Env, 'DB' | 'IMAGES_BUCKET' | 'CLIENT_READ_TOKEN'>;
 
@@ -103,16 +104,24 @@ interface ImageRow {
   byteSize: number;
   objectKey: string;
   sortOrder: number;
+  variantSha256?: string | null;
+  variantKey?: string | null;
+  variantBytes?: number | null;
+  variantWidth?: number | null;
+  variantHeight?: number | null;
+  variantFrames?: number | null;
+  variantEncoder?: string | null;
 }
 
-async function attachImages(env: ClientEnv, rows: ArticleRow[]) {
+async function attachImages(env: ClientEnv, rows: ArticleRow[], compressed=false) {
   if (!rows.length) return [];
   const map = new Map<number, ImageRow[]>();
   const placeholders = rows.map(() => '?').join(',');
   const images = await env.DB.prepare(`
     SELECT ai.article_id AS articleId,i.id AS imageId,i.sha256,i.content_type AS contentType,
-      i.byte_size AS byteSize,i.object_key AS objectKey,ai.sort_order AS sortOrder
+      i.byte_size AS byteSize,i.object_key AS objectKey,ai.sort_order AS sortOrder${compressed?', '+variantColumns:''}
     FROM article_images ai JOIN images i ON i.id=ai.image_id
+    ${compressed?variantJoin:''}
     WHERE ai.article_id IN (${placeholders}) AND i.is_deleted=0
     ORDER BY ai.article_id,ai.sort_order,i.id
   `).bind(...rows.map((row) => row.id)).all<ImageRow>();
@@ -123,7 +132,9 @@ async function attachImages(env: ClientEnv, rows: ArticleRow[]) {
   }
   return rows.map((row) => ({
     ...row,
-    images: (map.get(row.id) ?? []).map((image) => ({
+    images: (map.get(row.id) ?? []).map((image) => compressed
+      ? {...clientVariantMetadata({...image,id:image.imageId}),sortOrder:Number(image.sortOrder)}
+      : ({
       id: image.imageId,
       sha256: image.sha256,
       contentType: image.contentType,
@@ -136,7 +147,7 @@ async function attachImages(env: ClientEnv, rows: ArticleRow[]) {
 
 const activeArticleImage = 'EXISTS (SELECT 1 FROM article_images ai JOIN images i ON i.id=ai.image_id AND i.is_deleted=0 WHERE ai.article_id=a.id)';
 
-async function listArticles(env: ClientEnv, url: URL, day?: BeijingDay): Promise<Response> {
+async function listArticles(env: ClientEnv, url: URL, day?: BeijingDay, compressed=false): Promise<Response> {
   const limit = Math.max(1, intParam(url.searchParams.get('limit'), 50, maxPageSize));
   const afterId = intParam(url.searchParams.get('afterId'), 0, Number.MAX_SAFE_INTEGER);
   const sourceId = idParam(url.searchParams.get('sourceId'));
@@ -173,7 +184,7 @@ async function listArticles(env: ClientEnv, url: URL, day?: BeijingDay): Promise
   `).bind(...params, day ? limit+1 : limit).all<ArticleRow>();
   const matches=rows.results??[];
   const page=day ? matches.slice(0,limit) : matches;
-  const attached = await attachImages(env, page);
+  const attached = await attachImages(env, page, compressed);
   // An image can expire between the metadata and link reads. Keep the original
   // cursor/hasMore in that case, but do not return an image-less card.
   const items = imagesOnly ? attached.filter(item=>item.images.length>0) : attached;
@@ -182,7 +193,7 @@ async function listArticles(env: ClientEnv, url: URL, day?: BeijingDay): Promise
     ...(day?{beijingDate:day.date}:{}) });
 }
 
-async function getArticle(env: ClientEnv, id: number, imagesOnly = false, day?: BeijingDay): Promise<Response> {
+async function getArticle(env: ClientEnv, id: number, imagesOnly = false, day?: BeijingDay, compressed=false): Promise<Response> {
   const row = await env.DB.prepare(`
     SELECT a.id,a.source_id AS sourceId,s.source_key AS sourceKey,s.name AS sourceName,
       a.source_column_id AS columnId,c.column_key AS columnKey,c.name AS columnName,
@@ -196,7 +207,7 @@ async function getArticle(env: ClientEnv, id: number, imagesOnly = false, day?: 
     ${day ? 'AND a.collected_at>=? AND a.collected_at<?' : ''}
   `).bind(id, LOTTERY_ID, ...(day?[day.start,day.end]:[])).first<ArticleRow>();
   if (!row) return privateJson({ error: 'article not found' }, 404);
-  const attached=(await attachImages(env,[row]))[0];
+  const attached=(await attachImages(env,[row],compressed))[0];
   if (imagesOnly&&!attached.images.length) return privateJson({error:'article not found'},404);
   return privateJson(attached);
 }
@@ -237,7 +248,7 @@ async function changes(env: ClientEnv, url: URL): Promise<Response> {
   return privateJson({ cursor, nextCursor, items, hasMore: items.length === limit });
 }
 
-async function comments(env: ClientEnv, url: URL, day?: BeijingDay): Promise<Response> {
+async function comments(env: ClientEnv, url: URL, day?: BeijingDay, compressed=false): Promise<Response> {
   const afterId = intParam(url.searchParams.get('afterId'), 0, Number.MAX_SAFE_INTEGER);
   const limit = Math.max(1, intParam(url.searchParams.get('limit'), 100, maxPageSize));
   const sourceId = idParam(url.searchParams.get('sourceId'));
@@ -260,12 +271,16 @@ async function comments(env: ClientEnv, url: URL, day?: BeijingDay): Promise<Res
   const imageMap = new Map<number, unknown[]>();
   if (commentIds.length) {
     const links = await env.DB.prepare(`SELECT ci.comment_id AS commentId,i.id,i.sha256,i.content_type AS contentType,
-      i.byte_size AS byteSize,ci.sort_order AS sortOrder FROM comment_images ci JOIN images i ON i.id=ci.image_id
+      i.byte_size AS byteSize,ci.sort_order AS sortOrder${compressed?', '+variantColumns:''}
+      FROM comment_images ci JOIN images i ON i.id=ci.image_id
+      ${compressed?variantJoin:''}
       WHERE ci.comment_id IN (${commentIds.map(() => '?').join(',')}) AND i.is_deleted=0 ORDER BY ci.comment_id,ci.sort_order`).bind(...commentIds).all();
     for (const link of links.results ?? []) {
       const row = link as Record<string, unknown>;
       const list = imageMap.get(Number(row.commentId)) ?? [];
-      list.push({ id: Number(row.id), sha256: text(row.sha256), contentType: text(row.contentType), byteSize: Number(row.byteSize), sortOrder: Number(row.sortOrder), url: `/api/client/v1/images/${Number(row.id)}` });
+      list.push(compressed
+        ? {...clientVariantMetadata({...row,id:Number(row.id),sha256:text(row.sha256)}),sortOrder:Number(row.sortOrder)}
+        : { id: Number(row.id), sha256: text(row.sha256), contentType: text(row.contentType), byteSize: Number(row.byteSize), sortOrder: Number(row.sortOrder), url: `/api/client/v1/images/${Number(row.id)}` });
       imageMap.set(Number(row.commentId), list);
     }
   }
@@ -291,6 +306,9 @@ export async function handleClientApi(request: Request, env: ClientEnv, path: st
   const articleMatch = path.match(/^\/api\/client\/v1\/articles\/(\d+)$/);
   const dayScoped=path==='/api/client/v1/articles' || !!articleMatch || path==='/api/client/v1/comments';
   const day=dayScoped ? parseBeijingDay(url) : undefined;
+  const variants=dayScoped?url.searchParams.getAll('imageVariant'):[];
+  if(variants.length>1||variants.length===1&&variants[0]!==IMAGE_VARIANT)return privateJson({error:'invalid imageVariant'},400);
+  const compressed=variants[0]===IMAGE_VARIANT;
   if (day===null) return privateJson({error:'invalid beijingDate; expected YYYY-MM-DD'},400);
   const startedAt = new Date().toISOString();
   const tracker = createD1UsageTracker(env.DB);
@@ -311,12 +329,19 @@ export async function handleClientApi(request: Request, env: ClientEnv, path: st
       return privateJson(state ?? { activeCollectionIssue: null, latestDrawnIssue: null, issueEpoch: null, status: 'unknown' });
     }
     if (path === '/api/client/v1/number-frequency') return await readClientNumberFrequency(trackedEnv, url, privateJson);
-    if (path === '/api/client/v1/articles') return listArticles(trackedEnv, url, day);
-    if (articleMatch) return getArticle(trackedEnv, Number(articleMatch[1]), url.searchParams.get('imagesOnly') === '1', day);
+    if (path === '/api/client/v1/articles') return listArticles(trackedEnv, url, day, compressed);
+    if (articleMatch) return getArticle(trackedEnv, Number(articleMatch[1]), url.searchParams.get('imagesOnly') === '1', day, compressed);
     if (path === '/api/client/v1/sync/changes') return changes(trackedEnv, url);
-    if (path === '/api/client/v1/comments') return comments(trackedEnv, url, day);
-    const imageMatch = path.match(/^\/api\/client\/v1\/images\/(\d+)$/);
-    if (imageMatch) return image(trackedEnv, Number(imageMatch[1]));
+    if (path === '/api/client/v1/comments') return comments(trackedEnv, url, day, compressed);
+    const imageMatch = path.match(/^\/api\/client\/v1\/images\/(\d+)(\/metadata)?$/);
+    if(imageMatch){
+      const requested=url.searchParams.getAll('variant'),id=Number(imageMatch[1]);
+      if(!Number.isSafeInteger(id)||id<1)return privateJson({error:'invalid image id'},400);
+      if(requested.length>1||requested.length===1&&requested[0]!==IMAGE_VARIANT||imageMatch[2]&&requested[0]!==IMAGE_VARIANT)
+        return privateJson({error:'invalid variant'},400);
+      if(requested[0]===IMAGE_VARIANT)return await serveClientVariant(trackedEnv,id,!!imageMatch[2]);
+      return image(trackedEnv,id);
+    }
     return privateJson({ error: 'client API route not found' }, 404);
   } catch (error) {
     status = 'failed';

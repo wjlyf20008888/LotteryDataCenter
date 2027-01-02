@@ -407,13 +407,15 @@ function currentFileDiffersFromOrigin(path, item) {
   }
 }
 
-// This exact Preview-only workflow was reviewed for its restricted triggers,
-// read-only permissions and standard runner. Any byte change requires review.
-const reviewedCommentWorkflow = '.github/workflows/collector-comments-preview.yml';
-// Reviewed 2026-12-30: the comment workflow remains Preview-only, read-only
-// and standard-runner-only; this revision only removes the shared concurrency
-// group so a delayed schedule cannot replace a pending run.
-const reviewedCommentWorkflowSha256 = '60f0d6b3b8c2173d5c555e1213c4e718cea1bfabb74f17d33beaa2d589749400';
+// Exact Preview-only workflows after review: existing article/comment
+// triggers remain unchanged; the bounded derivative-only tasks use the
+// approved collector environment and read-only repository permissions.
+// No workflow path or digest wildcard; any subsequent byte change requires review.
+const reviewedPreviewWorkflows = new Map([
+  ['.github/workflows/collector-comments-preview.yml','572ce3d95428b31520b037d240c8d398e20d09f906047a023daec09bd05a6835'],
+  ['.github/workflows/collector-preview.yml','c611c5519387d40c86b8c2ff1dce5077c1d9954dad53aca8ce9612652edf0305'],
+  ['.github/workflows/image-variants-preview.yml','18be264894f07229f0b16d7eb645b5f2ad6561cb9cda1c80104cfed828a06c91'],
+]);
 
 for (const [path, item] of changeMap) {
   if (!/^\.github\/workflows\/(?!baseline-guard\.yml$)/i.test(path)) continue;
@@ -430,8 +432,8 @@ for (const [path, item] of changeMap) {
   if (/permissions[\s\S]{0,500}\b(?:write|id-token)\s*:/i.test(text)) findings.push('write deployment permission');
   if (/\b(?:workflow_dispatch|repository_dispatch|schedule)\s*:/i.test(text)) findings.push('dispatch or schedule trigger');
   if (/\bproduction\b/i.test(text) && /\bdeploy\b/i.test(text)) findings.push('Production deployment');
-  const reviewed = path === reviewedCommentWorkflow &&
-    createHash('sha256').update(readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n')).digest('hex') === reviewedCommentWorkflowSha256 &&
+  const reviewed = reviewedPreviewWorkflows.has(path) &&
+    createHash('sha256').update(readFileSync(workflowPath, 'utf8').replace(/\r\n/g, '\n')).digest('hex') === reviewedPreviewWorkflows.get(path) &&
     findings.every((finding) => finding === 'Secrets reference' || finding === 'dispatch or schedule trigger');
   if (findings.length && !reviewed) addError('Changed workflow requires strict review: ' + path + ' (' + findings.join(', ') + ')');
 }

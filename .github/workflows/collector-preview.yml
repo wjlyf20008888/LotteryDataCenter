@@ -40,6 +40,8 @@ jobs:
       COLLECTOR_DISPATCH_KEY: ${{ inputs.dispatchKey }}
 
     steps:
+      - name: Record collector time budget
+        run: echo "IMAGE_VARIANT_JOB_START=$(date +%s)" >> "$GITHUB_ENV"
       - name: Check out collector
         uses: actions/checkout@v4
 
@@ -96,3 +98,51 @@ jobs:
           COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
           COLLECTOR_PREVIEW_ENABLED: ${{ vars.COLLECTOR_PREVIEW_ENABLED }}
         run: npm run collector:run
+
+      # Independent best-effort derivative work, after the existing collection.
+      # No change to collection triggers, claims, results, cursor or schedule.
+      - name: Check whether Preview compressed copies are missing
+        id: variant_work
+        if: github.ref == 'refs/heads/main' && success()
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          COLLECTOR_API_BASE_URL: https://lottery-data-center-preview.liming12345688.workers.dev
+          COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          if (( $(date +%s) - IMAGE_VARIANT_JOB_START >= 11 * 60 )); then
+            echo "has_work=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 collector/src/image_variant_preflight.py
+
+      - name: Prepare optional pinned WebP encoder
+        id: variant_encoder
+        if: steps.variant_work.outputs.has_work == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          if (( $(date +%s) - IMAGE_VARIANT_JOB_START >= 11 * 60 )); then
+            echo "prepared=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          python3 -m venv "$RUNNER_TEMP/ldc-image-variants"
+          "$RUNNER_TEMP/ldc-image-variants/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple -r collector/image-variant-requirements.txt
+          echo "prepared=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate bounded Preview compressed copies
+        if: steps.variant_work.outputs.has_work == 'true' && steps.variant_encoder.outcome == 'success' && steps.variant_encoder.outputs.prepared == 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          COLLECTOR_API_BASE_URL: https://lottery-data-center-preview.liming12345688.workers.dev
+          COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+        run: |
+          set -euo pipefail
+          if (( $(date +%s) - IMAGE_VARIANT_JOB_START >= 12 * 60 )); then
+            echo "Skipping optional compression to preserve the primary collector time limit."
+            exit 0
+          fi
+          "$RUNNER_TEMP/ldc-image-variants/bin/python" collector/src/image_variant_runner.py --automatic --max-images 24 --max-seconds 80

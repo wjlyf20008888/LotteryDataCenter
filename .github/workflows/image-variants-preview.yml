@@ -1,0 +1,56 @@
+name: Preview compressed image backfill (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      beijingDate:
+        description: Exact Beijing date within retained available images
+        required: true
+        type: string
+      imageIds:
+        description: Optional comma-separated image IDs for sample verification
+        required: false
+        type: string
+      maxImages:
+        description: Bounded maximum original-image attempts
+        required: true
+        default: '3'
+        type: choice
+        options:
+          - '3'
+          - '30'
+          - '100'
+          - '350'
+          - '400'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-image-variants-backfill
+  cancel-in-progress: false
+
+jobs:
+  compress:
+    if: github.ref == 'refs/heads/main' && vars.COLLECTOR_PREVIEW_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: collector-preview
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install only the pinned WebP encoder
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/ldc-image-variants"
+          "$RUNNER_TEMP/ldc-image-variants/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple -r collector/image-variant-requirements.txt
+      - name: Generate existing Preview image copies only
+        env:
+          COLLECTOR_API_BASE_URL: https://lottery-data-center-preview.liming12345688.workers.dev
+          COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}
+          VARIANT_BEIJING_DATE: ${{ inputs.beijingDate }}
+          VARIANT_IMAGE_IDS: ${{ inputs.imageIds }}
+          VARIANT_MAX_IMAGES: ${{ inputs.maxImages }}
+        run: |
+          "$RUNNER_TEMP/ldc-image-variants/bin/python" collector/src/image_variant_runner.py --max-seconds 900

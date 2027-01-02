@@ -51,3 +51,29 @@ test('only superseded pull-request baseline runs are cancelled', () => {
   assert.match(workflow, /cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}/);
   assert.match(workflow, /node --test tests\/baseline-invariants\.test\.mjs tests\/actions-cost-guard\.test\.mjs/);
 });
+
+
+test('optional Preview compression cannot extend the existing collector timeout budget', () => {
+  for (const file of ['collector-preview.yml','collector-comments-preview.yml']) {
+    const workflow = readWorkflow(file);
+    assert.match(workflow, /^    timeout-minutes: 15$/m);
+    assert.match(workflow, /IMAGE_VARIANT_JOB_START=\$\(date \+%s\)/);
+    const optional = workflow.slice(workflow.indexOf('name: Check whether Preview compressed copies are missing'));
+    assert.equal((optional.match(/continue-on-error: true/g) ?? []).length, 3);
+    assert.equal((optional.match(/IMAGE_VARIANT_JOB_START >= 11 \* 60/g) ?? []).length, 2);
+    assert.match(optional, /has_work=false/);
+    assert.match(optional, /prepared=false/);
+    assert.match(optional, /prepared=true/);
+    assert.match(optional, /steps\.variant_encoder\.outputs\.prepared == 'true'/);
+    assert.match(optional, /IMAGE_VARIANT_JOB_START >= 12 \* 60/);
+    assert.match(optional, /--automatic --max-images 24 --max-seconds 80/);
+    assert.equal((optional.match(/timeout-minutes: 1/g) ?? []).length, 2);
+    assert.equal((optional.match(/timeout-minutes: 2/g) ?? []).length, 1);
+  }
+  const manual = readWorkflow('image-variants-preview.yml');
+  assert.match(manual, /^on:\n  workflow_dispatch:/m);
+  assert.doesNotMatch(manual, /^  (?:push|schedule|pull_request|workflow_run|repository_dispatch):/m);
+  assert.match(manual, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(manual, /environment: collector-preview/);
+  assert.match(manual, /permissions:\n  contents: read/);
+});

@@ -1,5 +1,7 @@
 import { Env, addDays, beijingDate, beijingDayUtcRange, DEFAULT_RETENTION_DAYS, nowIso, retentionWindow } from './domain';
 import { ensureOrganizerEvidenceSnapshotsForArticles } from './article-organizer-snapshots';
+import { enqueueVariantCleanup, prepareVariantCleanup, retryVariantCleanup } from './image-variant-cleanup';
+import { originalKeySha } from './image-variant-keys';
 
 const imageTempPrefix = 'tmp/images/';
 const imageObjectPrefix = 'images/';
@@ -38,7 +40,10 @@ export async function cleanupOrphanImageObjects(
   const formalObjects = (await env.IMAGES_BUCKET.list({ prefix: imageObjectPrefix, limit })).objects
     .filter((object) => object.uploaded.getTime() < cutoff);
   const formalKeys = formalObjects.map((object) => object.key);
-  if (!formalKeys.length) return { temporary, formal: 0 };
+  if (!formalKeys.length) {
+    await retryVariantCleanup(env).catch(()=>console.warn('variant cleanup retry deferred'));
+    return { temporary, formal: 0 };
+  }
   const rows = await env.DB.prepare(`
     SELECT object_key AS objectKey FROM images WHERE is_deleted=0 AND object_key IN (${formalKeys.map(() => '?').join(',')})
     UNION
@@ -48,9 +53,12 @@ export async function cleanupOrphanImageObjects(
   let formal = 0;
   for (const object of formalObjects) {
     if (protectedFormal.has(object.key)) continue;
+    const sha=originalKeySha(object.key);
+    if(sha)await enqueueVariantCleanup(env,[{sha256:sha,objectKey:object.key}]);
     await env.IMAGES_BUCKET.delete(object.key);
     formal += 1;
   }
+  await retryVariantCleanup(env).catch(()=>console.warn('variant cleanup retry deferred'));
   return { temporary, formal };
 }
 
@@ -82,13 +90,14 @@ export async function cleanupExpiredArchives(env: Env, today = beijingDate(), ba
     dates += 1;
   }
   const orphaned = await env.DB.prepare(
-    `SELECT i.id, i.object_key as objectKey FROM images i WHERE i.is_deleted=0
+    `SELECT i.id, i.object_key as objectKey,i.sha256 FROM images i WHERE i.is_deleted=0
      AND NOT EXISTS (SELECT 1 FROM article_images ai JOIN articles a ON a.id=ai.article_id WHERE ai.image_id=i.id AND a.is_deleted=0)
      AND NOT EXISTS (SELECT 1 FROM comment_images ci JOIN collection_comments cc ON cc.id=ci.comment_id WHERE ci.image_id=i.id)
      AND NOT EXISTS (SELECT 1 FROM collection_stage_images si WHERE si.image_id=i.id)
      ORDER BY i.id LIMIT ?`,
-  ).bind(batchSize).all<{ id: number; objectKey: string }>();
+  ).bind(batchSize).all<{ id: number; objectKey: string; sha256:string }>();
   for (const image of orphaned.results ?? []) {
+    await enqueueVariantCleanup(env,[image]);
     try { await env.IMAGES_BUCKET.delete(image.objectKey); } catch { /* R2 deletion is retried by next scheduled cleanup. */ }
     await env.DB.prepare(`UPDATE images SET is_deleted=1 WHERE id=?`).bind(image.id).run();
     images += 1;
@@ -232,6 +241,7 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
   } else {
     statements.push(env.DB.prepare('DELETE FROM sync_changes WHERE archive_date=?').bind(date));
   }
+  statements.push(...await prepareVariantCleanup(env,imageRows));
   for (const imageRowChunk of chunks(imageRows, physicalPurgeChunkSize)) {
     statements.push(env.DB.prepare(`DELETE FROM images WHERE id IN (${imageRowChunk.map(() => '?').join(',')})`).bind(...imageRowChunk.map((row) => row.id)));
   }
@@ -259,6 +269,7 @@ export async function purgeArchiveDate(env: Env, date: string, actor: string, re
         VALUES(?,?,?,?,?,'archive_unshared','failed',?)`).bind(cleanupId, image.objectKey, image.id, image.sha256, image.byteSize, image.error)),
     ]);
   }
+  await retryVariantCleanup(env,100).catch(()=>console.warn('variant cleanup retry deferred'));
   return { date, articles: articleIds.length, images: imageRows.length, imageDeleteFailures, cleanupId };
 }
 

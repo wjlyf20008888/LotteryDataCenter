@@ -1,4 +1,6 @@
 import { nowIso, type Env } from './domain';
+import { IMAGE_VARIANT_PREFIX, originalKeySha } from './image-variant-keys';
+import { enqueueVariantCleanup, retryVariantCleanup } from './image-variant-cleanup';
 
 const maxR2Pages = 1000;
 const orphanMinimumAgeMs = 6 * 60 * 60 * 1000;
@@ -60,6 +62,11 @@ export async function auditImageStorage(env: Env, at = nowIso()): Promise<ImageS
   const protectedUploadObjects: ImageStorageAudit['protectedUploadObjects'] = [
     ...(uploadRows.results ?? []),
     ...objects.filter((object) => object.key.startsWith('test/round3/')).map((object) => ({ objectKey: object.key, sha256: object.sha256, status: 'test-fixture' })),
+    // Derivative objects have their own independent ledger and cleanup plan.
+    // Keep the old original-image cleanup incapable of deleting this namespace,
+    // even after a source expires or while a compressed write is in flight.
+    ...objects.filter(object=>object.key.startsWith(IMAGE_VARIANT_PREFIX))
+      .map(object=>({objectKey:object.key,sha256:object.sha256,status:'compressed-variant'})),
   ];
   const protectedKeys = new Set(protectedUploadObjects.map((row) => row.objectKey));
   const r2Keys = new Set(objects.map((object) => object.key));
@@ -183,6 +190,7 @@ export async function executeUnreferencedImageCleanup(env: Env, cleanupId: strin
         await env.DB.prepare("UPDATE image_cleanup_objects SET status='protected',error=? WHERE cleanup_id=? AND object_key=?").bind('R2对象尚未达到安全等待时间。', cleanupId, row.objectKey).run();
         continue;
       }
+      await enqueueVariantCleanup(env,[image]);
       if (object) {
         await env.IMAGES_BUCKET.delete(image.objectKey);
         deletedObjects += 1;
@@ -200,6 +208,7 @@ export async function executeUnreferencedImageCleanup(env: Env, cleanupId: strin
   const status = Number(pending?.count ?? 0) === 0 && failed === 0 ? 'completed' : (deletedRows > 0 ? 'partial' : 'failed');
   await env.DB.prepare("UPDATE image_cleanup_tasks SET status=?,deleted_count=?,failed_count=?,finished_at=?,last_error=? WHERE cleanup_id=?")
     .bind(status, deletedRows, failed, at, failed ? '部分未引用图片记录清理失败，可重试。' : null, cleanupId).run();
+  await retryVariantCleanup(env,100).catch(()=>console.warn('variant cleanup retry deferred'));
   return { cleanupId, status, deletedRows, deletedObjects, failedCount: failed, remaining: Number(pending?.count ?? 0), actor };
 }
 
@@ -225,6 +234,8 @@ export async function executeImageCleanup(env: Env, cleanupId: string, actor: st
       continue;
     }
     try {
+      const sha=originalKeySha(row.objectKey);
+      if(sha)await enqueueVariantCleanup(env,[{sha256:sha,objectKey:row.objectKey}]);
       await env.IMAGES_BUCKET.delete(row.objectKey);
       await env.DB.prepare("UPDATE image_cleanup_objects SET status='deleted',error=NULL WHERE cleanup_id=? AND object_key=?").bind(cleanupId, row.objectKey).run();
       deleted += 1;
@@ -238,5 +249,6 @@ export async function executeImageCleanup(env: Env, cleanupId: string, actor: st
   const status = Number(pending?.count ?? 0) === 0 && failed === 0 ? 'completed' : (deleted > 0 ? 'partial' : 'failed');
   await env.DB.prepare("UPDATE image_cleanup_tasks SET status=?,deleted_count=?,failed_count=?,finished_at=?,last_error=? WHERE cleanup_id=?")
     .bind(status, deleted, failed, at, failed ? '部分对象删除失败，可重试。' : null, cleanupId).run();
+  await retryVariantCleanup(env,100).catch(()=>console.warn('variant cleanup retry deferred'));
   return { cleanupId, status, deletedCount: deleted, failedCount: failed, remaining: Number(pending?.count ?? 0), actor };
 }
