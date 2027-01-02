@@ -32,20 +32,37 @@ concurrency:
 
 jobs:
   compress:
-    if: github.ref == 'refs/heads/main' && vars.COLLECTOR_PREVIEW_ENABLED == 'true'
+    # Environment-scoped vars are resolved only after the job selects its environment.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: collector-preview
     steps:
+      - name: Validate the selected Preview environment
+        id: preview_gate
+        shell: bash
+        env:
+          CONFIGURED_ENABLE_FLAG: ${{ vars.COLLECTOR_PREVIEW_ENABLED }}
+        run: |
+          set -euo pipefail
+          if [[ "${CONFIGURED_ENABLE_FLAG:-}" != "true" ]]; then
+            echo "Preview compression disabled; refusing to access credentials or storage."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
+        if: steps.preview_gate.outputs.enabled == 'true'
         with:
           persist-credentials: false
       - name: Install only the pinned WebP encoder
+        if: steps.preview_gate.outputs.enabled == 'true'
         run: |
           set -euo pipefail
           python3 -m venv "$RUNNER_TEMP/ldc-image-variants"
           "$RUNNER_TEMP/ldc-image-variants/bin/python" -m pip install --disable-pip-version-check --only-binary=:all: --index-url https://pypi.org/simple -r collector/image-variant-requirements.txt
       - name: Generate existing Preview image copies only
+        if: steps.preview_gate.outputs.enabled == 'true'
         env:
           COLLECTOR_API_BASE_URL: https://lottery-data-center-preview.liming12345688.workers.dev
           COLLECTOR_INGEST_TOKEN: ${{ secrets.COLLECTOR_INGEST_TOKEN }}

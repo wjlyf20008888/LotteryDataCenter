@@ -414,7 +414,7 @@ function currentFileDiffersFromOrigin(path, item) {
 const reviewedPreviewWorkflows = new Map([
   ['.github/workflows/collector-comments-preview.yml','572ce3d95428b31520b037d240c8d398e20d09f906047a023daec09bd05a6835'],
   ['.github/workflows/collector-preview.yml','c611c5519387d40c86b8c2ff1dce5077c1d9954dad53aca8ce9612652edf0305'],
-  ['.github/workflows/image-variants-preview.yml','18be264894f07229f0b16d7eb645b5f2ad6561cb9cda1c80104cfed828a06c91'],
+  ['.github/workflows/image-variants-preview.yml','a7731013b7935ae84721d3c00c91a80232ebf0e1b67700ddfee4a19329144154'],
 ]);
 
 for (const [path, item] of changeMap) {
