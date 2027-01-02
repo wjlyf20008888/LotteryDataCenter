@@ -77,3 +77,24 @@ test('optional Preview compression cannot extend the existing collector timeout 
   assert.match(manual, /environment: collector-preview/);
   assert.match(manual, /permissions:\n  contents: read/);
 });
+
+
+test('manual compression evaluates the environment gate before checkout or credential use', () => {
+  const workflow = readWorkflow('image-variants-preview.yml');
+  assert.match(workflow, /^    if: github\.ref == 'refs\/heads\/main'$/m);
+  assert.doesNotMatch(workflow, /^    if:.*COLLECTOR_PREVIEW_ENABLED/m);
+  const steps = workflow.slice(workflow.indexOf('    steps:'));
+  const gate = steps.slice(0, steps.indexOf('      - uses: actions/checkout'));
+  assert.match(gate, /id: preview_gate/);
+  assert.match(gate, /CONFIGURED_ENABLE_FLAG: \$\{\{ vars\.COLLECTOR_PREVIEW_ENABLED \}\}/);
+  assert.match(gate, /if \[\[ "\$\{CONFIGURED_ENABLE_FLAG:-\}" != "true" \]\]; then/);
+  assert.match(gate, /echo "enabled=false" >> "\$GITHUB_OUTPUT"\s+exit 0/);
+  assert.match(gate, /echo "enabled=true" >> "\$GITHUB_OUTPUT"/);
+  assert.doesNotMatch(gate, /secrets\.|COLLECTOR_INGEST_TOKEN|https?:\/\//);
+  assert.equal((steps.match(/^        if: steps\.preview_gate\.outputs\.enabled == 'true'$/gm) ?? []).length, 3);
+  for (const name of ['uses: actions/checkout@v4','name: Install only the pinned WebP encoder','name: Generate existing Preview image copies only']) {
+    const step = steps.slice(steps.indexOf('      - ' + name));
+    assert.match(step.split('\n').slice(0,2).join('\n'), /if: steps\.preview_gate\.outputs\.enabled == 'true'/);
+  }
+  assert.match(workflow, /^    timeout-minutes: 20$/m);
+});
