@@ -66,6 +66,8 @@ describe('pre-draw immutable number statistics snapshot',()=>{
       const html=numberSnapshotHistoryContent(retained,new URLSearchParams('view=intersection'),day);
       expect(html).toContain('冻结交集：39个号码');
       expect(html).toContain('历史快照');
+      expect(html).toContain('开奖前自动保存');
+      expect(history.selected?.captureMode).toBe('pre_draw_auto');
       expect(html).toContain('2027-002');
       const workbook=buildNumberFrequencyXlsx(retained.selected!.payload.data,[],'seventh');
       expect(Array.from(workbook.slice(0,4))).toEqual([80,75,3,4]);

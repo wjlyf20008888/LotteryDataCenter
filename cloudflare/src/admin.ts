@@ -1455,7 +1455,7 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
           const view=url.searchParams.get('view');
           const scope=view==='front_six'||view==='all_7'?view:'seventh';
           const workbook=buildNumberFrequencyXlsx(history.selected.payload.data,[],scope);
-          const filename='历史统计快照-'+history.selected.archiveDate+'-'+String(history.selected.issueNo).padStart(3,'0')+'.xlsx';
+          const filename=(history.selected.captureMode==='pre_draw_auto'?'开奖前统计快照-':'历史补存（非开奖前）-')+history.selected.archiveDate+'-'+String(history.selected.issueNo).padStart(3,'0')+'.xlsx';
           return new Response(workbook,{headers:{'content-type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet','content-disposition':"attachment; filename=number-snapshot.xlsx; filename*=UTF-8''"+encodeURIComponent(filename),'cache-control':'private, no-store'}});
         }
         content=numberSnapshotHistoryContent(history,url.searchParams,date);
