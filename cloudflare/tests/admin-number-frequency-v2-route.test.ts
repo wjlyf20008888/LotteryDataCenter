@@ -94,6 +94,29 @@ beforeEach(() => {
 });
 
 describe('numberFrequencyV2 admin GET/POST contract', () => {
+  it('exports exact cached period as a protected native workbook without recalculation or writes', async () => {
+    const url = new URL('/admin/article-organizer/number-frequency-v2/export?archiveDate=2026-12-27&issueNo=361&frequencyScope=seventh', origin);
+    const rows = Array.from({length:49},(_,i)=>({number:i+1, directPositiveCount:i===1?5:0, exclusionConversionCount:0,totalCount:i===1?5:0,directPositiveEvidence:[],exclusionConversionEvidence:[]}));
+    const scopes = Object.fromEntries(['front_six','seventh','all_7'].map(scope=>[scope,{scope,participatingArticleCount:1,positiveArticleCount:1,exclusionArticleCount:0,rankings:rows}]));
+    routeMocks.readNumberModel.mockResolvedValueOnce({ status:'ready', cacheState:'ready', period:{archiveDate:'2026-12-27',issueNo:361}, scopes, periods:[],archiveArticleCount:285,participatingArticleCount:3,skippedArticleCount:0,skippedArticles:[] });
+    const response = await handleAdminPage(pageRequest(url,'GET'),env,url);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('content-type')).toBe('application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    expect(response.headers.get('content-disposition')).toContain('number-frequency-2026-12-27-361.xlsx');
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(new Uint8Array(await response.arrayBuffer()).slice(0,4)).toEqual(new Uint8Array([80,75,3,4]));
+    expect(routeMocks.readNumberModel).toHaveBeenCalledWith(env.DB, {archiveDate:'2026-12-27',issueNo:361});
+    expect(routeMocks.calculate).not.toHaveBeenCalled();
+    expect(routeMocks.createPersistence).not.toHaveBeenCalled();
+    expect(routeMocks.archiveRows).not.toHaveBeenCalled();
+    const missing = await handleAdminPage(pageRequest(url,'GET'),env,url);
+    expect(missing.status).toBe(409);
+    const invalid = new URL('/admin/article-organizer/number-frequency-v2/export?archiveDate=2026-02-30&issueNo=361&frequencyScope=seventh',origin);
+    expect((await handleAdminPage(pageRequest(invalid,'GET'),env,invalid)).status).toBe(400);
+    routeMocks.session = null;
+    expect((await handleAdminPage(pageRequest(url,'GET'),env,url)).status).toBe(302);
+  });
+
   it('loads the frequency page with the selected date, issue and scope without the legacy frequency query', async () => {
     routeMocks.readData.mockResolvedValueOnce(baseData);
     const url = new URL('/admin/article-organizer?tab=frequency&archiveDate=2026-12-30&issueNo=364&frequencyScope=all_7', origin);

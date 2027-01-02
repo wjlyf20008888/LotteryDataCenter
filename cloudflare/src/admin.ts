@@ -1,3 +1,4 @@
+import { buildNumberFrequencyXlsx } from './number-frequency-excel';
 import { beijingDate, beijingDayUtcRange, nowIso, LOTTERY_ID, type Env, errorResponse, jsonResponse, retentionWindow } from './domain';
 import { storeImageFromResponse } from './collector';
 import { withCollectionBudget } from './collection-db';
@@ -736,6 +737,30 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
     return redirect('/admin/login', clearAdminCookie(request, env));
   }
   if (!session) return request.method === 'GET' ? redirect('/admin/login', undefined, 302) : errorResponse('请先登录。', 401);
+  if (path === '/admin/article-organizer/number-frequency-v2/export') {
+    if (request.method !== 'GET') return methodNotAllowed('GET');
+    const scope = url.searchParams.get('frequencyScope');
+    if (scope !== 'front_six' && scope !== 'seventh' && scope !== 'all_7') return errorResponse('导出板块无效。', 400);
+    let period: NumberFrequencyPeriod;
+    try { period = numberFrequencyPeriodFromForm(url.searchParams); }
+    catch { return errorResponse('请选择有效的统计日期和期号。', 400); }
+    try {
+      // Read the selected cache only. Never calculate, collect or persist on export.
+      const { data, context } = await readNumberFrequencyForPage(env, url.searchParams);
+      if (data.archiveDate !== period.archiveDate || data.issueNo !== period.issueNo || data.cacheState === 'not_run') return errorResponse('所选期号尚无可导出的统计缓存。', 409);
+      if (data.cacheState !== 'ready' && data.cacheState !== 'completed_zero') return errorResponse('统计缓存读取失败，无法导出。', 503);
+      const workbook = buildNumberFrequencyXlsx(data, context.numberAttributes, scope);
+      const filename = '号码次数排序-' + period.archiveDate + '-' + String(period.issueNo).padStart(3, '0') + '.xlsx';
+      return new Response(workbook, { headers: {
+        'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'content-disposition': "attachment; filename=number-frequency-" + period.archiveDate + "-" + period.issueNo + ".xlsx; filename*=UTF-8''" + encodeURIComponent(filename),
+        'cache-control': 'private, no-store', 'x-content-type-options': 'nosniff',
+      } });
+    } catch (error) {
+      console.error('number_frequency_export_failed', error instanceof Error ? error.name : 'unknown');
+      return errorResponse('统计缓存不完整或暂时无法导出，请刷新后重试。', 503);
+    }
+  }
   if (path === '/admin/settings/github-preflight') {
     if (request.method !== 'POST') return methodNotAllowed('POST');
     if (!hasTrustedRequestSource(request, origin)) return errorResponse('请求来源无效。', 403);
@@ -951,26 +976,31 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       }
       if (path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify') {
         const selection = parseTenPlusIssueSelection(form);
-        if (!selection) return errorResponse('年度、期号或归档日期无效，请从已归档期号页面重新选择。', 400);
+        if (!selection) return errorResponse('年度、期号或归档日期无效，请核对所选年度、期号和归档日期。', 400);
         const { issueYear, issueNo, archiveDate } = selection;
         const tracker = createD1UsageTracker(env.DB);
         const started = new Date().toISOString();
         let status = 'failed';
         try {
+          // A first-time organization creates this period's archive from
+          // already collected source rows. Existing archive rows are a
+          // prerequisite for verification only, never for creating them.
+          if (path === '/admin/article-organizer/ten-plus/run') {
+            const result = await syncTenPlusArchiveForIssue(tracker.db, selection);
+            const runState = !result.available ? 'failed' : result.scanned === 0 ? 'not_found' : 'completed';
+            status = runState === 'completed' ? 'completed' : 'failed';
+            const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
+              tenPlusRun: runState, scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
+            if (runState === 'not_found') params.set('tenPlusRunReason', 'ten_plus_source_not_found');
+            return redirect(`/admin/article-organizer?${params}`);
+          }
           const archive = await tracker.db.prepare(`SELECT COUNT(*) AS count
             FROM article_organizer_ten_plus_archive
             WHERE current_issue_no=? AND archive_date=? AND CAST(substr(archive_date,1,4) AS INTEGER)=?`)
             .bind(issueNo, archiveDate, issueYear).first<{ count: number }>();
           if (Number(archive?.count ?? 0) < 1) {
             const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
-              tenPlusVerify: path.endsWith('/verify') ? 'failed' : 'not_found', tenPlusVerifyReason: 'ten_plus_archive_not_found' });
-            return redirect(`/admin/article-organizer?${params}`);
-          }
-          if (path === '/admin/article-organizer/ten-plus/run') {
-            const result = await syncTenPlusArchiveForIssue(tracker.db, issueNo);
-            status = result.available ? 'completed' : 'failed';
-            const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
-              tenPlusRun: result.available ? 'completed' : 'failed', scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
+              tenPlusVerify: 'failed', tenPlusVerifyReason: 'ten_plus_archive_not_found' });
             return redirect(`/admin/article-organizer?${params}`);
           }
           // Pass the selected annual identity through to the verifier. A

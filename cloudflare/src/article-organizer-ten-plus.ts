@@ -1,6 +1,6 @@
 import { deriveArchiveDirection } from './organizer-archive-direction';
 import { extractTenPlusPredictionParts } from './organizer-prediction-parts';
-import { LOTTERY_ID } from './domain';
+import { LOTTERY_ID, beijingDayUtcRange } from './domain';
 import type { Env } from './domain';
 import { isEligibleOrganizerArticle, classifyOrganizerPrediction, type OrganizerArticle } from './article-organizer';
 import { nowIso } from './domain';
@@ -223,7 +223,32 @@ export async function upsertTenPlusArchiveArticle(db: Db['DB'], article: TenPlus
   return { qualified: true, changed: true, recordCount: extracted.records.length };
 }
 
-export async function syncTenPlusArchiveForIssue(db: Db['DB'], issueNo: number): Promise<{ available: boolean; scanned: number; archived: number; changed: number; skipped: number }> {
+export interface TenPlusArchiveSelection {
+  issueYear: number;
+  issueNo: number;
+  archiveDate: string;
+}
+
+/** Manual archive runs are scoped to the immutable period selected in the
+ * admin page. Fresh current articles do not have an archive_date yet: resolve
+ * their date using the Beijing collection day, not the UTC date substring.
+ * Retain the old bare issue path for legacy organizer-internal callers.
+ */
+export async function syncTenPlusArchiveForIssue(db: Db['DB'], selection: number | TenPlusArchiveSelection): Promise<{ available: boolean; scanned: number; archived: number; changed: number; skipped: number }> {
+  const period = typeof selection === 'number' ? undefined : selection;
+  const issueNo = typeof selection === 'number' ? selection : selection.issueNo;
+  if (!Number.isSafeInteger(issueNo) || issueNo < 1 || issueNo > 9999) throw new Error('ten_plus_issue_invalid');
+  if (period) {
+    const date = /^\d{4}-\d{2}-\d{2}$/u.test(period.archiveDate) ? new Date(`${period.archiveDate}T00:00:00Z`) : null;
+    if (!Number.isSafeInteger(period.issueYear) || period.issueYear < 2000 || period.issueYear > 2100
+      || !date || !Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== period.archiveDate
+      || Number(period.archiveDate.slice(0, 4)) !== period.issueYear) throw new Error('ten_plus_period_invalid');
+  }
+  const range = period ? beijingDayUtcRange(period.archiveDate) : undefined;
+  const periodSql = period
+    ? ' AND (a.archive_date=? OR ((a.archive_date IS NULL OR trim(a.archive_date)=\'\') AND a.collected_at>=? AND a.collected_at<?))'
+    : '';
+  const bindings = period && range ? [issueNo, period.archiveDate, range.start, range.end] : [issueNo];
   try {
     const result = await db.prepare(`SELECT a.id,a.source_id AS sourceId,COALESCE(a.source_column_id,(SELECT l.column_id FROM collector_ingest_ledger l
       WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' AND l.column_id IS NOT NULL
@@ -235,13 +260,13 @@ export async function syncTenPlusArchiveForIssue(db: Db['DB'], issueNo: number):
         WHERE l.source_id=a.source_id AND l.source_article_id=a.source_article_id AND l.status='committed' AND l.column_id IS NOT NULL
         ORDER BY l.updated_at DESC,l.ingest_idempotency_key DESC LIMIT 1))
       LEFT JOIN categories cat ON cat.id=a.category_id
-      WHERE a.is_deleted=0 AND a.issue_no=? AND length(trim(coalesce(a.body_text,'')))>0`).bind(issueNo).all<Row>();
+      WHERE a.is_deleted=0 AND a.issue_no=? AND length(trim(coalesce(a.body_text,'')))>0${periodSql}`).bind(...bindings).all<Row>();
     const rows = result.results ?? [];
     let archived = 0; let changed = 0; let skipped = 0;
     for (const row of rows) {
       const columnId = Number(row.columnId);
       if (!Number.isSafeInteger(columnId) || columnId <= 0) { skipped++; continue; }
-      const article: TenPlusArticleInput = { id: Number(row.id), sourceId: Number(row.sourceId), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo: Number(row.issueNo), title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? ''), sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), archiveDate: row.archiveDate == null ? undefined : String(row.archiveDate), sourceName: String(row.sourceName ?? '') };
+      const article: TenPlusArticleInput = { id: Number(row.id), sourceId: Number(row.sourceId), columnId, columnName: String(row.columnName ?? ''), columnKey: String(row.columnKey ?? ''), categoryKind: row.categoryKind == null ? undefined : String(row.categoryKind), issueNo: Number(row.issueNo), title: String(row.title ?? ''), bodyText: String(row.bodyText ?? ''), bodyHtml: String(row.bodyHtml ?? ''), contentHash: String(row.contentHash ?? ''), sourceArticleId: String(row.sourceArticleId ?? ''), sourceUrl: String(row.sourceUrl ?? ''), collectedAt: String(row.collectedAt ?? ''), updatedAt: String(row.updatedAt ?? ''), archiveDate: period?.archiveDate ?? (row.archiveDate == null ? undefined : String(row.archiveDate)), ...(period ? { issueYear: period.issueYear, issueKey: `${period.issueYear}-${String(period.issueNo).padStart(3, '0')}` } : {}), sourceName: String(row.sourceName ?? '') };
       const saved = await upsertTenPlusArchiveArticle(db, article);
       if (saved.qualified) { archived++; if (saved.changed) changed++; } else skipped++;
     }
