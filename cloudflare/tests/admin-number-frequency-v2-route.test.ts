@@ -135,6 +135,25 @@ describe('numberFrequencyV2 admin GET/POST contract', () => {
     expect(html).toContain('重新统计本期');
   });
 
+
+  it('reads an authenticated exact-period intersection view without recalculation or archive writes', async () => {
+    const url = new URL('/admin/article-organizer?tab=frequency&archiveDate=2026-12-31&issueNo=365&frequencyView=intersection', origin);
+    const rows = Array.from({length:49},(_,i)=>({number:i+1,directPositiveCount:49-i,exclusionConversionCount:0,totalCount:49-i,directPositiveEvidence:[],exclusionConversionEvidence:[]}));
+    const scopes = Object.fromEntries(['seventh','all_7'].map(scope=>[scope,{scope,participatingArticleCount:1,positiveArticleCount:1,exclusionArticleCount:0,rankings:rows}]));
+    routeMocks.readNumberModel.mockResolvedValueOnce({status:'ready',cacheState:'ready',period:{archiveDate:'2026-12-31',issueNo:365},scopes,periods:[],archiveArticleCount:294,participatingArticleCount:2,skippedArticleCount:0,skippedArticles:[]});
+    const response = await handleAdminPage(pageRequest(url,'GET'),env,url);
+    expect(response.status).toBe(200);
+    const html = await response.text();
+    expect(html).toContain('交集综合排序 · 第365期');
+    expect(html).toContain('交集：39个号码');
+    expect(routeMocks.readNumberModel).toHaveBeenCalledExactlyOnceWith(expect.anything(), {archiveDate:'2026-12-31',issueNo:365});
+    expect(routeMocks.calculate).not.toHaveBeenCalled();
+    expect(routeMocks.createPersistence).not.toHaveBeenCalled();
+    expect(routeMocks.archiveRows).not.toHaveBeenCalled();
+    routeMocks.session = null;
+    expect((await handleAdminPage(pageRequest(url,'GET'),env,url)).status).toBe(302);
+  });
+
   it('validates CSRF, date, issue, scope and idempotency before recording a request', async () => {
     const url = new URL('/admin/article-organizer/number-frequency-v2', origin);
     const fields = { csrf: 'valid', action: 'run', archiveDate: '2026-12-30', issueNo: '364', frequencyScope: 'all_7', idempotencyKey: '2026-12-30:364:all_7' };
