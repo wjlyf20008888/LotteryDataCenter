@@ -17,12 +17,14 @@ const tenPlusMigrationName = '0045_article_organizer_ten_plus_archive.sql';
 const drawAttributeMigrationName = '0046_draw_attribute_context.sql';
 const commentWatchdogMigrationName = '0047_comment_runner_watchdog.sql';
 const migrationName = '0048_article_organizer_number_frequency.sql';
+const numberSnapshotMigrationName = '0049_number_frequency_snapshots.sql';
 const migrationManifest = [
   { name: legacyFullTenMigrationName, sha256: 'aa6b15d2a80c49f36db797f72473a24f1ce05cf37aaae3b4d70dea33d7265b23' },
   { name: tenPlusMigrationName, sha256: '40dfc22066b11b7c071043289447f6af33a8ddc41e39c1614462904a915e196d' },
   { name: drawAttributeMigrationName, sha256: 'e1da647fd58dd894ba9e213d517f684c5ecbfe9b48582c873a9b39925688f068' },
   { name: commentWatchdogMigrationName, sha256: 'a10cff2cb9883ea60e4b0238d6e10658b0a4e1ae2ce98d0fdddaa13cde9b9089' },
   { name: migrationName, sha256: '41aaDE04C7A00D8B8C1B83081A158459E0F24871C33E711B4AE7F4E4C7D588C0'.toLowerCase() },
+  { name: numberSnapshotMigrationName, sha256: '37395d8397149f256494447bfd71e0303897b640ac7744e2afcfe92223f498c7' },
 ];
 const apiBaseUrl = 'https://api.cloudflare.com/client/v4';
 const d1TokenPath = join(process.env.LOCALAPPDATA || join(process.env.USERPROFILE || '', 'AppData', 'Local'), 'LotteryDataCenter', 'd1-migrate-token.dpapi');
@@ -344,34 +346,34 @@ async function reportTenPlusArchive(issueNos) {
   return { issues, rowsRead };
 }
 
-function backupPath() {
+function backupPath(label = '0048-number-frequency') {
   const stamp = new Date().toISOString().replace(/[-:]/gu, '').replace(/\..+$/u, '').replace('T', '-');
-  const directory = join(repositoryRoot, 'backups', `preview-d1-before-0048-number-frequency-${stamp}`);
+  const directory = join(repositoryRoot, 'backups', `preview-d1-before-${label}-${stamp}`);
   mkdirSync(directory, { recursive: true });
   return { directory, sql: join(directory, 'preview-d1.sql') };
 }
 
-function backupD1() {
-  const output = backupPath();
+function backupD1(label) {
+  const output = backupPath(label);
   runWrangler(['d1', 'export', databaseName, '--remote', '--config', configFile, '--output', output.sql, '--skip-confirmation']);
   const hash = createHash('sha256').update(readFileSync(output.sql)).digest('hex');
   writeFileSync(join(output.directory, 'SHA256SUM.txt'), `${hash}  preview-d1.sql\\n`, 'utf8');
   return { ...output, hash };
 }
 
-async function applyMigration() {
+async function applyMigration(target = migrationName) {
   assertLocalMigrationManifest();
   await verifyD1Identity();
   const applied = await appliedMigrations();
   const pending = listLocalMigrations().filter((name) => !applied.has(name));
-  if (pending.length && (pending.length !== 1 || pending[0] !== migrationName)) {
+  if (pending.length && (pending.length !== 1 || pending[0] !== target)) {
     throw new Error(`检测到非预期未应用迁移，已停止：${pending.join(', ')}`);
   }
-  const backup = backupD1();
+  const backup = backupD1(target===numberSnapshotMigrationName?'0049-number-snapshots':undefined);
   if (!pending.length) return { applied: false, backup };
   runWrangler(['d1', 'migrations', 'apply', databaseName, '--remote', '--config', configFile]);
   const after = await appliedMigrations();
-  if (!after.has(migrationName)) throw new Error('0047 命令返回成功但迁移记录未出现，已停止验收。');
+  if (!after.has(target)) throw new Error('目标迁移命令返回成功但迁移记录未出现，已停止验收。');
   return { applied: true, backup };
 }
 
@@ -414,11 +416,14 @@ async function main() {
     if (!issueNos.length || issueNos.length > 10) throw new Error('十期及以上资料统计必须提供 1-10 个有效期号。');
     const result = await reportTenPlusArchive([...new Set(issueNos)]);
     console.log('十期及以上资料统计：' + JSON.stringify(result.issues) + '；rows_read=' + result.rowsRead + '。');
+  } else if (command === '--apply-number-snapshots') {
+    const result = await applyMigration(numberSnapshotMigrationName);
+    console.log(`0049 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 SHA-256 ${result.backup.hash}。`);
   } else if (command === '--apply') {
     const result = await applyMigration();
     console.log(`0048 迁移${result.applied ? '已执行' : '已存在，无需重复执行'}；备份 ${result.backup.directory}；备份 SHA-256 ${result.backup.hash}。`);
   } else {
-    throw new Error('用法：--verify-auth | --backup | --apply | --backfill-ten-plus=360,361,362,363');
+    throw new Error('用法：--verify-auth | --backup | --apply | --apply-number-snapshots | --backfill-ten-plus=360,361,362,363');
   }
 }
 

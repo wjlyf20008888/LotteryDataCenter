@@ -13,6 +13,7 @@ import { runAutomaticOrganizerIfDue } from './article-organizer';
 import { RESOURCE_MONITOR_CRON, runOfficialResourceMonitor, shouldRunOfficialResourceMonitor } from './resource-monitor-scheduler';
 import { syncLotteryDraws, shouldSyncLotteryDraws } from './draw-sync';
 import { COMMENT_RUNNER_WATCHDOG_CRON, runCommentRunnerWatchdog } from './comment-runner-watchdog';
+import { runScheduledNumberSnapshot } from './number-frequency-snapshots';
 
 function privateResponse(response: Response): Response {
   const headers = new Headers(response.headers);
@@ -148,6 +149,8 @@ export default {
       if (controller.cron === COMMENT_RUNNER_WATCHDOG_CRON) {
         try { await runCommentRunnerWatchdog(env, now); }
         catch (error) { console.error('comment.runner.watchdog.failed', error instanceof Error ? error.message : 'unknown'); }
+        try { await runScheduledNumberSnapshot(env, controller.cron, now); }
+        catch (error) { console.error('number.snapshot.failed', error instanceof Error ? error.name : 'unknown'); }
       }
       if (controller.cron === RESOURCE_MONITOR_CRON || shouldRunOfficialResourceMonitor(now)) {
         try { await runOfficialResourceMonitor(env, now); }
