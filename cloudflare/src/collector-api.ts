@@ -6,6 +6,7 @@ import { dispatchDueCollectorBatch, dispatchStaleSeconds } from './github-dispat
 import { normalizeCollectorListUrl, normalizeCollectorRules } from './collection-config';
 import { persistCurrentIssueState, resolveCurrentIssue, type CurrentIssueBinding } from './current-issue';
 import { buildGithubRunUrl } from './github-run-url';
+import { handleCollectorImageVariants } from './image-variants';
 
 const maxJsonBytes = 2 * 1024 * 1024;
 const maxArticlesPerResult = 100;
@@ -1184,6 +1185,7 @@ export async function handleCollectorApi(request: Request, env: Env, url: URL): 
   if (url.pathname.startsWith('/api/collector/fixture/')) return handleFixtureCollectorApi(request, env, url);
   if (!(env.COLLECTOR_API_TOKEN ?? env.COLLECTOR_INGEST_TOKEN)) return error('采集器接口尚未配置。', 503);
   if (!collectorAuthorized(request, env)) return error('collector authorization required', 401);
+  if(url.pathname.startsWith('/api/collector/image-variants/'))return handleCollectorImageVariants(request,env,url);
   if (url.pathname === '/api/collector/runs/queued' && request.method === 'POST') return queueCollectorRun(request, env);
   if (url.pathname === '/api/collector/runs/start' && request.method === 'POST') return startCollectorRun(request, env);
   if (url.pathname === '/api/collector/runs/status' && request.method === 'POST') return finishCollectorRun(request, env);

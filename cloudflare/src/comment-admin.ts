@@ -1,5 +1,6 @@
 import type { Env } from './domain';
 import { addDays, beijingDate, beijingDayUtcRange, nowIso, jsonResponse, errorResponse } from './domain';
+import { enqueueVariantCleanup, retryVariantCleanup } from './image-variant-cleanup';
 import { logAudit } from './db';
 import { readCommentReconciliationStatus, reclassifyStoredComments, syncJinniuComments, type CommentReconciliationStatus, type CommentSyncResult } from './jinniu-comment-sync';
 import { readEffectiveCurrentIssue } from './current-issue';
@@ -171,12 +172,13 @@ async function executeCommentCleanupInternal(env: Env, cleanupId: string, actor:
       await env.DB.prepare(`UPDATE comment_cleanup_images SET status='protected',last_error=NULL WHERE cleanup_id=? AND image_id=?`).bind(cleanupId, imageId).run();
       continue;
     }
-    const image = await env.DB.prepare(`SELECT id FROM images WHERE id=? AND is_deleted=0`).bind(imageId).first<{ id: number }>();
+    const image = await env.DB.prepare(`SELECT id,sha256,object_key AS objectKey FROM images WHERE id=? AND is_deleted=0`).bind(imageId).first<{ id: number; sha256:string; objectKey:string }>();
     if (!image) {
       await env.DB.prepare(`UPDATE comment_cleanup_images SET status='deleted',last_error=NULL WHERE cleanup_id=? AND image_id=?`).bind(cleanupId, imageId).run();
       continue;
     }
     try {
+      if(image.objectKey===objectKey)await enqueueVariantCleanup(env,[image]);
       await env.IMAGES_BUCKET.delete(objectKey);
       await env.DB.prepare('DELETE FROM images WHERE id=?').bind(imageId).run();
       await env.DB.prepare(`UPDATE comment_cleanup_images SET status='deleted',last_error=NULL WHERE cleanup_id=? AND image_id=?`).bind(cleanupId, imageId).run();
@@ -187,6 +189,7 @@ async function executeCommentCleanupInternal(env: Env, cleanupId: string, actor:
       await env.DB.prepare(`UPDATE comment_cleanup_images SET status='failed',last_error=? WHERE cleanup_id=? AND image_id=?`).bind(lastError, cleanupId, imageId).run();
     }
   }
+  await retryVariantCleanup(env,100).catch(()=>console.warn('variant cleanup retry deferred'));
   const deletedCountRow = await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_cleanup_comments WHERE cleanup_id=? AND status='deleted'`).bind(cleanupId).first<{ count: number }>();
   const failedCountRow = await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_cleanup_images WHERE cleanup_id=? AND status='failed'`).bind(cleanupId).first<{ count: number }>();
   const imageDeletedRow = await env.DB.prepare(`SELECT COUNT(*) AS count FROM comment_cleanup_images WHERE cleanup_id=? AND status='deleted'`).bind(cleanupId).first<{ count: number }>();
