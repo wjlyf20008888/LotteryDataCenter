@@ -1,7 +1,7 @@
 import type { D1Database } from '@cloudflare/workers-types';
 import { classifyOrganizerPrediction, type OrganizerRule } from './article-organizer';
 import { extractTenPlusPredictionParts } from './article-organizer-ten-plus-verification';
-import { recognizeOrganizerRuleDirection } from './article-organizer-rule-recognition';
+import { deriveArchiveDirection } from './organizer-archive-direction';
 import { resolveVerificationPlayDetailed } from './lottery-verification-rules';
 import type { DrawScope } from './lottery-verification-model';
 import type { NumberAttributeRow } from './article-organizer-rule-library';
@@ -566,33 +566,22 @@ function resolveContribution(row: NumberFrequencyArchiveRow, context: NumberFreq
   | { contribution: ResolvedContribution }
   | { skipped: Omit<NumberFrequencySkippedArticle, 'articleKey' | 'articleId' | 'title' | 'gameplay' | 'direction'> } {
   let direction = row.direction.trim();
-  // Older imports have neither direction nor sub-play metadata. Reclassify
-  // only that legacy shape; explicit pending directions must remain pending.
-  const legacyMetadata = !direction && !row.subPlay.trim();
-  if (!legacyMetadata && direction !== '正选' && direction !== '排除' && direction !== '不中') {
+  const text = archivePredictionText(row);
+  const reviewed = deriveArchiveDirection({ ...row, currentPredictionText: text }, context.rules ?? [], context.numberAttributes);
+  if (reviewed?.directionOnly) return { skipped: { code: 'special_combination', reason: '方向已确认，组合玩法不参与普通号码次数统计' } };
+  if (reviewed) direction = reviewed.direction;
+  if (direction !== '正选' && direction !== '排除' && direction !== '不中') {
     return { skipped: { code: 'direction_pending', reason: '方向未明确，不能默认按正选或排除统计' } };
   }
-  const text = archivePredictionText(row);
   if (!text) return { skipped: { code: 'missing_prediction', reason: '没有当期预测正文' } };
   if (hasPredictionConflict(text)) return { skipped: { code: 'content_conflict', reason: '当期预测正文包含多个未能可靠配对的预测段' } };
-  const parts = predictionParts(row, text);
+  const parts = reviewed ? { label: reviewed.label, pickText: reviewed.pickText } : predictionParts(row, text);
   if (!parts.label || !parts.pickText) return { skipped: { code: 'missing_prediction', reason: '当期预测正文无法拆出玩法标签和预测内容' } };
 
   const classification = classifyOrganizerPrediction(parts.pickText, parts.label, row.title, context.rules ?? [], context.numberAttributes);
-  if (legacyMetadata) {
-    // An explicit local prediction label is required: neither legacy
-    // metadata nor a title alone can establish the direction. Apply the
-    // established convention only for recognizable play/direction labels.
-    const archivedLabel = extractTenPlusPredictionParts(text).label.trim();
-    const labelHasPlayEvidence = /正选|推荐|精选|必中|不中|杀|不出|不取|不选|不入|不要|避开|禁|剔除|排除|干掉|砍|特[肖尾头码段]|平特|平码|生肖|肖|尾|码|波|单双|大小|家禽|野兽|头|合|五行|前后肖/u.test(archivedLabel);
-    if (!archivedLabel || !labelHasPlayEvidence || classification.direction === '待核'
-      || classification.gameplay === '待识别'
-      || classification.direction !== recognizeOrganizerRuleDirection(archivedLabel)) {
-      return { skipped: { code: 'direction_pending', reason: '旧归档缺少方向，原文证据不足或分类未核验，不强行统计' } };
-    }
-    direction = classification.direction;
-    // Derived values exist only in this calculation/evidence; never rewrite
-    // the saved archival record or any other period's cache.
+  if (reviewed) {
+    // Derive only the per-run evidence. Existing archive and cached runs are
+    // untouched; an audited label can replace otherwise wrong metadata.
     row = { ...row, direction, gameplay: classification.gameplay, subPlay: classification.subPlay };
   }
   const gameplay = classification.gameplay.trim();
@@ -611,7 +600,7 @@ function resolveContribution(row: NumberFrequencyArchiveRow, context: NumberFreq
     subPlay: row.subPlay || classification.subPlay,
     sourceLabel: parts.label,
     direction,
-    title: row.title,
+    title: reviewed?.reviewedTemplate ? reviewed.label : row.title,
     pickText: parts.pickText,
   });
   if (!resolution.rule || resolution.reasonCode !== 'valid') {

@@ -77,6 +77,18 @@ function archiveRow(overrides: StoredRow = {}): StoredRow {
 }
 
 describe('ten-plus archive verification uses archived current prediction', () => {
+  it('corrects an evidence-backed author-name false exclusion on normal verification, retaining the original archived line', async () => {
+    const line = '★码上杀庄★独家平特二连肖 :【狗虎】 开 ?? 准';
+    const original = archiveRow({ title: '363期: ★码上杀庄★独家平特二连肖★期期实战,机会难得!【码上杀庄】',
+      gameplay: '生肖', subPlay: '平特·二肖', direction: '排除', currentPredictionText: line,
+      recordsJson: JSON.stringify([{ issueNo: 363, isCurrentPrediction: true, text: line }]), oldStatus: 'provisional_miss|pre_draw|旧排除核验' });
+    const db = new FakeDb([original]);
+    const summary = await verifyTenPlusArchiveForIssue(db as never, 363);
+    expect(summary.updated).toBe(1);
+    expect(original.direction).toBe('正选');
+    expect(original.currentPredictionText).toBe(line);
+  });
+
   it('uses the archive title to resolve a compact special-tail label', () => {
     const attrs = lotteryManagerBaselineAttributes(2026);
     const classification = classifyOrganizerPrediction('6尾', '平特一尾', '363期: {天顺}必中平特尾已公开!', [], attrs);

@@ -1,3 +1,4 @@
+import { reviewOrganizerDirectionLabel } from './organizer-direction-label';
 import {
   canonicalGameplayName,
   evaluateOrganizerRuleValidity,
@@ -289,6 +290,13 @@ export function recognizeOrganizerRuleShape(
     return { gameplay: '待识别', subPlay: '待识别', direction: '待核', status: 'unknown', values: [],
       stableKey: '待识别|待识别|待核', reason: '正文缺少预测值' };
   }
+  const reviewedLabel = reviewOrganizerDirectionLabel(label, pickText, title);
+  if (reviewedLabel?.directionOnly) return {
+    gameplay: '待识别', subPlay: reviewedLabel.label, direction: reviewedLabel.direction,
+    status: 'pending_review', values: [], stableKey: `待识别|${reviewedLabel.label}|${reviewedLabel.direction}`,
+    reason: '方向已确认；组合玩法转换待核验',
+  };
+  if (reviewedLabel) label = reviewedLabel.label;
   const normalizedLabel = normalizeRuleText(label);
   const normalizedPick = normalizeRuleText(pickText).replace(/\(\?+\)$/u, '');
   // A title may contain unrelated search terms. Only a local label and the
