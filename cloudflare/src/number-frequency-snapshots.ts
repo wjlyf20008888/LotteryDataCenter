@@ -10,12 +10,14 @@ const TABLE = 'article_organizer_number_frequency_snapshots';
 export const NUMBER_SNAPSHOT_START = '21:15';
 export const NUMBER_SNAPSHOT_CUTOFF = '21:28';
 
+export type SnapshotCaptureMode = 'pre_draw_auto' | 'historical_cache_import';
 export type SnapshotSourceKind = 'cache' | 'archive_calculated';
 export type FrozenFrequencyEntry = NumberFrequencyV2Entry & { rank: number | null };
 type FrozenFrequencyScope = Omit<NumberFrequencyV2ScopeData, 'entries'> & { entries: FrozenFrequencyEntry[] };
 export interface NumberFrequencySnapshotPayload {
   version: 1;
   sourceKind: SnapshotSourceKind;
+  captureMode?: SnapshotCaptureMode;
   data: Omit<NumberFrequencyV2Data, 'scopes'> & { scopes: Record<NumberFrequencyV2Scope, FrozenFrequencyScope> };
   intersection: IntersectionRankingRow[] | null;
 }
@@ -25,6 +27,7 @@ export interface NumberFrequencySnapshotSummary {
   archiveDate: string;
   capturedAt: string;
   sourceGeneratedAt: string;
+  captureMode: SnapshotCaptureMode;
   sourceKind: SnapshotSourceKind;
   archiveArticleCount: number;
   participatingArticleCount: number;
@@ -82,13 +85,13 @@ function confirmedTarget(state: IssueState | null, date: string, actual: Date): 
   return { archiveDate: date, issueNo: expected };
 }
 
-function materializedData(rows: CacheRow[], period: NumberFrequencyPeriod, now: Date): NumberFrequencyV2Data | undefined {
+function materializedData(rows: CacheRow[], period: NumberFrequencyPeriod, now: Date, strictSameDay = true): NumberFrequencyV2Data | undefined {
   if (!rows.length) return undefined;
   const scopes: NumberFrequencyV2Data['scopes'] = {};
   const generated = new Set(rows.map(row=>row.updated_at));
   const stamp = rows[0].updated_at;
   const sourceTime = new Date(stamp);
-  if (generated.size !== 1 || !Number.isFinite(sourceTime.getTime()) || sourceTime > now || beijingDate(sourceTime) !== period.archiveDate) throw Error('snapshot_cache_timestamp_invalid');
+  if (generated.size !== 1 || !Number.isFinite(sourceTime.getTime()) || sourceTime > now || (strictSameDay ? beijingDate(sourceTime) !== period.archiveDate : beijingDate(sourceTime) < period.archiveDate)) throw Error('snapshot_cache_timestamp_invalid');
   for (const scope of FREQUENCY_SCOPES) {
     const group = rows.filter(row=>row.scope===scope), first=group[0];
     if (!first || group.length!==49 || new Set(group.map(row=>row.number)).size!==49 || group.some(row=>row.number===null || !Number.isInteger(row.number) || row.number<1 || row.number>49 || !validCount(row.direct_positive_count) || !validCount(row.exclusion_conversion_count) || row.total_count!==row.direct_positive_count+row.exclusion_conversion_count)) throw Error('snapshot_cache_incomplete');
@@ -102,13 +105,13 @@ function materializedData(rows: CacheRow[], period: NumberFrequencyPeriod, now: 
     archiveArticleCount:rows[0].archive_article_count,participatingArticleCount,generatedAt:stamp,scopes };
 }
 
-async function readExactCache(db: Env['DB'], period: NumberFrequencyPeriod, now: Date): Promise<NumberFrequencyV2Data|undefined> {
+export async function readExactCache(db: Env['DB'], period: NumberFrequencyPeriod, now: Date, strictSameDay = true): Promise<NumberFrequencyV2Data|undefined> {
   // One statement reads all scopes atomically; a manual rerun cannot mix generations.
   const rows=await db.prepare(`SELECT r.scope,r.archive_article_count,r.participating_article_count,r.positive_article_count,
     r.exclusion_article_count,r.skipped_article_count,r.updated_at,f.number,f.direct_positive_count,f.exclusion_conversion_count,f.total_count
     FROM article_organizer_number_frequency_runs r LEFT JOIN article_organizer_number_frequency_rows f ON f.run_key=r.run_key
     WHERE r.archive_date=? AND r.issue_no=? ORDER BY r.scope,f.number`).bind(period.archiveDate,period.issueNo).all<CacheRow>();
-  return materializedData(rows.results??[],period,now);
+  return materializedData(rows.results??[],period,now,strictSameDay);
 }
 
 async function calculateFromArchive(env: Pick<Env,'DB'>, period: NumberFrequencyPeriod, context: CaptureContext, generatedAt: string): Promise<NumberFrequencyV2Data|undefined> {
@@ -126,7 +129,7 @@ async function calculateFromArchive(env: Pick<Env,'DB'>, period: NumberFrequency
     archiveArticleCount:result.archiveArticleCount,participatingArticleCount:result.participatingArticleCount,generatedAt,scopes};
 }
 
-function freezePayload(data: NumberFrequencyV2Data, sourceKind: SnapshotSourceKind, context: CaptureContext|undefined): NumberFrequencySnapshotPayload {
+export function freezePayload(data: NumberFrequencyV2Data, sourceKind: SnapshotSourceKind, context: CaptureContext|undefined): NumberFrequencySnapshotPayload {
   const scopes={} as NumberFrequencySnapshotPayload['data']['scopes'];
   for (const name of FREQUENCY_SCOPES) {
     const scope=data.scopes[name]!;
@@ -161,7 +164,7 @@ export async function capturePreDrawNumberSnapshot(env: Pick<Env,'DB'>, schedule
     data=await calculateFromArchive(env,period,context!,clock().toISOString());
   }
   if (!data || !data.archiveArticleCount) return {...identity,status:'no_archive'};
-  const payload=freezePayload(data,sourceKind,context);
+  const payload={...freezePayload(data,sourceKind,context),captureMode:'pre_draw_auto' as const};
   const finalized=clock();
   if (!inWindow(scheduledAt,finalized)) return {...identity,status:'outside_window'};
   const capturedAt=finalized.toISOString(), generatedAt=data.generatedAt!;
@@ -194,9 +197,19 @@ export async function runScheduledNumberSnapshot(env: Env, cron: string, schedul
   }
 }
 
-function summary(row: SnapshotDbRow): NumberFrequencySnapshotSummary {
+// Legacy automatic rows lack the explicit marker. Only the exact pre-draw
+// window and an earlier same-day source can establish automatic provenance.
+export function numberSnapshotCaptureMode(archiveDate: string, capturedAt: string, sourceGeneratedAt: string, marker?: unknown): SnapshotCaptureMode {
+  if (marker === 'historical_cache_import') return 'historical_cache_import';
+  const captured=new Date(capturedAt), generated=new Date(sourceGeneratedAt);
+  if (!Number.isFinite(captured.getTime()) || !Number.isFinite(generated.getTime()) || generated>captured
+      || beijingDate(captured)!==archiveDate || beijingDate(generated)!==archiveDate
+      || beijingHourMinute(captured)<NUMBER_SNAPSHOT_START || beijingHourMinute(captured)>=NUMBER_SNAPSHOT_CUTOFF) return 'historical_cache_import';
+  return 'pre_draw_auto';
+}
+function summary(row: SnapshotDbRow & { capture_mode?: unknown }): NumberFrequencySnapshotSummary {
   return {issueYear:row.issue_year,issueNo:row.issue_no,archiveDate:row.archive_date,capturedAt:row.captured_at,
-    sourceGeneratedAt:row.source_generated_at,sourceKind:row.source_kind,archiveArticleCount:row.archive_article_count,
+    sourceGeneratedAt:row.source_generated_at,captureMode:numberSnapshotCaptureMode(row.archive_date,row.captured_at,row.source_generated_at,row.capture_mode),sourceKind:row.source_kind,archiveArticleCount:row.archive_article_count,
     participatingArticleCount:row.participating_article_count,frontSixCount:row.front_six_count,seventhCount:row.seventh_count,allSevenCount:row.all_7_count,intersectionCount:row.intersection_count};
 }
 function exactSelection(search: URLSearchParams): {date:string;issue:number}|undefined {
@@ -207,7 +220,7 @@ function exactSelection(search: URLSearchParams): {date:string;issue:number}|und
 }
 export async function readNumberSnapshotHistory(db: Env['DB'],search:URLSearchParams):Promise<NumberFrequencySnapshotHistory>{
   const page=Math.min(10000,Math.max(1,Math.floor(Number(search.get('page'))||1))),limit=30;
-  const rows=await db.prepare(`SELECT ${summaryColumns} FROM ${TABLE} ORDER BY archive_date DESC,issue_no DESC LIMIT ? OFFSET ?`).bind(limit+1,(page-1)*limit).all<SnapshotDbRow>();
+  const rows=await db.prepare(`SELECT ${summaryColumns},CASE WHEN json_valid(payload_json) THEN json_extract(payload_json,'$.captureMode') END AS capture_mode FROM ${TABLE} ORDER BY archive_date DESC,issue_no DESC LIMIT ? OFFSET ?`).bind(limit+1,(page-1)*limit).all<SnapshotDbRow>();
   const items=(rows.results??[]).slice(0,limit).map(summary);
   const explicit=search.has('archiveDate')||search.has('issueNo');
   const choice=explicit?exactSelection(search):items[0]?{date:items[0].archiveDate,issue:items[0].issueNo}:undefined;
@@ -216,7 +229,7 @@ export async function readNumberSnapshotHistory(db: Env['DB'],search:URLSearchPa
   if(row){
     const payload=JSON.parse(row.payload_json??'null') as NumberFrequencySnapshotPayload;
     if(payload?.version!==1||payload.data.archiveDate!==row.archive_date||payload.data.issueNo!==row.issue_no||FREQUENCY_SCOPES.some(name=>payload.data.scopes[name]?.entries.length!==49))throw Error('snapshot_payload_invalid');
-    selected={...summary(row),payload};
+    selected={...summary({...row,capture_mode:payload.captureMode}),payload};
   }
   return {items,selected,page,hasNext:(rows.results??[]).length>limit,selectionMissing:explicit&&!selected};
 }
