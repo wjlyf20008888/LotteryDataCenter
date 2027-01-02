@@ -976,26 +976,31 @@ export async function handleAdminPage(request: Request, env: Env, url: URL): Pro
       }
       if (path === '/admin/article-organizer/ten-plus/run' || path === '/admin/article-organizer/ten-plus/verify') {
         const selection = parseTenPlusIssueSelection(form);
-        if (!selection) return errorResponse('年度、期号或归档日期无效，请从已归档期号页面重新选择。', 400);
+        if (!selection) return errorResponse('年度、期号或归档日期无效，请核对所选年度、期号和归档日期。', 400);
         const { issueYear, issueNo, archiveDate } = selection;
         const tracker = createD1UsageTracker(env.DB);
         const started = new Date().toISOString();
         let status = 'failed';
         try {
+          // A first-time organization creates this period's archive from
+          // already collected source rows. Existing archive rows are a
+          // prerequisite for verification only, never for creating them.
+          if (path === '/admin/article-organizer/ten-plus/run') {
+            const result = await syncTenPlusArchiveForIssue(tracker.db, selection);
+            const runState = !result.available ? 'failed' : result.scanned === 0 ? 'not_found' : 'completed';
+            status = runState === 'completed' ? 'completed' : 'failed';
+            const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
+              tenPlusRun: runState, scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
+            if (runState === 'not_found') params.set('tenPlusRunReason', 'ten_plus_source_not_found');
+            return redirect(`/admin/article-organizer?${params}`);
+          }
           const archive = await tracker.db.prepare(`SELECT COUNT(*) AS count
             FROM article_organizer_ten_plus_archive
             WHERE current_issue_no=? AND archive_date=? AND CAST(substr(archive_date,1,4) AS INTEGER)=?`)
             .bind(issueNo, archiveDate, issueYear).first<{ count: number }>();
           if (Number(archive?.count ?? 0) < 1) {
             const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
-              tenPlusVerify: path.endsWith('/verify') ? 'failed' : 'not_found', tenPlusVerifyReason: 'ten_plus_archive_not_found' });
-            return redirect(`/admin/article-organizer?${params}`);
-          }
-          if (path === '/admin/article-organizer/ten-plus/run') {
-            const result = await syncTenPlusArchiveForIssue(tracker.db, issueNo);
-            status = result.available ? 'completed' : 'failed';
-            const params = new URLSearchParams({ tab: 'full-ten', issueYear: String(issueYear), issueNo: String(issueNo), archiveDate,
-              tenPlusRun: result.available ? 'completed' : 'failed', scanned: String(result.scanned), archived: String(result.archived), changed: String(result.changed), skipped: String(result.skipped) });
+              tenPlusVerify: 'failed', tenPlusVerifyReason: 'ten_plus_archive_not_found' });
             return redirect(`/admin/article-organizer?${params}`);
           }
           // Pass the selected annual identity through to the verifier. A
