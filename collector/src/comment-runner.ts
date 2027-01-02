@@ -148,7 +148,7 @@ function cursorPosition(cursor: CommentCursor | null): string {
   // Ignore timestamps and the pinned cutoff, which do not establish progress.
   return JSON.stringify([cursor?.lastCommentKey, scan?.page, scan?.offset, scan?.anchorKey,
     scan?.lastId, scan?.lastTop, scan?.newestKey, scan?.searchingBoundary, scan?.boundaryPage,
-    scan?.boundarySeen, scan?.restartCount]);
+    scan?.boundarySeen, scan?.restartCount, cursor?.freshHead?.newestKey, cursor?.freshHead?.pageComplete]);
 }
 
 export function manualCommentBatchSlotKey(original: string, ordinal: number): string {
@@ -287,7 +287,13 @@ export async function executeCommentRunner(config: CommentRunnerConfig, deps: Ru
         deps.onHeadCommitted?.(target, resultBatch.cursor);
       }
       if (deps.phase !== 'reconcile' && resultBatch.status === 'partial') {
-        deps.onPartialProgress?.(cursorPosition(claim.cursor) !== cursorPosition(resultBatch.cursor), resultBatch.cursor);
+        // Re-reading page one can commit new rows while the historical cursor
+        // is deliberately stationary. Count only the control-plane receipt,
+        // not a source discovery or safety skip, as additional progress.
+        const freshProgress = resultBatch.cursor.freshHead &&
+          ((Number.isSafeInteger(committed.inserted) && Number(committed.inserted) > 0)
+            || (Number.isSafeInteger(committed.updated) && Number(committed.updated) > 0));
+        deps.onPartialProgress?.(cursorPosition(claim.cursor) !== cursorPosition(resultBatch.cursor) || Boolean(freshProgress), resultBatch.cursor);
       }
     } catch (error) {
       counts.failed += 1;

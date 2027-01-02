@@ -27,6 +27,16 @@ export interface CommentCursor {
   updatedAt?: string;
   scan?: CommentScan;
   reconciliation?: CommentReconciliation;
+  /** Latest observed first-page checkpoint; never a proof of historical coverage. */
+  freshHead?: CommentFreshHead;
+}
+
+export interface CommentFreshHead {
+  version: 1;
+  newestKey: string;
+  newestPostedAt: string;
+  checkedAt: string;
+  pageComplete: boolean;
 }
 
 export interface ReconciliationScan {
@@ -63,7 +73,7 @@ export interface ScanOptions {
   lookupKnown?: (keys: string[]) => Promise<Map<string, KnownComment>>;
   readPage: (page: number, lastId?: string, lastTop?: number) => Promise<RunnerCommentPage>;
   /** Internal traversal mode. The default preserves the old scanner contract. */
-  phase?: 'head' | 'reconcile';
+  phase?: 'head' | 'reconcile' | 'fresh';
   reconciliationStartedAt?: string;
   reconciliationRetentionCutoff?: string;
   reconciliationMigrationAt?: string;
@@ -319,7 +329,10 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
         if (!comments.length) throw new Error('comment_image_budget_exceeded');
         return finish('partial');
       }
-      if ((!expired || (options.phase === 'head' && !boundary && !cursor?.scan)) && !scan.newestKey) {
+      // Fresh observations use the maximum actual publication timestamp, not
+      // source ordering (pinned older comments/replies can precede new posts).
+      if ((!expired || (options.phase === 'head' && !boundary && !cursor?.scan))
+        && (!scan.newestKey || (options.phase === 'fresh' && Date.parse(comment.postedAt) > Date.parse(scan.newestPostedAt ?? '')))) {
         scan.newestKey = key;
         scan.newestPostedAt = comment.postedAt;
       }
@@ -348,6 +361,8 @@ export async function scanRunnerComments(options: ScanOptions): Promise<ScanResu
       if (!cursor?.scan?.boundarySeen) return finish('partial');
       if (retentionTime === undefined) return finish('completed');
     }
+    // Freshness probes cover only this first page, not the old high-water gap.
+    if (options.phase === 'fresh') return finish('completed');
     // Finish the boundary page, including replies following the saved key.
     if (headBoundaryOnPage || (options.phase === 'head' && !boundary && !cursor?.scan && scan.newestKey)) {
       return finish('completed');
@@ -417,7 +432,46 @@ function migrateTraversal(cursor: CommentCursor | null, migrationAt: string | un
 export async function scanRunnerHeadComments(options: ScanOptions): Promise<ScanResult> {
   const now = options.now ?? Date.now;
   const cursor = migrateTraversal(options.cursor, options.reconciliationMigrationAt, options.legacyRetentionCutoff, now());
-  const result = await scanRunnerComments({ ...options, cursor, phase: 'head' });
+  // A long head traversal is historical work once its original first page
+  // has been committed. A new source session reads page one while selecting
+  // the endpoint, but discards that page when resuming the deep cursor.
+  // Process page one independently before continuing, without changing the
+  // historical bookmark or pretending the gap between the two is covered.
+  let freshHead = cursor?.freshHead;
+  let fresh: ScanResult | undefined;
+  const bookmark = cursor?.scan;
+  if (!Number.isSafeInteger(options.maxPages) || options.maxPages < 1 || options.maxPages > 10) throw new Error('invalid_comment_limits');
+  if (cursor && bookmark && !bookmark.legacy && bookmark.page > 1
+    && validBoundary(bookmark.newestKey) && options.lookupKnown) {
+    const probeCursor: CommentCursor = { schemaVersion: 1, runnerVersion: 1, pageUrl: options.listUrl,
+      lastCommentKey: bookmark.newestKey };
+    fresh = await scanRunnerComments({ ...options, cursor: probeCursor, maxPages: 1, phase: 'fresh' });
+    const observedKey = fresh.cursor.scan?.newestKey ?? fresh.cursor.lastCommentKey;
+    const observedAt = fresh.cursor.scan?.newestPostedAt ?? fresh.cursor.newestPostedAt;
+    if (validBoundary(observedKey) && observedAt) {
+      freshHead = { version: 1, newestKey: observedKey, newestPostedAt: observedAt,
+        checkedAt: new Date(now()).toISOString(), pageComplete: fresh.status === 'completed' };
+    }
+    // Commit fresh changes on their own so a broken historical anchor cannot
+    // roll back the new comments, and do not reuse the payload/image budget.
+    // The next claim re-reads page one (DB lookup deduplicates prior commits),
+    // so newer arrivals are not skipped even if this page was only partial.
+    if (fresh.comments.length || Math.min(options.maxPages, 3) <= fresh.statistics.pagesScanned
+      || now() >= options.deadline) {
+      return { ...fresh, status: 'partial', cursor: { ...cursor,
+        ...(freshHead ? { freshHead } : {}), updatedAt: new Date(now()).toISOString() } };
+    }
+  }
+  // Only an unchanged first-page probe shares a claim with deep traversal.
+  // Their comment/image payloads do not overlap; the total page cap still applies.
+  const remainingPages = Math.min(options.maxPages, 3) - (fresh?.statistics.pagesScanned ?? 0);
+  const result = await scanRunnerComments({ ...options, cursor, maxPages: remainingPages, phase: 'head' });
+  if (fresh) {
+    result.statistics.pagesScanned += fresh.statistics.pagesScanned;
+    result.statistics.discovered += fresh.statistics.discovered;
+    result.statistics.deduplicated += fresh.statistics.deduplicated;
+  }
+  if (freshHead) result.cursor.freshHead = freshHead;
   if (cursor?.reconciliation) result.cursor.reconciliation = cursor.reconciliation;
   return result;
 }
