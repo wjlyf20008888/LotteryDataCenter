@@ -215,3 +215,33 @@ describe('two-phase comment runner', () => {
     expect(cursor().scan.legacy).toBe(true);
   });
 });
+
+
+describe('independent first-page observation', () => {
+  it('persists latest-page comments, retains both old scans and deduplicates commit replay', async () => {
+    await initialize();
+    const old = head({ scan: { page: 234, lastId: '11', offset: 1, anchorKey: 'native:11', newestKey: 'native:20', newestPostedAt: start, restartCount: 2 } });
+    const h = (await claim(slot(2))).body.claims[0];
+    expect((await post('commit', payload(h, slot(2), old, 'partial'))).status).toBe(200);
+    const before = cursor(); advance();
+    const c = (await claim(slot(3))).body.claims[0];
+    const freshHead = { version: 1, newestKey: 'native:999', newestPostedAt: new Date().toISOString(), checkedAt: new Date().toISOString(), pageComplete: true };
+    const base = payload(c, slot(3), { ...c.cursor, freshHead }, 'partial');
+    const p = { ...base, comments: [{ sourceCommentId: '999', identityKind: 'native-id', author: 'test-author', postedAt: freshHead.newestPostedAt,
+      bodyText: 'test-comment', sourceUrl: url, category: 'conversation', imageUrls: [] }], statistics: { pagesScanned: 1, discovered: 1, deduplicated: 0 } };
+    expect((await post('commit', { ...p, cursor: { ...c.cursor, freshHead: { ...freshHead, pageComplete: 'true' } } })).status).toBe(400);
+    expect(Number(db.prepare('SELECT count(*) n FROM collection_comments').get()!.n)).toBe(0);
+    const receipt = await post('commit', p);
+    expect(receipt.status).toBe(200);
+    expect(receipt.body.inserted).toBe(1);
+    expect(cursor()).toMatchObject({ lastCommentKey: before.lastCommentKey, scan: c.cursor.scan, reconciliation: before.reconciliation, freshHead });
+    expect((await post('commit', p)).body.inserted).toBe(1); // idempotent receipt, not another insert
+    expect(Number(db.prepare('SELECT count(*) n FROM collection_comments').get()!.n)).toBe(1);
+    advance();
+    const d = (await claim(slot(4, true))).body.claims[0];
+    const rec = { version: 1, state: 'scanning', nextDueAt: start, cycleStartedAt: d.reconciliationStartedAt,
+      retentionCutoff: d.reconciliationRetentionCutoff, scan: { page: 2, lastId: '8', offset: 0, restartCount: 0 } };
+    expect((await post('commit', payload(d, slot(4, true), head({ reconciliation: rec }), 'partial'))).status).toBe(200);
+    expect(cursor()).toMatchObject({ lastCommentKey: before.lastCommentKey, scan: c.cursor.scan, freshHead, reconciliation: { state: 'scanning' } });
+  });
+});

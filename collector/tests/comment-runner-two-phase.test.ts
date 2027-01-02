@@ -211,3 +211,94 @@ test('scheduled cycle uses a separate reconciliation slot and lease without repl
   assert.equal(cursor.reconciliation?.state, 'scanning');
   assert.equal(cursor.reconciliation?.scan?.page, 4);
 });
+
+
+test('a deep historical scan processes new first-page arrivals without moving either historical watermark', async () => {
+  const cursor: CommentCursor = { ...head({ ...pending(), state: 'scanning', cycleStartedAt: iso(start), retentionCutoff: cutoff,
+    scan: { page: 33, lastId: '61', offset: 0 } }),
+    scan: { page: 234, lastId: '51', offset: 1, anchorKey: 'native:50', newestKey: 'native:90',
+      newestPostedAt: iso(start - 3600000), retentionCutoff: cutoff, restartCount: 2 } };
+  const known = new Map<string, { contentHash: string; likeCount: null; imageUrls: string[] }>();
+  const remember = (comment: RunnerComment) => known.set(runnerCommentKey(comment), { contentHash: runnerCommentHash(comment), likeCount: null, imageUrls: [] });
+  remember(item(90));
+  let newest = [item(101), item(90)];
+  const seenPages: number[] = [];
+  const readPage: ScanOptions['readPage'] = async (page, lastId) => {
+    seenPages.push(page);
+    if (page === 1) return { page, comments: newest, hasNext: true, nextLastId: '90' };
+    assert.equal(page, 234); assert.equal(lastId, '51');
+    return { page, comments: [item(50), item(5)], hasNext: true, nextLastId: '5' };
+  };
+  const run = (value: CommentCursor) => scanRunnerHeadComments({ ...options(value, readPage),
+    lookupKnown: async keys => new Map(keys.flatMap(key => known.has(key) ? [[key, known.get(key)!] as const] : [])) });
+  const first = await run(cursor);
+  assert.deepEqual(seenPages, [1]);
+  assert.deepEqual(first.comments.map(runnerCommentKey), ['native:101']);
+  assert.equal(first.status, 'partial');
+  assert.deepEqual(first.cursor.scan, cursor.scan);
+  assert.deepEqual(first.cursor.reconciliation, cursor.reconciliation);
+  assert.equal(first.cursor.lastCommentKey, 'native:5');
+  assert.deepEqual(first.cursor.freshHead, { version: 1, newestKey: 'native:101', newestPostedAt: iso(start), checkedAt: iso(start), pageComplete: true });
+  first.comments.forEach(remember);
+  newest = [item(102), item(101), item(90)];
+  const second = await run(first.cursor);
+  assert.deepEqual(second.comments.map(runnerCommentKey), ['native:102']);
+  assert.equal(second.statistics.discovered, 3);
+  assert.equal(second.statistics.deduplicated, 2);
+  assert.deepEqual(second.cursor.scan, cursor.scan);
+  second.comments.forEach(remember);
+  const deep = await run(second.cursor);
+  assert.deepEqual(seenPages, [1, 1, 1, 234]);
+  assert.equal(deep.status, 'completed');
+  assert.equal(deep.statistics.pagesScanned, 2);
+  assert.equal(deep.statistics.discovered, deep.comments.length + deep.statistics.deduplicated);
+  assert.deepEqual(deep.comments.map(runnerCommentKey), ['native:5']);
+  assert.equal(deep.cursor.lastCommentKey, 'native:90'); // no promotion of a mere first-page observation
+  assert.equal(deep.cursor.freshHead?.newestKey, 'native:102');
+  assert.deepEqual(deep.cursor.reconciliation, cursor.reconciliation);
+});
+
+test('fresh page budget remains partial; newly inserted comments ahead of that page are never skipped', async () => {
+  const old: CommentCursor = { ...head(pending()), scan: { page: 20, lastId: '60', offset: 0,
+    newestKey: 'native:90', newestPostedAt: iso(start - 1000), retentionCutoff: cutoff } };
+  const known = new Map<string, { contentHash: string; likeCount: null; imageUrls: string[] }>();
+  let values = [105,104,103,102,101,90].map(n => item(n));
+  const run = (cursor: CommentCursor) => scanRunnerHeadComments({ ...options(cursor, async page => {
+    assert.equal(page, 1); return { page, comments: values, hasNext: true, nextLastId: '90' };
+  }), maxComments: 2, lookupKnown: async keys => new Map(keys.flatMap(key => known.has(key) ? [[key, known.get(key)!] as const] : [])) });
+  const first = await run(old);
+  assert.deepEqual(first.comments.map(runnerCommentKey), ['native:105','native:104']);
+  assert.equal(first.cursor.freshHead?.pageComplete, false);
+  assert.deepEqual(first.cursor.scan, old.scan);
+  first.comments.forEach(c => known.set(runnerCommentKey(c), { contentHash: runnerCommentHash(c), likeCount: null, imageUrls: [] }));
+  values = [item(106), ...values];
+  const second = await run(first.cursor);
+  assert.deepEqual(second.comments.map(runnerCommentKey), ['native:106','native:103']);
+  assert.equal(second.cursor.freshHead?.newestKey, 'native:106');
+  assert.deepEqual(second.cursor.scan, old.scan);
+});
+
+test('fresh source and historical failures cannot become successful collection', async () => {
+  const old: CommentCursor = { ...head(pending()), scan: { page: 234, lastId: '60', offset: 0,
+    newestKey: 'native:90', newestPostedAt: iso(start - 1000), retentionCutoff: cutoff } };
+  const before = JSON.stringify(old);
+  await assert.rejects(scanRunnerHeadComments(options(old, async () => { throw new Error('source_head_failed'); })), /source_head_failed/);
+  await assert.rejects(scanRunnerHeadComments({ ...options(old, async page => {
+    if (page === 1) return { page, comments: [item(90)], hasNext: true, nextLastId: '90' };
+    throw new Error('old_anchor_failed');
+  }),lookupKnown: async () => new Map([['native:90', { contentHash: runnerCommentHash(item(90)), likeCount: null, imageUrls: [] }]]) }), /old_anchor_failed/);
+  assert.equal(JSON.stringify(old), before);
+});
+
+test('a deep bookmark does not treat pinned old posts as newest', async () => {
+  const old: CommentCursor = { ...head(pending()), scan: { page: 234, lastId: '91', offset: 3, anchorKey: 'native:90',
+    newestKey: 'native:95', newestPostedAt: iso(start - 1000), retentionCutoff: cutoff } };
+  const pinned = item(95, iso(start - 1000));
+  const newer = item(99, iso(start));
+  const result = await scanRunnerHeadComments({ ...options(old, async page => ({ page, comments: [pinned, newer, item(90, iso(start - 2000))], hasNext: true, nextLastId: '90' })),
+    lookupKnown: async keys => new Map(keys.filter(key => key !== 'native:99').map(key => { const c = key === 'native:95' ? pinned : item(90, iso(start - 2000)); return [key, { contentHash: runnerCommentHash(c), likeCount: null, imageUrls: [] }]; })) });
+  assert.deepEqual(result.comments.map(runnerCommentKey), ['native:99']);
+  assert.equal(result.cursor.freshHead?.newestKey, 'native:99');
+  assert.equal(result.cursor.freshHead?.newestPostedAt, iso(start));
+  assert.deepEqual(result.cursor.scan, old.scan);
+});

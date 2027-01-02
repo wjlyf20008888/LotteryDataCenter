@@ -17,6 +17,8 @@ export interface CommentRunnerScan {
 export interface CommentRunnerCursor {
   schemaVersion: 1; runnerVersion?: 1; pageUrl: string; lastCommentKey?: string;
   newestPostedAt?: string; updatedAt?: string; scan?: CommentRunnerScan; reconciliation?: CommentReconciliation;
+  /** Observed source head only, not a gap-free traversal watermark. */
+  freshHead?: { version: 1; newestKey: string; newestPostedAt: string; checkedAt: string; pageComplete: boolean };
 }
 export interface CommentReconciliation {
   version: 1; state: 'pending' | 'scanning' | 'blocked'; nextDueAt: string;
@@ -325,6 +327,9 @@ function mergeHeadReconciliation(raw: unknown, prior: CommentRunnerCursor | null
   } else if (priorRec) head.reconciliation = priorRec;
   else if (status === 'completed') head.reconciliation = { version: 1, state: 'pending',
     nextDueAt: new Date(Date.parse(now) + RECONCILIATION_INTERVAL_MS).toISOString() };
+  // An older in-flight runner may omit this observation on an otherwise
+  // valid commit. Preserve it; it never changes the historical watermark.
+  if (!head.freshHead && prior?.freshHead) head.freshHead = prior.freshHead;
   return head;
 }
 function mergeReconciliation(raw: unknown, prior: CommentRunnerCursor | null, status: Status, lease: Lease, now: string): CommentRunnerCursor {
@@ -514,6 +519,15 @@ function parseCursor(value: unknown, lease: Lease, status: Status, now: string):
     if (cursor.scan.retentionCutoff && (
       new Date(cursor.scan.retentionCutoff).toISOString() !== cursor.scan.retentionCutoff
       || Date.parse(cursor.scan.retentionCutoff) > Date.parse(now))) fail(400, 'invalid_scan');
+  }
+  if (c.freshHead != null) {
+    const fresh = record(c.freshHead), newestKey = stringValue(fresh.newestKey, 512, 'invalid_fresh_head');
+    const newestPostedAt = dateString(fresh.newestPostedAt), checkedAt = dateString(fresh.checkedAt);
+    if (fresh.version !== 1 || typeof fresh.pageComplete !== 'boolean'
+      || !(/^(?:native:[A-Za-z0-9_.:-]{1,200}|fingerprint:[a-f0-9]{64})$/u.test(newestKey))
+      || new Date(checkedAt).toISOString() !== checkedAt || Date.parse(checkedAt) > Date.parse(now))
+      fail(400, 'invalid_fresh_head');
+    cursor.freshHead = { version: 1, newestKey, newestPostedAt, checkedAt, pageComplete: fresh.pageComplete };
   }
   if (status === 'partial' && !cursor.scan) fail(400, 'partial_scan_required');
   return cursor;
